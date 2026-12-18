@@ -600,7 +600,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub(crate) fn new_id() -> String {
+pub fn new_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -4700,6 +4700,19 @@ async fn retracting_steer_while_turn_start_is_pending_cancels_dispatch_before_co
         )
         .await;
     let steer_sub = steer_res["submission_id"].as_str().unwrap().to_owned();
+    let queued = client
+        .until(|kind| {
+            matches!(kind, EventKind::QueueUpdated { steering, .. }
+        if steering.iter().any(|input| input.submission_id.0 == steer_sub))
+        })
+        .await;
+    let EventKind::QueueUpdated { steering, .. } = &queued.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let input = steering
+        .iter()
+        .find(|input| input.submission_id.0 == steer_sub)
+        .unwrap();
     client
         .ok(
             "session/submit",
@@ -4707,7 +4720,7 @@ async fn retracting_steer_while_turn_start_is_pending_cancels_dispatch_before_co
                 "thread_id": thread,
                 "op": {
                     "kind": "retract",
-                    "submission_ids": [steer_sub]
+                    "message_ids": [input.message_id]
                 }
             }),
         )

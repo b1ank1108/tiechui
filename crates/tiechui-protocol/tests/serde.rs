@@ -239,6 +239,7 @@ fn thinking_levels_are_typed_lowercase_operations() {
 fn known_item_variants() {
     let values = [
         KnownItem::UserMessage {
+            message_id: None,
             id: ItemId("user-1".into()),
             content: input(),
             client_id: None,

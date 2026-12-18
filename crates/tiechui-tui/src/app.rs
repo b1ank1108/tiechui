@@ -14,9 +14,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use tiechui_protocol::{
-    ApprovalId, Event, EventKind, InputContent, InputDelivery, Item, KnownItem, ModelInfo, Op,
-    QueuedInput, SessionEpoch, Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
-    TurnId, TurnStatus,
+    ApprovalId, Event, EventKind, InputContent, InputDelivery, Item, KnownItem, MessageId,
+    ModelInfo, Op, QueuedInput, SessionEpoch, Submission, SubmissionId, ThinkingLevel, ThreadId,
+    TokenUsage, TurnId, TurnStatus,
 };
 
 use crate::activity::{self, elapsed};
@@ -1021,6 +1021,7 @@ impl App {
             EventKind::QueueUpdated {
                 steering,
                 follow_up,
+                ..
             } => self.on_queue_updated(steering, follow_up, now),
             EventKind::InputRetracted { inputs } => self.backfill(&inputs),
             EventKind::ModelsUpdated { models } => {
@@ -2009,21 +2010,20 @@ impl App {
         }
     }
 
-    fn retract(&mut self, submission_ids: Vec<SubmissionId>, mode: Backfill) {
-        if !submission_ids.is_empty() {
-            for id in &submission_ids {
-                self.pending_steers.remove(id);
+    fn retract(&mut self, message_ids: Vec<MessageId>, mode: Backfill) {
+        if !message_ids.is_empty() {
+            for input in &self.steering {
+                if message_ids.contains(&input.message_id) {
+                    self.pending_steers.remove(&input.submission_id);
+                }
             }
-            self.send(Op::Retract { submission_ids });
+            self.send(Op::Retract { message_ids });
             self.backfills.push_back(mode);
         }
     }
 
-    fn ids(queue: &[QueuedInput]) -> Vec<SubmissionId> {
-        queue
-            .iter()
-            .map(|input| input.submission_id.clone())
-            .collect()
+    fn ids(queue: &[QueuedInput]) -> Vec<MessageId> {
+        queue.iter().map(|input| input.message_id.clone()).collect()
     }
 
     fn escape_running(&mut self, now: Instant) {
@@ -2074,7 +2074,7 @@ impl App {
 
     fn retract_newest(&mut self) {
         if let Some(input) = self.follow_up.last() {
-            let id = input.submission_id.clone();
+            let id = input.message_id.clone();
             self.retract(vec![id], Backfill::Replace);
         }
     }

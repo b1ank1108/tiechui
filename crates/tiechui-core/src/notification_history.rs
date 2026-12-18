@@ -27,9 +27,7 @@ pub(super) fn replay(turns: &mut Vec<Turn>, usage: &mut Vec<TurnUsage>, entry: &
             message,
             details: Some(details),
             ..
-        } if message.role == Role::User => {
-            append_steer(turns, details["notification_turn"].as_str(), entry, message)
-        }
+        } if message.role == Role::User => append_steer(turns, details, entry, message),
         _ => false,
     }
 }
@@ -165,18 +163,19 @@ pub(super) fn upsert_turn_usage(
 
 fn append_steer(
     turns: &mut [Turn],
-    anchor: Option<&str>,
+    details: &serde_json::Value,
     entry: &Entry,
     message: &Message,
 ) -> bool {
+    let anchor = details["notification_turn"].as_str();
     let Some(turn) = turns.last_mut().filter(|turn| anchor == Some(&turn.id.0)) else {
         return false;
     };
-    turn.items.push(Item::Known(KnownItem::UserMessage {
-        id: ItemId(entry.id.clone()),
-        content: input_content(&message.content),
-        client_id: None,
-    }));
+    turn.items.push(Item::Known(queue::replay_user(
+        ItemId(entry.id.clone()),
+        &message.content,
+        Some(details),
+    )));
     turn.ended_at = Some(entry.timestamp);
     true
 }

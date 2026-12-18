@@ -1400,6 +1400,203 @@ fn user_client_ids(items: impl IntoIterator<Item = Item>) -> Vec<Option<String>>
 }
 
 #[tokio::test]
+async fn editing_a_paused_external_message_preserves_attachments_identity_and_execution_options() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns": []}));
+    let mut client = fixture.client().await;
+    let options = json!({"effort":"high","service_tier":"fast"});
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({
+                    "cwd":fixture.cwd,"runtime":"fake","runtime_options":options
+                }),
+            )
+            .await,
+    );
+    let submit = |op: Value| json!({"thread_id":opened.thread_id, "op":op});
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"set_queue_paused","paused":true})),
+        )
+        .await;
+    let attachments = "<pasted-text label=\"one\">\nfirst\n</pasted-text>\n\n<pasted-text-2 label=\"two\">\nsecond </pasted-text>\n</pasted-text-2>";
+    let original = format!("{attachments}\n\nB");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let submitted = client.ok("session/submit", submit(json!({
+        "kind":"user_input","delivery":"follow_up","client_id":"client-B",
+        "content":[{"kind":"text","text":original},{"kind":"image","mime_type":"image/png","data":png}]
+    }))).await;
+    let events = client
+        .until(|event| {
+            matches!(event,
+        EventKind::QueueUpdated { paused: true, follow_up, .. } if follow_up.len() == 1)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let input = &follow_up[0];
+    assert_eq!(json!(input.submission_id), submitted["submission_id"]);
+    assert_eq!(input.client_id.as_deref(), Some("client-B"));
+    assert_eq!(
+        json!(input.target),
+        json!({"runtime":"fake","provider":"fake","model":"fake-model","runtime_options":options})
+    );
+    assert_eq!(json!(input.content)[1]["kind"], "image");
+
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"set_runtime_options","options":{"effort":"low"}})),
+        )
+        .await;
+    until_options(
+        &mut client,
+        "fake-model",
+        json!({"effort":"low","service_tier":"fast"}),
+    )
+    .await;
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"edit_queued","message_id":input.message_id,"text":"B edited"})),
+        )
+        .await;
+    let rejected = client
+        .call(
+            "session/submit",
+            submit(json!({"kind":"send_queued_now","message_id":input.message_id})),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected["data"]["kind"], "target_mismatch");
+    let view = client
+        .ok(
+            "session/open",
+            json!({"path":opened.path,"defer_images":true}),
+        )
+        .await;
+    let queue = view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["event"])
+        .find(|e| e["kind"] == "queue_updated")
+        .unwrap();
+    let mut expected = json!(input);
+    expected["content"][0]["text"] = json!(format!("{attachments}\n\nB edited"));
+    assert_eq!(
+        queue,
+        &json!({"kind":"queue_updated","paused":true,"steering":[],"follow_up":[expected]})
+    );
+    assert!(
+        !fixture
+            .log_lines()
+            .iter()
+            .any(|line| line.starts_with("start_turn ") || line.starts_with("steer "))
+    );
+}
+
+#[tokio::test]
+async fn send_now_injects_only_the_selected_message_and_resume_drains_the_rest() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns":[
+        {"steps":[{"op":"approval","tool":"bash","values":["echo SHOULD_NOT_ARRIVE"]}]},
+        {"steps":[{"op":"text","text":"done"}]}
+    ]}));
+    let mut client = fixture.client().await;
+    let opened = open_fake(&mut client, &fixture).await;
+    let submit = |op: Value| json!({"thread_id":opened.thread_id, "op":op});
+    client
+        .ok("session/submit", submit(user_input("start")))
+        .await;
+    let events = client
+        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested { approval_id, .. } = &events.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    let pause = |paused: bool| submit(json!({"kind":"set_queue_paused","paused":paused}));
+    client.ok("session/submit", pause(true)).await;
+    for text in ["A", "B", "C"] {
+        client.ok("session/submit", submit(user_input(text))).await;
+    }
+    let queued = client
+        .until(|kind| {
+            matches!(kind, EventKind::QueueUpdated {
+        follow_up, paused: true, ..
+    } if follow_up.len() == 3)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = &queued.last().unwrap().event.event else {
+        unreachable!()
+    };
+    let [a, b, c] = follow_up.as_slice() else {
+        unreachable!()
+    };
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"delete_queued","message_id":c.message_id})),
+        )
+        .await;
+    let send = submit(json!({"kind":"send_queued_now","message_id":b.message_id}));
+    client.ok("session/submit", send.clone()).await;
+    let duplicate = client.call("session/submit", send).await.unwrap_err();
+    assert_eq!(duplicate["data"]["kind"], "message_not_found");
+    client
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"approval_response","approval_id":approval_id,
+        "decision":{"kind":"allow_once"}})),
+        )
+        .await;
+    client.until(is_completed).await;
+    let paused = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":opened.thread_id}))
+            .await,
+    );
+    assert!(paused.events.iter().any(|event| matches!(&event.event,
+        EventKind::QueueUpdated { steering, follow_up, paused: true }
+            if steering.is_empty() && follow_up.as_slice() == std::slice::from_ref(a))));
+    client.ok("session/submit", pause(false)).await;
+    client.until(is_completed).await;
+    let log = fixture.log_lines();
+    let delivered: Vec<_> = log
+        .iter()
+        .filter(|s| s.starts_with("start_turn ") || s.starts_with("steer "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        delivered,
+        [r#"start_turn "start""#, "steer B", r#"start_turn "A""#]
+    );
+    client
+        .ok("session/close", json!({"thread_id":opened.thread_id}))
+        .await;
+    let replay = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    let EventKind::ThreadStarted { thread, .. } = &replay.events[0].event else {
+        unreachable!()
+    };
+    let ids: Vec<_> = thread
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage { message_id, .. }) => message_id.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[1..], [&b.message_id, &a.message_id]);
+}
+
+#[tokio::test]
 async fn client_id_is_echoed_on_external_user_messages_queue_steer_and_reopen() {
     let fixture = Fixture::new();
     fixture.script(json!({

@@ -1001,6 +1001,7 @@ async fn verify_split_lag_btw_submission(live: &Arc<Live>, thread: &ThreadId, bu
         thread_id: thread.clone(),
         epoch: SessionEpoch(0),
         event: EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![],
         },

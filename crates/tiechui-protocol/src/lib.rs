@@ -54,6 +54,12 @@ pub struct ItemId(pub String);
 #[serde(transparent)]
 pub struct SubmissionId(pub String);
 
+/// The same user input in a queue, in flight and in the delivered transcript.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct MessageId(pub String);
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
@@ -92,7 +98,7 @@ pub enum InputContent {
     },
 }
 
-/// Both modes start a turn when the thread is idle.
+/// Steering can start an idle turn directly. Follow-ups respect the queue and its pause state.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -302,9 +308,28 @@ pub enum Op {
         turn_id: Option<TurnId>,
         decision: ApprovalDecision,
     },
-    /// Removes inputs that are still queued; consumed ones are left alone.
+    MoveQueued {
+        operation_id: String,
+        message_id: MessageId,
+        anchor_id: MessageId,
+        position: QueuePosition,
+    },
+    EditQueued {
+        message_id: MessageId,
+        text: String,
+    },
+    DeleteQueued {
+        message_id: MessageId,
+    },
+    SendQueuedNow {
+        message_id: MessageId,
+    },
+    SetQueuePaused {
+        paused: bool,
+    },
+    /// Return unconsumed inputs to the composer, in queue order.
     Retract {
-        submission_ids: Vec<SubmissionId>,
+        message_ids: Vec<MessageId>,
     },
     /// A module command from `CommandsUpdated`; answered by `CommandOutput`.
     RunCommand {
@@ -368,11 +393,77 @@ impl CommandKind {
     }
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePosition {
+    Before,
+    After,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedInputState {
+    Queued,
+    Sending,
+}
+
+/// Effective settings captured when the actor accepts the input.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueTarget {
+    pub runtime: String,
+    pub provider: String,
+    pub model: String,
+    pub runtime_options: RuntimeOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub thinking: Option<ThinkingLevel>,
+}
+
+/// JSON-RPC error data for a rejected queue operation.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueueError {
+    MessageNotFound,
+    AnchorNotFound,
+    SameMessage,
+    DifferentQueue,
+    InFlight,
+    InvalidOperationId,
+    OperationConflict,
+    EmptyMessage,
+    TargetMismatch,
+    CannotSteer,
+}
+
+impl std::fmt::Display for QueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MessageNotFound => "The message is no longer queued.",
+            Self::AnchorNotFound => "The neighbouring message is no longer queued.",
+            Self::SameMessage => "A message cannot be its own neighbour.",
+            Self::DifferentQueue => "The messages have different delivery modes.",
+            Self::InFlight => "The message is already being sent.",
+            Self::InvalidOperationId => "A move needs a nonempty operation ID.",
+            Self::OperationConflict => "This operation ID was used for a different move.",
+            Self::EmptyMessage => "A queued message needs text or an attachment.",
+            Self::TargetMismatch => "The queued message requires different model settings.",
+            Self::CannotSteer => "The active turn cannot accept this message.",
+        })
+    }
+}
+
 /// A user input waiting in the steering or follow-up queue.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueuedInput {
+    pub message_id: MessageId,
     pub submission_id: SubmissionId,
+    pub state: QueuedInputState,
+    pub target: QueueTarget,
     pub content: Vec<InputContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
@@ -475,6 +566,9 @@ pub enum KnownItem {
     },
     UserMessage {
         id: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        message_id: Option<MessageId>,
         content: Vec<InputContent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "typescript", ts(optional))]
@@ -674,6 +768,7 @@ pub enum EventKind {
     QueueUpdated {
         steering: Vec<QueuedInput>,
         follow_up: Vec<QueuedInput>,
+        paused: bool,
     },
     /// Inputs actually removed by `Op::Retract`, in queue order.
     InputRetracted {

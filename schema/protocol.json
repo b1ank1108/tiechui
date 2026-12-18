@@ -1189,6 +1189,7 @@
           "required": [
             "follow_up",
             "kind",
+            "paused",
             "steering"
           ],
           "properties": {
@@ -1203,6 +1204,9 @@
               "enum": [
                 "queue_updated"
               ]
+            },
+            "paused": {
+              "type": "boolean"
             },
             "steering": {
               "type": "array",
@@ -1499,7 +1503,7 @@
       ]
     },
     "InputDelivery": {
-      "description": "Both modes start a turn when the thread is idle.",
+      "description": "Steering can start an idle turn directly. Follow-ups respect the queue and its pause state.",
       "oneOf": [
         {
           "description": "Apply the input at the next tool boundary of the current turn.",
@@ -1615,6 +1619,12 @@
               "type": "string",
               "enum": [
                 "user_message"
+              ]
+            },
+            "message_id": {
+              "type": [
+                "string",
+                "null"
               ]
             }
           },
@@ -2235,11 +2245,117 @@
           }
         },
         {
-          "description": "Removes inputs that are still queued; consumed ones are left alone.",
+          "type": "object",
+          "required": [
+            "anchor_id",
+            "kind",
+            "message_id",
+            "operation_id",
+            "position"
+          ],
+          "properties": {
+            "anchor_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "move_queued"
+              ]
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "position": {
+              "$ref": "#/definitions/QueuePosition"
+            }
+          }
+        },
+        {
           "type": "object",
           "required": [
             "kind",
-            "submission_ids"
+            "message_id",
+            "text"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "edit_queued"
+              ]
+            },
+            "message_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "message_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "delete_queued"
+              ]
+            },
+            "message_id": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "message_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "send_queued_now"
+              ]
+            },
+            "message_id": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "paused"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "set_queue_paused"
+              ]
+            },
+            "paused": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "description": "Return unconsumed inputs to the composer, in queue order.",
+          "type": "object",
+          "required": [
+            "kind",
+            "message_ids"
           ],
           "properties": {
             "kind": {
@@ -2248,7 +2364,7 @@
                 "retract"
               ]
             },
-            "submission_ids": {
+            "message_ids": {
               "type": "array",
               "items": {
                 "type": "string"
@@ -2441,12 +2557,201 @@
       },
       "additionalProperties": false
     },
+    "QueueError": {
+      "description": "JSON-RPC error data for a rejected queue operation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "message_not_found"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "anchor_not_found"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "same_message"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "different_queue"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "in_flight"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "invalid_operation_id"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "operation_conflict"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "empty_message"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "target_mismatch"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "cannot_steer"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "QueuePosition": {
+      "type": "string",
+      "enum": [
+        "before",
+        "after"
+      ]
+    },
+    "QueueTarget": {
+      "description": "Effective settings captured when the actor accepts the input.",
+      "type": "object",
+      "required": [
+        "model",
+        "provider",
+        "runtime",
+        "runtime_options"
+      ],
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "runtime_options": {
+          "$ref": "#/definitions/RuntimeOptions"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThinkingLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
     "QueuedInput": {
       "description": "A user input waiting in the steering or follow-up queue.",
       "type": "object",
       "required": [
         "content",
-        "submission_id"
+        "message_id",
+        "state",
+        "submission_id",
+        "target"
       ],
       "properties": {
         "client_id": {
@@ -2461,10 +2766,26 @@
             "$ref": "#/definitions/InputContent"
           }
         },
+        "message_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/QueuedInputState"
+        },
         "submission_id": {
           "type": "string"
+        },
+        "target": {
+          "$ref": "#/definitions/QueueTarget"
         }
       }
+    },
+    "QueuedInputState": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "sending"
+      ]
     },
     "Request": {
       "type": "object",

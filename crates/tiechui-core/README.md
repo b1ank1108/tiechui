@@ -14,10 +14,13 @@ return before changing state. Tools receive the current execution scope, working
 directory, cancellation token and epoch. Tools must obey their cancellation
 contract and settle promptly, including cleaning up any child processes.
 
-Steering is FIFO, one message at each response/tool-batch boundary. Follow-up is
-FIFO and starts a new protocol turn after the active turn ends. Images retain
-their bytes in both queues. Interrupt only affects the named active turn.
-Queued input survives interrupt. Branch and reload first cancel and settle active
+原生会话和外部会话通过 `InputQueue` 按消息 ID 编辑、移动和删除待发输入。
+移动在同一队列内按相邻消息定位，重放同一次移动不覆盖后来的排序。
+原生插话在响应或工具批次结束时接收一条，后续输入在当前回合结束后按序开轮。
+暂停期间只投递明确选中的消息。自动出队只取执行配置匹配的队首。
+中断只影响指定的活动回合，队列保留消息及其附件。
+
+Branch and reload first cancel and settle active
 work, then increment the epoch and discard queues from the previous branch.
 Submissions and tool updates from old epochs are ignored. `SessionConfig.epoch`
 is the first epoch: the TUI's host starts each replacement session (`/new`,

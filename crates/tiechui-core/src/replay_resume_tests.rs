@@ -1979,7 +1979,26 @@ async fn native_steer_folds_into_current_turn_on_reopen_while_legacy_stays_split
             _ => None,
         })
         .collect();
-    assert_eq!(user_entries, [None, Some(json!({ "runtime.steer": true }))]);
+    let live_ids: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match &event.event {
+            EventKind::ItemCompleted {
+                item: Item::Known(KnownItem::UserMessage { message_id, .. }),
+                ..
+            } => message_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(live_ids.len(), 2);
+    assert_ne!(live_ids[0], live_ids[1]);
+    assert_eq!(
+        user_entries,
+        [
+            Some(json!({ "message_id": live_ids[0] })),
+            Some(json!({ "message_id": live_ids[1], "runtime.steer": true })),
+        ]
+    );
 
     let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
     let initial = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
@@ -2003,6 +2022,15 @@ async fn native_steer_folds_into_current_turn_on_reopen_while_legacy_stays_split
         })
         .collect();
     assert_eq!(user_texts, ["first question", "mid-turn steer"]);
+    let restored_ids: Vec<_> = thread.turns[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage { message_id, .. }) => message_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored_ids, live_ids);
     shutdown.cancel();
     resumed.task.await.unwrap().unwrap();
 

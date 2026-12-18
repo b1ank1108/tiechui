@@ -13,8 +13,8 @@ use super::loop_guard::LoopTrip;
 use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
 use super::stream::{AttemptOutput, RequestOutcome};
 use super::{
-    RetryPolicy, SessionActor, notification_history, provider_error, sleep_until_deadline,
-    text_content, tool_calls,
+    RetryPolicy, SessionActor, TurnRequest, notification_history, provider_error,
+    sleep_until_deadline, text_content, tool_calls,
 };
 
 pub(super) enum TurnSettlement {
@@ -231,27 +231,32 @@ impl SessionActor {
 
     pub(super) async fn begin_turn(
         &mut self,
-        submission: Submission,
+        submission: TurnRequest,
     ) -> Result<ControlFlow<TurnSettlement, TurnLoopState>, String> {
-        let manual_retry = matches!(submission.op, Op::Retry);
         let context = std::mem::take(&mut self.turn_context);
         let previous_notification = self.notification_turn.take();
         let model = super::model_display_id(&self.model);
-        self.open_turn(&submission.id, model);
-        if manual_retry {
-            self.record_manual_retry_anchor(previous_notification)
-                .await?;
-            self.turn_context = context;
-            if self.overrides.system.is_none() {
-                self.system_stale = true;
+        let manual_retry = match submission {
+            TurnRequest::Retry(id) => {
+                self.open_turn(&id, model);
+                self.record_manual_retry_anchor(previous_notification)
+                    .await?;
+                self.turn_context = context;
+                if self.overrides.system.is_none() {
+                    self.system_stale = true;
+                }
+                true
             }
-        } else {
-            self.retry_available = false;
-            self.emit(EventKind::RetryAvailable { available: false });
-            if !self.user(submission, false).await? {
-                return Ok(ControlFlow::Break(self.cancelled_or_completed()));
+            TurnRequest::Input(input) => {
+                self.open_turn(&input.submission_id, model);
+                self.retry_available = false;
+                self.emit(EventKind::RetryAvailable { available: false });
+                if !self.user(*input, InputDelivery::FollowUp).await? {
+                    return Ok(ControlFlow::Break(self.cancelled_or_completed()));
+                }
+                false
             }
-        }
+        };
         let turn_started = Instant::now();
         self.turn_deadline = self
             .config
@@ -1028,17 +1033,15 @@ impl SessionActor {
         if has_tools && let Some(reason) = self.steps_budget_exceeded(state.tool_steps) {
             return Ok(Some(TurnSettlement::BudgetExceeded(reason)));
         }
-        if has_tools && let Some(message) = self.pending_turn_stop(self.steering.is_empty())? {
-            if self.steering.is_empty() {
+        let steering = self.queue.steering_ready(&self.queue_target());
+        if has_tools && let Some(message) = self.pending_turn_stop(!steering)? {
+            if !steering {
                 self.emit(EventKind::Error { message });
                 return Ok(Some(TurnSettlement::Completed));
             }
             return Ok(None);
         }
-        match self
-            .auto_compact(has_tools && self.steering.is_empty())
-            .await?
-        {
+        match self.auto_compact(has_tools && !steering).await? {
             CompactOutcome::Stopped(message) => {
                 self.emit(EventKind::Error { message });
                 return Ok(Some(TurnSettlement::Completed));
@@ -1136,11 +1139,11 @@ impl SessionActor {
         &mut self,
         state: &mut TurnLoopState,
     ) -> Result<ControlFlow<TurnSettlement, bool>, String> {
-        let Some(steering) = self.steering.pop_front() else {
+        let Some(steering) = self.queue.take_steering(&self.queue_target()) else {
             return Ok(ControlFlow::Continue(false));
         };
         self.publish_queue();
-        if !self.user(steering, true).await? {
+        if !self.user(steering, InputDelivery::Steer).await? {
             return Ok(ControlFlow::Break(self.cancelled_or_completed()));
         }
         state.continuation_active = false;

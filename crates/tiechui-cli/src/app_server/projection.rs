@@ -220,6 +220,10 @@ impl Projection {
         self.core.epoch
     }
 
+    pub(super) fn applied_through(&self, watermark: (u64, u64)) -> bool {
+        self.core.watermark() >= watermark
+    }
+
     pub fn set_epoch(&mut self, epoch: SessionEpoch) {
         self.core.set_epoch(epoch);
     }
@@ -742,6 +746,7 @@ mod tests {
             replay: false,
         }));
         p.apply(&event(EventKind::QueueUpdated {
+            paused: false,
             steering: vec![],
             follow_up: vec![],
         }));
@@ -863,6 +868,7 @@ mod tests {
 
     fn user(id: &str, parts: &[&str]) -> Item {
         Item::Known(KnownItem::UserMessage {
+            message_id: None,
             id: ItemId(id.into()),
             content: parts
                 .iter()
@@ -1516,6 +1522,7 @@ mod tests {
                     TurnStatus::Completed,
                     vec![
                         Item::Known(KnownItem::UserMessage {
+                            message_id: None,
                             id: ItemId("u-img".into()),
                             content: vec![
                                 InputContent::Text {

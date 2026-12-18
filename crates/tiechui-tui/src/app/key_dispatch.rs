@@ -1616,7 +1616,17 @@ pub(super) mod tests {
                 thread_id: ThreadId("t1".into()),
                 epoch: SessionEpoch(0),
                 event: EventKind::QueueUpdated {
+                    paused: false,
                     steering: vec![QueuedInput {
+                        message_id: MessageId("q-s1".into()),
+                        state: tiechui_protocol::QueuedInputState::Queued,
+                        target: tiechui_protocol::QueueTarget {
+                            runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
+                            provider: "fixture".into(),
+                            model: "alpha".into(),
+                            thinking: Some(ThinkingLevel::Off),
+                            runtime_options: Default::default(),
+                        },
                         submission_id: SubmissionId("s1".into()),
                         content: vec![InputContent::Text {
                             text: "redirect".into(),
@@ -1634,6 +1644,7 @@ pub(super) mod tests {
                 thread_id: ThreadId("t1".into()),
                 epoch: SessionEpoch(0),
                 event: EventKind::QueueUpdated {
+                    paused: false,
                     steering: vec![],
                     follow_up: vec![],
                 },

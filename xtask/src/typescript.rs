@@ -213,6 +213,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::ApprovalParams>();
         d.visit::<tiechui_protocol::RuntimeInfo>();
         d.visit::<tiechui_protocol::RuntimeUnsupported>();
+        d.visit::<tiechui_protocol::QueueError>();
         d.visit::<tiechui_protocol::SubagentItem>();
         d.visit::<tiechui_protocol::SubagentState>();
         d.visit::<tiechui_protocol::SubagentStatus>();
@@ -310,8 +311,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<usage::UsageSnapshot>();
     });
     let generated = format!(
-        "{generated}\nexport const BOT_GROUP_MENTION_INVALID_CODE = {};\n\
+        "{generated}\nexport const QUEUE_ERROR_CODE = {};\n\
+         export const BOT_GROUP_MENTION_INVALID_CODE = {};\n\
          export const BOT_GROUP_AUDIENCE_CHANGED_CODE = {};\n",
+        app::QUEUE_ERROR_CODE,
         app::BOT_GROUP_MENTION_INVALID_CODE,
         app::BOT_GROUP_AUDIENCE_CHANGED_CODE,
     );

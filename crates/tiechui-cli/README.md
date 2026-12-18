@@ -12,6 +12,14 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 Bot 的外部默认值同样使用 `runtime_options`，工作树派发接受 `--effort` 和
 `--service-tier`。原生会话使用 `thinking` 与 `set_thinking`。
 
+## 会话输入队列
+
+`session/submit` 通过 `move_queued`、`edit_queued`、`delete_queued` 和
+`send_queued_now` 操作 `message_id`，通过 `set_queue_paused` 设置自动出队。
+移动还要给出 `anchor_id`、`position` 和每次操作独有的 `operation_id`。
+服务端确认队列操作后，可从 `session/snapshot` 读取更新后的 `queue_updated`。
+收到 `-32012` 时按 `data.kind` 处理冲突，目标或锚点离队时刷新队列。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with

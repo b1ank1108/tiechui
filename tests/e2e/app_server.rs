@@ -435,7 +435,7 @@ async fn client_id_is_echoed_on_user_messages_and_queue_and_survives_reopen() {
         .ok(
             "session/submit",
             json!({"thread_id": thread, "op": {"kind": "retract",
-                "submission_ids": [follow_up[0].submission_id]}}),
+                "message_ids": [follow_up[0].message_id]}}),
         )
         .await;
     let retracted = client
@@ -472,6 +472,196 @@ async fn client_id_is_echoed_on_user_messages_and_queue_and_survives_reopen() {
             .await,
     );
     assert_eq!(history_client_ids(&reopened), [Some("c-1".to_owned())]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_move_keeps_ids_when_the_head_leaves_and_a_second_client_reorders() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new().await;
+    let provider = MockServer::start().await;
+    let args = json!({"questions":[{"id":"gate","header":"Gate","question":"Continue?"}]});
+    let ask = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call_gate","type":"function","function":{
+            "name":"request_user_input","arguments":args.to_string()
+        }}]},"finish_reason":"tool_calls"}]});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {ask}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(2)
+        .mount(&provider)
+        .await;
+    let providers = fixture.home.join("providers.toml");
+    let config = std::fs::read_to_string(&providers).unwrap();
+    std::fs::write(
+        providers,
+        config.replace(&fixture.server.uri(), &provider.uri()),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("queue.sock");
+    let mut daemon = fixture.spawn_daemon(&socket, None);
+    check_queue_race(&fixture, &socket, "chui").await;
+    daemon.kill().await.unwrap();
+}
+
+#[cfg(all(unix, feature = "fake-runtime"))]
+#[tokio::test]
+async fn external_queued_move_keeps_ids_when_the_head_leaves_and_a_second_client_reorders() {
+    let fixture = Fixture::new().await;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("queue.sock");
+    let script = dir.path().join("runtime.json");
+    let log = dir.path().join("runtime.log");
+    let gate =
+        json!({"steps":[{"op":"approval","tool":"bash","values":["echo SHOULD_NOT_ARRIVE"]}]});
+    std::fs::write(&script, json!({"turns":[gate,gate]}).to_string()).unwrap();
+    let mut daemon = fixture
+        .daemon_command(&socket, None)
+        .env("CHUI_FAKE_RUNTIME_SCRIPT", script)
+        .env("CHUI_FAKE_RUNTIME_LOG", &log)
+        .spawn()
+        .unwrap();
+    check_queue_race(&fixture, &socket, "fake").await;
+    daemon.kill().await.unwrap();
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("start_turn ") || line.starts_with("steer "))
+            .collect::<Vec<_>>(),
+        [r#"start_turn "start""#, r#"start_turn "A""#]
+    );
+}
+
+#[cfg(unix)]
+async fn check_queue_race(fixture: &Fixture, socket: &Path, runtime: &str) {
+    wait_for_socket(socket).await;
+    let mut first = fixture.connect_client(socket);
+    let mut second = fixture.connect_client(socket);
+    let opened = snapshot(
+        first
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":runtime}))
+            .await,
+    );
+    let thread = opened.thread_id;
+    second.ok("session/open", json!({"path":opened.path})).await;
+    let submit = |op: Value| json!({"thread_id":thread,"op":op});
+    let input = |text: &str| {
+        submit(json!({"kind":"user_input","delivery":"follow_up",
+        "content":[{"kind":"text","text":text}]}))
+    };
+    first.ok("session/submit", input("start")).await;
+    let gate = |kind: &EventKind| matches!(kind, EventKind::ApprovalRequested { .. });
+    let start = first.until(gate).await;
+    let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        ..
+    } = &start.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    for text in ["A", "B", "C", "D"] {
+        first.ok("session/submit", input(text)).await;
+    }
+    let queued = second
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, .. }
+        if follow_up.len() == 4)
+        })
+        .await;
+    let entries = serde_json::to_value(&queued.last().unwrap().event.event).unwrap();
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| &entries["follow_up"][i]);
+    assert!(
+        c["message_id"].is_string(),
+        "queued C needs a stable message_id: {c}"
+    );
+    assert_eq!(c["target"]["runtime"], runtime);
+    let movement = |id: &str, message: &Value, position: &str, anchor: &Value| {
+        submit(
+            json!({"kind":"move_queued","operation_id":id,"message_id":message["message_id"],
+            "position":position,"anchor_id":anchor["message_id"]}),
+        )
+    };
+    let drag = movement("drag", c, "before", b);
+    let release = if runtime == "chui" {
+        json!({"kind":"interrupt","turn_id":turn_id})
+    } else {
+        json!({"kind":"approval_response","approval_id":approval_id,"decision":{"kind":"allow_once"}})
+    };
+    first.ok("session/submit", submit(release)).await;
+    let sent = first.until(gate).await;
+    assert!(
+        sent.iter()
+            .any(|ev| matches!(&ev.event.event, EventKind::ItemCompleted {
+        item: Item::Known(KnownItem::UserMessage { .. }), ..
+    } if json!(ev.event.event)["item"]["message_id"] == a["message_id"]))
+    );
+
+    first
+        .ok(
+            "session/submit",
+            submit(json!({"kind":"set_queue_paused","paused":true})),
+        )
+        .await;
+    second.ok("session/submit", drag.clone()).await;
+    let moved = first
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, .. }
+        if follow_up.len() == 3 && json!(follow_up[0]) == *c)
+        })
+        .await;
+    assert_eq!(
+        json!(moved.last().unwrap().event.event)["follow_up"],
+        json!([c, b, d])
+    );
+    first
+        .ok("session/submit", movement("key", c, "after", d))
+        .await;
+    second
+        .until(|e| {
+            matches!(e, EventKind::QueueUpdated { follow_up, .. }
+        if json!(follow_up) == json!([b,d,c]))
+        })
+        .await;
+    second.ok("session/submit", drag).await;
+    for (op, kind) in [
+        (movement("stale", a, "after", b), "message_not_found"),
+        (movement("lost", c, "before", a), "anchor_not_found"),
+        (movement("drag", d, "before", b), "operation_conflict"),
+    ] {
+        let err = first.call("session/submit", op).await.unwrap_err();
+        assert_eq!(err["code"], -32012);
+        assert_eq!(err["data"]["kind"], kind);
+    }
+    disconnect_bridge(second).await;
+    let mut reopened = fixture.connect_client(socket);
+    for view in [
+        first
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+        reopened
+            .ok("session/open", json!({"path":opened.path}))
+            .await,
+    ] {
+        let queue = view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["event"])
+            .find(|e| e["kind"] == "queue_updated")
+            .unwrap();
+        assert_eq!(queue["follow_up"], json!([b, d, c]));
+        assert_eq!(queue["paused"], true);
+    }
+    disconnect_bridge(first).await;
+    disconnect_bridge(reopened).await;
 }
 
 #[tokio::test]
@@ -1708,6 +1898,10 @@ impl Fixture {
     }
 
     fn spawn_daemon(&self, sock: &Path, idle_ms: Option<u64>) -> Child {
+        self.daemon_command(sock, idle_ms).spawn().unwrap()
+    }
+
+    fn daemon_command(&self, sock: &Path, idle_ms: Option<u64>) -> tokio::process::Command {
         let mut cmd = support::command();
         cmd.env("TIECHUI_HOME", &self.home)
             .env("HOME", self.root.path())
@@ -1722,7 +1916,7 @@ impl Fixture {
         if let Some(ms) = idle_ms {
             cmd.env("CHUI_DAEMON_IDLE_MS", ms.to_string());
         }
-        cmd.spawn().unwrap()
+        cmd
     }
 }
 

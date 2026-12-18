@@ -3382,6 +3382,19 @@ impl Server {
             };
             match outcome {
                 tiechui_core::SubmissionReceipt::Accepted => {}
+                tiechui_core::SubmissionReceipt::QueueApplied
+                | tiechui_core::SubmissionReceipt::QueueRejected(_) => {
+                    let watermark = live.state.watermark();
+                    wait_projection(live, |projection| projection.applied_through(watermark))
+                        .await?;
+                    if let tiechui_core::SubmissionReceipt::QueueRejected(error) = outcome {
+                        return Err(rpc::Error {
+                            code: QUEUE_ERROR_CODE,
+                            message: error.to_string(),
+                            data: Some(json!(error)),
+                        });
+                    }
+                }
                 tiechui_core::SubmissionReceipt::EpochMismatch => {
                     if track {
                         lock(&live.projection).untrack_submission(&id);

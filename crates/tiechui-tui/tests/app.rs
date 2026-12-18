@@ -319,6 +319,15 @@ fn input(text: &str) -> Vec<InputContent> {
 
 fn queued(id: &str, text: &str) -> QueuedInput {
     QueuedInput {
+        message_id: MessageId(format!("q-{id}")),
+        state: QueuedInputState::Queued,
+        target: QueueTarget {
+            runtime: DEFAULT_RUNTIME.into(),
+            provider: "p".into(),
+            model: "m".into(),
+            thinking: Some(ThinkingLevel::Off),
+            runtime_options: RuntimeOptions::default(),
+        },
         submission_id: SubmissionId(id.into()),
         content: input(text),
         client_id: None,
@@ -327,6 +336,7 @@ fn queued(id: &str, text: &str) -> QueuedInput {
 
 fn queue(steering: &[(&str, &str)], follow_up: &[(&str, &str)]) -> Event {
     event(EventKind::QueueUpdated {
+        paused: false,
         steering: steering.iter().map(|(id, t)| queued(id, t)).collect(),
         follow_up: follow_up.iter().map(|(id, t)| queued(id, t)).collect(),
     })
@@ -366,7 +376,7 @@ fn interrupt() -> Op {
 
 fn retract(ids: &[&str]) -> Op {
     Op::Retract {
-        submission_ids: ids.iter().map(|id| SubmissionId((*id).into())).collect(),
+        message_ids: ids.iter().map(|id| MessageId(format!("q-{id}"))).collect(),
     }
 }
 
@@ -449,6 +459,7 @@ fn resumed_history_replays_and_stale_epochs_are_ignored() {
     let mut history = turn(TurnStatus::Completed);
     history.items = vec![
         Item::Known(KnownItem::UserMessage {
+            message_id: None,
             id: ItemId("u".into()),
             content: input("hello"),
             client_id: None,
@@ -2369,6 +2380,7 @@ fn session_header_heads_each_opened_session() {
         );
         let mut history = turn(TurnStatus::Completed);
         history.items = vec![Item::Known(KnownItem::UserMessage {
+            message_id: None,
             id: ItemId("u".into()),
             content: input("hello"),
             client_id: None,

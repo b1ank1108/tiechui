@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
-    BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND,
-    InputContent, InputDelivery, Item, ItemId, KnownItem, NotificationItem, RuntimeHandoff,
-    RuntimeOptions, TokenUsage, Turn, TurnId, TurnStatus,
+    BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item,
+    ItemId, KnownItem, NotificationItem, RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnId,
+    TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, Header, SessionStore};
 use tokio_util::sync::CancellationToken;
@@ -116,45 +116,6 @@ pub fn derived_entry(derived_from: &TurnId, reason: DerivedReason) -> EntryKind 
     EntryKind::Custom {
         kind: DERIVED_ENTRY.into(),
         data: json!({ "derived_from": derived_from, "reason": reason }),
-    }
-}
-
-pub fn user_entry(
-    content: &[InputContent],
-    delivery: InputDelivery,
-    client_id: Option<&str>,
-) -> EntryKind {
-    let mut details = serde_json::Map::new();
-    if delivery == InputDelivery::Steer {
-        details.insert("runtime.steer".into(), Value::Bool(true));
-    }
-    if let Some(client_id) = client_id {
-        details.insert("client_id".into(), client_id.into());
-    }
-    EntryKind::Message {
-        message: Message {
-            role: Role::User,
-            content: content
-                .iter()
-                .filter_map(|part| match part {
-                    InputContent::Text { text } => Some(Content::Text {
-                        text: text.clone(),
-                        opaque: None,
-                    }),
-                    InputContent::Image { mime_type, data } => Some(Content::Image {
-                        mime_type: mime_type.clone(),
-                        data: data.clone(),
-                    }),
-                    InputContent::ImageRef { .. } => None,
-                })
-                .collect(),
-            opaque: None,
-        },
-        usage: None,
-        model: None,
-        stop_reason: None,
-        reasoning: None,
-        details: (!details.is_empty()).then_some(Value::Object(details)),
     }
 }
 
@@ -833,14 +794,11 @@ fn push_message(
     }
     let mut items = Vec::new();
     if message.role == Role::User {
-        items.push(Item::Known(KnownItem::UserMessage {
-            id: user_item_id(&entry.id),
-            content: tiechui_core::input_content(&message.content),
-            client_id: details
-                .and_then(|d| d.get("client_id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        }));
+        items.push(Item::Known(tiechui_core::queue::replay_user(
+            user_item_id(&entry.id),
+            &message.content,
+            details,
+        )));
     } else {
         for (index, content) in message.content.iter().enumerate() {
             let id = ItemId(format!("{}-{index}", entry.id));
@@ -923,9 +881,28 @@ fn content_item(
 }
 
 #[cfg(test)]
+pub(crate) fn sample_user(text: &str, delivery: tiechui_protocol::InputDelivery) -> EntryKind {
+    use tiechui_protocol::{InputContent, QueueTarget, SubmissionId};
+    let input = tiechui_core::queue::queued_input(
+        SubmissionId("fixture".into()),
+        vec![InputContent::Text { text: text.into() }],
+        None,
+        QueueTarget {
+            runtime: "mock".into(),
+            provider: "mock".into(),
+            model: "m".into(),
+            runtime_options: RuntimeOptions::default(),
+            thinking: None,
+        },
+    );
+    tiechui_core::queue::user_entry(&input, delivery, None)
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use serde_json::json;
+    use tiechui_protocol::InputDelivery;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -947,11 +924,7 @@ mod tests {
     }
 
     fn text_user(text: &str) -> EntryKind {
-        user_entry(
-            &[InputContent::Text { text: text.into() }],
-            InputDelivery::FollowUp,
-            None,
-        )
+        sample_user(text, InputDelivery::FollowUp)
     }
 
     fn assistant_text(text: &str) -> EntryKind {
@@ -1262,16 +1235,7 @@ mod tests {
         let (_dir, mut store) = new_store();
         append(&mut store, thread_entry("mock", "ext"));
         let (root, _) = append(&mut store, text_user("first"));
-        append(
-            &mut store,
-            user_entry(
-                &[InputContent::Text {
-                    text: "more".into(),
-                }],
-                InputDelivery::Steer,
-                None,
-            ),
-        );
+        append(&mut store, sample_user("more", InputDelivery::Steer));
         append(&mut store, assistant_text("partial output"));
         let turns = turns(&store);
         assert_eq!(turns.len(), 1);

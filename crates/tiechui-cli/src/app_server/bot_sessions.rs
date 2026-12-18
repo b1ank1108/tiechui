@@ -1682,6 +1682,7 @@ mod tests {
     #[test]
     fn fold_and_active_turn_finalize_completed_turns_and_resolved_or_side_approvals() {
         let user_1 = Item::Known(KnownItem::UserMessage {
+            message_id: None,
             id: ItemId("u1".into()),
             content: vec![InputContent::Text {
                 text: "turn 1".into(),
@@ -1693,6 +1694,7 @@ mod tests {
             text: String::new(),
         });
         let user_2 = Item::Known(KnownItem::UserMessage {
+            message_id: None,
             id: ItemId("u2".into()),
             content: vec![InputContent::Text {
                 text: "turn 2".into(),

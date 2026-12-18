@@ -975,6 +975,167 @@ async fn steering_reaches_next_boundary_and_follow_ups_wait_fifo_with_images() {
             data: "AA==".into()
         }
     );
+    let queued = h
+        .seen
+        .iter()
+        .find_map(|event| match &event.event {
+            EventKind::QueueUpdated { follow_up, .. } => {
+                follow_up.iter().find(|q| q.content.len() == 2)
+            }
+            _ => None,
+        })
+        .unwrap()
+        .clone();
+    let (mut resumed, shutdown, _) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
+    let startup = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let EventKind::ThreadStarted { thread, .. } = startup.event else {
+        unreachable!()
+    };
+    let inputs: Vec<_> = thread.turns[1]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage {
+                message_id,
+                content,
+                ..
+            }) => Some((message_id.as_ref(), content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, [(Some(&queued.message_id), &queued.content)]);
+    shutdown.cancel();
+    resumed.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn explicit_steer_during_pause_claims_only_the_selected_message_until_resume() {
+    let mut h = Harness::new(vec![
+        reply(vec![call("wait")]),
+        answer("B received"),
+        answer("A received"),
+    ])
+    .await;
+    let release = h.gate_tool("wait");
+    h.input("start", InputDelivery::FollowUp).await;
+    recv(&mut h.started).await;
+    h.send(Op::SetQueuePaused { paused: true }).await;
+    h.input("A", InputDelivery::FollowUp).await;
+    h.input("B", InputDelivery::FollowUp).await;
+    let queued = h
+        .until(|event| {
+            matches!(event,
+        EventKind::QueueUpdated { follow_up, paused: true, .. } if follow_up.len() == 2)
+        })
+        .await;
+    let EventKind::QueueUpdated { follow_up, .. } = queued.event else {
+        unreachable!()
+    };
+    let b = &follow_up[1].message_id;
+    let send = Op::SendQueuedNow {
+        message_id: b.clone(),
+    };
+    h.send(send.clone()).await;
+    for op in [
+        send,
+        Op::DeleteQueued {
+            message_id: b.clone(),
+        },
+        Op::EditQueued {
+            message_id: b.clone(),
+            text: "wrong".into(),
+        },
+        Op::MoveQueued {
+            operation_id: "late".into(),
+            message_id: follow_up[0].message_id.clone(),
+            anchor_id: b.clone(),
+            position: QueuePosition::After,
+        },
+    ] {
+        let receipt = h
+            .handle
+            .state
+            .register_receipt(SubmissionId((h.next + 1).to_string()))
+            .unwrap();
+        h.send(op).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), receipt.recv())
+                .await
+                .unwrap(),
+            SubmissionReceipt::QueueRejected(QueueError::InFlight)
+        );
+    }
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+    let _ = h.request().await;
+    assert_eq!(users(&h.request().await), ["start", "B"]);
+    let (view, _) = h.handle.state.resync();
+    assert!(view.snapshot().iter().any(|event| matches!(&event.event,
+        EventKind::QueueUpdated { paused: true, follow_up: remaining, .. } if remaining == &follow_up[..1])));
+    h.send(Op::SetQueuePaused { paused: false }).await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(users(&h.request().await), ["start", "B", "A"]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn model_change_before_the_steer_boundary_releases_the_selected_message_in_place() {
+    let mut h = Harness::new(vec![reply(vec![call("wait")]), answer("done")]).await;
+    let release = h.gate_tool("wait");
+    h.input("task", InputDelivery::Steer).await;
+    recv(&mut h.started).await;
+    h.send(Op::SetQueuePaused { paused: true }).await;
+    h.input("A", InputDelivery::FollowUp).await;
+    h.input("B", InputDelivery::FollowUp).await;
+    let event = h
+        .until(|kind| {
+            matches!(kind, EventKind::QueueUpdated {
+        paused: true, follow_up, ..
+    } if follow_up.len() == 2)
+        })
+        .await;
+    let EventKind::QueueUpdated { ref follow_up, .. } = event.event else {
+        unreachable!()
+    };
+    let selected = follow_up[1].message_id.clone();
+    h.send(Op::SendQueuedNow {
+        message_id: selected.clone(),
+    })
+    .await;
+    h.until(|kind| {
+        matches!(kind, EventKind::QueueUpdated { steering, follow_up, .. }
+        if steering.iter().chain(follow_up).any(|entry|
+            entry.message_id == selected && entry.state == QueuedInputState::Sending))
+    })
+    .await;
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: "b".into(),
+    })
+    .await;
+    h.until(|kind| matches!(kind, EventKind::SessionUpdated { model, .. } if model.id == "b"))
+        .await;
+    release.send(()).unwrap();
+    h.end(TurnStatus::Completed).await;
+    let (view, _) = h.handle.state.resync();
+    let after = view
+        .snapshot()
+        .into_iter()
+        .find(|e| matches!(e.event, EventKind::QueueUpdated { .. }))
+        .unwrap();
+    assert_eq!(after.event, event.event);
+    h.send(Op::DeleteQueued {
+        message_id: selected,
+    })
+    .await;
+    h.until(|kind| {
+        matches!(kind, EventKind::QueueUpdated { follow_up: remaining, .. }
+        if remaining == &follow_up[..1])
+    })
+    .await;
     h.stop().await;
 }
 
@@ -997,6 +1158,7 @@ async fn queue_updates_are_published_and_retract_removes_only_unconsumed_inputs(
     let EventKind::QueueUpdated {
         steering,
         follow_up,
+        ..
     } = event.event
     else {
         unreachable!()
@@ -1004,7 +1166,7 @@ async fn queue_updates_are_published_and_retract_removes_only_unconsumed_inputs(
     assert!(steering.is_empty());
     assert_eq!(follow_up[0].submission_id, SubmissionId("2".into()));
     h.send(Op::Retract {
-        submission_ids: vec![SubmissionId("2".into()), SubmissionId("missing".into())],
+        message_ids: vec![follow_up[0].message_id.clone(), MessageId("missing".into())],
     })
     .await;
     let event = h
@@ -1017,6 +1179,7 @@ async fn queue_updates_are_published_and_retract_removes_only_unconsumed_inputs(
                 submission_id: SubmissionId("2".into()),
                 content: vec![InputContent::Text { text: "f1".into() }],
                 client_id: None,
+                ..follow_up[0].clone()
             }],
         }
     );
@@ -2601,6 +2764,7 @@ async fn interrupt_starts_single_queued_turn_and_demotes_remaining_steering_to_f
             EventKind::QueueUpdated {
                 steering,
                 follow_up,
+                ..
             } if steering.len() == 3 && follow_up.len() == 1
         )
     })
@@ -2620,6 +2784,7 @@ async fn interrupt_starts_single_queued_turn_and_demotes_remaining_steering_to_f
             EventKind::QueueUpdated {
                 steering,
                 follow_up,
+                ..
             } => Some((steering.clone(), follow_up.clone())),
             _ => None,
         })
@@ -2639,7 +2804,7 @@ async fn interrupt_starts_single_queued_turn_and_demotes_remaining_steering_to_f
     );
 
     h.send(Op::Retract {
-        submission_ids: vec![SubmissionId("4".into())],
+        message_ids: vec![queue_after_pop.1[1].message_id.clone()],
     })
     .await;
     let retracted = h
@@ -2652,6 +2817,7 @@ async fn interrupt_starts_single_queued_turn_and_demotes_remaining_steering_to_f
                 submission_id: SubmissionId("4".into()),
                 content: vec![InputContent::Text { text: "s3".into() }],
                 client_id: None,
+                ..queue_after_pop.1[1].clone()
             }],
         }
     );
@@ -2662,6 +2828,7 @@ async fn interrupt_starts_single_queued_turn_and_demotes_remaining_steering_to_f
                 EventKind::QueueUpdated {
                     steering,
                     follow_up,
+                    ..
                 } if steering.is_empty() && follow_up.len() == 2
             )
         })
