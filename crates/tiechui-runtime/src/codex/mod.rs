@@ -5,6 +5,7 @@
 //!
 //! Each `turn/start` carries the selected model, runtime options and permission mode.
 
+mod goal;
 mod items;
 mod translate;
 mod wire;
@@ -122,6 +123,7 @@ impl Driver for CodexDriver {
             runtime_options: RuntimeOptions::default(),
             catalogue: Vec::new(),
             skills: Vec::new(),
+            goals_available: false,
         }))
     }
 }
@@ -357,6 +359,7 @@ struct CodexBackend {
     runtime_options: RuntimeOptions,
     catalogue: Vec<wire::Model>,
     skills: Vec<CommandInfo>,
+    goals_available: bool,
 }
 
 impl CodexBackend {
@@ -422,11 +425,7 @@ impl CodexBackend {
             if !models.is_empty() {
                 let _ = events.send(BackendEvent::Models(models)).await;
             }
-            if !self.skills.is_empty() {
-                let _ = events
-                    .send(BackendEvent::Commands(self.skills.clone()))
-                    .await;
-            }
+            self.refresh_commands(&events).await;
         }
         Ok(Started {
             external_id: thread.thread.id,
@@ -636,7 +635,7 @@ impl CodexBackend {
             .events_tx
             .clone()
             .ok_or_else(|| "codex is not running".to_owned())?;
-        self.spawn_run(events)?;
+        self.spawn_run(events.clone())?;
         let resume = self.resume_thread.clone();
         let run = self.running()?;
         let (rpc, shared) = (run.rpc.clone(), run.shared.clone());
@@ -648,6 +647,7 @@ impl CodexBackend {
             *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(thread.thread.id.clone());
             self.resume_thread = Some(thread.thread.id);
+            self.refresh_commands(&events).await;
             Ok::<(), String>(())
         }
         .await
@@ -862,6 +862,9 @@ impl Backend for CodexBackend {
         if name == PERMISSIONS_COMMAND {
             self.policy = Policy::of(Some(arguments.trim()));
             return Ok(CommandAction::PermissionMode(self.policy.mode.into()));
+        }
+        if name == "goal" && self.goals_available {
+            return self.goal_command(arguments).await;
         }
         if !self.skills.iter().any(|skill| skill.name == name) {
             return Err(format!("codex has no skill {name}"));

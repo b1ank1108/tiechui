@@ -32,6 +32,9 @@ impl SessionProjection {
         if self.epoch != epoch {
             self.epoch = epoch;
             self.epoch_events = 0;
+            self.latest
+                .retain(|_, event| !matches!(event.event, EventKind::Extension { .. }));
+            self.side_busy_id = None;
         }
     }
 

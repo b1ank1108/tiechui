@@ -415,6 +415,7 @@ pub async fn open_session(
         runtime: runtime.to_owned(),
         capabilities,
         backend,
+        startup_events: backend_events.len(),
         backend_events,
         store: Some(store),
         path: path.clone(),
@@ -485,12 +486,15 @@ mod turn_state {
     };
     use tiechui_session::ModelRef;
 
-    use crate::history;
+    use crate::{TurnActivity, history};
+
+    const ACTIVITY: &str = "tiechui.runtime.activity";
 
     struct OpenTurn {
         turn: Turn,
         derived: bool,
         model_ref: ModelRef,
+        activity: Option<TurnActivity>,
     }
 
     pub(super) struct ClosingTurn {
@@ -574,6 +578,12 @@ mod turn_state {
             self.turn.as_ref().is_some_and(|open| open.derived)
         }
 
+        pub(super) fn accepts_input(&self) -> bool {
+            self.turn
+                .as_ref()
+                .is_some_and(|open| !open.derived || open.activity.is_some())
+        }
+
         fn emit(&self, event: EventKind) {
             self.events.emit(Event {
                 submission_id: self.submission.clone(),
@@ -599,7 +609,16 @@ mod turn_state {
                 turn,
                 derived,
                 model_ref,
+                activity: None,
             });
+        }
+
+        pub(super) fn activity(&mut self, activity: TurnActivity) {
+            if let Some(open) = &mut self.turn
+                && open.activity.replace(activity) != Some(activity)
+            {
+                self.emit_extension(ACTIVITY.into(), serde_json::json!(activity));
+            }
         }
 
         pub(super) fn start_item(&self, item: Item) {
@@ -639,6 +658,9 @@ mod turn_state {
             error: Option<String>,
         ) -> Option<ClosingTurn> {
             let open = self.turn.take()?;
+            if open.activity.is_some() {
+                self.emit_extension(ACTIVITY.into(), serde_json::json!({"state":"idle"}));
+            }
             let mut turn = open.turn;
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
@@ -705,6 +727,10 @@ mod turn_state {
 
         pub(super) fn emit_extension(&self, name: String, data: serde_json::Value) {
             self.emit(EventKind::Extension { name, data });
+        }
+
+        pub(super) fn emit_command_output(&self, name: String, text: String) {
+            self.emit(EventKind::CommandOutput { name, text });
         }
 
         pub(super) fn emit_session_updated(
@@ -923,6 +949,7 @@ struct Session {
     runtime: String,
     capabilities: RuntimeCapabilities,
     backend: Box<dyn Backend>,
+    startup_events: usize,
     backend_events: mpsc::Receiver<BackendEvent>,
     store: Option<SessionStore>,
     path: PathBuf,
@@ -1135,6 +1162,7 @@ impl Session {
         self.turns.emit_models_updated(self.models.clone());
         self.turns.emit_commands_updated(self.commands.clone());
         self.publish_queue();
+        self.publish_pending_events(self.startup_events).await?;
         if self.resume.is_some() && !self.started.resumed {
             self.turns.emit_error(format!(
                 "{} could not resume its thread; this session continues on a new one",
@@ -1142,6 +1170,15 @@ impl Session {
             ));
         }
         self.turns.emit_retry_available(false);
+        Ok(())
+    }
+
+    async fn publish_pending_events(&mut self, count: usize) -> Result<(), String> {
+        for _ in 0..count {
+            if let Ok(event) = self.backend_events.try_recv() {
+                self.handle_backend(event).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1484,18 +1521,29 @@ impl Session {
         name: String,
         arguments: String,
     ) -> Result<(), String> {
-        match self.backend.run_command(&name, &arguments).await {
+        let action = self.backend.run_command(&name, &arguments).await;
+        if matches!(action, Ok(CommandAction::Output(_))) {
+            self.publish_pending_events(self.backend_events.len()).await?;
+        }
+        let previous = self.turns.set_submission(Some(submission.id.clone()));
+        let result = match action {
             Ok(CommandAction::Prompt(prompt)) => {
                 let content = vec![InputContent::Text { text: prompt }];
                 self.user_input(submission, content, InputDelivery::FollowUp)
                     .await
+            }
+            Ok(CommandAction::Output(text)) => {
+                self.turns.emit_command_output(name, text);
+                Ok(())
             }
             Ok(CommandAction::PermissionMode(mode)) => self.set_permission_mode(mode).await,
             Err(message) => {
                 self.turns.emit_error(message);
                 Ok(())
             }
-        }
+        };
+        self.turns.set_submission(previous);
+        result
     }
 
     async fn set_model(&mut self, provider: &str, model: &str) -> Result<(), String> {
@@ -1625,9 +1673,9 @@ impl Session {
         let Some(pending) = self.pending_steers.remove(pos) else {
             return Ok(());
         };
-        let same_open_root =
-            self.turns.open_root() && self.turns.turn_id().as_ref() == Some(&pending.turn_id);
-        if matches!(outcome, SteerOutcome::Accepted) && same_open_root {
+        if matches!(outcome, SteerOutcome::Accepted)
+            && self.turns.turn_id().as_ref() == Some(&pending.turn_id)
+        {
             self.publish_queue();
             self.accept_steer(&pending.submission, pending.content)
                 .await?;
@@ -1670,7 +1718,7 @@ impl Session {
         content: Vec<InputContent>,
         delivery: InputDelivery,
     ) -> Result<(), String> {
-        if !self.turns.open_root() {
+        if !self.turns.accepts_input() {
             return self.user_input_without_root_turn(submission, content).await;
         }
         let order = self.next_input_order;
@@ -1868,6 +1916,11 @@ impl Session {
                 self.withdraw_approval(id);
                 Ok(())
             }
+            BackendEvent::TurnActivity(activity) => {
+                self.ensure_turn(DerivedReason::Runtime).await?;
+                self.turns.activity(activity);
+                Ok(())
+            }
             BackendEvent::TurnCompleted { status, error } => {
                 self.handle_turn_completed(status, error).await
             }
@@ -2000,6 +2053,10 @@ impl Session {
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {
         match event {
+            BackendEvent::Extension { name, data } => {
+                self.turns.emit_extension(name.into(), data);
+                Ok(())
+            }
             BackendEvent::Commands(commands) => {
                 self.commands = commands.clone();
                 self.turns.emit_commands_updated(commands);
@@ -2017,6 +2074,7 @@ impl Session {
             | BackendEvent::Approval { .. }
             | BackendEvent::ApprovalWithdrawn { .. }
             | BackendEvent::Subagent(_)
+            | BackendEvent::TurnActivity(_)
             | BackendEvent::TurnCompleted { .. }
             | BackendEvent::TurnSettings { .. }
             | BackendEvent::TurnStartFailed { .. }

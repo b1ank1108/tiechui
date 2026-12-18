@@ -12,4 +12,9 @@ Codex 每次 `turn/start` 用 `effort` 和 `serviceTier` 发送当前模型支�
 `submission_id` 发出 `Error` 和更正后的 `SessionUpdated`，回合记为失败。
 恢复上次接受的选项时，保留发送后用户另选的值。
 
+Codex 线程能响应 `thread/goal/get` 时，`goal` 命令可查询、设置、暂停、恢复和清除目标。
+命令回执和根线程通知按收帧顺序更新 `tiechui.goal.view`。原生目标由 chui 独立恢复。
+根回合的 `tiechui.runtime.activity` 区分运行、等待与空闲。等待 `sleep`、审批或回答时，
+仍可向该回合发送引导和中断，Codex 自行开始的根回合也遵循这条规则。
+
 Claude 在握手结束后通过控制请求应用选项，agy 的执行档位由模型 ID 表达。

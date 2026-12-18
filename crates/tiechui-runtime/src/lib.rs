@@ -25,7 +25,7 @@ pub use agy::AgyDriver;
 pub use backend::{
     BOT_SESSION_FILE_ENV, BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BackendItem,
     BuiltinMcpConfig, ChildOf, CommandAction, PermissionRank, ScopedKnownItem, StartParams,
-    Started, Steered, SubagentUpdate, TASK_CHUI_ENV, TASK_CREDENTIAL_ENV,
+    Started, Steered, SubagentUpdate, TASK_CHUI_ENV, TASK_CREDENTIAL_ENV, TurnActivity, WaitReason,
     clamp_child_permission_mode, is_safe_for_session_allow,
 };
 pub use claude::ClaudeDriver;

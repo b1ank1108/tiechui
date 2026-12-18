@@ -20,7 +20,7 @@ use runtime_e2e::{
 use runtime_e2e::{alive, gone_within, pid_in};
 use serde_json::{Value, json};
 use support::fake_runtime::{FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT, FAKE_CODEX_VERSION};
-use tiechui_protocol::app::SessionEvent;
+use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
     KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, RuntimeModelOptions,
@@ -85,6 +85,291 @@ fn thread_response() -> Value {
         "cwd": "/x"})
 }
 
+fn thread_goal(status: &str) -> Value {
+    json!({"threadId": THREAD, "objective": "Verify the build", "status": status,
+        "tokenBudget": 5000, "tokensUsed": 120, "timeUsedSeconds": 7,
+        "createdAt": 100, "updatedAt": 107})
+}
+
+fn goal_command(arguments: &str) -> Value {
+    json!({"kind":"run_command", "name":"goal", "arguments": arguments})
+}
+
+async fn current_snapshot(client: &mut Client, thread: &str) -> Snapshot {
+    snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    )
+}
+
+fn goal_view(snapshot: &Snapshot) -> &Value {
+    snapshot
+        .events
+        .iter()
+        .find_map(|e| extension(&e.event, "tiechui.goal.view"))
+        .expect("missing goal in snapshot")
+}
+
+fn goal_output(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::CommandOutput { name, .. } if name == "goal")
+}
+
+#[tokio::test]
+async fn native_and_codex_goals_stay_independent_across_runtime_switches() {
+    let fixture = Fixture::new();
+    let provider = wiremock::MockServer::start().await;
+    std::fs::write(
+        fixture.path("home/config.toml"),
+        "model = \"fixture/model\"\n",
+    )
+    .unwrap();
+    std::fs::write(fixture.path("home/providers.toml"), format!(
+        "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+        provider.uri())).unwrap();
+    let mut steps = with_goal(handshake(("untrusted", "read-only")), thread_goal("paused"));
+    steps.extend(turn_start("go", TURN));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+    let mut client = fixture.client_with(&[("TC_E2E_FAKE_KEY", "fixture")]);
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "go", "follow_up").await;
+    client.until(is_completed).await;
+    fixture.script(with_goal(resumed(), thread_goal("paused")));
+    for (runtime, expected) in [
+        ("chui", Value::Null),
+        ("codex", json!("Verify the build")),
+        ("chui", json!("Native only")),
+    ] {
+        submit_op(
+            &mut client,
+            thread,
+            json!({"kind":"switch_runtime","runtime":runtime}),
+        )
+        .await;
+        let snap = current_snapshot(&mut client, thread).await;
+        assert_eq!(snap.runtime.as_deref(), Some(runtime));
+        assert_eq!(goal_view(&snap)["objective"], expected);
+        let foreign = if runtime == "chui" {
+            "tiechui.runtime.activity"
+        } else {
+            "tiechui.goal.status"
+        };
+        assert!(
+            !snap
+                .events
+                .iter()
+                .any(|e| extension(&e.event, foreign).is_some()),
+            "{foreign} leaked into {runtime}"
+        );
+        if expected.is_null() {
+            submit_op(
+                &mut client,
+                thread,
+                json!({"kind":"input_state","blocked":true}),
+            )
+            .await;
+            for args in ["Native only", "pause"] {
+                submit_op(&mut client, thread, goal_command(args)).await;
+                client.until(goal_output).await;
+            }
+            submit_op(
+                &mut client,
+                thread,
+                json!({"kind":"input_state","blocked":false}),
+            )
+            .await;
+        }
+    }
+    assert!(provider.received_requests().await.unwrap().is_empty());
+    assert_eq!(turn_starts(&fixture).len(), 1);
+    assert_script_followed(&fixture);
+}
+
+fn with_goal(mut steps: Vec<Value>, goal: Value) -> Vec<Value> {
+    let query = steps
+        .iter()
+        .position(|step| step["expect"]["method"] == "thread/goal/get")
+        .unwrap();
+    steps[query] = expect(json!({"method":"thread/goal/get","params":{"threadId":THREAD}}));
+    steps[query + 1] = answer(json!({"goal":goal}));
+    steps
+}
+
+fn extension<'a>(kind: &'a EventKind, key: &str) -> Option<&'a Value> {
+    match kind {
+        EventKind::Extension { name, data } if name == key => Some(data),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_goal_notification_before_a_command_reply_cannot_replace_the_newer_receipt() {
+    let fixture = Fixture::new();
+    let mut steps = with_goal(handshake(("untrusted", "read-only")), thread_goal("active"));
+    steps.extend([
+        expect(json!({"method":"thread/goal/set","params":{"status":"paused"}})),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":null,"goal":thread_goal("active")}),
+        ),
+        answer(json!({"goal":thread_goal("paused")})),
+    ]);
+    steps.extend(turn_start("observe", TURN));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit_op(&mut client, thread, goal_command("pause")).await;
+    client.until(goal_output).await;
+    submit(&mut client, thread, "observe", "follow_up").await;
+    client.until(is_completed).await;
+    let snap = current_snapshot(&mut client, thread).await;
+    assert_eq!(goal_view(&snap)["status"], "paused");
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn codex_goal_reopens_from_the_thread_and_follows_only_its_notifications() {
+    let fixture = Fixture::new();
+    let path = saved_session_path(&fixture).await;
+    let mut steps = with_goal(resumed(), thread_goal("paused"));
+    steps.extend(turn_start("check", "check-turn"));
+    let mut child = thread_goal("complete");
+    child["threadId"] = json!("child");
+    steps.extend([
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":"child","turnId":null,"goal":child}),
+        ),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":"check-turn","goal":thread_goal("budgetLimited")}),
+        ),
+        notify("thread/goal/cleared", json!({"threadId":"child"})),
+        turn_done("check-turn", "completed"),
+    ]);
+    steps.extend(turn_start("finish", "last"));
+    steps.extend([
+        notify("thread/goal/cleared", json!({"threadId":THREAD})),
+        turn_done("last", "completed"),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let reopened = snapshot(client.ok("session/open", json!({"path":path})).await);
+    let key = "tiechui.goal.view";
+    assert_eq!(goal_view(&reopened)["status"], "paused");
+    let thread = &reopened.thread_id.0;
+    submit(&mut client, thread, "check", "follow_up").await;
+    let events = client.until(is_completed).await;
+    let views: Vec<_> = events
+        .iter()
+        .filter(|e| e.seq > reopened.seq)
+        .filter_map(|e| extension(&e.event.event, key))
+        .collect();
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(views[0]["status"], "budget_limited");
+    submit(&mut client, thread, "finish", "follow_up").await;
+    let events = client.until(is_completed).await;
+    let views: Vec<_> = events
+        .iter()
+        .filter_map(|e| extension(&e.event.event, key))
+        .collect();
+    assert_eq!(views, [&Value::Null]);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn codex_goal_commands_use_the_thread_receipt_without_starting_turns() {
+    let fixture = Fixture::new();
+    let mut steps = with_goal(handshake(("untrusted", "read-only")), Value::Null);
+    steps.extend([
+        expect(
+            json!({"method":"thread/goal/set","params":{"threadId":THREAD,
+            "origin":"user","objective":"Verify the build","status":"active"}}),
+        ),
+        answer(json!({"goal":thread_goal("active")})),
+        expect(
+            json!({"method":"thread/goal/set","params":{"threadId":THREAD,
+            "origin":"user","status":"paused"}}),
+        ),
+        answer(json!({"goal":thread_goal("paused")})),
+        expect(
+            json!({"method":"thread/goal/set","params":{"threadId":THREAD,
+            "origin":"user","status":"active"}}),
+        ),
+        answer(json!({"goal":thread_goal("usageLimited")})),
+        expect(json!({"method":"thread/goal/clear","params":{"threadId":THREAD,"origin":"user"}})),
+        emit(json!({"id":"$id","error":{"code":-32600,"message":"goal is locked"}})),
+        expect(json!({"method":"thread/goal/clear","params":{"threadId":THREAD,"origin":"user"}})),
+        answer(json!({"cleared":true})),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let (_, commands) = listed(&mut client, &opened).await;
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.name == "goal" && c.kind == CommandKind::Command),
+        "thread/goal/get succeeded but no goal command was listed: {commands:?}"
+    );
+    for (args, status, rejected) in [
+        ("Verify the build", "active", false),
+        ("pause", "paused", false),
+        ("resume", "usage_limited", false),
+        ("clear", "usage_limited", true),
+        ("clear", "", false),
+    ] {
+        let receipt = client
+            .ok(
+                "session/submit",
+                json!({"thread_id":opened.thread_id,"op":goal_command(args)}),
+            )
+            .await;
+        let events = client
+            .until(|kind| goal_output(kind) || matches!(kind, EventKind::Error { .. }))
+            .await;
+        let event = &events.last().unwrap().event;
+        assert_eq!(json!(event.submission_id), receipt["submission_id"]);
+        if rejected {
+            assert!(
+                matches!(&event.event, EventKind::Error {message} if message.contains("goal is locked"))
+            );
+        } else {
+            assert!(matches!(event.event, EventKind::CommandOutput { .. }));
+        }
+        let snap = current_snapshot(&mut client, &opened.thread_id.0).await;
+        let view = goal_view(&snap);
+        if status.is_empty() {
+            assert_eq!(view, &Value::Null);
+        } else {
+            assert_eq!(
+                view,
+                &json!({"objective":"Verify the build","status":status,
+                "deferred":false,"usage_complete":true,"tokens_used":120,"time_used_seconds":7,
+                "token_budget":5000})
+            );
+        }
+    }
+    let frames = fixture.received();
+    let updates: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "thread/goal/set")
+        .collect();
+    assert_eq!(updates.len(), 3);
+    for frame in &updates[1..] {
+        assert!(
+            frame["params"].get("objective").is_none()
+                && frame["params"].get("tokenBudget").is_none()
+        );
+    }
+    assert!(turn_starts(&fixture).is_empty());
+    assert_script_followed(&fixture);
+}
+
 fn model_entry(id: &str, hidden: bool, efforts: &[&str], default: &str) -> Value {
     let efforts: Vec<Value> = efforts
         .iter()
@@ -123,6 +408,8 @@ fn listings() -> Vec<Value> {
                 skill("fix", "fix things", true), skill("parked", "not now", false)]},
             {"cwd": "/y", "errors": [], "skills": [review, skill("fix", "again", true)]},
         ]})),
+        expect(json!({"method":"thread/goal/get"})),
+        emit(json!({"id":"$id","error":{"code":-32601,"message":"method not found"}})),
     ]
 }
 
@@ -950,6 +1237,193 @@ async fn running_turn(fixture: &Fixture) -> (Client, String, TurnId) {
 
 fn interrupt(thread: &str, turn: &TurnId) -> Value {
     json!({"thread_id": thread, "op": {"kind": "interrupt", "turn_id": turn}})
+}
+
+fn sleep_item(method: &str, turn: &str, id: &str, duration: u64) -> Value {
+    notify(
+        method,
+        json!({"threadId":THREAD,"turnId":turn,
+        "item":{"type":"sleep","id":id,"durationMs":duration}}),
+    )
+}
+
+fn activity(events: &[SessionEvent]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter_map(|e| extension(&e.event.event, "tiechui.runtime.activity"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_codex_started_goal_turn_accepts_steering_and_idle_interrupt_while_asleep() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(with_goal(
+        handshake(("untrusted", "read-only")),
+        thread_goal("active"),
+    ));
+    steps.extend(turn_start("first", TURN));
+    steps.extend([
+        turn_done(TURN, "completed"),
+        notify(
+            "turn/started",
+            json!({"threadId":THREAD,"turn":{"id":"autonomous","items":[],"status":"inProgress"}}),
+        ),
+        sleep_item("item/started", "autonomous", "wait", 45_000),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":"autonomous","goal":thread_goal("active")}),
+        ),
+    ]);
+    steps.extend(steered("autonomous", "look at the logs"));
+    steps.extend([
+        expect(
+            json!({"method":"turn/interrupt","params":{"threadId":THREAD,"turnId":"autonomous"}}),
+        ),
+        answer(json!({})),
+        turn_done("autonomous", "interrupted"),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = &opened.thread_id.0;
+    submit(&mut client, thread, "first", "follow_up").await;
+    client.until(is_completed).await;
+    let events = client
+        .until(|kind| extension(kind, "tiechui.goal.view").is_some())
+        .await;
+    assert_eq!(
+        activity(&events),
+        [
+            &json!({"state":"running"}),
+            &json!({"state":"waiting","reason":"sleep","duration_ms":45_000})
+        ]
+    );
+    submit(&mut client, thread, "look at the logs", "steer").await;
+    client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { .. }),
+                    ..
+                }
+            )
+        })
+        .await;
+    submit_op(&mut client, thread, json!({"kind":"interrupt_idle"})).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    fixture.script(with_goal(resumed(), thread_goal("paused")));
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
+        panic!("missing thread")
+    };
+    assert_eq!(thread.turns.len(), 2);
+    assert_eq!(thread.turns[1].status, TurnStatus::Interrupted);
+    assert!(thread.turns[1].items.iter().any(|i| matches!(i,
+        Item::Known(KnownItem::UserMessage { content, .. }) if json!(content)[0]["text"] == "look at the logs")));
+    assert_eq!(turn_starts(&fixture).len(), 1);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn persistent_waits_follow_the_root_turn_and_accept_steer_and_stop() {
+    let fixture = Fixture::new();
+    let mut steps = with_native_options(with_goal(
+        handshake(("untrusted", "read-only")),
+        Value::Null,
+    ));
+    steps.extend(turn_start("go", TURN));
+    let status = |flags: Value| {
+        notify(
+            "thread/status/changed",
+            json!({"threadId":THREAD,
+        "status":{"type":"active","activeFlags":flags}}),
+        )
+    };
+    steps.extend([
+        status(json!(["waitingOnApproval"])),
+        status(json!([])),
+        status(json!(["waitingOnUserInput"])),
+        status(json!([])),
+        sleep_item("item/started", TURN, "wait-1", 20_000),
+        sleep_item("item/completed", TURN, "wrong-id", 4),
+        sleep_item("item/completed", "other-turn", "wait-1", 20_000),
+        notify(
+            "thread/status/changed",
+            json!({"threadId":"child",
+            "status":{"type":"active","activeFlags":["waitingOnApproval"]}}),
+        ),
+        notify(
+            "thread/goal/updated",
+            json!({"threadId":THREAD,"turnId":TURN,"goal":thread_goal("active")}),
+        ),
+    ]);
+    steps.extend(steered(TURN, "more"));
+    steps.extend([
+        sleep_item("item/completed", TURN, "wait-1", 20_000),
+        sleep_item("item/started", TURN, "wait-2", 10_000),
+        expect(json!({"method":"turn/interrupt","params":{"threadId":THREAD,"turnId":TURN}})),
+        answer(json!({})),
+        turn_done(TURN, "interrupted"),
+    ]);
+    fixture.script(steps);
+    let (mut client, thread, turn) = running_turn(&fixture).await;
+    let events = client
+        .until(|kind| extension(kind, "tiechui.goal.view").is_some())
+        .await;
+    let running = json!({"state":"running"});
+    let waiting = json!({"state":"waiting","reason":"sleep","duration_ms":20_000});
+    assert_eq!(
+        activity(&events),
+        [
+            &running,
+            &json!({"state":"waiting","reason":"approval"}),
+            &running,
+            &json!({"state":"waiting","reason":"user_input"}),
+            &running,
+            &waiting,
+        ]
+    );
+    let snap = current_snapshot(&mut client, &thread).await;
+    assert_eq!(
+        snap.events
+            .iter()
+            .find_map(|e| extension(&e.event, "tiechui.runtime.activity")),
+        Some(&waiting)
+    );
+    submit(&mut client, &thread, "more", "steer").await;
+    let events = client
+        .until(|kind| {
+            extension(kind, "tiechui.runtime.activity")
+                .is_some_and(|data| data["duration_ms"] == 10_000)
+        })
+        .await;
+    assert_eq!(
+        activity(&events),
+        [
+            &running,
+            &json!({"state":"waiting","reason":"sleep","duration_ms":10_000})
+        ]
+    );
+    assert_eq!(
+        known(&events)
+            .iter()
+            .filter(|i| matches!(i, KnownItem::UserMessage { .. }))
+            .count(),
+        1
+    );
+    client.ok("session/submit", interrupt(&thread, &turn)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    assert_eq!(activity(&events), [&json!({"state":"idle"})]);
+    let starts = turn_starts(&fixture);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["effort"], "persistent");
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
@@ -4241,6 +4715,8 @@ async fn expired_interrupt_and_hung_turn_start_isolate_codex_group_and_resume_cl
             expect(json!({"method": "initialized"})),
             expect(json!({"method": "thread/resume", "params": {"threadId": THREAD}})),
             answer(thread_response()),
+            expect(json!({"method":"thread/goal/get","params":{"threadId":THREAD}})),
+            answer(json!({"goal":null})),
         ]
     };
 

@@ -1,4 +1,4 @@
-//! The parts of the `codex app-server` JSON-RPC protocol (schema of 0.171.0, recordings of
+//! The parts of the `codex app-server` JSON-RPC protocol (schema of 0.177.3, recordings of
 //! 0.156.1) the driver speaks. Only what it reads or sends is declared; everything else in a
 //! frame is ignored, so a newer Codex adding fields does not break it.
 
@@ -339,6 +339,15 @@ pub struct StatusNotification {
 pub struct Status {
     #[serde(rename = "type", default)]
     pub kind: String,
+    #[serde(rename = "activeFlags", default)]
+    pub active_flags: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SleepItem {
+    pub id: String,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]

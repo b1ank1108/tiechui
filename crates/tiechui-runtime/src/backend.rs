@@ -357,6 +357,23 @@ pub enum CommandAction {
     Prompt(String),
     /// Updated the session's permission mode without opening a turn.
     PermissionMode(String),
+    /// Text to display after applying the command's events.
+    Output(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TurnActivity {
+    Running,
+    Waiting(WaitReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum WaitReason {
+    Approval,
+    UserInput,
+    Sleep { duration_ms: u64 },
 }
 
 /// What a backend reports, in order. Root items stream: `ItemStarted`, any number of merged
@@ -375,6 +392,10 @@ pub enum BackendEvent {
     ContextWindow(u64),
     Commands(Vec<CommandInfo>),
     Models(Vec<ModelInfo>),
+    Extension {
+        name: &'static str,
+        data: serde_json::Value,
+    },
     Approval {
         id: String,
         request: ApprovalRequest,
@@ -384,6 +405,7 @@ pub enum BackendEvent {
         id: String,
     },
     Subagent(SubagentUpdate),
+    TurnActivity(TurnActivity),
     /// The root thread's turn ended. Nothing else ends a turn.
     TurnCompleted {
         status: TurnStatus,

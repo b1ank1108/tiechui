@@ -14,8 +14,7 @@ use tiechui_protocol::{
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::debug;
-use super::items;
+use super::{debug, goal, items};
 mod agents;
 use agents::Agent;
 
@@ -23,11 +22,12 @@ use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
     FileApproval, FileChangeItem, ItemNotification, ItemTiming, McpItem,
     McpStartupStatusNotification, OtherItem, PermissionsApproval, ReasoningItem,
-    ResolvedNotification, StatusNotification, ThreadClosedNotification, ThreadSettingsUpdated,
-    TurnBody, TurnError, TurnNotification, TurnResponse, UsageNotification, UserInputRequest,
+    ResolvedNotification, SleepItem, StatusNotification, ThreadClosedNotification,
+    ThreadSettingsUpdated, TurnBody, TurnError, TurnNotification, TurnResponse, UsageNotification,
+    UserInputRequest,
 };
 use crate::agents::ScopedItemId;
-use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
+use crate::backend::{BackendEvent, BackendItem, SteerOutcome, TurnActivity, WaitReason};
 use crate::process::{Outbox, StderrTail};
 use crate::rpc::{CallError, Incoming, Rpc, RpcError};
 
@@ -38,32 +38,6 @@ pub struct TurnState {
     pub generation: u64,
     pub started_gen: u64,
     pub completed_gen: u64,
-}
-
-impl TurnState {
-    pub fn record_turn_id_if_unset(&mut self, id: String) {
-        if self.awaiting_turn_started && self.active.is_none() {
-            self.active = Some(id);
-            self.awaiting_turn_started = false;
-        }
-    }
-}
-
-fn apply_root_turn_started(state: &mut TurnState, turn_id: &str) -> bool {
-    if state.generation > 0
-        && !state.awaiting_turn_started
-        && state.active.as_deref() != Some(turn_id)
-    {
-        return false;
-    }
-    if state.active.is_none() {
-        state.active = Some(turn_id.to_owned());
-    }
-    if state.active.as_deref() == Some(turn_id) && state.awaiting_turn_started {
-        state.awaiting_turn_started = false;
-        state.started_gen = state.generation;
-    }
-    true
 }
 
 fn is_inactive_turn_end(state: &TurnState) -> bool {
@@ -103,6 +77,7 @@ impl Pending {
 }
 
 pub struct Shared {
+    pub(super) goal: goal::Pending,
     pub thread: Mutex<Option<String>>,
     pub turn: watch::Sender<TurnState>,
     pub approvals: Mutex<HashMap<String, Pending>>,
@@ -120,6 +95,7 @@ pub struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            goal: goal::Pending::default(),
             thread: Mutex::new(None),
             turn: watch::channel(TurnState::default()).0,
             approvals: Mutex::default(),
@@ -294,20 +270,6 @@ impl Shared {
             .remove(&rpc_id)
     }
 
-    pub fn record_turn_start_id(&self, generation: u64, id: String) {
-        let mut accepted = false;
-        self.turn.send_modify(|state| {
-            if state.generation == generation && state.completed_gen < generation {
-                state.record_turn_id_if_unset(id.clone());
-                state.started_gen = state.started_gen.max(generation);
-                accepted = state.active.as_deref() == Some(id.as_str());
-            }
-        });
-        if !accepted {
-            self.record_abandoned_turn(id);
-        }
-    }
-
     pub fn fail_unstarted_turn(&self, generation: u64) -> bool {
         let mut failed = false;
         self.turn.send_modify(|state| {
@@ -410,6 +372,8 @@ pub struct Translator {
     last_total: Option<Breakdown>,
     context_window: Option<u64>,
     last_completed: Option<String>,
+    sleep: Option<SleepItem>,
+    waiting: Option<WaitReason>,
     outside_turn_output_seen: bool,
     agents: HashMap<String, Agent>,
     child_tools: HashMap<ScopedItemId, ChildTool>,
@@ -432,6 +396,8 @@ impl Translator {
             last_total: None,
             context_window: None,
             last_completed: None,
+            sleep: None,
+            waiting: None,
             outside_turn_output_seen: false,
             agents: HashMap::new(),
             child_tools: HashMap::new(),
@@ -456,6 +422,7 @@ impl Translator {
                 break;
             }
         }
+        self.shared.goal.close();
         self.rpc.close();
     }
 
@@ -531,6 +498,9 @@ impl Translator {
         rpc_id: i64,
         outcome: Result<Value, RpcError>,
     ) -> TrackedResponse {
+        if let Some(goal) = self.shared.goal.take(rpc_id) {
+            return TrackedResponse::Handled(goal.finish(outcome, &mut self.out).await);
+        }
         if self.shared.take_abandoned_turn_start(rpc_id) {
             self.record_abandoned_start_id(outcome);
             return TrackedResponse::Handled(true);
@@ -570,11 +540,7 @@ impl Translator {
                     .map_err(|error| format!("codex turn/start response: {error}"))
             });
         match parsed {
-            Ok(response) => {
-                self.shared
-                    .record_turn_start_id(generation, response.turn.id);
-                true
-            }
+            Ok(response) => self.root_started(response.turn.id, Some(generation)).await,
             Err(error) => {
                 if self.shared.fail_unstarted_turn(generation) {
                     return self
@@ -618,6 +584,7 @@ impl Translator {
             "turn/started" => self.on_turn_started(params).await,
             "turn/completed" => self.on_turn_completed(params).await,
             "thread/settings/updated" => self.on_thread_settings(params).await,
+            "thread/goal/updated" | "thread/goal/cleared" => self.on_goal(method, params).await,
             "thread/tokenUsage/updated" => self.on_token_usage(params).await,
             "serverRequest/resolved" => self.on_request_resolved(params).await,
             "thread/status/changed" => self.on_status_changed(params).await,
@@ -625,6 +592,32 @@ impl Translator {
             "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
             _ => true,
         }
+    }
+
+    async fn on_goal(&mut self, method: &str, mut params: Value) -> bool {
+        if !params["threadId"]
+            .as_str()
+            .is_some_and(|id| self.is_root(id))
+        {
+            return true;
+        }
+        let data = if method == "thread/goal/cleared" {
+            Value::Null
+        } else {
+            let Some(goal) = Self::parse::<goal::Goal>(params["goal"].take(), method) else {
+                return true;
+            };
+            if !self.is_root(&goal.thread_id) {
+                return true;
+            }
+            goal.view()
+        };
+        self.out
+            .emit_after_flush(BackendEvent::Extension {
+                name: goal::VIEW,
+                data,
+            })
+            .await
     }
 
     async fn on_thread_settings(&mut self, params: Value) -> bool {
@@ -665,25 +658,50 @@ impl Translator {
             return true;
         };
         if self.is_root(&note.thread_id) {
-            self.accept_root_turn_started(note.turn.id);
-            return true;
+            return self.root_started(note.turn.id, None).await;
         }
         self.agent_turn_started(&note.thread_id, &note.turn.id)
             .await
     }
 
-    fn accept_root_turn_started(&self, turn_id: String) {
-        if self.shared.is_abandoned_turn(&turn_id) {
-            debug(&format!("dropped turn/started of abandoned turn {turn_id}"));
-            return;
+    async fn root_started(&mut self, id: String, generation: Option<u64>) -> bool {
+        if self.shared.is_abandoned_turn(&id) || self.last_completed.as_ref() == Some(&id) {
+            return true;
         }
-        let mut abandoned = false;
-        self.shared.turn.send_modify(|state| {
-            abandoned = !apply_root_turn_started(state, &turn_id);
+        let started = self.shared.turn.send_if_modified(|state| {
+            if state.active.as_ref() == Some(&id) {
+                return false;
+            }
+            if state.active.is_some()
+                || generation.is_some_and(|g| g != state.generation || g <= state.completed_gen)
+            {
+                self.shared.record_abandoned_turn(id.clone());
+                return false;
+            }
+            state.active = Some(id);
+            state.awaiting_turn_started = false;
+            state.started_gen = state.generation;
+            true
         });
-        if abandoned {
-            self.shared.record_abandoned_turn(turn_id);
+        if !started {
+            return true;
         }
+        self.sleep = None;
+        self.waiting = None;
+        self.report_activity().await
+    }
+
+    async fn report_activity(&mut self) -> bool {
+        let waiting = self.waiting.or_else(|| {
+            self.sleep.as_ref().map(|item| WaitReason::Sleep {
+                duration_ms: item.duration_ms,
+            })
+        });
+        self.out
+            .emit_after_flush(BackendEvent::TurnActivity(
+                waiting.map_or(TurnActivity::Running, TurnActivity::Waiting),
+            ))
+            .await
     }
 
     async fn on_turn_completed(&mut self, params: Value) -> bool {
@@ -711,8 +729,24 @@ impl Translator {
                 )
                 .await;
         }
-        self.note_derived();
         let kind = note.item["type"].as_str().unwrap_or_default();
+        if kind == "sleep" {
+            if note.turn_id.is_none() || note.turn_id != self.shared.turn.borrow().active {
+                return true;
+            }
+            let Some(item) = Self::parse::<SleepItem>(note.item, "sleep") else {
+                return true;
+            };
+            if started {
+                self.sleep = Some(item);
+            } else if self.sleep.as_ref().is_some_and(|sleep| sleep.id == item.id) {
+                self.sleep = None;
+            } else {
+                return true;
+            }
+            return self.report_activity().await;
+        }
+        self.note_derived();
         if kind == "subAgentActivity" {
             return self.sub_agent_activity(&note.thread_id, &note.item).await;
         }
@@ -785,11 +819,26 @@ impl Translator {
     }
 
     async fn on_status_changed(&mut self, params: Value) -> bool {
-        if let Some(note) = Self::parse::<StatusNotification>(params, "thread/status/changed")
-            && self.is_root(&note.thread_id)
-            && note.status.kind == "idle"
-        {
+        let Some(note) = Self::parse::<StatusNotification>(params, "thread/status/changed") else {
+            return true;
+        };
+        if !self.is_root(&note.thread_id) {
+            return true;
+        }
+        if note.status.kind == "idle" {
             return self.maybe_idle().await;
+        }
+        if note.status.kind == "active" && self.shared.turn.borrow().active.is_some() {
+            self.waiting = note
+                .status
+                .active_flags
+                .iter()
+                .find_map(|flag| match flag.as_str() {
+                    "waitingOnApproval" => Some(WaitReason::Approval),
+                    "waitingOnUserInput" => Some(WaitReason::UserInput),
+                    _ => None,
+                });
+            return self.report_activity().await;
         }
         true
     }
