@@ -1472,3 +1472,51 @@ fn panel_uses_title_rule_two_row_left_column_and_sectioned_detail_pane() {
         "{short_left:?}"
     );
 }
+
+#[test]
+fn main_session_preview_fits_the_detail_column_without_clipping() {
+    use tiechui_tui::{App, Options};
+    let mut app = App::new(
+        Theme::fixture(ColorLevel::TrueColor, false),
+        100,
+        Options::default(),
+    );
+    let event = |event| Event {
+        submission_id: None,
+        thread_id: ThreadId("main".into()),
+        epoch: SessionEpoch(0),
+        event,
+    };
+    app.event(event(EventKind::ThreadStarted {
+        thread: Thread {
+            id: ThreadId("main".into()),
+            epoch: SessionEpoch(0),
+            turns: vec![],
+        },
+        replay: false,
+    }));
+    let prose = "word ".repeat(60);
+    app.event(event(EventKind::ItemCompleted {
+        turn_id: TurnId("turn".into()),
+        item: Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("reply".into()),
+            text: prose.clone(),
+        }),
+    }));
+    app.event(event(EventKind::Extension {
+        name: SUBAGENTS_EVENT.into(),
+        data: json!(SubagentsView {
+            records: records(),
+            open: true,
+            pending_notifications: 0,
+        }),
+    }));
+    let screen = support::dump(&app.pager_frame(20).unwrap());
+    let previews: Vec<&str> = screen
+        .lines()
+        .filter_map(|line| line.split_once(" │").map(|(_, detail)| detail))
+        .filter(|detail| detail.contains("word word"))
+        .collect();
+    assert!(previews.len() >= 4, "{screen}");
+    assert!(previews.iter().all(|line| !line.contains('…')), "{screen}");
+}

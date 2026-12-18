@@ -439,7 +439,14 @@ pub fn render(tool: &Tool, width: usize, theme: &Theme, view: View) -> Vec<Line<
     lines
 }
 
+const LIST: usize = 28;
+
 impl Panel {
+    /// Width the main-session preview is wrapped to for a panel `width` columns wide.
+    pub fn main_width(width: usize) -> usize {
+        if width >= 70 { width - LIST - 4 } else { width }
+    }
+
     pub fn new(records: Vec<AgentDispatch>) -> Self {
         Self {
             records,
@@ -797,9 +804,8 @@ impl Panel {
         let mut body = self.banner_lines(width, theme, needs_input);
         let height = room.saturating_sub(body.len());
         let split = !self.expanded && width >= 70;
-        const LIST: usize = 28;
         let body_width = if split {
-            width - LIST - 4
+            Self::main_width(width)
         } else if self.expanded {
             width.saturating_sub(2).max(1)
         } else {

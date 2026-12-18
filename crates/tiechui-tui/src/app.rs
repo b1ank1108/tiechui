@@ -3323,7 +3323,7 @@ impl App {
         if self.agents_visible
             && let Some(mut panel) = self.agents.take()
         {
-            let width = self.width.saturating_sub(29);
+            let width = crate::subagents::Panel::main_width(self.width);
             self.cache_expanded(width);
             let committed = self.expanded.2.len();
             self.expanded.2.extend(self.transcript.expanded_live(width));
