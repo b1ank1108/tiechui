@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -1894,34 +1894,6 @@ fn title(session: &Summary) -> String {
     } else {
         title
     }
-}
-
-/// `key label` segments: the key at full strength, its label dim.
-pub(crate) fn hint_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
-    let light = theme.palette.light();
-    let (key, label) = if light {
-        (
-            Style::default().fg(Color::Indexed(0)),
-            Style::default().fg(Color::Indexed(8)),
-        )
-    } else {
-        (
-            Style::default(),
-            Style::default().add_modifier(Modifier::DIM),
-        )
-    };
-    let mut spans = Vec::new();
-    for (index, segment) in text.split(" · ").enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(" · ", label));
-        }
-        let (name, rest) = segment
-            .find(' ')
-            .map_or((segment, ""), |at| segment.split_at(at));
-        spans.push(Span::styled(name.to_owned(), key));
-        spans.push(Span::styled(rest.to_owned(), label));
-    }
-    wrap::fit(spans, width, true)
 }
 
 /// `now`, minutes, hours or days ago, then `Oct 09` after 30 days, with the year when it

@@ -1229,7 +1229,7 @@ fn transcript_pager_shows_everything_expanded_and_closes() {
     app.key(with(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let page = text(&app.pager_frame(20).unwrap());
     assert_eq!(page.len(), 20);
-    assert!(page[0].starts_with("/ T R A N S C R I P T /"));
+    assert!(page[0].starts_with("── Transcript ──"));
     for row in ["  └ 1", "    5"] {
         assert!(page.contains(&row.to_owned()), "{row}");
     }
@@ -2251,7 +2251,7 @@ fn startup_picker_previews_read_only_and_leaving_starts_a_new_session() {
     );
     let rows = page(&mut app, 30);
     for expected in [
-        "  1. fix the login form",
+        "  │ 1. fix the login form",
         "  • Done: validated the email.",
         "  ctrl+t to view full conversation",
     ] {
@@ -2989,7 +2989,7 @@ fn post_release_scroll_shift_click_and_ctrl_o_chrome_isolation() {
             .unwrap_or_else(|| panic!("missing {marker} in pager_copy:\n{pager_copy}"));
         prev += pos + marker.len();
     }
-    assert!(!pager_copy.contains("T R A N S C R I P T"));
+    assert!(!pager_copy.contains("── Transcript "));
     assert!(!pager_copy.contains('%'));
     assert!(!pager_copy.contains("to scroll"));
     assert!(!pager_copy.contains("to quit"));

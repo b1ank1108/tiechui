@@ -624,9 +624,9 @@ def fullscreen(f):
         s.wait("preserved draft")
         s.check(s.screen.saved is not None, "Resize left fullscreen mode")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.send("q")
-    s.wait("preserved draft", absent="T R A N S C R I P T")
+    s.wait("preserved draft", absent="── Transcript ")
     s.check(s.screen.saved is not None, "Closing a viewer returned to the shell")
     previous = len(s.raw)
     s.send("\x1a")
@@ -661,9 +661,9 @@ def inline(f):
     s.check(s.screen.saved is None, "Inline launch entered alternate screen")
     s.command("inline", "INLINE_DONE")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.send("q")
-    s.wait("INLINE_DONE", absent="T R A N S C R I P T")
+    s.wait("INLINE_DONE", absent="── Transcript ")
     s.check(s.screen.saved is None, "Inline viewer did not restore the main buffer")
     s.exit()
     s.check("INLINE_DONE" in s.screen.text(), "Inline exit lost the native transcript")
@@ -902,12 +902,12 @@ def viewport_reflow(f):
     s.check("rgb:" not in s.screen.text(), "Late color reply leaked into composer")
     s.send("\x03")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.check(b"\x1b[?1000h" in s.raw, "Pager did not enable mouse capture")
     mouse_copy(s, "STREAM_HEAD")
     s.send("\x1b")
     s.send("q")
-    s.wait("alpha", absent="T R A N S C R I P T")
+    s.wait("alpha", absent="── Transcript ")
     s.exit()
 
 
@@ -950,15 +950,15 @@ def selection_copy(f):
         s.command("copy mouse gesture", "COPY_ON_RELEASE")
         if args:
             s.send("\x0f")
-            s.wait("T R A N S C R I P T")
+            s.wait("── Transcript ")
         start = mouse_copy(s, "COPY_ON_RELEASE")
-        s.wait("T R A N S C R I P T" if args else "alpha", absent="chars to clipboard")
+        s.wait("── Transcript " if args else "alpha", absent="chars to clipboard")
         s.check(copied_texts(s, start) == ["COPY_ON_RELEASE"], "Hint expiry copied again")
         s.send(ESC)
         s.pump(0.1)
         if args:
             s.send("q")
-            s.wait("alpha", absent="T R A N S C R I P T")
+            s.wait("alpha", absent="── Transcript ")
         s.exit()
 
 
@@ -1137,7 +1137,7 @@ def selection_scroll(f):
     s.send(ESC)
     s.wait("SCROLL_ROW_59_END", absent="Back to bottom")
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     s.wait("SCROLL_ROW_59_END")
 
     p_row58, p_col58 = find_cell(s, "SCROLL_ROW_58_END")
@@ -1152,12 +1152,12 @@ def selection_scroll(f):
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after Ctrl+O top drag, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], 0, 58)
-    for forbidden in ("T R A N S C R I P T", "%", "to scroll", "to quit"):
+    for forbidden in ("── Transcript ", "%", "to scroll", "to quit"):
         s.check(forbidden not in copies[0], "Ctrl+O chrome %r leaked into copy" % forbidden)
 
     s.send(ESC)
     s.pump(0.1)
-    s.check("T R A N S C R I P T" in s.screen.text(), "First Esc closed Ctrl+O before clearing selection")
+    s.check("── Transcript " in s.screen.text(), "First Esc closed Ctrl+O before clearing selection")
     p_row01, p_col01 = find_cell(s, "SCROLL_ROW_01_END")
     start = len(s.raw)
     s.send(f"\x1b[<0;{p_col01 + 1};{p_row01 + 1}M")
@@ -1170,14 +1170,14 @@ def selection_scroll(f):
     copies = copied_texts(s, start)
     s.check(len(copies) == 1, "Expected 1 OSC 52 copy after Ctrl+O bottom drag, got %d" % len(copies))
     assert_scroll_rows(s, copies[0], 1, 59)
-    for forbidden in ("T R A N S C R I P T", "%", "to scroll", "to quit"):
+    for forbidden in ("── Transcript ", "%", "to scroll", "to quit"):
         s.check(forbidden not in copies[0], "Ctrl+O chrome %r leaked into bottom drag copy" % forbidden)
 
     s.send(ESC)
     s.pump(0.1)
-    s.check("T R A N S C R I P T" in s.screen.text(), "First Esc closed Ctrl+O instead of clearing selection")
+    s.check("── Transcript " in s.screen.text(), "First Esc closed Ctrl+O instead of clearing selection")
     s.send(ESC)
-    s.wait("alpha", absent="T R A N S C R I P T")
+    s.wait("alpha", absent="── Transcript ")
     s.exit()
 
 
@@ -2249,7 +2249,7 @@ def wheel_progress(f):
     s.check("Progress 10%" not in screen, "Stale 10% progress residue remained")
 
     s.send("\x0f")
-    s.wait("T R A N S C R I P T")
+    s.wait("── Transcript ")
     transcript = s.screen.text()
     s.check("  └ Progress 100%" in transcript, "Transcript missing final progress line")
     s.check("Progress 10%" not in transcript, "Transcript kept stale 10% progress residue")
@@ -2257,7 +2257,7 @@ def wheel_progress(f):
     s.check("  └  Loaded 100%" not in transcript, "Transcript CHA rewrite left leading spaces")
     s.check("Loading 10%" not in transcript, "Transcript kept stale Loading 10% residue")
     s.send("q")
-    s.wait("PROGRESS_DONE", absent="T R A N S C R I P T")
+    s.wait("PROGRESS_DONE", absent="── Transcript ")
     s.exit()
 
 
