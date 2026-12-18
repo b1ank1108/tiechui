@@ -17,8 +17,22 @@ use tiechui_protocol::{
     Event, EventKind, Item, ItemId, KnownItem, SessionEpoch, Thread, Turn, TurnId,
 };
 use tiechui_workspace::github::{self, Change, CompletedRun, GitHub, Head, RunBatch};
+use tokio::time;
 
 use super::{Live, Server, lock, projection, session_event_notification_line, workspace};
+
+#[cfg(all(test, unix))]
+mod tests;
+
+const CI_IDLE_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Default)]
+enum Polling {
+    #[default]
+    Active,
+    IdleSince(time::Instant),
+    Stopped,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -30,6 +44,8 @@ struct Record {
     results: Vec<CompletedRun>,
     #[serde(skip)]
     turn_id: Option<TurnId>,
+    #[serde(skip)]
+    polling: Polling,
 }
 
 impl Record {
@@ -184,11 +200,14 @@ impl<'a> Tracker<'a> {
         }
         let start = self.records.len();
         for (call_id, source) in changes(turn) {
-            if self
+            if let Some(index) = self
                 .records
                 .iter()
-                .any(|r| r.turn_id.is_some() && r.source == source)
+                .position(|r| r.turn_id.is_some() && r.source == source)
             {
+                if self.records[index].turn_id.as_ref() != Some(&turn.id) {
+                    self.resume_pr(index);
+                }
                 continue;
             }
             let anchor = match (native, turn.items.first()) {
@@ -205,6 +224,7 @@ impl<'a> Tracker<'a> {
                 pr: None,
                 results: Vec::new(),
                 turn_id: Some(turn.id.clone()),
+                polling: Polling::Active,
             });
         }
         if self.records.len() > start {
@@ -276,6 +296,21 @@ impl<'a> Tracker<'a> {
         );
     }
 
+    fn resume_pr(&mut self, index: usize) {
+        for i in 0..self.records.len() {
+            let record = &self.records[i];
+            if matches!(record.polling, Polling::Stopped)
+                && let (Some(pr), Some(other)) = (&self.records[index].pr, &record.pr)
+                && pr.repo == other.repo
+                && pr.number == other.number
+                && let Some(head) = record.head()
+            {
+                self.records[i].polling = Polling::Active;
+                self.poll(i, head, Duration::ZERO);
+            }
+        }
+    }
+
     pub(super) async fn next(&mut self) -> Update {
         tokio::select! {
             Some(update) = self.queries.next() => update,
@@ -302,15 +337,17 @@ impl<'a> Tracker<'a> {
         let Some(index) = self.owner(&head) else {
             return;
         };
+        let record = &mut self.records[index];
         let batch = match result {
             Ok(batch) => batch,
             Err(reason) => {
+                record.polling = Polling::Active;
                 self.poll(index, head, retry_after(delay, reason));
                 return;
             }
         };
-        let next = poll_after(delay, &batch);
-        let saved = &mut self.records[index].results;
+        let mut next = poll_after(delay, &batch);
+        let saved = &mut record.results;
         let start = saved.len();
         let mut seen: HashSet<_> = saved.iter().map(|run| (run.id, run.attempt)).collect();
         saved.extend(
@@ -319,8 +356,23 @@ impl<'a> Tracker<'a> {
                 .into_iter()
                 .filter(|run| seen.insert((run.id, run.attempt))),
         );
+        let changed = saved.len() != start;
+        if batch.pending || batch.retry.is_some() {
+            record.polling = Polling::Active;
+        } else if let Polling::IdleSince(since) = record.polling
+            && !changed
+        {
+            let remaining = CI_IDLE_LIMIT.saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                record.polling = Polling::Stopped;
+                return;
+            }
+            next = next.min(remaining);
+        } else {
+            record.polling = Polling::IdleSince(time::Instant::now());
+        }
         self.poll(index, head.clone(), next);
-        if self.records[index].results.len() == start {
+        if !changed {
             return;
         }
         self.save().await;
@@ -373,6 +425,7 @@ impl<'a> Tracker<'a> {
         if let Some(event) = self.records[index].event(self.live, epoch) {
             self.publish(event);
         }
+        self.resume_pr(index);
         if let Some(head) = untracked {
             self.poll(index, head, Duration::ZERO);
         }
