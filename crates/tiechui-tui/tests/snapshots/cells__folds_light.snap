@@ -33,11 +33,11 @@ expression: "folds(&Theme::fixture(ColorLevel::TrueColor, true), 80)"
 [-]    [fg#9aa1ac]− Hide details
 
 == checkpoint
-[fg#9aa1ac]◇ [b]Compacted context[fg#9aa1ac] · 9.5k tokens summarized
+[fg#9aa1ac]┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ Compacted context · 9.5k tokens summarized ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
 [-]    [fg#9aa1ac]+ Show summary
 
 == checkpoint unfolded
-[fg#9aa1ac]◇ [b]Compacted context[fg#9aa1ac] · 9.5k tokens summarized
+[fg#9aa1ac]┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ Compacted context · 9.5k tokens summarized ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
 
 [-]  [b]Goal
 

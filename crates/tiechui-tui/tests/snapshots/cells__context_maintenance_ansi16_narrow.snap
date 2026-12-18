@@ -3,26 +3,26 @@ source: crates/tiechui-tui/tests/cells.rs
 expression: "maintenance(&Theme::fixture(ColorLevel::Ansi16, false), 40)"
 ---
 == maintained
-[d]◇ [b]Maintained context[d] · ≈ −7.9k tokens
+[d]• [b]Maintained context[d] · ≈ −7.9k tokens
 [d]  └ [fg@6]Status[-] 72k / 128k · normal · 3 cand[-]…
 [-]    [fg@6]Compact[-] b4 Parser investigation, b5
 
 == deferred
-[d]◇ [b]Maintained context
+[d]• [b]Maintained context
 [d]  └ [fg@6]Status[-] 96k / 128k · high · 3 candid[-]…
 [-]    [fg@6]Compact[-] Parser investigation, c2[d] · [d]…
 
 == failed
-[b,fg@1]◇ [b]Maintained context
+[b,fg@1]• [b]Maintained context
 [d]  └ [fg@6]Compact[-] Parser investigation, c2[d] · [d]…
 
 == running
-[-]◇ [b]Maintaining context
+[-]• [b]Maintaining context
 [d]  └ [fg@6]Search[-] "parser timeout" · 3 hits
 [-]    [fg@6]Read[-] b4[d] · running
 
 == maintained expanded
-[d]◇ [b]Maintained context[d] · ≈ −7.9k tokens
+[d]• [b]Maintained context[d] · ≈ −7.9k tokens
 [-]  [b]Called[-] [fg@6]context_status[d] · 1s
 [d]  └ [d]{"budget":{"input_tokens_estimate":7
 [-]    [d]2000,"model_window_tokens":128000,"p
@@ -47,18 +47,19 @@ expression: "maintenance(&Theme::fixture(ColorLevel::Ansi16, false), 40)"
 [-]    [d]"ok":true}
 
 == checkpoint
-[d]◇ [b]Compacted context[d] · 9.5k tokens
-[-]  [d]summarized · ctrl+o to view
+[d]┄┄┄ Compacted context · 9.5k tokens ┄┄┄┄
+[-]      [d]summarized · ctrl+o to view
 
 == checkpoint degraded
-[fg@3]◆ [b]Compacted context[d] · 9.5k tokens
-[-]  [d]summarized · [fg@3]partial[d] · ctrl+o to view
+[d]┄┄┄ Compacted context · 9.5k tokens ┄┄┄┄
+[-]    [d]summarized · [fg@3]partial[d] · ctrl+o to
+[-]                  [d]view
 [d]  └ [d]Earlier messages did not fit the
 [-]    [d]summary request.
 
 == checkpoint expanded
-[d]◇ [b]Compacted context[d] · 9.5k tokens
-[-]  [d]summarized
+[d]┄┄┄ Compacted context · 9.5k tokens ┄┄┄┄
+[-]               [d]summarized
 
 [-]  [b]Goal
 

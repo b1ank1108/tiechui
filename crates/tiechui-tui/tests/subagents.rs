@@ -945,23 +945,23 @@ fn background_notifications_render_compact_rows_once_live_and_on_resume() {
     assert!(
         lines
             .iter()
-            .any(|l| has_hh_mm_suffix(l, "• ag3 · 已完成 · ")),
+            .any(|l| has_hh_mm_suffix(l, "✓ ag3 · completed · ")),
         "expected single subagent compact notification row:\n{joined}"
     );
     assert!(
         lines
             .iter()
-            .any(|l| has_hh_mm_suffix(l, "• reviewer · 失败 · ")),
+            .any(|l| has_hh_mm_suffix(l, "× reviewer · failed · ")),
         "expected named failed subagent row:\n{joined}"
     );
     assert!(
         lines
             .iter()
-            .any(|l| has_hh_mm_suffix(l, "• sh run.sh · 已停止 · ")),
+            .any(|l| has_hh_mm_suffix(l, "− sh run.sh · stopped · ")),
         "expected stopped shell row:\n{joined}"
     );
     assert!(
-        lines.iter().any(|l| l == "• ag5 · 已完成"),
+        lines.iter().any(|l| l == "✓ ag5 · completed"),
         "expected blank-name fallback and zero-timestamp row without trailing separator:\n{joined}"
     );
     assert!(
@@ -977,9 +977,9 @@ fn background_notifications_render_compact_rows_once_live_and_on_resume() {
             .find(|span| span.content.contains(needle))
             .map(|span| span.style)
     };
-    assert_eq!(span_style("已完成"), Some(theme.success));
-    assert_eq!(span_style("失败"), Some(theme.error));
-    assert_eq!(span_style("已停止"), Some(theme.dim));
+    assert_eq!(span_style("completed"), Some(theme.success));
+    assert_eq!(span_style("failed"), Some(theme.error));
+    assert_eq!(span_style("stopped"), Some(theme.dim));
 
     let plain_frame = |frame: &[ratatui_core::text::Line<'_>]| {
         frame
@@ -991,15 +991,15 @@ fn background_notifications_render_compact_rows_once_live_and_on_resume() {
     let live_frame = live.main_frame().0;
     let fullscreen_live = plain_frame(&live_frame);
     assert!(
-        fullscreen_live.contains("• ag3 · 已完成 · "),
+        fullscreen_live.contains("✓ ag3 · completed · "),
         "{fullscreen_live}"
     );
     assert!(
-        fullscreen_live.contains("• reviewer · 失败 · "),
+        fullscreen_live.contains("× reviewer · failed · "),
         "{fullscreen_live}"
     );
     assert!(
-        fullscreen_live.contains("• sh run.sh · 已停止 · "),
+        fullscreen_live.contains("− sh run.sh · stopped · "),
         "{fullscreen_live}"
     );
 
@@ -1104,12 +1104,12 @@ fn background_notification_truncates_long_and_escaped_names_to_single_line() {
             let first = lines[0].to_string();
             assert!(first.contains('…'), "expected truncated command: {first}");
             assert!(
-                first.contains(" · 已完成 · "),
+                first.contains(" · completed · "),
                 "outcome and timestamp should remain visible when label truncates: {first}"
             );
             let second = lines[1].to_string();
             assert!(
-                second.starts_with("• build second line · 失败 · "),
+                second.starts_with("× build second line · failed · "),
                 "expected sanitized single-line name: {second}"
             );
         }

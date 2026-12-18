@@ -3623,7 +3623,7 @@ impl App {
             items.push(vec![Span::styled(format!("◈ {text}"), self.theme.accent2)]);
         }
         if let Some(text) = &self.loop_status {
-            items.push(vec![Span::styled(format!("◇ {text}"), self.theme.dim)]);
+            items.push(vec![Span::styled(text.clone(), self.theme.dim)]);
         }
         let width = self.width.saturating_sub(2);
         let mut spans = Self::join_activity(&items);

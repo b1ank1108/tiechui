@@ -63,7 +63,9 @@ fn drafts_hold_scheduled_runs_back_while_tasks_exist() {
     app.paste("draft");
     assert!(app.take_submissions().is_empty());
     status(&mut app, Some("2 scheduled tasks · next 15:05"));
-    assert!(support::dump(&app.live().0).contains("2 scheduled tasks · next 15:05"));
+    let live = support::dump(&app.live().0);
+    assert!(live.contains("2 scheduled tasks · next 15:05"));
+    assert!(!live.contains('◇'), "{live}");
     assert_eq!(
         app.take_submissions()
             .into_iter()

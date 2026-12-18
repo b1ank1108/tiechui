@@ -208,9 +208,9 @@ fn compaction_progress_degraded_checkpoint_and_pause_are_visible() {
     }));
     let history = text(&app.take_history()).join("\n");
     assert!(
-        history.contains(
-            "◆ Compacted context · 9.5k tokens summarized · partial · ctrl+o to view\n  └ Earlier messages did not fit the summary request."
-        ),
+        history.contains("Compacted context · 9.5k tokens summarized · partial · ctrl+o to view")
+            && history.contains("┄┄")
+            && history.contains("\n  └ Earlier messages did not fit the summary request."),
         "{history}"
     );
     assert!(
@@ -405,7 +405,7 @@ fn streaming_commits_complete_lines_and_holds_open_fences() {
     app.event(event(delta("a", "```\n")));
     assert_eq!(
         text(&app.take_history()),
-        ["", "  ```rust", "    fn main() {}", "  ```"]
+        ["", "  ▎ rust", "  ▎ fn main() {}"]
     );
     app.event(event(completed(KnownItem::AssistantMessage {
         id: ItemId("a".into()),
@@ -436,7 +436,7 @@ fn streaming_commits_complete_lines_and_holds_open_fences() {
             "  └ a",
             "    b",
             "",
-            "■ Conversation interrupted - tell the",
+            "× Conversation interrupted - tell the",
             "  model what to do differently.",
         ]
     );
