@@ -138,12 +138,6 @@ fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 fn state_label(state: AgentState) -> &'static str {
     match state {
         AgentState::Waiting => "waiting",
@@ -251,7 +245,7 @@ pub fn task_lines(
     expanded: bool,
     thinking: bool,
 ) -> Vec<Line<'static>> {
-    let mut lines = vec![task_header_line(task, width, theme, now_ms())];
+    let mut lines = vec![task_header_line(task, width, theme, crate::shells::now())];
     lines.extend(task_quote_lines(task, width, theme, expanded));
     lines.push(Line::default());
     lines.push(section_heading("OUTPUT", theme));

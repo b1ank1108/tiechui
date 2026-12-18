@@ -65,12 +65,6 @@ pub struct Panel {
     pub focused: bool,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 fn main_state(main_status: &str, phase: Phase, theme: &Theme) -> Option<Span<'static>> {
     if !main_status.is_empty() {
         let style = if main_status.starts_with("needs") {
@@ -151,7 +145,7 @@ impl Panel {
             controls: Vec::new(),
             pointer: None,
             started: std::time::Instant::now(),
-            snapshot_time: crate::rewind::time(now_ms()),
+            snapshot_time: crate::rewind::time(crate::app::now_ms()),
             cursor: None,
             focused: true,
         }

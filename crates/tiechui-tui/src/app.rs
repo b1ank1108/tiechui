@@ -262,7 +262,7 @@ pub fn queue_hint(env: &dyn Fn(&str) -> Option<String>) -> &'static str {
     crate::capabilities::TerminalCapabilities::from_env_with(env).queue_hint()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
