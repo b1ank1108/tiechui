@@ -432,6 +432,83 @@ fn turn_done(turn: &str, status: &str) -> Value {
     )
 }
 
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
+async fn github_codex_uses_only_unambiguous_creation_output_from_completed_commands() {
+    let fixture = Fixture::new();
+    support::github_path(
+        fixture.root.path(),
+        r#"
+case "$*" in
+  'pr view 42 --repo tools/demo '*)
+    echo '{"number":42,"title":"Release","url":"https://github.com/tools/demo/pull/42","headRefOid":"1234512345123451234512345123451234512345","headRefName":"release","additions":0,"deletions":0}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("go", TURN));
+    let other = "https://github.com/elsewhere/demo/pull/11";
+    for (index, (command, output, exit)) in [
+        ("gh pr create --fill", other, 1),
+        ("gh pr create --repo tools/demo", other, 0),
+        ("gh pr create --fill || gh pr view 11", other, 0),
+        ("printf '%s' 'gh pr create'", other, 0),
+        ("cat <<'EOF'\ngh pr create\nEOF", other, 0),
+        (
+            "gh pr create --fill",
+            "https://github.com@elsewhere.invalid/tools/demo/pull/11",
+            0,
+        ),
+        (
+            "gh pr create --fill",
+            "https://github.com/tools/demo/pull/11\nhttps://github.com/tools/demo/pull/12",
+            0,
+        ),
+        (
+            "/bin/zsh -lc 'cd project && gh --repo Tools/demo pr create --fill'",
+            "https://github.com/tools/demo/pull/42\n",
+            0,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        steps.push(notify(
+            "item/completed",
+            json!({"threadId":THREAD,"turnId":TURN,"item":{
+                "type":"commandExecution","id":format!("exec{index}"),"command":command,
+                "commandActions":[],"cwd":"/x","status":if exit == 0 {"completed"} else {"failed"},
+                "aggregatedOutput":output,"exitCode":exit,"durationMs":5
+            }}),
+        ));
+    }
+    steps.extend(agent_text("msg", TURN, &[other]));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    submit(&mut client, &opened.thread_id.0, "go", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    let events = tokio::time::timeout(Duration::from_secs(5), client.until(|e|
+        matches!(e, EventKind::Extension { name, .. } if name == "tiechui.github.pull_request")
+    )).await.expect("missing creation from Codex");
+    let EventKind::Extension { data, .. } = &events.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert_eq!(data["action"], "created");
+    assert_eq!(data["pr"]["number"], 42);
+    assert_eq!(data["pr"]["info"]["additions"], 0);
+    let log = std::fs::read_to_string(fixture.path("gh-queries")).unwrap();
+    assert_eq!(
+        log.lines().filter(|q| q.starts_with("pr ")).count(),
+        1,
+        "{log}"
+    );
+    assert_script_followed(&fixture);
+}
+
 fn agent_text(id: &str, turn: &str, deltas: &[&str]) -> Vec<Value> {
     let item = |text: &str| json!({"type": "agentMessage", "id": id, "text": text});
     let mut steps = vec![notify(

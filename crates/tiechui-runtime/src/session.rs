@@ -1273,6 +1273,7 @@ impl Session {
     }
 
     fn open_root_turn(&mut self, starting: &StartingTurn) -> TurnId {
+        self.persisted.clear();
         let input = starting.input.first();
         self.turns.set_submission(Some(input.submission_id.clone()));
         let turn_id = TurnId(starting.entry.clone());

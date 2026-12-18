@@ -3553,7 +3553,10 @@ dependencies = [
  "tiechui-config",
  "tiechui-exec",
  "tiechui-protocol",
+ "tokio",
  "trash",
+ "tree-sitter",
+ "tree-sitter-bash",
  "windows-sys 0.61.2",
 ]
 

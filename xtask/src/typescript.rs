@@ -257,6 +257,9 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<workspace::ShowParams>();
         d.visit::<workspace::Branches>();
         d.visit::<workspace::PullRequest>();
+        d.visit::<workspace::PullRequestDetailsParams>();
+        d.visit::<workspace::TurnPullRequest>();
+        d.visit::<workspace::CiResult>();
         d.visit::<workspace::GitRunParams>();
         d.visit::<workspace::GitRunResult>();
         d.visit::<workspace::CommitMessageParams>();

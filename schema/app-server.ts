@@ -322,6 +322,10 @@ export type CancelSearchParams = { request_id: string, };
 
 export type CheckpointStats = { files: { [key in string]: LineStats | null }, error: string | null, };
 
+export type CiConclusion = "passed" | "failed" | "cancelled";
+
+export type CiResult = { turn_id: TurnId, repo: string, number: number, head_sha: string, run_id: string, run_attempt: number, conclusion: CiConclusion, };
+
 export type CommandInfo = { name: string, description: string, argument_hint?: string | null, kind?: CommandKind, };
 
 export type CommandKind = "command" | "skill";
@@ -473,6 +477,8 @@ at: number,
 refs: Array<string>, files: Array<CommitFile>, };
 
 export type GitFileStatus = "M" | "A" | "D" | "U" | "R" | "C";
+
+export type GitHubUnavailable = "gh_missing" | "not_logged_in" | "rate_limited" | "network" | "not_found" | "invalid_response" | "unknown";
 
 export type GitOp = { "kind": "stage", paths: Array<string>, } | { "kind": "unstage", paths: Array<string>, } | { "kind": "discard", paths: Array<string>, } | { "kind": "commit", message: string, } | { "kind": "fetch" } | { "kind": "pull", ff_only: boolean, } | { "kind": "push", force: boolean, } | { "kind": "publish" } | { "kind": "sync" } | { "kind": "rebase", onto: string, } | { "kind": "abort" } | { "kind": "continue" } | { "kind": "checkout", branch: string, create: boolean, } | { "kind": "checkout_commit", hash: string, } | { "kind": "create_branch", name: string, hash: string, } | { "kind": "cherry_pick", hash: string, } | { "kind": "revert", hash: string, } | { "kind": "create_pr" };
 
@@ -892,6 +898,14 @@ export type ProviderTest = {
 error: string | null, millis: number, };
 
 export type PullRequest = { number: number, state: PullRequestState, url: string, };
+
+export type PullRequestAction = "created" | "pushed";
+
+export type PullRequestDetails = { repo: string, number: number, url: string, info: PullRequestInfo, };
+
+export type PullRequestDetailsParams = { root: string, repo: string, number: number, };
+
+export type PullRequestInfo = { "status": "available", title: string, head_sha: string, head_branch: string | null, additions: number, deletions: number, } | { "status": "stats_missing", title: string, head_sha: string, head_branch: string | null, } | { "status": "unavailable", reason: GitHubUnavailable, };
 
 export type PullRequestState = "open" | "draft" | "merged" | "closed";
 
@@ -1457,6 +1471,8 @@ reverted: boolean, };
 export type TurnId = string;
 
 export type TurnParams = { thread_id: ThreadId, item_id: string, };
+
+export type TurnPullRequest = { turn_id: TurnId, action: PullRequestAction, pr: PullRequestDetails, };
 
 export type TurnStatus = "in_progress" | "completed" | "interrupted" | "failed";
 

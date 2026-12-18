@@ -158,6 +158,8 @@ pub(super) struct Projection {
     instance_seq: u64,
     resume_gen: u64,
     replay: ReplayBuffer,
+    #[cfg(feature = "workspace")]
+    pub(super) github: Vec<Event>,
 }
 
 impl Default for Projection {
@@ -179,6 +181,8 @@ impl Projection {
             instance_seq,
             resume_gen: 1,
             replay: ReplayBuffer::default(),
+            #[cfg(feature = "workspace")]
+            github: Vec::new(),
         }
     }
 
@@ -345,7 +349,6 @@ impl Projection {
 
     /// Numbers the event, folds it in, and records its serialized JSON for incremental replay.
     pub fn apply_with_replay(&mut self, event: &Event, now: Instant) -> (u64, String) {
-        self.seq += 1;
         if matches!(
             &event.event,
             EventKind::ThreadStarted { .. }
@@ -362,6 +365,11 @@ impl Projection {
             self.pending_ready = Some(event.epoch);
         }
         self.core.apply(event);
+        self.record_event(event, now)
+    }
+
+    pub(super) fn record_event(&mut self, event: &Event, now: Instant) -> (u64, String) {
+        self.seq += 1;
         let event_json = serde_json::to_string(event).unwrap_or_else(|_| "null".into());
         self.replay.push(self.seq, event_json.clone(), now);
         (self.seq, event_json)
@@ -397,7 +405,13 @@ impl Projection {
 
     /// Events that rebuild the current state, in an order a client can apply.
     pub fn snapshot(&self) -> Vec<Event> {
-        self.core.snapshot()
+        let events = self.core.snapshot();
+        #[cfg(feature = "workspace")]
+        let events = events
+            .into_iter()
+            .chain(self.github.iter().cloned())
+            .collect();
+        events
     }
 
     pub fn runtime_options(&self) -> Option<&tiechui_protocol::RuntimeOptions> {
@@ -405,7 +419,7 @@ impl Projection {
     }
 
     pub fn snapshot_with_options(&self, opts: SnapshotOptions) -> Vec<Event> {
-        let mut events = self.core.snapshot();
+        let mut events = self.snapshot();
         if !opts.defer_outputs && !opts.defer_images {
             return events;
         }
@@ -613,7 +627,7 @@ fn truncate_utf8_suffix(text: &str, max_bytes: usize) -> &str {
     &text[start..]
 }
 
-fn extract_tool_output_text(output: &Value) -> String {
+pub(super) fn extract_tool_output_text(output: &Value) -> String {
     if let Some(text) = output.as_str() {
         return text.to_owned();
     }

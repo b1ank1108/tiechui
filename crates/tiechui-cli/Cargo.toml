@@ -81,6 +81,7 @@ base64.workspace = true
 tempfile.workspace = true
 tiechui-config = { workspace = true, features = ["test-support"] }
 tiechui-providers = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
 
 [[test]]

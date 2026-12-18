@@ -6,6 +6,7 @@ mod bot_projects;
 mod bots;
 mod fs;
 mod git;
+pub mod github;
 mod ports;
 mod project_tasks;
 mod relocate;

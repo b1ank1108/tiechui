@@ -25,6 +25,8 @@ pub struct Meta {
     pub archived_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<serde_json::Value>,
 }
 
 fn meta_path(session: &Path) -> PathBuf {

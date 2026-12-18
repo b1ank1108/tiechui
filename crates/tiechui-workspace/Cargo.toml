@@ -22,7 +22,10 @@ tempfile.workspace = true
 tiechui-config.workspace = true
 tiechui-exec.workspace = true
 tiechui-protocol.workspace = true
+tokio.workspace = true
 trash.workspace = true
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
