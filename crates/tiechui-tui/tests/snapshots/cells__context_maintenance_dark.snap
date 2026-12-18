@@ -3,26 +3,26 @@ source: crates/tiechui-tui/tests/cells.rs
 expression: "maintenance(&Theme::fixture(ColorLevel::TrueColor, false), 80)"
 ---
 == maintained
-[fg#666c77]◇ [b]Maintained context[fg#666c77] · ≈ −7.9k tokens
+[fg#666c77]• [b]Maintained context[fg#666c77] · ≈ −7.9k tokens
 [fg#666c77]  └ [fg#8fa8c9]Status[-] 72k / 128k · normal · 3 candidates
 [-]    [fg#8fa8c9]Compact[-] b4 Parser investigation, b5
 
 == deferred
-[fg#666c77]◇ [b]Maintained context
+[fg#666c77]• [b]Maintained context
 [fg#666c77]  └ [fg#8fa8c9]Status[-] 96k / 128k · high · 3 candidates · cooldown
 [-]    [fg#8fa8c9]Compact[-] Parser investigation, c2[fg#666c77] · deferred · cooldown
 
 == failed
-[b,fg#d48a8a]◇ [b]Maintained context
+[b,fg#d48a8a]• [b]Maintained context
 [fg#666c77]  └ [fg#8fa8c9]Compact[-] Parser investigation, c2[fg#666c77] · [fg#d48a8a]CANDIDATE_CHANGED[fg#666c77] · 1 of 2 candidates ch[fg#666c77]…
 
 == running
-[b,fg#d0d0d0]◇[-] [b]Maintaining context
+[b,fg#d0d0d0]•[-] [b]Maintaining context
 [fg#666c77]  └ [fg#8fa8c9]Search[-] "parser timeout" · 3 hits
 [-]    [fg#8fa8c9]Read[-] b4[fg#666c77] · running
 
 == maintained expanded
-[fg#666c77]◇ [b]Maintained context[fg#666c77] · ≈ −7.9k tokens
+[fg#666c77]• [b]Maintained context[fg#666c77] · ≈ −7.9k tokens
 [-]  [b]Called[-] [fg#8fa8c9]context_status[fg#666c77] · 1s
 [fg#666c77]  └ [fg#666c77]{"budget":{"input_tokens_estimate":72000,"model_window_tokens":128000,"press
 [-]    [fg#666c77]ure":"normal"},"candidates":[{},{},{}],"has_more":false,"maintenance":{"stat
@@ -38,14 +38,14 @@ expression: "maintenance(&Theme::fixture(ColorLevel::TrueColor, false), 80)"
 [-]    [fg#666c77]e":{"state":"cooldown"},"ok":true}
 
 == checkpoint
-[fg#666c77]◇ [b]Compacted context[fg#666c77] · 9.5k tokens summarized · ctrl+o to view
+[fg#666c77]┄┄┄┄┄┄┄┄┄ Compacted context · 9.5k tokens summarized · ctrl+o to view ┄┄┄┄┄┄┄┄┄┄
 
 == checkpoint degraded
-[fg#d6b07a]◆ [b]Compacted context[fg#666c77] · 9.5k tokens summarized · [fg#d6b07a]partial[fg#666c77] · ctrl+o to view
+[fg#666c77]┄┄┄┄ Compacted context · 9.5k tokens summarized · [fg#d6b07a]partial[fg#666c77] · ctrl+o to view ┄┄┄┄┄
 [fg#666c77]  └ [fg#666c77]Earlier messages did not fit the summary request.
 
 == checkpoint expanded
-[fg#666c77]◇ [b]Compacted context[fg#666c77] · 9.5k tokens summarized
+[fg#666c77]┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ Compacted context · 9.5k tokens summarized ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
 
 [-]  [b]Goal
 

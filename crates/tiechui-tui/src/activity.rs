@@ -60,28 +60,13 @@ pub fn shimmer(text: &str, theme: &Theme, phase: Duration) -> Vec<Span<'static>>
 
 /// The bullet of running work: swept on truecolor, otherwise alternating `•` and dim `◦`.
 pub fn bullet(theme: &Theme, phase: Duration, elapsed: Duration) -> Span<'static> {
-    pulse("•", "◦", theme, phase, elapsed)
-}
-
-/// The bullet's motion on `◇`, the marker of context maintenance.
-pub fn diamond(theme: &Theme, phase: Duration, elapsed: Duration) -> Span<'static> {
-    pulse("◇", "◇", theme, phase, elapsed)
-}
-
-fn pulse(
-    on: &'static str,
-    off: &'static str,
-    theme: &Theme,
-    phase: Duration,
-    elapsed: Duration,
-) -> Span<'static> {
     if theme.palette.level == ColorLevel::TrueColor && theme.palette.background.is_some() {
-        return shimmer(on, theme, phase).remove(0);
+        return shimmer("•", theme, phase).remove(0);
     }
     if (elapsed.as_millis() / 600) % 2 == 1 {
-        Span::styled(off, Style::default().add_modifier(Modifier::DIM))
+        Span::styled("◦", Style::default().add_modifier(Modifier::DIM))
     } else {
-        Span::raw(on)
+        Span::raw("•")
     }
 }
 

@@ -809,7 +809,9 @@ fn fullscreen_control_rows_light_up_and_expand_cells_in_place() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("◇ Compacted context · 9.5k tokens summarized\n"),
+        rendered.contains(
+            "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ Compacted context · 9.5k tokens summarized ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n"
+        ),
         "{rendered}"
     );
     let mouse = |app: &mut App, kind, column: u16, row: usize| {

@@ -123,6 +123,16 @@ impl Renderer<'_> {
         self.out.extend(lines);
     }
 
+    fn emit_code(&mut self, spans: &[Span<'static>]) {
+        let (mut first, mut rest) = self.prefixes();
+        let empty = spans.iter().all(|span| span.content.is_empty());
+        let bar = Span::styled(if empty { "▎" } else { "▎ " }, self.theme.separator);
+        first.push(bar.clone());
+        rest.push(bar);
+        let lines = wrap(spans, self.width, &first, &rest);
+        self.out.extend(lines);
+    }
+
     fn blank(&mut self) {
         let (first, _) = self.prefixes();
         let line: Vec<Span<'static>> = first
@@ -344,26 +354,25 @@ impl Renderer<'_> {
         let Some((language, code)) = self.code.take() else {
             return;
         };
-        let border = self.theme.dim;
-        self.emit(&[Span::styled(format!("```{language}"), border)]);
+        let label = language.trim();
+        if !label.is_empty() {
+            self.emit_code(&[Span::styled(label.to_owned(), self.theme.dim)]);
+        }
         let code = code.strip_suffix('\n').unwrap_or(&code);
         if let Some(rows) = self
             .theme
             .syntax
             .as_ref()
-            .and_then(|_| crate::syntax::highlight(code, &language, self.theme))
+            .and_then(|_| crate::syntax::highlight(code, label, self.theme))
         {
             for row in rows {
-                let mut spans = vec![Span::raw("  ")];
-                spans.extend(row);
-                self.emit(&spans);
+                self.emit_code(&row);
             }
         } else {
             for line in code.split('\n') {
-                self.emit(&[Span::raw(format!("  {line}"))]);
+                self.emit_code(&[Span::raw(line.to_owned())]);
             }
         }
-        self.emit(&[Span::styled("```", border)]);
         self.separate = true;
     }
 

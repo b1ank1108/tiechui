@@ -205,11 +205,26 @@ impl Cell {
                     false,
                 )]
             }
-            Cell::Error(message) => banner("■ ", message, theme.error, width),
-            Cell::Warning(message) => banner("▲ ", message, theme.warning, width),
-            Cell::Interrupted => banner("■ ", INTERRUPTED, theme.error, width),
+            Cell::Error(message) => error_banner(message, theme, width),
+            Cell::Warning(message) => wrap(
+                &[Span::styled(message.clone(), theme.warning)],
+                width,
+                &[Span::styled("▲ ", theme.warning)],
+                &[Span::raw("  ")],
+            ),
+            Cell::Interrupted => error_banner(INTERRUPTED, theme, width),
             Cell::Info { title, text } if title == "/goal" => {
                 crate::goal::report(text, width, theme)
+            }
+            Cell::Info { title, text }
+                if title == "/rewind" && is_rewind_checkpoint(text.trim()) =>
+            {
+                let body = tools::plain(text);
+                checkpoint_line(
+                    vec![Span::styled(body.trim().to_owned(), theme.dim)],
+                    width,
+                    theme,
+                )
             }
             Cell::Info { title, text } => {
                 let mut lines = wrap(
@@ -353,17 +368,69 @@ fn thinking(source: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
-fn banner(marker: &'static str, message: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+fn error_banner(message: &str, theme: &Theme, width: usize) -> Vec<Line<'static>> {
+    let split = [" — ", " – ", " - ", ": "]
+        .into_iter()
+        .filter_map(|sep| message.find(sep))
+        .min();
+    let spans = match split {
+        Some(index) if index > 0 => vec![
+            Span::styled(message[..index].to_owned(), theme.error),
+            Span::styled(message[index..].to_owned(), theme.dim),
+        ],
+        _ => vec![Span::styled(message.to_owned(), theme.error)],
+    };
     wrap(
-        &[Span::styled(message.to_owned(), style)],
+        &spans,
         width,
-        &[Span::styled(marker, style)],
+        &[Span::styled("× ", theme.error.add_modifier(Modifier::BOLD))],
         &[Span::raw("  ")],
     )
 }
 
-/// A context checkpoint: one `◇` line, `◆` with a warning when the summary is partial; the
-/// transcript adds the summary itself.
+fn is_rewind_checkpoint(text: &str) -> bool {
+    text.starts_with("Files: ") || text.starts_with("Files recovered.")
+}
+
+/// A full-width centered `┄` rule with `label` in the middle; wraps cleanly on narrow screens.
+pub fn checkpoint_line(
+    label: Vec<Span<'static>>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    if width <= 4 {
+        return wrap(&label, width, &[], &[]);
+    }
+    let wrapped = wrap(&label, width - 4, &[], &[]);
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let used = wrap::line_width(&line);
+            if index == 0 && used + 4 <= width {
+                let rule = width - used - 2;
+                let left = rule / 2;
+                let right = rule - left;
+                let mut spans = vec![Span::styled(format!("{} ", "┄".repeat(left)), theme.dim)];
+                spans.extend(line.spans);
+                spans.push(Span::styled(format!(" {}", "┄".repeat(right)), theme.dim));
+                wrap::fit(spans, width, false)
+            } else {
+                let pad = width.saturating_sub(used) / 2;
+                let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                if pad > 0 {
+                    spans.push(Span::raw(" ".repeat(pad)));
+                }
+                spans.extend(line.spans);
+                wrap::fit(spans, width, false)
+            }
+        })
+        .collect()
+}
+
+/// A context checkpoint: a centered `┄` rule, with a warning row when the summary is partial;
+/// the transcript adds the summary itself.
 fn checkpoint(
     summary: &str,
     tokens_before: u64,
@@ -373,24 +440,13 @@ fn checkpoint(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let mut title = vec![
-        if degraded {
-            Span::styled("◆ ", theme.warning)
-        } else {
-            Span::styled("◇ ", theme.dim)
-        },
-        Span::styled(
-            "Compacted context",
-            Style::default().add_modifier(Modifier::BOLD),
+    let mut title = vec![Span::styled(
+        format!(
+            "Compacted context · {} tokens summarized",
+            crate::status::compact_tokens(tokens_before)
         ),
-        Span::styled(
-            format!(
-                " · {} tokens summarized",
-                crate::status::compact_tokens(tokens_before)
-            ),
-            theme.dim,
-        ),
-    ];
+        theme.dim,
+    )];
     if degraded {
         title.push(Span::styled(" · ", theme.dim));
         title.push(Span::styled("partial", theme.warning));
@@ -398,7 +454,7 @@ fn checkpoint(
     if hint {
         title.push(Span::styled(" · ctrl+o to view", theme.dim));
     }
-    let mut lines = wrap(&title, width, &[], &[Span::raw("  ")]);
+    let mut lines = checkpoint_line(title, width, theme);
     if degraded {
         lines.extend(wrap(
             &[Span::styled(
@@ -426,10 +482,10 @@ fn checkpoint(
 }
 
 fn notification_line(item: &NotificationItem, width: usize, theme: &Theme) -> Line<'static> {
-    let (outcome_text, outcome_style) = match item.outcome {
-        NotificationOutcome::Completed => ("已完成", theme.success),
-        NotificationOutcome::Failed => ("失败", theme.error),
-        NotificationOutcome::Stopped => ("已停止", theme.dim),
+    let (marker, outcome_text, outcome_style) = match item.outcome {
+        NotificationOutcome::Completed => ("✓ ", "completed", theme.success),
+        NotificationOutcome::Failed => ("× ", "failed", theme.error),
+        NotificationOutcome::Stopped => ("− ", "stopped", theme.dim),
     };
     let at = crate::rewind::time(item.timestamp);
     let mut suffix = vec![
@@ -452,7 +508,7 @@ fn notification_line(item: &NotificationItem, width: usize, theme: &Theme) -> Li
         raw_label
     };
     let mut spans = vec![
-        Span::styled("• ", theme.dim),
+        Span::styled(marker, outcome_style),
         Span::styled(label, theme.secondary),
     ];
     spans.extend(suffix);
