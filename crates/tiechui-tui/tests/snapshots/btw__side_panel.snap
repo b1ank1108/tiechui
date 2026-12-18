@@ -3,8 +3,11 @@ source: crates/tiechui-tui/tests/btw.rs
 expression: "snapshots.join(\"\\n\\n\")"
 ---
 40 columns / dark
+[fg#a99ccf]── [b]Side[-] [fg#a99ccf]──────────────[-] [fg#666c77]snapshot 14:20[fg#a99ccf] ──
 
-[b,d]› [b]How does this stay separate?
+[bg#292929]                                        
+[b,d,bg#292929]› [bg#292929]How does this stay separate?[bg#292929]          
+[bg#292929]                                        
 
 [fg#666c77]• [fg#666c77]Thought · Isolation
 [-]    [fg#666c77]+ Show thinking
@@ -18,10 +21,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 
 
 
-
-
-
-[fg#a99ccf]── [b]Side[-] [fg#a99ccf]──────────────────────────────[fg#a99ccf]──
+[fg#a99ccf]────────────────────────────────────────
 [-]› [fg#666c77]Ask a follow-up question
 [fg#a99ccf]────────────────────────────────────────
 [-]  [fg#9aa0aa]side-model[fg#666c77] (high)[-]     [fg#9aa0aa]99% left[fg#666c77] / 10k
@@ -29,8 +29,11 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]  [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+s[fg#666c77] share · [fg#9aa0aa]ctrl+c[fg#9aa0aa]…
 
 80 columns / dark
+[fg#a99ccf]── [b]Side[-] [fg#a99ccf]──────────────────────────────────────────────────────[-] [fg#666c77]snapshot 14:20[fg#a99ccf] ──
 
-[b,d]› [b]How does this stay separate?
+[bg#292929]                                                                                
+[b,d,bg#292929]› [bg#292929]How does this stay separate?[bg#292929]                                                  
+[bg#292929]                                                                                
 
 [fg#666c77]• [fg#666c77]Thought · Isolation
 [-]    [fg#666c77]+ Show thinking
@@ -45,18 +48,18 @@ expression: "snapshots.join(\"\\n\\n\")"
 
 
 
-
-
-
-[fg#a99ccf]── [b]Side[-] [fg#a99ccf]──────────────────────────────────────────────────────────────────────[fg#a99ccf]──
+[fg#a99ccf]────────────────────────────────────────────────────────────────────────────────
 [-]› [fg#666c77]Ask a follow-up question
 [fg#a99ccf]────────────────────────────────────────────────────────────────────────────────
-[-]  [fg#9aa0aa]side-model[fg#666c77] (high) · [fg#9aa0aa]/project[-]                                  [fg#9aa0aa]99% left[fg#666c77] / 10k
-[-]  [fg#d6b07a]main needs input[fg#666c77] · [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+s[fg#666c77] share · [fg#9aa0aa]ctrl+c[fg#666c77] close
+[-]  [fg#9aa0aa]side-model[fg#666c77] (high) · [fg#9aa0aa]/project[-]               [fg#9aa0aa]99% left[fg#666c77] / 10k · [fg#d6b07a]main needs input
+[-]  [fg#9aa0aa]ctrl+/[fg#666c77] switch · [fg#9aa0aa]ctrl+s[fg#666c77] share · [fg#9aa0aa]ctrl+c[fg#666c77] close
 
 40 columns / light
+[fg#7a68a8]── [b]Side[-] [fg#7a68a8]──────────────[-] [fg#9aa1ac]snapshot 14:20[fg#7a68a8] ──
 
-[b,d]› [b]How does this stay separate?
+[bg#f0f0f0]                                        
+[b,d,bg#f0f0f0]› [bg#f0f0f0]How does this stay separate?[bg#f0f0f0]          
+[bg#f0f0f0]                                        
 
 [fg#9aa1ac]• [fg#9aa1ac]Thought · Isolation
 [-]    [fg#9aa1ac]+ Show thinking
@@ -70,10 +73,7 @@ expression: "snapshots.join(\"\\n\\n\")"
 
 
 
-
-
-
-[fg#7a68a8]── [b]Side[-] [fg#7a68a8]──────────────────────────────[fg#7a68a8]──
+[fg#7a68a8]────────────────────────────────────────
 [-]› [fg#9aa1ac]Ask a follow-up question
 [fg#7a68a8]────────────────────────────────────────
 [-]  [fg#5f6672]side-model[fg#9aa1ac] (high)[-]     [fg#5f6672]99% left[fg#9aa1ac] / 10k
@@ -81,8 +81,11 @@ expression: "snapshots.join(\"\\n\\n\")"
 [-]  [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+s[fg#9aa1ac] share · [fg#5f6672]ctrl+c[fg#5f6672]…
 
 80 columns / light
+[fg#7a68a8]── [b]Side[-] [fg#7a68a8]──────────────────────────────────────────────────────[-] [fg#9aa1ac]snapshot 14:20[fg#7a68a8] ──
 
-[b,d]› [b]How does this stay separate?
+[bg#f0f0f0]                                                                                
+[b,d,bg#f0f0f0]› [bg#f0f0f0]How does this stay separate?[bg#f0f0f0]                                                  
+[bg#f0f0f0]                                                                                
 
 [fg#9aa1ac]• [fg#9aa1ac]Thought · Isolation
 [-]    [fg#9aa1ac]+ Show thinking
@@ -97,11 +100,8 @@ expression: "snapshots.join(\"\\n\\n\")"
 
 
 
-
-
-
-[fg#7a68a8]── [b]Side[-] [fg#7a68a8]──────────────────────────────────────────────────────────────────────[fg#7a68a8]──
+[fg#7a68a8]────────────────────────────────────────────────────────────────────────────────
 [-]› [fg#9aa1ac]Ask a follow-up question
 [fg#7a68a8]────────────────────────────────────────────────────────────────────────────────
-[-]  [fg#5f6672]side-model[fg#9aa1ac] (high) · [fg#5f6672]/project[-]                                  [fg#5f6672]99% left[fg#9aa1ac] / 10k
-[-]  [fg#a87a2f]main needs input[fg#9aa1ac] · [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+s[fg#9aa1ac] share · [fg#5f6672]ctrl+c[fg#9aa1ac] close
+[-]  [fg#5f6672]side-model[fg#9aa1ac] (high) · [fg#5f6672]/project[-]               [fg#5f6672]99% left[fg#9aa1ac] / 10k · [fg#a87a2f]main needs input
+[-]  [fg#5f6672]ctrl+/[fg#9aa1ac] switch · [fg#5f6672]ctrl+s[fg#9aa1ac] share · [fg#5f6672]ctrl+c[fg#9aa1ac] close
