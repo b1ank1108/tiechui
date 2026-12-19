@@ -2085,14 +2085,25 @@ fn rewind_params(session: &Snapshot, item: &str) -> Value {
     json!({"thread_id":session.thread_id, "item_id":item, "mode":"chat_only"})
 }
 
-fn fork_response(fixture: &Fixture, launch: usize) -> Value {
+const FORK: &str = "thr-copy";
+
+fn fork_and_unsubscribe(fixture: &Fixture, launch: usize) -> [Value; 2] {
     let mut copied = thread_response();
-    copied["thread"]["id"] = json!("thr-copy");
-    fixture.script_for_launch(
-        launch,
-        resume_handshake(json!({"threadId":"thr-copy"}), copied.clone()),
-    );
-    answer(copied)
+    copied["thread"]["id"] = json!(FORK);
+    let mut resume = resume_handshake(json!({"threadId":FORK,"excludeTurns":true}), copied.clone());
+    resume.extend([
+        expect(json!({"method":"turn/start","params":{"threadId":FORK}})),
+        answer(json!({"turn":{"id":"fork-turn","items":[],"status":"inProgress"}})),
+        notify(
+            "turn/completed",
+            json!({"threadId":FORK,"turn":{"id":"fork-turn","items":[],"status":"completed"}}),
+        ),
+    ]);
+    fixture.script_for_launch(launch, resume);
+    [
+        answer(copied),
+        expect(json!({"method":"thread/unsubscribe","params":{"threadId":FORK}})),
+    ]
 }
 
 #[tokio::test]
@@ -2100,9 +2111,13 @@ async fn fork_branch_rewind() {
     let fixture = Fixture::new();
     let mut steps = history_script("0.156.1");
     steps.push(expect(json!({"method":"thread/fork", "params":{
-        "threadId":THREAD, "lastTurnId":"turn-2", "excludeTurns":true
+        "threadId":THREAD, "lastTurnId":"turn-2", "excludeTurns":true,
+        "config":{"thread_unload_delay_secs":0}
     }})));
-    steps.push(fork_response(&fixture, 1));
+    steps.extend(fork_and_unsubscribe(&fixture, 1));
+    steps.push(answer(json!({"status":"unsubscribed"})));
+    let closed = notify("thread/closed", json!({"threadId":FORK}));
+    steps.push(closed.clone());
     steps.push(expect_revert("turn-3"));
     steps.push(answer(thread_response()));
     steps.extend(turn_start("edited", "turn-3-edited"));
@@ -2117,10 +2132,18 @@ async fn fork_branch_rewind() {
     let result = client.call("session/fork", at).await;
     assert_script_followed(&fixture);
     let fork = snapshot(result.unwrap());
+    let log = fixture.log();
+    let closed_at = log.iter().position(|frame| *frame == closed).unwrap();
+    let resumed_at = log
+        .iter()
+        .position(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    assert!(closed_at < resumed_at);
     assert_eq!(
         history_entries(&fork, "runtime.thread").last().unwrap()["id"],
-        "thr-copy"
+        FORK
     );
+    complete_turn(&mut client, &fork.thread_id.0, "on the fork").await;
     assert!(history_entries(&fork, "runtime.handoff").is_empty());
 
     let edit = json!({"thread_id":thread, "item_id":third});
@@ -2139,6 +2162,53 @@ async fn fork_branch_rewind() {
             .count(),
         2
     );
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn fork_close_timeout_leaves_only_the_usable_source_session() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(successful_turn("source"));
+    steps.push(expect(json!({"method":"thread/fork"})));
+    steps.extend(fork_and_unsubscribe(&fixture, 1));
+    steps.push(answer(json!({"status":"unsubscribed"})));
+    steps.push(notify("thread/closed", json!({"threadId":"thr-other"})));
+    steps.extend(successful_turn("continue"));
+    fixture.script(steps);
+
+    let mut client = fixture.client_with(&[("CHUI_CODEX_HANDSHAKE_TIMEOUT_MS", "2000")]);
+    let source = open(&mut client, &fixture, None).await;
+    let item = complete_turn(&mut client, &source.thread_id.0, "source").await;
+    let files = || {
+        std::fs::read_dir(Path::new(&source.path).parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let list = json!({"cwd":fixture.cwd});
+    let sessions = client.ok("session/list", list.clone()).await;
+    let before_files = files();
+    let before = std::fs::read(&source.path).unwrap();
+
+    let at = json!({"thread_id":source.thread_id, "item_id":item});
+    let result = client.call("session/fork", at).await;
+    assert!(
+        !fixture
+            .received()
+            .iter()
+            .any(|frame| frame["method"] == "thread/resume"),
+        "resumed the fork without its thread/closed"
+    );
+    let error = result.unwrap_err();
+    assert_eq!(
+        error["message"],
+        "codex thread/closed timed out for fork thr-copy"
+    );
+    assert_eq!(files(), before_files);
+    assert_eq!(std::fs::read(&source.path).unwrap(), before);
+    assert_eq!(client.ok("session/list", list).await, sessions);
+    complete_turn(&mut client, &source.thread_id.0, "continue").await;
     assert_script_followed(&fixture);
 }
 
@@ -2270,7 +2340,9 @@ async fn fork_at_tip_without_native_id_copies_the_whole_thread() {
     let fixture = Fixture::new();
     let mut steps = resumed();
     steps.push(expect(json!({"method":"thread/fork"})));
-    steps.push(fork_response(&fixture, 2));
+    steps.extend(fork_and_unsubscribe(&fixture, 2));
+    steps.push(notify("thread/closed", json!({"threadId":FORK})));
+    steps.push(answer(json!({"status":"notLoaded"})));
     let (mut client, session, third) = reopen_without_native_id(&fixture, steps).await;
     let at = json!({"thread_id":session.thread_id, "item_id":third});
     let fork = snapshot(client.ok("session/fork", at).await);
@@ -2281,8 +2353,9 @@ async fn fork_at_tip_without_native_id_copies_the_whole_thread() {
         .unwrap();
     assert_eq!(
         request["params"],
-        json!({"threadId":THREAD, "excludeTurns":true})
+        json!({"threadId":THREAD, "excludeTurns":true, "config":{"thread_unload_delay_secs":0}})
     );
+    complete_turn(&mut client, &fork.thread_id.0, "on the fork").await;
     assert!(history_entries(&fork, "runtime.handoff").is_empty());
     assert_script_followed(&fixture);
 }

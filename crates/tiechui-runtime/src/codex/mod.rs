@@ -19,8 +19,9 @@ use tiechui_protocol::{
     ApprovalDecision, CommandInfo, InputContent, ModelInfo, PERMISSIONS_COMMAND,
     RuntimeCapabilities, RuntimeOptions,
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
@@ -33,7 +34,7 @@ use crate::registry::{
 };
 use crate::rpc::{CallError, Rpc, RpcError};
 use items::Policy;
-use translate::{Shared, Translator};
+use translate::{ClosingFork, Shared, Translator};
 
 /// The oldest Codex the driver supports: the oldest one whose frames were recorded for it
 /// (0.156.1, which has `turn/steer`, `thread/resume` without turns and sub-agent items). The
@@ -153,6 +154,34 @@ impl Run {
     fn spawn(&mut self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(tokio::spawn(future));
+    }
+
+    async fn release_fork(&self, thread: &str, deadline: Instant) -> Result<(), String> {
+        let (closed, received) = oneshot::channel();
+        *self.shared.closing_fork() = Some(ClosingFork {
+            thread: thread.to_owned(),
+            closed,
+        });
+        let result = async {
+            let response = self
+                .rpc
+                .call(
+                    "thread/unsubscribe",
+                    json!({"threadId": thread}),
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .await
+                .map_err(|error| error.describe("codex", "thread/unsubscribe"))?;
+            serde_json::from_value::<wire::ThreadUnsubscribeResponse>(response)
+                .map_err(|error| format!("codex thread/unsubscribe response: {error}"))?;
+            tokio::time::timeout_at(deadline, received)
+                .await
+                .map_err(|_| format!("codex thread/closed timed out for fork {thread}"))?
+                .map_err(|_| format!("codex exited before thread/closed for fork {thread}"))
+        }
+        .await;
+        self.shared.closing_fork().take();
+        result
     }
 
     async fn interrupt_agent_turns(&self, timeout: Duration) -> Result<(), String> {
@@ -759,19 +788,22 @@ impl Backend for CodexBackend {
         if matches!(self.history, HistorySupport::Handoff) || (last_turn_id.is_none() && !at_tip) {
             return Ok(NativeOutcome::Handoff);
         }
+        let run = self.running()?;
         let params = wire::ThreadForkParams {
             thread_id: &self.thread_id()?,
             last_turn_id,
             exclude_turns: true,
+            config: json!({"thread_unload_delay_secs": 0}),
         };
-        let value = self
-            .running()?
+        let deadline = Instant::now() + self.timeouts.thread;
+        let value = run
             .rpc
             .call("thread/fork", params, self.timeouts.thread)
             .await
             .map_err(|error| error.describe("codex", "thread/fork"))?;
         let fork: wire::ThreadResponse = serde_json::from_value(value)
             .map_err(|error| format!("codex thread/fork response: {error}"))?;
+        run.release_fork(&fork.thread.id, deadline).await?;
         Ok(NativeOutcome::Native(fork.thread.id))
     }
 

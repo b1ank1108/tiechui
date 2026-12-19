@@ -1,6 +1,7 @@
 //! A stand-in for `codex` in the end-to-end tests. `--version` prints a version; `app-server`
 //! replays the ndjson script named by `FAKE_CODEX_SCRIPT` over stdio. Every inbound line is
-//! appended to the file named by `FAKE_CODEX_LOG`.
+//! appended to the file named by `FAKE_CODEX_LOG`, as are `thread/closed` emissions so their
+//! order relative to requests in another process can be checked.
 //!
 //! Script steps, one JSON object per line:
 //! - `{"expect": {..}}`: read one inbound line; it must contain every key of the object
@@ -187,6 +188,9 @@ fn serve(args: &[String]) {
                 }
             }
             CodexStep::Action(CodexAction::Emit(mut frame)) => {
+                if frame["method"] == "thread/closed" {
+                    fake_runtime::log(&log_path, line);
+                }
                 if let Some(raw_id) = frame.get("id").and_then(Value::as_str) {
                     if raw_id == "$id" {
                         frame["id"] = last_id.clone();

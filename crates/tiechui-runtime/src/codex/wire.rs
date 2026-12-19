@@ -43,6 +43,14 @@ pub struct ThreadForkParams<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<&'a str>,
     pub exclude_turns: bool,
+    pub config: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ThreadUnsubscribeResponse {
+    Unsubscribed,
+    NotLoaded,
 }
 
 #[derive(Debug, Serialize)]

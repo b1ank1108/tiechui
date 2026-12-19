@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, ItemId, KnownItem, PlanSource, RuntimeOptions, TurnStatus,
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{debug, goal, items};
@@ -81,9 +81,15 @@ struct AgentTurn {
     interrupting: bool,
 }
 
+pub(super) struct ClosingFork {
+    pub thread: String,
+    pub closed: oneshot::Sender<()>,
+}
+
 pub struct Shared {
     pub(super) goal: goal::Pending,
     pub thread: Mutex<Option<String>>,
+    closing_fork: Mutex<Option<ClosingFork>>,
     pub turn: watch::Sender<TurnState>,
     agent_turns: Mutex<HashMap<String, AgentTurn>>,
     pub approvals: Mutex<HashMap<String, Pending>>,
@@ -103,6 +109,7 @@ impl Default for Shared {
         Self {
             goal: goal::Pending::default(),
             thread: Mutex::new(None),
+            closing_fork: Mutex::default(),
             turn: watch::channel(TurnState::default()).0,
             agent_turns: Mutex::default(),
             approvals: Mutex::default(),
@@ -120,6 +127,10 @@ impl Default for Shared {
 }
 
 impl Shared {
+    pub(super) fn closing_fork(&self) -> std::sync::MutexGuard<'_, Option<ClosingFork>> {
+        self.closing_fork.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn agent_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgentTurn>> {
         self.agent_turns.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -466,6 +477,7 @@ impl Translator {
             }
         }
         self.shared.goal.close();
+        self.shared.closing_fork().take();
         self.rpc.close();
     }
 
@@ -932,6 +944,14 @@ impl Translator {
         let Some(note) = Self::parse::<ThreadClosedNotification>(params, "thread/closed") else {
             return true;
         };
+        if let Some(fork) = self
+            .shared
+            .closing_fork()
+            .take_if(|fork| fork.thread == note.thread_id)
+        {
+            let _ = fork.closed.send(());
+            return true;
+        }
         if self.is_root(&note.thread_id) {
             return true;
         }
