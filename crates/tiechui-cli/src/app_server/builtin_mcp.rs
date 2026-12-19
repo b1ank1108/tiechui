@@ -410,6 +410,18 @@ impl BuiltinMcpHub {
         }
     }
 
+    pub(super) fn compaction_blocker(
+        &self,
+        thread: &ThreadId,
+    ) -> Option<tiechui_protocol::IdleCompactionSkip> {
+        let parents = lock(&self.subagents);
+        let parent = parents.get(thread)?;
+        if !parent.pending_approvals.is_empty() {
+            return Some(tiechui_protocol::IdleCompactionSkip::PendingApproval);
+        }
+        (!parent.active.is_empty()).then_some(tiechui_protocol::IdleCompactionSkip::BackgroundWork)
+    }
+
     pub(super) fn hydrate_session(&self, thread_id: &ThreadId) {
         let Some(server) = self.server.upgrade() else {
             return;
@@ -1380,13 +1392,12 @@ impl BuiltinMcpHub {
                 let backend = driver.backend(server.runtimes.launch())?;
                 let mut config = tiechui_runtime::SessionConfig::new(
                     self.home.clone(),
-                    ExternalOpen::At {
+                    ExternalOpen::Subagent {
                         path: store_path,
                         cwd: spec.cwd.clone(),
                     },
                 );
                 config.mode = Some(spec.effective_mode.clone());
-                config.record_snapshots = false;
                 if !spec.resumed {
                     config.model = spec.model.clone();
                     config.runtime_options = spec.runtime_options.clone();

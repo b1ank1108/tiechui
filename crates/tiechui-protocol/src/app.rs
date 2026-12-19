@@ -1021,7 +1021,7 @@ pub struct ProviderTest {
 
 /// Sets one key of the user's `config.toml`: `model`, `lightweight_model`,
 /// `permissions.classifier_model`, `thinking`, `network.proxy`, `network.no_proxy`,
-/// `network.ca_cert`, `ask.auto_continue_after_sec`, `sessions.archive_after_days`,
+/// `network.ca_cert`, `ask.auto_continue_after_sec`, `claude.idle_compaction`, `sessions.archive_after_days`,
 /// `terminal.shell`, `worktrees.auto_clean_idle_days` or `worktrees.auto_clean_on_session_delete`;
 /// null removes optional keys.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -1045,6 +1045,7 @@ pub struct ConfigValues {
     pub no_proxy: Option<String>,
     pub ca_cert: Option<String>,
     pub auto_continue_after_sec: Option<u64>,
+    pub claude_idle_compaction: bool,
     pub archive_after_days: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_clean_idle_days: Option<u32>,

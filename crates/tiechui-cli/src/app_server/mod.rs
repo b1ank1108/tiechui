@@ -405,6 +405,7 @@ struct Server {
     reloading: tokio::sync::Mutex<()>,
     mcp_lock: tokio::sync::Mutex<()>,
     config_gen: AtomicU64,
+    claude_idle_compaction: watch::Sender<bool>,
     schedules: tiechui_module_loop::Schedules,
     next_submission: AtomicU64,
     /// Wakes the archiving of inactive sessions early.
@@ -1036,6 +1037,8 @@ impl Server {
         let clients = Arc::new(Mutex::new(HashMap::<u64, ClientOut>::new()));
         let activity = Arc::new(Notify::new());
         let activity_seq = Arc::new(AtomicU64::new(0));
+        let claude_idle_compaction = crate::setup::user_config(&home.join("config.toml"))
+            .is_ok_and(|config| config.claude.idle_compaction);
         let server = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let bot_sessions = bot_sessions::BotSessionHub::new(home.clone(), weak.clone());
             let task_sessions = task_sessions::TaskSessionHub::new(home.clone(), weak.clone());
@@ -1078,6 +1081,7 @@ impl Server {
                 reloading: tokio::sync::Mutex::new(()),
                 mcp_lock: tokio::sync::Mutex::new(()),
                 config_gen: AtomicU64::new(0),
+                claude_idle_compaction: watch::channel(claude_idle_compaction).0,
                 schedules: Default::default(),
                 next_submission: AtomicU64::new(1),
                 sweep: Notify::new(),
@@ -2617,6 +2621,20 @@ impl Server {
         let backend = driver.backend(self.runtimes.launch()).map_err(internal)?;
         let shutdown = CancellationToken::new();
         let mut config = SessionConfig::new(self.home.clone(), open);
+        if runtime == "claude" {
+            let mcp = self.builtin_mcp.clone();
+            let path = self.home.join("config.toml");
+            config.idle_compaction = Some(tiechui_runtime::IdleCompactionPolicy {
+                enabled: self.claude_idle_compaction.subscribe(),
+                check_host: Arc::new(move |thread| match crate::setup::user_config(&path) {
+                    Err(_) => Some(tiechui_protocol::IdleCompactionSkip::ConfigUnavailable),
+                    Ok(config) if !config.claude.idle_compaction => {
+                        Some(tiechui_protocol::IdleCompactionSkip::Disabled)
+                    }
+                    Ok(_) => mcp.compaction_blocker(thread),
+                }),
+            });
+        }
         config.epoch = epoch;
         config.model = params.model;
         config.runtime_options = params.runtime_options;
@@ -3643,9 +3661,20 @@ impl Server {
         let archiving = params["key"] == "sessions.archive_after_days";
         let worktree_cleanup = method == "config/update" && worktree_cleanup_key(&params);
         let runtime_config = method == "config/update" && runtime_config_key(&params);
+        let idle_compaction =
+            method == "config/update" && params["key"] == "claude.idle_compaction";
         let bots_enabled_toggled = method == "config/update" && params["key"] == "bots.enabled";
         let reply = providers::handle(&self.home, method, params).await;
         if reply.is_ok() {
+            if idle_compaction || method == "providers/reload" {
+                let path = self.home.join("config.toml");
+                let enabled = blocking(move |_| crate::setup::user_config(&path))
+                    .await?
+                    .claude
+                    .idle_compaction;
+                self.claude_idle_compaction
+                    .send_if_modified(|old| std::mem::replace(old, enabled) != enabled);
+            }
             if method == "providers/reload" {
                 self.await_idle_refresh().await;
             } else if providers::edits(method) || runtime_config {

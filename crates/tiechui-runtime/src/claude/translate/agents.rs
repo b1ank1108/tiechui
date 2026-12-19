@@ -41,13 +41,24 @@ fn ended(status: &str) -> SubagentState {
 }
 
 impl Translator {
+    pub(super) async fn background_tasks_changed(&mut self, incoming: Incoming) -> bool {
+        let Some(tasks) = incoming.tasks else {
+            return true;
+        };
+        let ids = tasks.into_iter().map(|task| task.task_id).collect();
+        let previous = std::mem::replace(&mut *self.shared.background_tasks(), ids);
+        if !previous.is_empty() {
+            self.note_outside_turn_output();
+            return self.maybe_idle().await;
+        }
+        true
+    }
+
     pub(super) async fn task(&mut self, incoming: Incoming) -> bool {
         let Some(agent) = incoming.task_id else {
             return true;
         };
         match incoming.subtype.as_deref() {
-            // A background shell command also sends `task_*` frames (`local_bash`); it is no
-            // sub-agent.
             Some("task_started") if incoming.task_type.as_deref() == Some("local_agent") => {
                 let Some(call) = incoming.tool_use_id else {
                     return true;
@@ -58,7 +69,17 @@ impl Translator {
                     .filter(|name| !name.is_empty());
                 self.register(&agent, &call, name).await
             }
+            Some("task_started") if incoming.is_backgrounded => {
+                self.shared.background_tasks().insert(agent);
+                true
+            }
             Some("task_notification") => {
+                if self.shared.background_tasks().remove(&agent)
+                    && !self.agents.contains_key(&agent)
+                {
+                    self.note_outside_turn_output();
+                    return self.maybe_idle().await;
+                }
                 let state = ended(incoming.status.as_deref().unwrap_or_default());
                 let summary = incoming.summary.filter(|summary| !summary.is_empty());
                 self.set_state(&agent, state, summary).await
@@ -389,10 +410,7 @@ impl Translator {
     }
 
     pub(super) async fn maybe_idle(&mut self) -> bool {
-        let busy = self.shared.turn_active()
-            || self.shared.claude_turn()
-            || self.agents.values().any(Agent::live)
-            || !self.shared.approvals().is_empty();
+        let busy = self.shared.turn_active() || self.shared.has_background_work();
         if !self.outside_turn_output_seen || busy {
             return true;
         }

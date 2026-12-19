@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -31,18 +31,28 @@ pub enum SupervisorCommand {
     Close(oneshot::Sender<()>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ActiveTurn {
+    User,
+    PreviousIdentity,
+    Reset,
+    IdleCompaction,
+    Compacted,
+}
+
 pub struct Shared {
     pub handshake: watch::Sender<Handshake>,
     pub initialize_request_id: String,
     pub user_message_sent: AtomicBool,
     starting: Mutex<Option<u64>>,
     /// A turn was started (or joined) and its `result` has not arrived.
-    pub turn_active: AtomicBool,
+    turn: Mutex<Option<ActiveTurn>>,
     pub claude_turn: AtomicBool,
     pub interrupt_sent: AtomicBool,
     pub usable: AtomicBool,
     /// Sub-agents still running or waiting, a background one included.
     pub live_agents: AtomicUsize,
+    background_tasks: Mutex<HashSet<String>>,
     pub supervisor: mpsc::UnboundedSender<SupervisorCommand>,
     answered_agents: mpsc::UnboundedSender<String>,
     pending_by_approval_id: Mutex<BTreeMap<String, Pending>>,
@@ -65,11 +75,12 @@ impl Shared {
             initialize_request_id,
             user_message_sent: AtomicBool::new(false),
             starting: Mutex::default(),
-            turn_active: AtomicBool::new(false),
+            turn: Mutex::default(),
             claude_turn: AtomicBool::new(false),
             interrupt_sent: AtomicBool::new(false),
             usable: AtomicBool::new(true),
             live_agents: AtomicUsize::new(0),
+            background_tasks: Mutex::default(),
             supervisor,
             answered_agents,
             pending_by_approval_id: Mutex::default(),
@@ -93,7 +104,27 @@ impl Shared {
     }
 
     pub fn turn_active(&self) -> bool {
-        self.turn_active.load(Ordering::SeqCst)
+        self.turn().is_some()
+    }
+
+    pub fn turn(&self) -> MutexGuard<'_, Option<ActiveTurn>> {
+        self.turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn invalidate_turn_identity(&self) {
+        let mut turn = self.turn();
+        if matches!(*turn, Some(ActiveTurn::User | ActiveTurn::Reset)) {
+            *turn = Some(ActiveTurn::PreviousIdentity);
+        }
+    }
+
+    pub fn compacted(&self) {
+        let mut turn = self.turn();
+        *turn = match *turn {
+            Some(ActiveTurn::Reset) => Some(ActiveTurn::User),
+            Some(ActiveTurn::IdleCompaction) => Some(ActiveTurn::Compacted),
+            other => other,
+        };
     }
 
     pub fn starting(&self) -> MutexGuard<'_, Option<u64>> {
@@ -102,6 +133,19 @@ impl Shared {
 
     pub fn claude_turn(&self) -> bool {
         self.claude_turn.load(Ordering::SeqCst)
+    }
+
+    pub fn background_tasks(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn has_background_work(&self) -> bool {
+        self.claude_turn()
+            || !self.background_tasks().is_empty()
+            || self.live_agents.load(Ordering::SeqCst) > 0
+            || !self.approvals().is_empty()
     }
 
     pub fn approvals(&self) -> MutexGuard<'_, BTreeMap<String, Pending>> {
@@ -186,7 +230,7 @@ impl UserWrite {
                 permit.send(match outcome {
                     SteerOutcome::Accepted => BackendEvent::TurnStartAccepted { id },
                     SteerOutcome::Rejected(error) | SteerOutcome::Unconfirmed(error) => {
-                        shared.turn_active.store(false, Ordering::SeqCst);
+                        shared.turn().take();
                         BackendEvent::TurnStartFailed {
                             id,
                             error,

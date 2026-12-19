@@ -428,7 +428,7 @@ impl ExternalRuntimes for ExternalChildren {
         let store_path = request.store_path.take().ok_or_else(|| {
             ToolError("External subagent requires a persisted child session path".into())
         })?;
-        let open = tiechui_runtime::Open::At {
+        let open = tiechui_runtime::Open::Subagent {
             path: store_path,
             cwd: request.cwd.clone(),
         };
@@ -438,7 +438,6 @@ impl ExternalRuntimes for ExternalChildren {
             None,
         );
         config.mode = Some(effective_mode);
-        config.record_snapshots = false;
         if !request.resumed {
             config.model = request.model.clone();
             config.runtime_options = request.runtime_options;

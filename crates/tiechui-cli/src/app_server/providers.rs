@@ -261,6 +261,7 @@ fn values(config: tiechui_config::Config) -> ConfigValues {
             .ca_cert
             .map(|path| path.display().to_string()),
         auto_continue_after_sec: config.ask.auto_continue_after_sec,
+        claude_idle_compaction: config.claude.idle_compaction,
         archive_after_days: config.sessions.archive_after_days,
         auto_clean_idle_days: config.worktrees.auto_clean_idle_days,
         auto_clean_on_session_delete: config.worktrees.auto_clean_on_session_delete,
@@ -270,13 +271,14 @@ fn values(config: tiechui_config::Config) -> ConfigValues {
 }
 
 /// Keys besides `model` and `thinking`, which null removes.
-const OPTIONAL: [&str; 11] = [
+const OPTIONAL: [&str; 12] = [
     "lightweight_model",
     "permissions.classifier_model",
     "network.proxy",
     "network.no_proxy",
     "network.ca_cert",
     "ask.auto_continue_after_sec",
+    "claude.idle_compaction",
     "sessions.archive_after_days",
     "terminal.shell",
     "worktrees.auto_clean_idle_days",
@@ -381,7 +383,7 @@ fn save_scalar_preference(path: &Path, key: &str, value: Value) -> Result<(), St
     }
     if matches!(
         key,
-        "worktrees.auto_clean_on_session_delete" | "bots.enabled"
+        "worktrees.auto_clean_on_session_delete" | "bots.enabled" | "claude.idle_compaction"
     ) {
         let enabled = value
             .as_bool()

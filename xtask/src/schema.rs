@@ -9,6 +9,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
     generator.subschema_for::<tiechui_protocol::BackgroundNotification>();
     generator.subschema_for::<tiechui_protocol::RuntimeHandoff>();
     generator.subschema_for::<tiechui_protocol::SessionPlanView>();
+    generator.subschema_for::<tiechui_protocol::PromptCacheEvent>();
+    generator.subschema_for::<tiechui_protocol::IdleCompactionEvent>();
     generator.subschema_for::<tiechui_protocol::QueueError>();
     generator.subschema_for::<tiechui_protocol::app::VisualReadError>();
     generator.subschema_for::<tiechui_protocol::workspace::TurnPullRequest>();

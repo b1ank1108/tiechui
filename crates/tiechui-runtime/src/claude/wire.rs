@@ -18,6 +18,8 @@ pub struct Incoming {
     /// that started it, and how it ended.
     pub task_id: Option<String>,
     pub task_type: Option<String>,
+    pub is_backgrounded: bool,
+    pub tasks: Option<Vec<BackgroundTask>>,
     pub tool_use_id: Option<String>,
     pub subagent_type: Option<String>,
     pub description: Option<String>,
@@ -30,6 +32,9 @@ pub struct Incoming {
     /// `stream_event`.
     pub event: Option<StreamEvent>,
     pub api_message_id: Option<String>,
+    pub ttft_ms: Option<u64>,
+    #[serde(rename = "isReplay")]
+    pub is_replay: bool,
     /// `assistant` and `user`.
     pub message: Option<Message>,
     /// `result`.
@@ -43,6 +48,20 @@ pub struct Incoming {
     pub commands: Option<Vec<Command>>,
     /// `system` `init`: the skills Claude loaded, plugin skills included.
     pub skills: Option<Vec<String>>,
+    #[serde(rename = "apiKeySource")]
+    pub api_key_source: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackgroundTask {
+    pub task_id: String,
+}
+
+impl Incoming {
+    pub fn is_root(&self) -> bool {
+        self.parent_tool_use_id.is_none() && self.agent_id.is_none()
+    }
 }
 
 /// What answering a `control_request` takes, for one whose other fields do not parse.
@@ -166,7 +185,7 @@ pub struct StreamEvent {
 #[serde(default)]
 pub struct StreamMessage {
     pub id: String,
-    pub usage: Usage,
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -228,6 +247,7 @@ pub struct Usage {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CacheCreation {
+    pub ephemeral_5m_input_tokens: u64,
     pub ephemeral_1h_input_tokens: u64,
 }
 

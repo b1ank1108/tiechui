@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod client;
+#[path = "claude/prompt_cache.rs"]
+mod prompt_cache;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
 mod support;

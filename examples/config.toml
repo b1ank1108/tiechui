@@ -161,6 +161,11 @@ icons = []
 # continues on its own judgment.
 # auto_continue_after_sec = 300
 
+# [claude]
+# Let Claude Code compact long idle sessions before the one-hour prompt cache expires.
+# User config only. Off by default. Compaction may incur extra usage.
+# idle_compaction = false
+
 [session]
 # Optional per-turn tool-loop budgets; omission leaves tool loops unlimited.
 # max_tool_steps = 50

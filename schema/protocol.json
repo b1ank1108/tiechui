@@ -1474,6 +1474,163 @@
         }
       ]
     },
+    "IdleCompactionEvent": {
+      "type": "object",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "due_at",
+            "expires_at",
+            "status"
+          ],
+          "properties": {
+            "due_at": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "expires_at": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "scheduled"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/IdleCompactionSkip"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "skipped"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "sent"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "succeeded"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "rejected"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "reason",
+            "status"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "failed"
+              ]
+            }
+          }
+        }
+      ],
+      "required": [
+        "at",
+        "context_tokens",
+        "last_request_at"
+      ],
+      "properties": {
+        "at": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "context_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "last_request_at": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "IdleCompactionSkip": {
+      "type": "string",
+      "enum": [
+        "disabled",
+        "config_unavailable",
+        "no_evidence",
+        "short_ttl",
+        "below_threshold",
+        "unsupported",
+        "expired",
+        "cancelled",
+        "new_message",
+        "busy",
+        "queued",
+        "pending_approval",
+        "background_work",
+        "model_changed",
+        "account_changed",
+        "context_reset",
+        "turn_failed"
+      ]
+    },
     "InputContent": {
       "oneOf": [
         {
@@ -2653,6 +2810,83 @@
           }
         }
       }
+    },
+    "PromptCacheEvent": {
+      "description": "Live Claude request evidence. Times are Unix milliseconds on the execution host.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "context_tokens",
+            "last_request_at",
+            "source",
+            "ttl_secs"
+          ],
+          "properties": {
+            "context_tokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "last_request_at": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "measured"
+              ]
+            },
+            "ttl_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "context_tokens",
+            "last_request_at",
+            "source"
+          ],
+          "properties": {
+            "context_tokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "last_request_at": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "none"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "reset"
+              ]
+            }
+          }
+        }
+      ]
     },
     "PullRequestAction": {
       "type": "string",
