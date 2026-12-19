@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use tiechui_protocol::{ItemId, SubagentState};
 
 use super::{
-    ChildTool, ItemTiming, ToolStub, Translator, TurnBody, debug, items, tool_dones, tool_starts,
+    AgentTurn, ChildTool, ItemTiming, ToolStub, Translator, TurnBody, debug, items, tool_dones,
+    tool_starts,
 };
 use crate::agents::{self, ScopedItemId};
 use crate::backend::{BackendEvent, BackendItem, ChildOf, ScopedKnownItem, SubagentUpdate};
@@ -29,42 +30,17 @@ pub struct Agent {
     state: SubagentState,
     message: Option<String>,
     message_source: SummarySource,
-    active_turn_id: Option<String>,
     completed_turns: u64,
     turn_send_to_parent: Option<(Option<String>, String)>,
 }
 
 impl Agent {
-    fn running(&self) -> bool {
+    pub(super) fn running(&self) -> bool {
         matches!(self.state, SubagentState::Running | SubagentState::Waiting)
-    }
-
-    pub(super) fn accepts_plan(&self, turn_id: &str) -> bool {
-        self.running() && self.matches_active_turn(Some(turn_id))
     }
 
     fn clear_turn_fallbacks(&mut self) {
         self.turn_send_to_parent = None;
-    }
-
-    fn matches_active_turn(&self, turn_id: Option<&str>) -> bool {
-        match (self.active_turn_id.as_deref(), turn_id) {
-            (Some(active), Some(given)) => active == given,
-            _ => true,
-        }
-    }
-
-    fn record_send_message(&mut self, turn_id: Option<&str>, item: &Value, text: String) {
-        if !self.running()
-            || !self.matches_active_turn(turn_id)
-            || !targets_thread(item, &self.parent_thread_id)
-        {
-            return;
-        }
-        let scoped_turn = turn_id
-            .map(str::to_owned)
-            .or_else(|| self.active_turn_id.clone());
-        self.turn_send_to_parent = Some((scoped_turn, text));
     }
 
     fn turn_send_for(&self, turn_id: Option<&str>) -> Option<String> {
@@ -577,7 +553,12 @@ impl Translator {
         }
         match kind {
             "completed" => {
-                let fallback = existing.turn_send_for(existing.active_turn_id.as_deref());
+                let fallback = existing.turn_send_for(
+                    self.shared
+                        .agent_turns()
+                        .get(agent)
+                        .map(|turn| turn.id.as_str()),
+                );
                 let source = if fallback.is_some() {
                     SummarySource::ActivityFallback
                 } else {
@@ -645,7 +626,7 @@ impl Translator {
                 if !valid_source {
                     return false;
                 }
-                if source_thread == agent_id && !agent.matches_active_turn(turn_id) {
+                if source_thread == agent_id && !self.shared.matches_agent_turn(agent_id, turn_id) {
                     return false;
                 }
                 if source_thread != agent_id && agent.running() && agent.completed_turns > 0 {
@@ -672,8 +653,17 @@ impl Translator {
     fn record_collab_send_message(&mut self, thread: &str, turn_id: Option<&str>, item: &Value) {
         if let Some(text) = completed_send_message(item, thread)
             && let Some(agent) = self.agents.get_mut(thread)
+            && agent.running()
+            && self.shared.matches_agent_turn(thread, turn_id)
+            && targets_thread(item, &agent.parent_thread_id)
         {
-            agent.record_send_message(turn_id, item, text);
+            let scoped_turn = turn_id.map(str::to_owned).or_else(|| {
+                self.shared
+                    .agent_turns()
+                    .get(thread)
+                    .map(|turn| turn.id.clone())
+            });
+            agent.turn_send_to_parent = Some((scoped_turn, text));
         }
     }
 
@@ -698,7 +688,6 @@ impl Translator {
                 state: SubagentState::Running,
                 message: None,
                 message_source: SummarySource::None,
-                active_turn_id: None,
                 completed_turns: 0,
                 turn_send_to_parent: None,
             },
@@ -767,7 +756,13 @@ impl Translator {
 
     pub(super) async fn agent_turn_started(&mut self, thread: &str, turn_id: &str) -> bool {
         if let Some(agent) = self.agents.get_mut(thread) {
-            agent.active_turn_id = Some(turn_id.to_owned());
+            self.shared.agent_turns().insert(
+                thread.to_owned(),
+                AgentTurn {
+                    id: turn_id.to_owned(),
+                    interrupting: false,
+                },
+            );
             agent.clear_turn_fallbacks();
         }
         self.set_state(thread, SubagentState::Running, None, SummarySource::None)
@@ -779,22 +774,25 @@ impl Translator {
             debug(&format!("dropped a turn/completed of thread {thread}"));
             return true;
         };
-        if agent
-            .active_turn_id
-            .as_deref()
-            .is_some_and(|active| active != turn.id)
-        {
+        if !self.shared.matches_agent_turn(thread, Some(&turn.id)) {
             debug(&format!(
                 "dropped stale turn/completed {} of thread {thread}",
                 turn.id
             ));
             return true;
         }
+        if self
+            .shared
+            .agent_turns()
+            .remove(thread)
+            .is_some_and(|turn| turn.interrupting)
+        {
+            return self.agent_thread_closed(thread).await;
+        }
         let state = state_of(&turn.status).unwrap_or(SubagentState::Completed);
         let (message, source) = resolve_turn_summary(agent, thread, &turn.id, state, &turn.items);
         if let Some(agent) = self.agents.get_mut(thread) {
             agent.clear_turn_fallbacks();
-            agent.active_turn_id = None;
             agent.completed_turns += 1;
         }
         if !self.withdraw_approvals_of(Some(thread)).await {
@@ -808,6 +806,7 @@ impl Translator {
         let Some(running) = self.agents.get(thread).map(Agent::running) else {
             return true;
         };
+        self.shared.agent_turns().remove(thread);
         if !self.withdraw_approvals_of(Some(thread)).await {
             return false;
         }
