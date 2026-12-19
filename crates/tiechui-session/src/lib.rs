@@ -122,11 +122,17 @@ impl SessionVisuals {
         Ok(dir)
     }
 
+    pub fn open_session_dir(&self) -> std::io::Result<PrivateDir> {
+        Self::project_dir(&self.home, &self.project)?
+            .open_subdir(&self.id)?
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+
     pub fn open_directory(&self) -> std::io::Result<PrivateDir> {
-        let mut dir = Self::project_dir(&self.home, &self.project)?;
-        for part in [self.id.as_str(), "visuals"] {
-            dir = dir.open_subdir(part)?.ok_or(std::io::ErrorKind::NotFound)?;
-        }
+        let dir = self
+            .open_session_dir()?
+            .open_subdir("visuals")?
+            .ok_or(std::io::ErrorKind::NotFound)?;
         if dir.identity()? != self.identity {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }

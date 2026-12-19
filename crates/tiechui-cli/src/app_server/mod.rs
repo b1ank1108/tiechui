@@ -2601,11 +2601,13 @@ impl Server {
         let hub = self.builtin_mcp.clone();
         let slot_ref = slot.clone();
         let runtime_id = runtime.to_owned();
-        config.mcp_hook = Some(tiechui_runtime::McpHook::new(move |id, cwd, plans| {
-            let (cfg, lease) = hub.issue_lease(id, cwd, &runtime_id, plans)?;
-            *lock(&slot_ref) = Some(lease);
-            Ok(Some(cfg))
-        }));
+        config.mcp_hook = Some(tiechui_runtime::McpHook::new(
+            move |id, cwd, visuals, plans| {
+                let (cfg, lease) = hub.issue_lease(id, cwd, &runtime_id, visuals, plans)?;
+                *lock(&slot_ref) = Some(lease);
+                Ok(Some(cfg))
+            },
+        ));
         slot
     }
 

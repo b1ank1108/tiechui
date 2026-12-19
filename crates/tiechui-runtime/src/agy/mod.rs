@@ -230,6 +230,17 @@ impl AcpDialect for AgyDialect {
         *self.cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.cwd.clone());
         self.skills_loaded.store(false, Ordering::Release);
         let mut args = vec!["acp".to_owned()];
+        if let Some(visuals) = &params.visuals {
+            visuals
+                .open_directory()
+                .and_then(|dir| dir.open_read_write("AGENTS.md"))
+                .and_then(|file| crate::visuals::write_instructions(file, visuals))
+                .map_err(|error| format!("cannot prepare agy session instructions: {error}"))?;
+            args.extend([
+                "--add-dir".to_owned(),
+                visuals.directory().display().to_string(),
+            ]);
+        }
         if params.mode.as_deref() == Some("yolo") {
             args.push("--dangerously-skip-permissions".to_owned());
         }
@@ -429,6 +440,7 @@ mod tests {
                 &Launch::default(),
                 &StartParams {
                     cwd: dir.path().to_path_buf(),
+                    visuals: None,
                     model: None,
                     mode: None,
                     resume: None,

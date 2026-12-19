@@ -1,5 +1,4 @@
 use std::io::{self, Read};
-use std::path::Path;
 
 use tiechui_config::private::{EntryKind, EntryStat, PrivateDir};
 use tiechui_protocol::app::{
@@ -10,6 +9,7 @@ use tiechui_protocol::rpc;
 use tiechui_session::SessionVisuals;
 
 use super::{Reply, Server, value};
+use crate::visuals::html_path;
 
 pub(super) async fn read(server: &Server, client_id: u64, params: VisualReadParams) -> Reply {
     let live = server
@@ -48,21 +48,6 @@ fn io_error(err: io::Error) -> Error {
     }
 }
 
-fn html_path(file: &str) -> Result<(impl Iterator<Item = &str> + Clone, &str), Error> {
-    let mut parts = file.split('/');
-    if file.contains(['\\', ':', '\0'])
-        || parts.clone().any(|part| matches!(part, "" | "." | ".."))
-        || !matches!(
-            Path::new(file).extension().and_then(|ext| ext.to_str()),
-            Some("html" | "htm")
-        )
-    {
-        return Err(Error::InvalidPath);
-    }
-    let name = parts.next_back().ok_or(Error::InvalidPath)?;
-    Ok((parts, name))
-}
-
 fn parent<'a>(
     visuals: &SessionVisuals,
     parts: impl Iterator<Item = &'a str>,
@@ -98,7 +83,7 @@ fn check_file(stat: &EntryStat) -> Result<(), Error> {
 }
 
 fn read_html(visuals: &SessionVisuals, file: &str) -> Result<String, Error> {
-    let (parts, name) = html_path(file)?;
+    let (parts, name) = html_path(file).ok_or(Error::InvalidPath)?;
     let dir = parent(visuals, parts.clone())?;
     let before = dir.stat_entry(name.as_ref()).map_err(io_error)?;
     check_file(&before)?;

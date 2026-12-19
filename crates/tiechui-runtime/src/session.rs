@@ -111,6 +111,7 @@ pub struct McpPlanRequest {
 type McpHookFn = dyn Fn(
         &str,
         &std::path::Path,
+        Option<&tiechui_session::SessionVisuals>,
         mpsc::Sender<McpPlanRequest>,
     ) -> Result<Option<BuiltinMcpConfig>, String>
     + Send
@@ -124,6 +125,7 @@ impl McpHook {
         f: impl Fn(
             &str,
             &std::path::Path,
+            Option<&tiechui_session::SessionVisuals>,
             mpsc::Sender<McpPlanRequest>,
         ) -> Result<Option<BuiltinMcpConfig>, String>
         + Send
@@ -366,12 +368,13 @@ pub async fn open_session(
     let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
     let (plan_tx, mcp_plans) = mpsc::channel(1);
     let builtin_mcp = match config.mcp_hook.as_ref() {
-        Some(hook) => (hook.0)(&id, &cwd, plan_tx)?,
+        Some(hook) => (hook.0)(&id, &cwd, visuals.as_ref(), plan_tx)?,
         None => None,
     };
     let (mut started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
+            visuals: visuals.clone(),
             model: requested_model.clone(),
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),

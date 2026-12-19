@@ -186,6 +186,8 @@ fn is_env_assignment(token: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct StartParams {
     pub cwd: PathBuf,
+    /// Output capability from the locked session header.
+    pub visuals: Option<tiechui_session::SessionVisuals>,
     /// The model the client asked for, in the runtime's own naming.
     pub model: Option<String>,
     /// The permission mode: `rules`, `auto` or `yolo`.

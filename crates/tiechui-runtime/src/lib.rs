@@ -20,6 +20,7 @@ mod process;
 mod registry;
 mod rpc;
 mod session;
+pub mod visuals;
 
 pub use agents::ScopedItemId;
 pub use agy::AgyDriver;

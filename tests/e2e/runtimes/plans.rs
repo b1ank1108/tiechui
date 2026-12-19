@@ -3,13 +3,10 @@ use tiechui_protocol::app::Snapshot;
 use tiechui_protocol::{Event, EventKind, Item, KnownItem, PLAN_EVENT, Turn, TurnStatus};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
-use super::{Client, Fixture, is_completed, snapshot, user_input};
+use super::{Client, Fixture, fake_agy, is_completed, snapshot, user_input};
 use crate::runtime_e2e::{
-    CLAUDE, CODEX, RuntimeFixture, assert_script_followed, emit, expect, open,
+    CLAUDE, CODEX, RuntimeFixture, assert_script_followed, codex_handshake, emit, expect, open,
 };
-
-#[path = "../support/fake_agy.rs"]
-mod fake_agy;
 
 const TITLES: [&str; 6] = ["Read", "Build", "Check", "Check", "Review", "Report"];
 
@@ -291,23 +288,8 @@ async fn claude_children_keep_their_own_plan_even_when_the_call_id_matches_the_p
 fn codex_fixture(frames: Vec<Value>) -> RuntimeFixture {
     let fixture = RuntimeFixture::new(CODEX);
     let reply = |result: Value| emit(json!({"id":"$id","result":result}));
-    let initialize = |method: &str| {
-        vec![
-            expect(json!({"method":"initialize"})),
-            reply(json!({"userAgent":"fake/0.171.0 (test)"})),
-            expect(json!({"method":"initialized"})),
-            expect(json!({"method":method})),
-            reply(json!({"thread":{"id":"root","turns":[]},"model":"gpt-fake"})),
-            expect(json!({"method":"model/list"})),
-            reply(json!({"data":[],"nextCursor":null})),
-            expect(json!({"method":"skills/list"})),
-            reply(json!({"data":[]})),
-            expect(json!({"method":"thread/goal/get"})),
-            reply(json!({"goal":null})),
-        ]
-    };
     let turn = json!({"id":"active","items":[],"status":"inProgress"});
-    let mut script = initialize("thread/start");
+    let mut script = codex_handshake("thread/start", vec![]);
     script.push(expect(json!({"method":"turn/start"})));
     script.push(reply(json!({"turn":turn})));
     script.push(emit(
@@ -317,7 +299,7 @@ fn codex_fixture(frames: Vec<Value>) -> RuntimeFixture {
     script.push(emit(json!({"method":"turn/completed","params":{
         "threadId":"root","turn":{"id":"active","items":[],"status":"completed"}}})));
     fixture.script_for_launch(0, script);
-    fixture.script_for_launch(1, initialize("thread/resume"));
+    fixture.script_for_launch(1, codex_handshake("thread/resume", vec![]));
     fixture
 }
 

@@ -21,6 +21,7 @@ use axum::routing::post;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tiechui_module_subagents::child_session_path;
+use tiechui_plugin_api::Tool;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
     DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,
@@ -39,6 +40,7 @@ use super::bot_sessions::{constant_time_eq, generate_secret_token};
 use super::{Server, lock};
 use crate::bot::{BotSessionAction, BotSessionHost as _};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
+use crate::visuals::WriteVisual;
 
 const MCP_SERVER_NAME: &str = "tiechui";
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -62,6 +64,7 @@ struct ActiveMcpLease {
     runtime: String,
     is_bot: bool,
     unlocked_tools: HashSet<String>,
+    write_visual: Option<Arc<WriteVisual>>,
     plans: mpsc::Sender<McpPlanRequest>,
 }
 
@@ -323,6 +326,7 @@ impl BuiltinMcpHub {
         thread_id: &str,
         cwd: &Path,
         runtime: &str,
+        visuals: Option<&tiechui_session::SessionVisuals>,
         plans: mpsc::Sender<McpPlanRequest>,
     ) -> Result<(BuiltinMcpConfig, Arc<BuiltinMcpLease>), String> {
         let addr = self.ensure_endpoint()?;
@@ -343,6 +347,9 @@ impl BuiltinMcpHub {
                 runtime: runtime.to_owned(),
                 is_bot,
                 unlocked_tools: HashSet::new(),
+                write_visual: visuals
+                    .filter(|_| runtime == "codex")
+                    .map(|v| Arc::new(WriteVisual::new(v.clone()))),
                 plans,
             },
         );
@@ -586,6 +593,13 @@ impl BuiltinMcpHub {
     ) -> Result<ToolReply, String> {
         match name {
             "set_plan" => Self::tool_set_plan(lease, &arguments).await,
+            "write_visual" => {
+                let writer = lease
+                    .write_visual
+                    .as_ref()
+                    .ok_or("Visual writing is not enabled")?;
+                Ok(ToolReply::ok(writer.save(arguments).await?, None))
+            }
             "subagent" => self.tool_subagent(lease, &arguments).await,
             "subagent_send" => self.tool_subagent_send(lease, &arguments).await,
             "subagent_result" => self.tool_subagent_result(lease, &arguments),
@@ -2102,6 +2116,14 @@ fn deferred_tool_defs() -> Vec<Value> {
 
 fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
     let mut tools = core_tool_defs();
+    if let Some(writer) = &lease.write_visual {
+        let spec = writer.spec();
+        tools.push(json!({
+            "name": spec.name,
+            "description": spec.description,
+            "inputSchema": spec.input_schema,
+        }));
+    }
     for def in deferred_tool_defs() {
         let name = def["name"].as_str().unwrap_or("");
         if lease.is_bot || lease.unlocked_tools.contains(name) {
@@ -2293,7 +2315,7 @@ mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-1", &cwd, "codex", mpsc::channel(1).0)
+            .issue_lease("thr-mcp-1", &cwd, "codex", None, mpsc::channel(1).0)
             .expect("issue lease");
 
         // Reject missing and wrong bearer tokens.
@@ -2407,7 +2429,7 @@ mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-2", &cwd, "codex", mpsc::channel(1).0)
+            .issue_lease("thr-mcp-2", &cwd, "codex", None, mpsc::channel(1).0)
             .expect("issue lease");
         {
             let mut map = lock(&server.builtin_mcp.subagents);
@@ -2494,7 +2516,7 @@ mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-tasks", &cwd, "codex", mpsc::channel(1).0)
+            .issue_lease("thr-mcp-tasks", &cwd, "codex", None, mpsc::channel(1).0)
             .expect("issue lease");
 
         let call = async |name: &str, arguments: Value| {
@@ -2552,7 +2574,7 @@ mod tests {
         let tid = ThreadId("thr-mcp-3".into());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", None, mpsc::channel(1).0)
             .expect("issue lease");
 
         let cancel = CancellationToken::new();

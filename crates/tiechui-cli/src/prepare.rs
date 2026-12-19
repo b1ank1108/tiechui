@@ -307,7 +307,7 @@ async fn prepare_stages(
     check_stage_cancel(stage_cancel)?;
     let (prompts, mcp_hot, subagents) = attach_runtime_modules(
         &env,
-        &mut session.store,
+        &mut session,
         input.interactive,
         guard,
         registry_slot,
@@ -740,7 +740,7 @@ fn build_primary_provider(
 
 async fn attach_runtime_modules(
     env: &EnvironmentStage,
-    store: &mut SessionStore,
+    session: &mut SessionStage,
     interactive: bool,
     guard: &mut StartupGuard,
     registry_slot: &mut Option<Registry>,
@@ -767,7 +767,7 @@ async fn attach_runtime_modules(
             .ok_or_else(|| runtime_error("missing prepared registry"))?;
         let subagents = register_subagents(
             env,
-            store.header().id.as_str(),
+            session.store.header().id.as_str(),
             interactive,
             mcp_hot.as_ref().map(|hot| hot.mcp.clone()),
             available_runtimes,
@@ -777,8 +777,14 @@ async fn attach_runtime_modules(
         crate::plan::PlanModule
             .register(registry, &env.loaded.config)
             .map_err(runtime_error)?;
-        registry
-            .register_context_provider(Arc::new(StaticContext(vec![BASE_SYSTEM_PROMPT.into()])));
+        let mut system = vec![BASE_SYSTEM_PROMPT.into()];
+        if let Some(visuals) = &session.visuals {
+            system.push(tiechui_runtime::visuals::instructions(visuals));
+            registry
+                .register_tool(Arc::new(crate::visuals::WriteVisual::new(visuals.clone())))
+                .map_err(runtime_error)?;
+        }
+        registry.register_context_provider(Arc::new(StaticContext(system)));
         subagents
     };
     load_and_register_skills(env, &cancel, registry_slot, warnings).await?;
@@ -787,7 +793,7 @@ async fn attach_runtime_modules(
         .as_mut()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
     register_bot_context_provider(env, registry, warnings).await?;
-    load_and_register_context_files(env, store, registry, &cancel, warnings).await?;
+    load_and_register_context_files(env, &mut session.store, registry, &cancel, warnings).await?;
     Ok((prompts, mcp_hot, subagents))
 }
 

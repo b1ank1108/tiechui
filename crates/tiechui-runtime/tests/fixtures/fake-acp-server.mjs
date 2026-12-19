@@ -54,6 +54,11 @@ if (args.length > 0 && args[0] !== "acp") {
   process.exit(2);
 }
 
+const addedDirs = args.flatMap((arg, index) => (arg === "--add-dir" ? [args[index + 1]] : []));
+for (const dir of addedDirs) {
+  logEntry({ kind: "instructions", dir, text: fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8") });
+}
+
 function send(frame) {
   process.stdout.write(JSON.stringify(frame) + "\n");
 }
@@ -110,6 +115,10 @@ async function runSteps(steps, sessionId, promptId) {
       const target = path.resolve(process.cwd(), step.writeFile.path);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, step.writeFile.content, "utf8");
+    }
+    if (step.writeVisual) {
+      if (addedDirs.length !== 1) throw new Error("expected a single added workspace");
+      fs.writeFileSync(path.join(addedDirs[0], step.writeVisual.file), step.writeVisual.html);
     }
     if (step.rawFrame) {
       send(step.rawFrame);
