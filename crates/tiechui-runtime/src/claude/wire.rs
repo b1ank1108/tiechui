@@ -18,6 +18,8 @@ pub struct Incoming {
     /// that started it, and how it ended.
     pub task_id: Option<String>,
     pub task_type: Option<String>,
+    pub is_backgrounded: bool,
+    pub tasks: Option<Vec<BackgroundTask>>,
     pub tool_use_id: Option<String>,
     pub subagent_type: Option<String>,
     pub description: Option<String>,
@@ -46,6 +48,14 @@ pub struct Incoming {
     pub commands: Option<Vec<Command>>,
     /// `system` `init`: the skills Claude loaded, plugin skills included.
     pub skills: Option<Vec<String>>,
+    #[serde(rename = "apiKeySource")]
+    pub api_key_source: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackgroundTask {
+    pub task_id: String,
 }
 
 impl Incoming {

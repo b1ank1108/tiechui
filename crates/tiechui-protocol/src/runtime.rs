@@ -47,6 +47,53 @@ pub enum PromptCacheEvent {
     Reset,
 }
 
+pub const IDLE_COMPACTION_EVENT: &str = "tiechui.idle_compaction";
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdleCompactionEvent {
+    pub last_request_at: u64,
+    pub context_tokens: u64,
+    pub at: u64,
+    #[serde(flatten)]
+    pub outcome: IdleCompactionOutcome,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IdleCompactionOutcome {
+    Scheduled { due_at: u64, expires_at: u64 },
+    Skipped { reason: IdleCompactionSkip },
+    Sent,
+    Succeeded,
+    Rejected { reason: String },
+    Failed { reason: String },
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleCompactionSkip {
+    Disabled,
+    ConfigUnavailable,
+    NoEvidence,
+    ShortTtl,
+    BelowThreshold,
+    Unsupported,
+    Expired,
+    Cancelled,
+    NewMessage,
+    Busy,
+    Queued,
+    PendingApproval,
+    BackgroundWork,
+    ModelChanged,
+    AccountChanged,
+    ContextReset,
+    TurnFailed,
+}
+
 /// One choice advertised for an external model. Only `value` goes back on the wire.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

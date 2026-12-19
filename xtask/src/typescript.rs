@@ -296,6 +296,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::PlanStep>();
         d.visit::<tiechui_protocol::SessionPlanView>();
         d.visit::<tiechui_protocol::PromptCacheEvent>();
+        d.visit::<tiechui_protocol::IdleCompactionEvent>();
         d.visit::<tiechui_protocol::BtwView>();
         d.visit::<tiechui_protocol::BtwMessage>();
         d.visit::<tiechui_protocol::BtwEvent>();

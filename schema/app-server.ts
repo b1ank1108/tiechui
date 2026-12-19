@@ -602,6 +602,10 @@ cwd: string | null, };
 
 export type Id = string | number | null;
 
+export type IdleCompactionEvent = { last_request_at: number, context_tokens: number, at: number, } & ({ "status": "scheduled", due_at: number, expires_at: number, } | { "status": "skipped", reason: IdleCompactionSkip, } | { "status": "sent" } | { "status": "succeeded" } | { "status": "rejected", reason: string, } | { "status": "failed", reason: string, });
+
+export type IdleCompactionSkip = "disabled" | "config_unavailable" | "no_evidence" | "short_ttl" | "below_threshold" | "unsupported" | "expired" | "cancelled" | "new_message" | "busy" | "queued" | "pending_approval" | "background_work" | "model_changed" | "account_changed" | "context_reset" | "turn_failed";
+
 export type InitializeParams = { protocol_version: number, 
 /**
  * Oldest protocol version this client supports. Defaults to `protocol_version` when omitted.

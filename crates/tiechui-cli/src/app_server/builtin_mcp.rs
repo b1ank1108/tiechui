@@ -403,6 +403,18 @@ impl BuiltinMcpHub {
         }
     }
 
+    pub(super) fn compaction_blocker(
+        &self,
+        thread: &ThreadId,
+    ) -> Option<tiechui_protocol::IdleCompactionSkip> {
+        let parents = lock(&self.subagents);
+        let parent = parents.get(thread)?;
+        if !parent.pending_approvals.is_empty() {
+            return Some(tiechui_protocol::IdleCompactionSkip::PendingApproval);
+        }
+        (!parent.active.is_empty()).then_some(tiechui_protocol::IdleCompactionSkip::BackgroundWork)
+    }
+
     pub(super) fn hydrate_session(&self, thread_id: &ThreadId) {
         let Some(server) = self.server.upgrade() else {
             return;

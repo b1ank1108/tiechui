@@ -393,6 +393,8 @@ pub enum BackendEvent {
     ItemCompleted(BackendItem),
     Plan(SessionPlanView),
     PromptCache(tiechui_protocol::PromptCacheEvent),
+    PromptCacheInvalidated(tiechui_protocol::IdleCompactionSkip),
+    IdleCompactionRejected(String),
     /// Usage of one model request; send it once per request.
     Usage(TokenUsage),
     /// The model's context window in tokens, when the runtime learns it after `Started`.
@@ -500,6 +502,15 @@ pub trait Backend: Send {
     /// Whether background sub-agents, autonomous turns or approvals remain active outside a root turn.
     fn has_background_work(&self) -> bool {
         false
+    }
+
+    fn idle_compaction_available(&self) -> bool {
+        false
+    }
+
+    /// Enqueues compaction on the current connection. The id identifies the pending write.
+    fn start_idle_compaction(&mut self) -> Result<u64, String> {
+        Err("idle compaction is not supported".into())
     }
 
     /// Isolates a stuck runtime after the session abandons an unconfirmed interrupted turn.

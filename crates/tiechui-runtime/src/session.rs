@@ -2,6 +2,9 @@
 //! submissions and publishes the same events as `tiechui_core::SessionActor`, so the
 //! app-server serves it through the same `SessionHandle`.
 
+mod idle_compaction;
+pub use idle_compaction::IdleCompactionPolicy;
+
 use std::collections::{HashMap, HashSet, hash_map};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,11 +17,12 @@ use tiechui_core::queue::{
 use tiechui_core::{EventBus, SessionHandle, SubmissionReceipt};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason, InputContent,
-    InputDelivery, Item, ItemId, MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, PLAN_EVENT,
-    QueueError, QueueTarget, QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions,
-    SessionEpoch, SessionPlanView, SubagentItem, SubagentState, SubagentStatus, Submission,
-    ThreadId, TokenUsage, TurnId, TurnStatus,
+    ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason,
+    IdleCompactionOutcome, IdleCompactionSkip, InputContent, InputDelivery, Item, ItemId,
+    MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget,
+    QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch,
+    SessionPlanView, SubagentItem, SubagentState, SubagentStatus, Submission, ThreadId, TokenUsage,
+    TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -156,6 +160,7 @@ pub struct SessionConfig {
     /// `rules`, `auto` or `yolo`.
     pub mode: Option<String>,
     pub interrupt_window: Duration,
+    pub idle_compaction: Option<IdleCompactionPolicy>,
     pub env_hook: Option<EnvHook>,
     pub mcp_hook: Option<McpHook>,
     pub switch_from: Option<SwitchOrigin>,
@@ -173,6 +178,7 @@ impl SessionConfig {
             runtime_options: None,
             mode: None,
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
+            idle_compaction: None,
             env_hook: None,
             mcp_hook: None,
             switch_from: None,
@@ -479,6 +485,8 @@ pub async fn open_session(
         cancel: shutdown.clone(),
         end_snapshots: end_snapshots.clone(),
         is_subagent,
+        compaction: idle_compaction::State::default(),
+        idle_compaction: config.idle_compaction,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
@@ -628,7 +636,7 @@ mod turn_state {
                 .map(|open| &open.turn.id)
         }
 
-        fn emit(&self, event: EventKind) {
+        pub(super) fn emit(&self, event: EventKind) {
             self.events.emit(Event {
                 submission_id: self.submission.clone(),
                 thread_id: self.thread.clone(),
@@ -905,6 +913,7 @@ enum DriveStep {
     StartSnapshotReady,
     EndSnapshotsIdle,
     Expired,
+    Compact(Option<IdleCompactionSkip>),
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
@@ -1043,6 +1052,8 @@ struct Session {
     cancel: CancellationToken,
     end_snapshots: SnapshotWaiter,
     is_subagent: bool,
+    compaction: idle_compaction::State,
+    idle_compaction: Option<IdleCompactionPolicy>,
     #[cfg(test)]
     end_snapshot_delay: Option<Duration>,
 }
@@ -1077,6 +1088,7 @@ impl Session {
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
+                blocker = self.compaction.wait(&mut self.idle_compaction, self.turns.thread()) => DriveStep::Compact(blocker),
             };
             if !self.apply_step(step).await? {
                 return Ok(());
@@ -1090,6 +1102,7 @@ impl Session {
 
     fn waiting_on_end_snapshots(&self) -> bool {
         !self.turns.is_open()
+            && !self.compaction.in_flight()
             && self.starting_turn.is_none()
             && !self.awaiting_steers()
             && self.queue.ready(&self.queue_target())
@@ -1109,6 +1122,10 @@ impl Session {
             DriveStep::StartSnapshotReady => self.finish_starting_turn().await,
             DriveStep::EndSnapshotsIdle => self.drain_queue().await,
             DriveStep::Expired => self.interrupt_expired().await,
+            DriveStep::Compact(blocker) => {
+                self.try_idle_compaction(blocker);
+                Ok(())
+            }
         };
         result.map(|()| true)
     }
@@ -1367,6 +1384,9 @@ impl Session {
     }
 
     async fn accept_pending_start(&mut self, id: u64) -> Result<(), String> {
+        if self.compaction.accept(id, &self.turns) {
+            return Ok(());
+        }
         if let Some(pending) = self.pending_turn_start.as_mut().filter(|p| p.id == id)
             && let Some(batch) = pending.queued.take()
         {
@@ -1542,6 +1562,7 @@ impl Session {
                 self.tracks_turn_end = true;
             }
             if !closing.is_derived() {
+                self.schedule_compaction(status);
                 self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
             self.turns.finish_close(closing);
@@ -1560,6 +1581,7 @@ impl Session {
             self.complete(status, error).await;
         }
         if waiting
+            || self.compaction.in_flight()
             || self.turns.is_open()
             || self.starting_turn.is_some()
             || self.end_snapshots.is_busy()
@@ -1866,6 +1888,9 @@ impl Session {
 
     fn send_delivery(&self, id: &MessageId) -> Result<QueuedDelivery, QueueError> {
         let target = &self.queue.pending(id)?.target;
+        if self.compaction.in_flight() {
+            return Err(QueueError::CannotSteer);
+        }
         if let Some(turn_id) = self.turns.receiving_turn() {
             if !self.turns.matches_target(target)
                 || self
@@ -1980,7 +2005,12 @@ impl Session {
         input: QueuedInput,
         delivery: InputDelivery,
     ) -> Result<SubmissionReceipt, String> {
-        if self.turns.receiving_turn().is_none() {
+        self.cancel_compaction(if self.queue.can_start_directly(delivery) {
+            IdleCompactionSkip::NewMessage
+        } else {
+            IdleCompactionSkip::Queued
+        });
+        if !self.compaction.in_flight() && self.turns.receiving_turn().is_none() {
             self.flush_and_close_derived().await?;
             if !self.end_snapshots.is_busy()
                 && self.starting_turn.is_none()
@@ -2041,10 +2071,14 @@ impl Session {
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
+        self.cancel_compaction(IdleCompactionSkip::Cancelled);
         if self.interrupt_starting_turn().await? {
             return Ok(());
         }
-        if !self.turns.is_open() && !self.backend.has_background_work() {
+        if !self.compaction.in_flight()
+            && !self.turns.is_open()
+            && !self.backend.has_background_work()
+        {
             return Ok(());
         }
         self.interrupt_backend().await
@@ -2060,6 +2094,17 @@ impl Session {
 
     async fn interrupt_expired(&mut self) -> Result<(), String> {
         self.interrupt_at = None;
+        if self.compaction.in_flight() {
+            self.backend.abandon_turn().await;
+            self.compaction.finish(
+                IdleCompactionOutcome::Failed {
+                    reason: "compaction interrupt timed out".into(),
+                },
+                &self.turns,
+            );
+            self.close_derived(TurnStatus::Interrupted).await;
+            return self.drain_queue().await;
+        }
         if self.turns.is_open() {
             self.turns.emit_error(format!(
                 "{} did not confirm the interrupt within {} s",
@@ -2179,6 +2224,18 @@ impl Session {
         status: TurnStatus,
         error: Option<String>,
     ) -> Result<(), String> {
+        if self.compaction.in_flight() {
+            self.interrupt_at = None;
+            let outcome = match status {
+                TurnStatus::Completed => IdleCompactionOutcome::Succeeded,
+                _ => IdleCompactionOutcome::Failed {
+                    reason: error.unwrap_or_else(|| "compaction interrupted".into()),
+                },
+            };
+            self.compaction.finish(outcome, &self.turns);
+            self.close_derived(status).await;
+            return self.drain_queue().await;
+        }
         if let Some(pending) = self.pending_turn_start.take() {
             match pending.options {
                 TurnOptions::Sent { preferences, .. } => {
@@ -2203,6 +2260,11 @@ impl Session {
         error: String,
         rejected: bool,
     ) -> Result<(), String> {
+        if matches!(self.compaction, idle_compaction::State::Sending(_, pending) if pending == id) {
+            self.compaction
+                .finish(IdleCompactionOutcome::Failed { reason: error }, &self.turns);
+            return self.drain_queue().await;
+        }
         if let Some(pending) = self.pending_turn_start.take_if(|pending| {
             pending.id == id
                 && self.turns.open_root()
@@ -2276,6 +2338,9 @@ impl Session {
 
     async fn handle_idle(&mut self) -> Result<(), String> {
         self.sync_background_work();
+        if !self.turns.open_root() {
+            self.cancel_compaction(IdleCompactionSkip::BackgroundWork);
+        }
         let status = if self.interrupt_at.is_some() {
             TurnStatus::Interrupted
         } else {
@@ -2289,8 +2354,25 @@ impl Session {
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {
         match event {
+            BackendEvent::IdleCompactionRejected(reason) => {
+                self.compaction
+                    .finish(IdleCompactionOutcome::Rejected { reason }, &self.turns);
+                self.close_derived(TurnStatus::Failed).await;
+                self.drain_queue().await
+            }
+            BackendEvent::PromptCacheInvalidated(reason) => {
+                if !self.is_subagent {
+                    self.turns.emit_extension(
+                        tiechui_protocol::PROMPT_CACHE_EVENT.into(),
+                        serde_json::json!(tiechui_protocol::PromptCacheEvent::Reset),
+                    );
+                    self.cancel_compaction(reason);
+                }
+                Ok(())
+            }
             BackendEvent::PromptCache(cache) => {
                 if !self.is_subagent {
+                    self.compaction.observe(cache);
                     self.turns.emit_extension(
                         tiechui_protocol::PROMPT_CACHE_EVENT.into(),
                         serde_json::json!(cache),

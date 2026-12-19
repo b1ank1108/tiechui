@@ -1,6 +1,7 @@
 //! The driver chooses the session id (`--session-id`): Claude's `system/init` only comes after
 //! the first user message. `--resume` keeps the id.
 
+pub(crate) mod cache;
 mod catalogue;
 mod items;
 mod run;
@@ -14,8 +15,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tiechui_protocol::{
-    ApprovalDecision, InputContent, ModelInfo, PERMISSIONS_COMMAND, RuntimeCapabilities,
-    RuntimeOptions, SteeringMode,
+    ApprovalDecision, IdleCompactionSkip, InputContent, ModelInfo, PERMISSIONS_COMMAND,
+    RuntimeCapabilities, RuntimeOptions, SteeringMode,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -26,7 +27,7 @@ use crate::backend::{
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
-use run::{Handshake, Shared, SupervisorCommand, UserWrite, Writer};
+use run::{ActiveTurn, Handshake, Shared, SupervisorCommand, UserWrite, Writer};
 use translate::{Translator, UsageHistory};
 
 /// The oldest Claude Code the driver supports: 2.1.322, the only version its frames were
@@ -65,18 +66,6 @@ impl Timeouts {
 
 fn debug(message: &str) {
     process::debug("claude", message);
-}
-
-pub(crate) fn cache_now_ms() -> u64 {
-    #[cfg(feature = "fake-runtime")]
-    if let Some(path) = std::env::var_os("CHUI_CLAUDE_CLOCK_FILE") {
-        return std::fs::read_to_string(path)
-            .expect("read Claude test clock")
-            .trim()
-            .parse()
-            .expect("Claude test clock is Unix milliseconds");
-    }
-    tiechui_session::now_ms()
 }
 
 pub struct ClaudeDriver;
@@ -436,6 +425,8 @@ impl ClaudeBackend {
     async fn respawn_resuming(&mut self) -> Result<(), String> {
         if let Some(old) = self.run.take() {
             old.close().await;
+            self.invalidate_cache(IdleCompactionSkip::AccountChanged)
+                .await;
         }
         let desired = self.effort.clone();
         let id = self.session_id.clone();
@@ -642,6 +633,37 @@ impl ClaudeBackend {
             .ok_or_else(|| "claude is not running".into())
     }
 
+    async fn invalidate_cache(&self, reason: IdleCompactionSkip) {
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        if let Some(events) = &self.events {
+            let _ = events
+                .send(BackendEvent::PromptCacheInvalidated(reason))
+                .await;
+        }
+    }
+
+    fn enqueue_turn(&mut self, input: &[InputContent], turn: ActiveTurn) -> Result<u64, String> {
+        let id = self.next_id();
+        let run = self.running()?;
+        let shared = &run.shared;
+        shared.interrupt_sent.store(false, Ordering::SeqCst);
+        *shared.turn() = Some(turn);
+        let first_message = !shared.user_message_sent.swap(true, Ordering::SeqCst);
+        let mut starting = shared.starting();
+        *starting = Some(id);
+        let sent = run
+            .writer
+            .enqueue(&wire::user_message(input), Some(UserWrite::Start(id)));
+        if sent.is_err() {
+            *starting = None;
+            shared.turn().take();
+            shared
+                .user_message_sent
+                .store(!first_message, Ordering::SeqCst);
+        }
+        sent.map(|()| id)
+    }
+
     fn next_id(&mut self) -> u64 {
         self.requests += 1;
         self.requests
@@ -706,31 +728,28 @@ impl Backend for ClaudeBackend {
                 },
             );
         }
-        let input = dispatched.as_slice();
-        let id = self.next_id();
-        let run = self.running()?;
-        let shared = &run.shared;
-        self.usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_on_success = matches!(input.last(), Some(InputContent::Text { text })
-                if matches!(text.split_whitespace().next(), Some("/clear" | "/compact")));
-        shared.interrupt_sent.store(false, Ordering::SeqCst);
-        shared.turn_active.store(true, Ordering::SeqCst);
-        let first_message = !shared.user_message_sent.swap(true, Ordering::SeqCst);
-        let mut starting = shared.starting();
-        *starting = Some(id);
-        let sent = run
-            .writer
-            .enqueue(&wire::user_message(input), Some(UserWrite::Start(id)));
-        if sent.is_err() {
-            *starting = None;
-            shared.turn_active.store(false, Ordering::SeqCst);
-            shared
-                .user_message_sent
-                .store(!first_message, Ordering::SeqCst);
-        }
-        sent.map(|()| TurnStart::Pending(id))
+        let turn = match dispatched.last() {
+            Some(InputContent::Text { text })
+                if matches!(text.split_whitespace().next(), Some("/clear" | "/compact")) =>
+            {
+                ActiveTurn::Reset
+            }
+            _ => ActiveTurn::User,
+        };
+        self.enqueue_turn(&dispatched, turn).map(TurnStart::Pending)
+    }
+
+    fn idle_compaction_available(&self) -> bool {
+        self.running().is_ok() && self.catalogue.lock().can_compact()
+    }
+
+    fn start_idle_compaction(&mut self) -> Result<u64, String> {
+        self.enqueue_turn(
+            &[InputContent::Text {
+                text: "/compact".into(),
+            }],
+            ActiveTurn::IdleCompaction,
+        )
     }
 
     async fn steer(&mut self, input: &[InputContent]) -> Result<Steered, String> {
@@ -753,11 +772,15 @@ impl Backend for ClaudeBackend {
     }
 
     fn has_background_work(&self) -> bool {
-        self.running().is_ok_and(|run| {
-            run.shared.claude_turn()
-                || run.shared.live_agents.load(Ordering::SeqCst) > 0
-                || !run.shared.approvals().is_empty()
-        })
+        self.running()
+            .is_ok_and(|run| run.shared.has_background_work())
+    }
+
+    async fn abandon_turn(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.shared.turn().take();
+            run.close().await;
+        }
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
@@ -765,10 +788,7 @@ impl Backend for ClaudeBackend {
         let Ok(run) = self.running() else {
             return Ok(());
         };
-        let active = run.shared.turn_active()
-            || run.shared.claude_turn()
-            || run.shared.live_agents.load(Ordering::SeqCst) > 0
-            || !run.shared.approvals().is_empty();
+        let active = run.shared.turn_active() || run.shared.has_background_work();
         if !active {
             return Ok(());
         }
@@ -821,6 +841,13 @@ impl Backend for ClaudeBackend {
             .await
         {
             return Err(model_refused(model, refusal));
+        }
+        if self.current_model().id != model {
+            if let Some(run) = &self.run {
+                run.shared.invalidate_turn_identity();
+            }
+            self.invalidate_cache(IdleCompactionSkip::ModelChanged)
+                .await;
         }
         if let Some(params) = &mut self.params {
             params.model = Some(model.to_owned());

@@ -123,6 +123,12 @@ impl Catalogue {
         self.menu.iter().any(|entry| entry.name == name)
     }
 
+    pub fn can_compact(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|command| command.builtin && command.name == "compact")
+    }
+
     /// The content as Claude should get it. Claude expands a skill or command only when its
     /// `/<name>` opens the last content block, and takes all text after the name as arguments:
     /// a text that already opens with a name Claude lists stays as typed, otherwise the last

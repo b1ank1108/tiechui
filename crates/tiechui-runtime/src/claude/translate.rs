@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use tiechui_protocol::{ItemId, KnownItem, PlanSource, PromptCacheEvent, TurnStatus};
+use tiechui_protocol::{
+    IdleCompactionSkip, ItemId, KnownItem, PlanSource, PromptCacheEvent, TurnStatus,
+};
 use tokio::sync::mpsc;
 
 use super::catalogue::SharedCatalogue;
 use super::debug;
 use super::items;
 use super::items::Pending;
-use super::run::{Handshake, Shared, SupervisorCommand, Writer};
+use super::run::{ActiveTurn, Handshake, Shared, SupervisorCommand, Writer};
 use super::wire::{
     Block, ControlResponse, Incoming, Initialized, Request, RequestIdOnly, StreamEvent, Usage,
     control_error,
@@ -27,7 +29,6 @@ use agents::{Agent, ChildCall};
 pub(super) struct UsageHistory {
     messages: HashMap<String, UsageStage>,
     ttl_secs: Option<u64>,
-    pub reset_on_success: bool,
 }
 
 enum UsageStage {
@@ -62,6 +63,8 @@ pub struct Translator {
     context_window: u64,
     stderr: StderrTail,
     agents: HashMap<String, Agent>,
+    api_key_source: Option<String>,
+    model: Option<String>,
     child_calls: HashMap<String, ChildCall>,
     next_child_block_index: HashMap<ScopedItemId, u32>,
     outside_turn_output_seen: bool,
@@ -91,6 +94,8 @@ impl Translator {
             context_window: 0,
             stderr,
             agents: HashMap::new(),
+            api_key_source: None,
+            model: None,
             child_calls: HashMap::new(),
             next_child_block_index: HashMap::new(),
             outside_turn_output_seen: false,
@@ -139,7 +144,7 @@ impl Translator {
         {
             return;
         }
-        if self.shared.turn_active.swap(false, Ordering::SeqCst) {
+        if self.shared.turn().take().is_some() {
             self.out
                 .send_now(BackendEvent::TurnCompleted {
                     status: TurnStatus::Failed,
@@ -179,6 +184,14 @@ impl Translator {
             }
         }
         match incoming.kind.as_str() {
+            "auth_status"
+                if incoming.is_root()
+                    && !incoming.is_replay
+                    && self.shared.user_message_sent.load(Ordering::SeqCst) =>
+            {
+                self.shared.invalidate_turn_identity();
+                self.reset_cache(IdleCompactionSkip::AccountChanged).await
+            }
             "control_request" => self.control_request(incoming).await,
             "control_cancel_request" => self.cancel_request(incoming).await,
             "control_response" => self.control_response(incoming).await,
@@ -207,29 +220,13 @@ impl Translator {
                     && !incoming.is_replay
                     && self.shared.user_message_sent.load(Ordering::SeqCst) =>
             {
-                self.reset_cache().await
+                self.shared.compacted();
+                self.reset_cache(IdleCompactionSkip::ContextReset).await
             }
-            // Every turn begins with `init`; one while no turn of the session runs is Claude's own.
-            Some("init") => {
-                if !self.shared.turn_active() {
-                    self.shared.interrupt_sent.store(false, Ordering::SeqCst);
-                    self.shared.claude_turn.store(true, Ordering::SeqCst);
-                    self.outside_turn_output_seen = true;
-                }
-                let Some(skills) = incoming.skills else {
-                    return true;
-                };
-                let menu = self.catalogue.lock().loaded(skills);
-                match menu {
-                    Some(menu) => {
-                        self.out
-                            .emit_after_flush(BackendEvent::Commands(menu))
-                            .await
-                    }
-                    None => true,
-                }
+            Some("init") if incoming.is_root() && !incoming.is_replay => {
+                self.turn_init(incoming).await
             }
-            Some("commands_changed") => {
+            Some("commands_changed") if incoming.is_root() && !incoming.is_replay => {
                 let Some(commands) = incoming.commands else {
                     return true;
                 };
@@ -238,8 +235,46 @@ impl Translator {
                     .emit_after_flush(BackendEvent::Commands(menu))
                     .await
             }
-            Some("task_started" | "task_notification") => self.task(incoming).await,
+            Some("background_tasks_changed") if incoming.is_root() && !incoming.is_replay => {
+                self.background_tasks_changed(incoming).await
+            }
+            Some("task_started" | "task_notification") if !incoming.is_replay => {
+                self.task(incoming).await
+            }
             _ => true,
+        }
+    }
+
+    async fn turn_init(&mut self, incoming: Incoming) -> bool {
+        let account_changed = changed(&mut self.api_key_source, incoming.api_key_source);
+        let model_changed = changed(&mut self.model, incoming.model);
+        let invalidate = match (account_changed, model_changed) {
+            (true, _) => Some(IdleCompactionSkip::AccountChanged),
+            (_, true) => Some(IdleCompactionSkip::ModelChanged),
+            _ => None,
+        };
+        if let Some(reason) = invalidate
+            && !self.reset_cache(reason).await
+        {
+            return false;
+        }
+        // An init without a session turn opens Claude's own autonomous turn.
+        if !self.shared.turn_active() {
+            self.shared.interrupt_sent.store(false, Ordering::SeqCst);
+            self.shared.claude_turn.store(true, Ordering::SeqCst);
+            self.outside_turn_output_seen = true;
+        }
+        let Some(skills) = incoming.skills else {
+            return true;
+        };
+        let menu = self.catalogue.lock().loaded(skills);
+        match menu {
+            Some(menu) => {
+                self.out
+                    .emit_after_flush(BackendEvent::Commands(menu))
+                    .await
+            }
+            None => true,
         }
     }
 
@@ -449,7 +484,7 @@ impl Translator {
             self.streaming_id = id;
             return true;
         };
-        let requested = super::cache_now_ms().saturating_sub(ttft_ms.unwrap_or(0));
+        let requested = super::cache::now_ms().saturating_sub(ttft_ms.unwrap_or(0));
         let cache = {
             let mut history = self.usage.lock().unwrap_or_else(|e| e.into_inner());
             let hash_map::Entry::Vacant(entry) = history.messages.entry(id.clone()) else {
@@ -463,7 +498,10 @@ impl Translator {
             entry.insert(UsageStage::Started {
                 cache_write_1h: usage.cache_creation.ephemeral_1h_input_tokens,
             });
-            if !self.shared.turn_active() {
+            if !matches!(
+                *self.shared.turn(),
+                Some(ActiveTurn::User | ActiveTurn::Reset)
+            ) {
                 return true;
             }
             history.observe(&usage, requested)
@@ -696,20 +734,23 @@ impl Translator {
         }
         let aborted = self.aborted(&incoming, failed);
         self.shared.claude_turn.store(false, Ordering::SeqCst);
-        if !self.shared.turn_active.swap(false, Ordering::SeqCst) {
+        let turn = self.shared.turn().take();
+        let Some(turn) = turn else {
             return self
                 .end_result_outside_session_turn(failed, aborted, message)
                 .await;
-        }
+        };
         self.outside_turn_output_seen = false;
+        if failed && !aborted && turn == ActiveTurn::IdleCompaction {
+            return self
+                .out
+                .send_now(BackendEvent::IdleCompactionRejected(message))
+                .await;
+        }
         let (status, error) = turn_end(failed, aborted, message);
         if status == TurnStatus::Completed
-            && self
-                .usage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset_on_success
-            && !self.reset_cache().await
+            && matches!(turn, ActiveTurn::Reset | ActiveTurn::IdleCompaction)
+            && !self.reset_cache(IdleCompactionSkip::ContextReset).await
         {
             return false;
         }
@@ -721,14 +762,10 @@ impl Translator {
             .await
     }
 
-    async fn reset_cache(&mut self) -> bool {
-        {
-            let mut history = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-            history.ttl_secs = None;
-            history.reset_on_success = false;
-        }
+    async fn reset_cache(&mut self, reason: IdleCompactionSkip) -> bool {
+        self.usage.lock().unwrap_or_else(|e| e.into_inner()).reset();
         self.out
-            .emit_after_flush(BackendEvent::PromptCache(PromptCacheEvent::Reset))
+            .emit_after_flush(BackendEvent::PromptCacheInvalidated(reason))
             .await
     }
 
@@ -783,6 +820,10 @@ impl Translator {
 }
 
 impl UsageHistory {
+    pub(super) fn reset(&mut self) {
+        self.ttl_secs = None;
+    }
+
     fn observe(&mut self, usage: &Usage, last_request_at: u64) -> PromptCacheEvent {
         let context_tokens = usage
             .input_tokens
@@ -792,7 +833,7 @@ impl UsageHistory {
         self.ttl_secs = if usage.cache_creation.ephemeral_5m_input_tokens > 0 {
             Some(300)
         } else if usage.cache_creation.ephemeral_1h_input_tokens > 0 {
-            Some(3600)
+            Some(super::cache::HOUR_SECS)
         } else if usage.cache_read_input_tokens > 0 && usage.cache_creation_input_tokens == 0 {
             self.ttl_secs
         } else {
@@ -810,6 +851,13 @@ impl UsageHistory {
             },
         }
     }
+}
+
+fn changed(previous: &mut Option<String>, current: Option<String>) -> bool {
+    let Some(current) = current else { return false };
+    let changed = previous.as_ref().is_some_and(|initial| *initial != current);
+    *previous = Some(current);
+    changed
 }
 
 fn approval_id(request_id: &str) -> String {
@@ -899,7 +947,7 @@ mod tests {
         let fills_the_channel = BackendEvent::Idle;
         out.try_send(fills_the_channel).unwrap();
         let (mut translator, shared) = translator(out);
-        shared.turn_active.store(true, Ordering::SeqCst);
+        *shared.turn() = Some(ActiveTurn::User);
         let frame = error_result();
         let mut handling = std::pin::pin!(translator.frame(&frame));
         let first_poll = std::future::poll_fn(|cx| Poll::Ready(handling.as_mut().poll(cx))).await;
