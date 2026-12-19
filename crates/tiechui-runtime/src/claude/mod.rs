@@ -506,9 +506,18 @@ impl ClaudeBackend {
             Err(SpawnFailure::Other(error)) => return Err(error),
         };
         self.run = Some(run);
-        let Some(desired) = desired else {
-            return Ok(());
-        };
+        if let Some(desired) = desired
+            && let Err(error) = self.restore_effort(desired).await
+        {
+            if let Some(run) = self.run.take() {
+                run.close().await;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn restore_effort(&mut self, desired: String) -> Result<(), String> {
         let model = self.current_model();
         let selected = crate::options::resolve(
             &model,
@@ -518,25 +527,17 @@ impl ClaudeBackend {
             },
             None,
         );
-        match self.apply_options(&selected).await {
-            Ok(applied) if applied != selected => {
-                if let Some(events) = &self.events {
-                    let _ = events
-                        .send(BackendEvent::OptionsNotRestored {
-                            model: model.id,
-                            requested: selected,
-                            applied,
-                        })
-                        .await;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                if let Some(run) = self.run.take() {
-                    run.close().await;
-                }
-                return Err(error);
-            }
+        let applied = self.apply_options(&selected).await?;
+        if applied != selected
+            && let Some(events) = &self.events
+        {
+            let _ = events
+                .send(BackendEvent::OptionsNotRestored {
+                    model: model.id,
+                    requested: selected,
+                    applied,
+                })
+                .await;
         }
         Ok(())
     }

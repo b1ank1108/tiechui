@@ -87,25 +87,28 @@ impl Session {
 
     async fn fork_thread(&mut self, turn: TurnId, end: &str) -> Result<SessionOrigin, String> {
         self.check_history_idle()?;
-        let at_tip = self.store()?.current_leaf() == Some(end);
-        let native = history::native_turn_for(self.store()?, &turn);
-        let outcome = match &native {
-            Some(native) if native.thread == self.started.external_id => {
-                self.backend.fork_thread(Some(&native.id), at_tip).await?
-            }
-            None if at_tip => self.backend.fork_thread(None, true).await?,
-            _ => NativeOutcome::Handoff,
+        let store = self.store()?;
+        let at_tip = store.current_leaf() == Some(end);
+        let native = history::native_turn_for(store, &turn);
+        let last = match &native {
+            Some(turn) if turn.thread == self.started.external_id => Some(turn.id.as_str()),
+            None if at_tip => None,
+            _ => return Ok(self.handoff_origin(None)),
         };
-        Ok(match outcome {
+        Ok(match self.backend.fork_thread(last, at_tip).await? {
             NativeOutcome::Native(thread_id) => SessionOrigin::Fork {
                 thread_id,
                 source: native,
             },
-            NativeOutcome::Handoff => SessionOrigin::Handoff {
-                from_thread_id: self.started.external_id.clone(),
-                branch_to: None,
-            },
+            NativeOutcome::Handoff => self.handoff_origin(None),
         })
+    }
+
+    fn handoff_origin(&self, branch_to: Option<String>) -> SessionOrigin {
+        SessionOrigin::Handoff {
+            from_thread_id: self.started.external_id.clone(),
+            branch_to,
+        }
     }
 
     async fn branch_to(
@@ -114,6 +117,14 @@ impl Session {
         submission: SubmissionId,
     ) -> Result<Option<SessionOrigin>, String> {
         self.check_history_idle()?;
+        if self.revert_thread(&entry_id).await? == NativeOutcome::Handoff {
+            return Ok(Some(self.handoff_origin(Some(entry_id))));
+        }
+        self.apply_branch(&entry_id, submission).await?;
+        Ok(None)
+    }
+
+    async fn revert_thread(&mut self, entry_id: &str) -> Result<NativeOutcome<()>, String> {
         let store = self.store()?;
         let branch = store
             .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
@@ -132,32 +143,30 @@ impl Session {
                 .filter(|native| native.thread == self.started.external_id)
                 .map(|native| native.id)
         };
-        let before = branch
+        let Some(before) = branch
             .get(keep)
             .filter(|entry| starts_turn(entry))
-            .and_then(native_id);
-        let outcome = match before {
-            Some(before) => {
-                let last = branch[..keep]
-                    .iter()
-                    .rev()
-                    .find(|entry| starts_turn(entry))
-                    .and_then(native_id);
-                self.backend.revert_thread(&before, last.as_deref()).await?
-            }
-            None => NativeOutcome::Handoff,
+            .and_then(native_id)
+        else {
+            return Ok(NativeOutcome::Handoff);
         };
-        if outcome == NativeOutcome::Handoff {
-            return Ok(Some(SessionOrigin::Handoff {
-                from_thread_id: self.started.external_id.clone(),
-                branch_to: Some(entry_id),
-            }));
-        }
+        let last = branch[..keep]
+            .iter()
+            .rev()
+            .find(|entry| starts_turn(entry))
+            .and_then(native_id);
+        self.backend.revert_thread(&before, last.as_deref()).await
+    }
 
+    async fn apply_branch(
+        &mut self,
+        entry_id: &str,
+        submission: SubmissionId,
+    ) -> Result<(), String> {
         self.store
             .as_mut()
             .ok_or("session store unavailable")?
-            .branch_to(&entry_id)
+            .branch_to(entry_id)
             .map_err(|error| error.to_string())?;
         self.append(EntryKind::Custom {
             kind: history::BRANCH_ENTRY.into(),
@@ -175,7 +184,7 @@ impl Session {
         let previous = self.turns.set_submission(Some(submission));
         let result = self.publish_thread(true).await;
         self.turns.set_submission(previous);
-        result.map(|()| None)
+        result
     }
 }
 

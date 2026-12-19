@@ -291,18 +291,7 @@ async fn open_runtime_store(
                 &cancel,
             ),
             Open::Path(path) => SessionStore::open(&path, &cancel),
-            Open::From { path, origin } => {
-                SessionStore::open(&path, &cancel).and_then(|mut store| {
-                    if let SessionOrigin::Handoff {
-                        branch_to: Some(entry),
-                        ..
-                    } = origin
-                    {
-                        store.branch_to(&entry)?;
-                    }
-                    Ok(store)
-                })
-            }
+            Open::From { path, origin } => open_from_origin(&path, origin, &cancel),
             Open::Subagent { path, cwd } => {
                 SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
             }
@@ -323,6 +312,22 @@ async fn open_runtime_store(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn open_from_origin(
+    path: &std::path::Path,
+    origin: SessionOrigin,
+    cancel: &CancellationToken,
+) -> Result<SessionStore, tiechui_session::SessionError> {
+    let mut store = SessionStore::open(path, cancel)?;
+    if let SessionOrigin::Handoff {
+        branch_to: Some(entry),
+        ..
+    } = origin
+    {
+        store.branch_to(&entry)?;
+    }
+    Ok(store)
 }
 
 fn resolve_start_env(
@@ -996,9 +1001,8 @@ enum TurnOptions {
 }
 
 enum DriveStep {
-    Stop,
     History(branch::Request),
-    Op(Option<Submission>),
+    Op(Submission),
     Backend(Option<BackendEvent>),
     McpPlan(McpPlanRequest),
     StartSnapshotReady,
@@ -1175,8 +1179,11 @@ impl Session {
             let can_read_backend = self.starting_turn.is_none();
             let step = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => DriveStep::Stop,
-                submission = ops.recv() => DriveStep::Op(submission.map(|submission| *submission)),
+                () = shutdown.cancelled() => return Ok(()),
+                submission = ops.recv() => match submission {
+                    Some(submission) => DriveStep::Op(*submission),
+                    None => return Ok(()),
+                },
                 Some(request) = self.history_requests.recv() => DriveStep::History(request),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
                 Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::McpPlan(request),
@@ -1185,9 +1192,7 @@ impl Session {
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
                 blocker = self.compaction.wait(&mut self.idle_compaction, self.turns.thread()) => DriveStep::Compact(blocker),
             };
-            if !self.apply_step(step).await? {
-                return Ok(());
-            }
+            self.apply_step(step).await?;
         }
     }
 
@@ -1203,10 +1208,9 @@ impl Session {
             && self.queue.ready(&self.queue_target())
     }
 
-    async fn apply_step(&mut self, step: DriveStep) -> Result<bool, String> {
-        let result = match step {
-            DriveStep::Stop | DriveStep::Op(None) => return Ok(false),
-            DriveStep::Op(Some(submission)) => self.handle_op(submission).await,
+    async fn apply_step(&mut self, step: DriveStep) -> Result<(), String> {
+        match step {
+            DriveStep::Op(submission) => self.handle_op(submission).await,
             DriveStep::History(request) => {
                 self.handle_history(request).await;
                 Ok(())
@@ -1225,8 +1229,7 @@ impl Session {
                 self.try_idle_compaction(blocker);
                 Ok(())
             }
-        };
-        result.map(|()| true)
+        }
     }
 
     async fn close(&mut self, error: Option<&str>) -> Result<(), String> {
