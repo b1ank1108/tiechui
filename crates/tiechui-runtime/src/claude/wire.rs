@@ -30,6 +30,9 @@ pub struct Incoming {
     /// `stream_event`.
     pub event: Option<StreamEvent>,
     pub api_message_id: Option<String>,
+    pub ttft_ms: Option<u64>,
+    #[serde(rename = "isReplay")]
+    pub is_replay: bool,
     /// `assistant` and `user`.
     pub message: Option<Message>,
     /// `result`.
@@ -43,6 +46,12 @@ pub struct Incoming {
     pub commands: Option<Vec<Command>>,
     /// `system` `init`: the skills Claude loaded, plugin skills included.
     pub skills: Option<Vec<String>>,
+}
+
+impl Incoming {
+    pub fn is_root(&self) -> bool {
+        self.parent_tool_use_id.is_none() && self.agent_id.is_none()
+    }
 }
 
 /// What answering a `control_request` takes, for one whose other fields do not parse.
@@ -166,7 +175,7 @@ pub struct StreamEvent {
 #[serde(default)]
 pub struct StreamMessage {
     pub id: String,
-    pub usage: Usage,
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -228,6 +237,7 @@ pub struct Usage {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CacheCreation {
+    pub ephemeral_5m_input_tokens: u64,
     pub ephemeral_1h_input_tokens: u64,
 }
 

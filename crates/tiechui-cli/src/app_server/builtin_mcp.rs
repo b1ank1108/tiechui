@@ -1366,13 +1366,12 @@ impl BuiltinMcpHub {
                 let backend = driver.backend(server.runtimes.launch())?;
                 let mut config = tiechui_runtime::SessionConfig::new(
                     self.home.clone(),
-                    ExternalOpen::At {
+                    ExternalOpen::Subagent {
                         path: store_path,
                         cwd: spec.cwd.clone(),
                     },
                 );
                 config.mode = Some(spec.effective_mode.clone());
-                config.record_snapshots = false;
                 if !spec.resumed {
                     config.model = spec.model.clone();
                     config.runtime_options = spec.runtime_options.clone();

@@ -1,12 +1,12 @@
 mod agents;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use tiechui_protocol::{ItemId, KnownItem, PlanSource, TurnStatus};
+use tiechui_protocol::{ItemId, KnownItem, PlanSource, PromptCacheEvent, TurnStatus};
 use tokio::sync::mpsc;
 
 use super::catalogue::SharedCatalogue;
@@ -15,7 +15,7 @@ use super::items;
 use super::items::Pending;
 use super::run::{Handshake, Shared, SupervisorCommand, Writer};
 use super::wire::{
-    Block, ControlResponse, Incoming, Initialized, Request, RequestIdOnly, StreamEvent,
+    Block, ControlResponse, Incoming, Initialized, Request, RequestIdOnly, StreamEvent, Usage,
     control_error,
 };
 use crate::agents::{self as runtime_agents, ScopedItemId};
@@ -23,12 +23,16 @@ use crate::backend::{BackendEvent, BackendItem};
 use crate::process::{Outbox, StderrTail};
 use agents::{Agent, ChildCall};
 
-pub type CountedMessageIds = Arc<Mutex<HashSet<String>>>;
-
 #[derive(Default)]
-struct StreamingMessage {
-    id: String,
-    cache_write_1h: u64,
+pub(super) struct UsageHistory {
+    messages: HashMap<String, UsageStage>,
+    ttl_secs: Option<u64>,
+    pub reset_on_success: bool,
+}
+
+enum UsageStage {
+    Started { cache_write_1h: u64 },
+    Counted,
 }
 
 struct StreamingBlock {
@@ -48,10 +52,10 @@ pub struct Translator {
     shared: Arc<Shared>,
     writer: Writer,
     out: Outbox,
-    counted: CountedMessageIds,
+    usage: Arc<Mutex<UsageHistory>>,
     catalogue: SharedCatalogue,
     reap_grace: Duration,
-    streaming: StreamingMessage,
+    streaming_id: String,
     blocks: HashMap<u64, StreamingBlock>,
     unresolved_calls: Vec<UnresolvedCall>,
     announced: HashSet<String>,
@@ -68,7 +72,7 @@ impl Translator {
         shared: Arc<Shared>,
         writer: Writer,
         out: mpsc::Sender<BackendEvent>,
-        counted: CountedMessageIds,
+        usage: Arc<Mutex<UsageHistory>>,
         catalogue: SharedCatalogue,
         reap_grace: Duration,
         stderr: StderrTail,
@@ -77,10 +81,10 @@ impl Translator {
             shared,
             writer,
             out: Outbox::new(out),
-            counted,
+            usage,
             catalogue,
             reap_grace,
-            streaming: StreamingMessage::default(),
+            streaming_id: String::new(),
             blocks: HashMap::new(),
             unresolved_calls: Vec::new(),
             announced: HashSet::new(),
@@ -157,7 +161,8 @@ impl Translator {
             }
         };
         // The child can reply before the writer task reports its successful write.
-        if incoming.parent_tool_use_id.is_none()
+        if incoming.is_root()
+            && !incoming.is_replay
             && matches!(
                 incoming.kind.as_str(),
                 "stream_event" | "assistant" | "result"
@@ -183,9 +188,8 @@ impl Translator {
         }
     }
 
-    /// Frames of a sub-agent carry the `parent_tool_use_id` of the call that spawned it.
     async fn content(&mut self, incoming: Incoming) -> bool {
-        let of_child = incoming.parent_tool_use_id.is_some();
+        let of_child = !incoming.is_root();
         match (incoming.kind.as_str(), of_child) {
             ("stream_event", true) => true,
             ("assistant" | "user", true) => self.child_frame(incoming).await,
@@ -198,6 +202,13 @@ impl Translator {
 
     async fn system(&mut self, incoming: Incoming) -> bool {
         match incoming.subtype.as_deref() {
+            Some("compact_boundary")
+                if incoming.is_root()
+                    && !incoming.is_replay
+                    && self.shared.user_message_sent.load(Ordering::SeqCst) =>
+            {
+                self.reset_cache().await
+            }
             // Every turn begins with `init`; one while no turn of the session runs is Claude's own.
             Some("init") => {
                 if !self.shared.turn_active() {
@@ -405,7 +416,7 @@ impl Translator {
             _ => incoming
                 .api_message_id
                 .clone()
-                .unwrap_or_else(|| self.streaming.id.clone()),
+                .unwrap_or_else(|| self.streaming_id.clone()),
         }
     }
 
@@ -416,11 +427,8 @@ impl Translator {
         };
         match event.kind.as_str() {
             "message_start" => {
-                let cache_write_1h = event.message.map_or(0, |message| {
-                    message.usage.cache_creation.ephemeral_1h_input_tokens
-                });
-                self.streaming = StreamingMessage { id, cache_write_1h };
-                true
+                self.message_start(id, event, incoming.is_replay, incoming.ttft_ms)
+                    .await
             }
             "content_block_start" => self.block_start(&event).await,
             "content_block_delta" => self.block_delta(&event).await,
@@ -428,6 +436,41 @@ impl Translator {
             "message_delta" => self.message_usage(&id, &event).await,
             _ => true,
         }
+    }
+
+    async fn message_start(
+        &mut self,
+        id: String,
+        event: StreamEvent,
+        replay: bool,
+        ttft_ms: Option<u64>,
+    ) -> bool {
+        let Some(usage) = event.message.and_then(|message| message.usage) else {
+            self.streaming_id = id;
+            return true;
+        };
+        let requested = super::cache_now_ms().saturating_sub(ttft_ms.unwrap_or(0));
+        let cache = {
+            let mut history = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let hash_map::Entry::Vacant(entry) = history.messages.entry(id.clone()) else {
+                return true;
+            };
+            if replay || !self.shared.user_message_sent.load(Ordering::SeqCst) {
+                entry.insert(UsageStage::Counted);
+                return true;
+            }
+            self.streaming_id = id;
+            entry.insert(UsageStage::Started {
+                cache_write_1h: usage.cache_creation.ephemeral_1h_input_tokens,
+            });
+            if !self.shared.turn_active() {
+                return true;
+            }
+            history.observe(&usage, requested)
+        };
+        self.out
+            .emit_after_flush(BackendEvent::PromptCache(cache))
+            .await
     }
 
     async fn block_start(&mut self, event: &StreamEvent) -> bool {
@@ -443,7 +486,7 @@ impl Translator {
         self.blocks.insert(
             event.index,
             StreamingBlock {
-                id: ItemId(format!("{}:{}", self.streaming.id, event.index)),
+                id: ItemId(format!("{}:{}", self.streaming_id, event.index)),
                 thinking,
                 started: false,
                 text: String::new(),
@@ -509,27 +552,23 @@ impl Translator {
         let Some(usage) = &event.usage else {
             return true;
         };
-        if !self.is_new_usage(id) {
+        let previous = self
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .messages
+            .insert(id.to_owned(), UsageStage::Counted);
+        if !self.shared.user_message_sent.load(Ordering::SeqCst) {
             return true;
         }
-        let cache_write_1h = if id == self.streaming.id {
-            self.streaming.cache_write_1h
-        } else {
-            0
+        let cache_write_1h = match previous {
+            Some(UsageStage::Started { cache_write_1h }) => cache_write_1h,
+            Some(UsageStage::Counted) if !id.is_empty() => return true,
+            _ => 0,
         };
         self.out
             .emit_after_flush(BackendEvent::Usage(items::usage(usage, cache_write_1h)))
             .await
-    }
-
-    fn is_new_usage(&self, id: &str) -> bool {
-        let first_report = id.is_empty()
-            || self
-                .counted
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_owned());
-        first_report && self.shared.user_message_sent.load(Ordering::SeqCst)
     }
 
     /// The `assistant` frame carries a tool call's complete input; its stream deltas do not.
@@ -664,11 +703,32 @@ impl Translator {
         }
         self.outside_turn_output_seen = false;
         let (status, error) = turn_end(failed, aborted, message);
+        if status == TurnStatus::Completed
+            && self
+                .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_on_success
+            && !self.reset_cache().await
+        {
+            return false;
+        }
         if status == TurnStatus::Failed {
             self.stop_after_error_grace();
         }
         self.out
             .send_now(BackendEvent::TurnCompleted { status, error })
+            .await
+    }
+
+    async fn reset_cache(&mut self) -> bool {
+        {
+            let mut history = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            history.ttl_secs = None;
+            history.reset_on_success = false;
+        }
+        self.out
+            .emit_after_flush(BackendEvent::PromptCache(PromptCacheEvent::Reset))
             .await
     }
 
@@ -719,6 +779,36 @@ impl Translator {
             .shared
             .supervisor
             .send(SupervisorCommand::ReapAfter(self.reap_grace));
+    }
+}
+
+impl UsageHistory {
+    fn observe(&mut self, usage: &Usage, last_request_at: u64) -> PromptCacheEvent {
+        let context_tokens = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_input_tokens)
+            .saturating_add(usage.cache_creation_input_tokens)
+            .saturating_add(usage.output_tokens);
+        self.ttl_secs = if usage.cache_creation.ephemeral_5m_input_tokens > 0 {
+            Some(300)
+        } else if usage.cache_creation.ephemeral_1h_input_tokens > 0 {
+            Some(3600)
+        } else if usage.cache_read_input_tokens > 0 && usage.cache_creation_input_tokens == 0 {
+            self.ttl_secs
+        } else {
+            None
+        };
+        match self.ttl_secs {
+            Some(ttl_secs) => PromptCacheEvent::Measured {
+                last_request_at,
+                context_tokens,
+                ttl_secs,
+            },
+            None => PromptCacheEvent::None {
+                last_request_at,
+                context_tokens,
+            },
+        }
     }
 }
 
@@ -788,7 +878,7 @@ mod tests {
             shared.clone(),
             writer,
             out,
-            CountedMessageIds::default(),
+            Arc::default(),
             SharedCatalogue::default(),
             Duration::from_secs(9),
             StderrTail::default(),

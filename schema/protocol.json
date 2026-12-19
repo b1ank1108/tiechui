@@ -2654,6 +2654,83 @@
         }
       }
     },
+    "PromptCacheEvent": {
+      "description": "Live Claude request evidence. Times are Unix milliseconds on the execution host.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "context_tokens",
+            "last_request_at",
+            "source",
+            "ttl_secs"
+          ],
+          "properties": {
+            "context_tokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "last_request_at": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "measured"
+              ]
+            },
+            "ttl_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "context_tokens",
+            "last_request_at",
+            "source"
+          ],
+          "properties": {
+            "context_tokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "last_request_at": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "none"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "reset"
+              ]
+            }
+          }
+        }
+      ]
+    },
     "PullRequestAction": {
       "type": "string",
       "enum": [

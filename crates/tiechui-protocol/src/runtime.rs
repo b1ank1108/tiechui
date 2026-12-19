@@ -28,6 +28,25 @@ pub const HANDOFF_KIND: &str = "runtime.handoff";
 /// The `Op::RunCommand` name that switches the permission mode.
 pub const PERMISSIONS_COMMAND: &str = "permissions";
 
+pub const PROMPT_CACHE_EVENT: &str = "tiechui.prompt_cache";
+
+/// Live Claude request evidence. Times are Unix milliseconds on the execution host.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum PromptCacheEvent {
+    Measured {
+        last_request_at: u64,
+        context_tokens: u64,
+        ttl_secs: u64,
+    },
+    None {
+        last_request_at: u64,
+        context_tokens: u64,
+    },
+    Reset,
+}
+
 /// One choice advertised for an external model. Only `value` goes back on the wire.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

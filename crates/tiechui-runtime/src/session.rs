@@ -47,8 +47,8 @@ pub enum Open {
     },
     /// This session file, in its own working directory.
     Path(PathBuf),
-    /// Open an existing session file at `path`, or create one privately there for this runtime.
-    At {
+    /// A child session with its own private store and no main-session side effects.
+    Subagent {
         path: PathBuf,
         cwd: PathBuf,
     },
@@ -158,7 +158,6 @@ pub struct SessionConfig {
     pub interrupt_window: Duration,
     pub env_hook: Option<EnvHook>,
     pub mcp_hook: Option<McpHook>,
-    pub record_snapshots: bool,
     pub switch_from: Option<SwitchOrigin>,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
@@ -176,7 +175,6 @@ impl SessionConfig {
             interrupt_window: crate::process::overridable(INTERRUPT_WINDOW, INTERRUPT_WINDOW_ENV),
             env_hook: None,
             mcp_hook: None,
-            record_snapshots: true,
             switch_from: None,
             #[cfg(test)]
             end_snapshot_delay: None,
@@ -259,7 +257,7 @@ async fn open_runtime_store(
     let store = tokio::task::spawn_blocking(move || match open {
         Open::New { cwd } => SessionStore::create_for_runtime(&home, &cwd, &runtime_id, &cancel),
         Open::Path(path) => SessionStore::open(&path, &cancel),
-        Open::At { path, cwd } => {
+        Open::Subagent { path, cwd } => {
             SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
         }
     })
@@ -331,8 +329,9 @@ pub async fn open_session(
     let id = store.header().id.clone();
     let queue = InputQueue::restore(&store)?;
     let resume = history::external_id_for(&store, runtime);
-    let is_new = matches!(config.open, Open::New { .. })
-        || (matches!(config.open, Open::At { .. }) && store.entries().is_empty());
+    let is_subagent = matches!(config.open, Open::Subagent { .. });
+    let is_new =
+        matches!(config.open, Open::New { .. }) || (is_subagent && store.entries().is_empty());
     let requested_model = config
         .model
         .as_deref()
@@ -479,7 +478,7 @@ pub async fn open_session(
         cwd: cwd.clone(),
         cancel: shutdown.clone(),
         end_snapshots: end_snapshots.clone(),
-        record_snapshots: config.record_snapshots,
+        is_subagent,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
@@ -1043,7 +1042,7 @@ struct Session {
     cwd: PathBuf,
     cancel: CancellationToken,
     end_snapshots: SnapshotWaiter,
-    record_snapshots: bool,
+    is_subagent: bool,
     #[cfg(test)]
     end_snapshot_delay: Option<Duration>,
 }
@@ -1462,7 +1461,7 @@ impl Session {
     }
 
     fn capture_snapshot(&self, anchor: &str) -> tokio::task::JoinHandle<()> {
-        if !self.record_snapshots {
+        if self.is_subagent {
             return tokio::spawn(async {});
         }
         let (home, cwd, anchor) = (self.home.clone(), self.cwd.clone(), anchor.to_owned());
@@ -1473,7 +1472,7 @@ impl Session {
     }
 
     fn spawn_end_snapshot(&self, anchor: String) {
-        if !self.record_snapshots {
+        if self.is_subagent {
             return;
         }
         let guard = self.end_snapshots.enter();
@@ -2290,6 +2289,15 @@ impl Session {
 
     async fn handle_meta(&mut self, event: BackendEvent) -> Result<(), String> {
         match event {
+            BackendEvent::PromptCache(cache) => {
+                if !self.is_subagent {
+                    self.turns.emit_extension(
+                        tiechui_protocol::PROMPT_CACHE_EVENT.into(),
+                        serde_json::json!(cache),
+                    );
+                }
+                Ok(())
+            }
             BackendEvent::OptionsNotRestored {
                 model,
                 requested,

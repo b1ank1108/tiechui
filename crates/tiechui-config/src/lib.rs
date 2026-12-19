@@ -125,6 +125,7 @@ pub struct Config {
     /// User configuration only.
     pub network: NetworkConfig,
     pub ask: AskConfig,
+    pub claude: ClaudeConfig,
     pub session: SessionBudgetConfig,
     /// User configuration only.
     pub sessions: SessionsConfig,
@@ -605,6 +606,13 @@ pub struct AskConfig {
     /// Seconds to wait for answers before the agent continues on its own judgment; unset waits.
     #[schemars(range(min = 1, max = 9007199254740991u64))]
     pub auto_continue_after_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeConfig {
+    /// User configuration only. Allow Claude Code to compact long idle sessions before expiry.
+    pub idle_compaction: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -25,6 +25,17 @@
         }
       ]
     },
+    "claude": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ClaudeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "compaction": {
       "default": null,
       "anyOf": [
@@ -226,6 +237,17 @@
         "enabled": {
           "description": "Enable Bot runtime operations on this execution host (default: true).",
           "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClaudeConfig": {
+      "type": "object",
+      "properties": {
+        "idle_compaction": {
+          "description": "User configuration only. Allow Claude Code to compact long idle sessions before expiry.",
+          "default": false,
           "type": "boolean"
         }
       },

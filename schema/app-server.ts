@@ -360,7 +360,7 @@ behind: number, files: Array<CommitFile>, };
 
 export type ConfigUpdateParams = { key: string, value: JsonValue, };
 
-export type ConfigValues = { model: string | null, lightweight_model?: string | null, classifier_model?: string | null, thinking: ThinkingLevel | null, proxy: string | null, no_proxy: string | null, ca_cert: string | null, auto_continue_after_sec: number | null, archive_after_days: number | null, auto_clean_idle_days?: number | null, auto_clean_on_session_delete?: boolean, terminal_shell?: string | null, bots_enabled?: boolean, };
+export type ConfigValues = { model: string | null, lightweight_model?: string | null, classifier_model?: string | null, thinking: ThinkingLevel | null, proxy: string | null, no_proxy: string | null, ca_cert: string | null, auto_continue_after_sec: number | null, claude_idle_compaction: boolean, archive_after_days: number | null, auto_clean_idle_days?: number | null, auto_clean_on_session_delete?: boolean, terminal_shell?: string | null, bots_enabled?: boolean, };
 
 export type ContextItem = { label: string, category: string, source: string, tokens: number, text: string, group: string, json: boolean, };
 
@@ -826,6 +826,8 @@ export type ProjectTaskUnlinkSessionParams = { scope?: TaskScope, project_path?:
 export type ProjectTaskUpdateParams = { scope?: TaskScope, project_path?: string, task_id: string, title?: string, description?: string, status?: ProjectTaskStatus, priority?: ProjectTaskPriority, labels?: Array<string>, steps?: Array<ProjectTaskStepInput>, };
 
 export type ProjectTasksChanged = { scope: TaskScope, project_path?: string, tasks: Array<ProjectTask>, };
+
+export type PromptCacheEvent = { "source": "measured", last_request_at: number, context_tokens: number, ttl_secs: number, } | { "source": "none", last_request_at: number, context_tokens: number, } | { "source": "reset" };
 
 export type PromptDeleteParams = { cwd: string | null, path: string, };
 

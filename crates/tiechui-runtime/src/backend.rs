@@ -392,6 +392,7 @@ pub enum BackendEvent {
     },
     ItemCompleted(BackendItem),
     Plan(SessionPlanView),
+    PromptCache(tiechui_protocol::PromptCacheEvent),
     /// Usage of one model request; send it once per request.
     Usage(TokenUsage),
     /// The model's context window in tokens, when the runtime learns it after `Started`.

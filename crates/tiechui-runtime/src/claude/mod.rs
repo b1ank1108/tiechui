@@ -7,8 +7,8 @@ mod run;
 mod translate;
 mod wire;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,7 +27,7 @@ use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
 use run::{Handshake, Shared, SupervisorCommand, UserWrite, Writer};
-use translate::{CountedMessageIds, Translator};
+use translate::{Translator, UsageHistory};
 
 /// The oldest Claude Code the driver supports: 2.1.322, the only version its frames were
 /// recorded from. The driver relies on `--session-id` and `--resume` in stream-json mode,
@@ -65,6 +65,18 @@ impl Timeouts {
 
 fn debug(message: &str) {
     process::debug("claude", message);
+}
+
+pub(crate) fn cache_now_ms() -> u64 {
+    #[cfg(feature = "fake-runtime")]
+    if let Some(path) = std::env::var_os("CHUI_CLAUDE_CLOCK_FILE") {
+        return std::fs::read_to_string(path)
+            .expect("read Claude test clock")
+            .trim()
+            .parse()
+            .expect("Claude test clock is Unix milliseconds");
+    }
+    tiechui_session::now_ms()
 }
 
 pub struct ClaudeDriver;
@@ -114,7 +126,7 @@ impl Driver for ClaudeDriver {
             params: None,
             session_id: String::new(),
             events: None,
-            counted: CountedMessageIds::default(),
+            usage: Arc::default(),
             catalogue: SharedCatalogue::default(),
             effort: None,
             ultracode: UltracodeFlag::Off,
@@ -214,7 +226,7 @@ struct ClaudeBackend {
     params: Option<StartParams>,
     session_id: String,
     events: Option<mpsc::Sender<BackendEvent>>,
-    counted: CountedMessageIds,
+    usage: Arc<Mutex<UsageHistory>>,
     catalogue: SharedCatalogue,
     effort: Option<String>,
     ultracode: UltracodeFlag,
@@ -350,7 +362,7 @@ impl ClaudeBackend {
             shared.clone(),
             writer.clone(),
             events.clone(),
-            self.counted.clone(),
+            self.usage.clone(),
             self.catalogue.clone(),
             self.timeouts.reap,
             tail.clone(),
@@ -698,6 +710,11 @@ impl Backend for ClaudeBackend {
         let id = self.next_id();
         let run = self.running()?;
         let shared = &run.shared;
+        self.usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_on_success = matches!(input.last(), Some(InputContent::Text { text })
+                if matches!(text.split_whitespace().next(), Some("/clear" | "/compact")));
         shared.interrupt_sent.store(false, Ordering::SeqCst);
         shared.turn_active.store(true, Ordering::SeqCst);
         let first_message = !shared.user_message_sent.swap(true, Ordering::SeqCst);
@@ -885,7 +902,7 @@ mod tests {
             params: None,
             session_id: String::new(),
             events: None,
-            counted: CountedMessageIds::default(),
+            usage: Arc::default(),
             catalogue: SharedCatalogue::default(),
             effort: None,
             ultracode: UltracodeFlag::Off,

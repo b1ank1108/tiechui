@@ -37,6 +37,7 @@ struct Layer {
     tui: TuiLayer,
     network: Option<crate::NetworkConfig>,
     ask: Option<crate::AskConfig>,
+    claude: Option<crate::ClaudeConfig>,
     session: SessionLayer,
     sessions: Option<crate::SessionsConfig>,
     retention: Option<crate::RetentionConfig>,
@@ -172,6 +173,7 @@ pub(crate) const FALLBACK_SECTIONS: &[&str] = &[
     "compaction",
     "tui",
     "ask",
+    "claude",
     "session",
     "sessions",
     "retention",
@@ -444,6 +446,7 @@ fn build_config(
         tui: tui(merged.tui),
         network: merged.network.unwrap_or_default(),
         ask: merged.ask.unwrap_or_default(),
+        claude: merged.claude.unwrap_or_default(),
         session: crate::SessionBudgetConfig {
             max_tool_steps: merged.session.max_tool_steps,
             max_turn_duration_sec: merged.session.max_turn_duration_sec,
@@ -488,6 +491,7 @@ fn strip_user_only(
     }
     for (present, key) in [
         (project_layer.network.take().is_some(), "network"),
+        (project_layer.claude.take().is_some(), "claude"),
         (project_layer.sessions.take().is_some(), "sessions"),
         (project_layer.retention.take().is_some(), "retention"),
         (project_layer.skills.take().is_some(), "skills"),
@@ -931,6 +935,7 @@ fn merge(
     base.permissions = layer.permissions.or(base.permissions.take());
     base.network = layer.network.or(base.network.take());
     base.ask = layer.ask.or(base.ask.take());
+    base.claude = layer.claude.or(base.claude.take());
     base.session.max_tool_steps = layer.session.max_tool_steps.or(base.session.max_tool_steps);
     base.session.max_turn_duration_sec = layer
         .session
