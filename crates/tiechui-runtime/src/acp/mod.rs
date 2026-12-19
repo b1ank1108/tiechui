@@ -1,7 +1,7 @@
 //! Generic ACP (Agent Client Protocol) client over stdio JSON-RPC 2.0.
 //!
-//! Speaks ACP v1 (`initialize`, `session/new`, `session/resume`, `session/load`, `session/prompt`,
-//! `session/cancel`, `session/set_mode`, `session/set_model`, `session/update`,
+//! Speaks ACP v1 (`initialize`, `session/new`, `session/fork`, `session/resume`, `session/load`,
+//! `session/prompt`, `session/cancel`, `session/set_mode`, `session/set_model`, `session/update`,
 //! `session/request_permission`, and `elicitation/create`) behind `Backend`, with `AcpDialect`
 //! hooks for vendor-specific normalization.
 
@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::backend::{
-    Backend, BackendEvent, CommandAction, StartParams, Started, Steered, TurnStart,
+    Backend, BackendEvent, CommandAction, NativeOutcome, StartParams, Started, Steered, TurnStart,
 };
 use crate::process::{self, Process, StderrTail, seconds};
 use crate::registry::resolve_in_path;
@@ -97,7 +97,7 @@ pub struct AcpBackend {
     run: Option<AcpRun>,
     events_tx: Option<mpsc::WeakSender<BackendEvent>>,
     params: Option<StartParams>,
-    concurrent_prompts: bool,
+    init: InitializeInfo,
     available_modes: Vec<String>,
     models: Vec<ModelInfo>,
     current_model: Option<ModelInfo>,
@@ -110,7 +110,7 @@ impl AcpBackend {
             run: None,
             events_tx: None,
             params: None,
-            concurrent_prompts: false,
+            init: InitializeInfo::default(),
             available_modes: Vec::new(),
             models: Vec::new(),
             current_model: None,
@@ -203,11 +203,10 @@ impl AcpBackend {
     ) -> Result<Started, String> {
         let init = self.initialize().await?;
         self.config.dialect.check_initialize(&init)?;
-        self.concurrent_prompts = init.concurrent_prompts;
+        self.init = init;
         let cwd = params.cwd.display().to_string();
         let (session_id, setup, resumed) = self
             .open_acp_session(
-                &init,
                 &cwd,
                 params.resume.as_deref(),
                 params.builtin_mcp.as_ref(),
@@ -287,14 +286,13 @@ impl AcpBackend {
 
     async fn open_acp_session(
         &self,
-        init: &InitializeInfo,
         cwd: &str,
         resume: Option<&str>,
         builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
         allow_new: bool,
     ) -> Result<(String, SessionSetupWire, bool), String> {
         if let Some(target_id) = resume {
-            match self.try_reopen(init, cwd, target_id, builtin_mcp).await {
+            match self.try_reopen(cwd, target_id, builtin_mcp).await {
                 Ok(Some(setup)) => return Ok((target_id.to_owned(), setup, true)),
                 Ok(None) if !allow_new => {
                     return Err(format!(
@@ -306,18 +304,18 @@ impl AcpBackend {
                 Err(fatal) => return Err(fatal),
             }
         }
-        let (id, setup) = self.call_session_new(cwd, builtin_mcp).await?;
+        let (id, setup) = self.create_session(cwd, None, builtin_mcp).await?;
+        self.running()?.shared.set_session(id.clone());
         Ok((id, setup, false))
     }
 
     async fn try_reopen(
         &self,
-        init: &InitializeInfo,
         cwd: &str,
         session_id: &str,
         builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
     ) -> Result<Option<SessionSetupWire>, String> {
-        let methods = reopen_methods(init);
+        let methods = reopen_methods(&self.init);
         if methods.is_empty() {
             return Ok(None);
         }
@@ -380,32 +378,40 @@ impl AcpBackend {
         }
     }
 
-    async fn call_session_new(
+    async fn create_session(
         &self,
         cwd: &str,
+        fork_from: Option<&str>,
         builtin_mcp: Option<&crate::backend::BuiltinMcpConfig>,
     ) -> Result<(String, SessionSetupWire), String> {
         let run = self.running()?;
         let peer = self.config.dialect.provider_id();
+        let method = if fork_from.is_some() {
+            "session/fork"
+        } else {
+            "session/new"
+        };
         let raw = run
             .rpc
             .call(
-                "session/new",
-                wire::session_params(cwd, None, builtin_mcp),
+                method,
+                wire::session_params(cwd, fork_from, builtin_mcp),
                 self.config.timeouts.session,
             )
             .await
             .map_err(|err| match err {
-                CallError::Rpc(rpc_err) => self.format_rpc_error("session/new", &rpc_err),
-                other => other.describe(peer, "session/new"),
+                CallError::Rpc(rpc_err) => self.format_rpc_error(method, &rpc_err),
+                other => other.describe(peer, method),
             })?;
-        let setup = parse_setup(peer, "session/new", raw)?;
+        let setup = parse_setup(peer, method, raw)?;
         let session_id = setup
             .session_id
             .clone()
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| format!("{peer} session/new returned no sessionId"))?;
-        run.shared.set_session(session_id.clone());
+            .ok_or_else(|| format!("{peer} {method} returned no sessionId"))?;
+        if fork_from == Some(session_id.as_str()) {
+            return Err(format!("{peer} {method} returned the source sessionId"));
+        }
         Ok((session_id, setup))
     }
 
@@ -765,6 +771,29 @@ impl Backend for AcpBackend {
         }
     }
 
+    async fn fork_thread(
+        &mut self,
+        _last_turn_id: Option<&str>,
+        at_tip: bool,
+    ) -> Result<NativeOutcome<String>, String> {
+        if !at_tip || !self.init.fork_session {
+            return Ok(NativeOutcome::Handoff);
+        }
+        let session_id = self.session_id()?;
+        let params = self
+            .params
+            .as_ref()
+            .ok_or("ACP backend was never started")?;
+        let (id, _) = self
+            .create_session(
+                &params.cwd.display().to_string(),
+                Some(&session_id),
+                params.builtin_mcp.as_ref(),
+            )
+            .await?;
+        Ok(NativeOutcome::Native(id))
+    }
+
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
         self.start_turn_with_handoff(input, None).await
     }
@@ -790,7 +819,7 @@ impl Backend for AcpBackend {
     }
 
     fn check_steering(&self, _: SteeringMode) -> Result<(), QueueError> {
-        if self.concurrent_prompts {
+        if self.init.concurrent_prompts {
             Ok(())
         } else {
             Err(QueueError::InterruptRequired)

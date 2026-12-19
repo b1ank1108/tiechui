@@ -86,16 +86,14 @@ pub struct InitializeWire {
 
 impl InitializeWire {
     pub fn into_info(self) -> InitializeInfo {
+        let capabilities = self.agent_capabilities;
         InitializeInfo {
             protocol_version: self.protocol_version.unwrap_or(ACP_PROTOCOL_VERSION),
             agent_version: self.agent_info.and_then(|i| i.version),
-            concurrent_prompts: self.agent_capabilities.prompt_capabilities.concurrent,
-            load_session: self.agent_capabilities.load_session,
-            resume_session: self
-                .agent_capabilities
-                .session_capabilities
-                .resume
-                .is_some(),
+            concurrent_prompts: capabilities.prompt_capabilities.concurrent,
+            load_session: capabilities.load_session,
+            resume_session: capabilities.session_capabilities.resume.is_some(),
+            fork_session: capabilities.session_capabilities.fork.is_object(),
         }
     }
 }
@@ -118,6 +116,7 @@ pub struct PromptCapabilitiesWire {
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionCapabilitiesWire {
     pub resume: Option<Value>,
+    pub fork: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
