@@ -2,7 +2,7 @@
 //!
 //! Each open external session gets a per-session `BuiltinMcpLease` with a random Bearer token
 //! bound to `(thread_id, cwd, runtime, is_bot)`. Core tools (`subagent*`, `set_plan`, `task_*`,
-//! `tool_search`) are always listed; `bot_*` tools follow Tool Gateway deferred loading unless
+//! `tool_search`) are always listed; `bot_*` and `room_*` tools follow deferred loading unless
 //! the session belongs to a bot or unlocks them via `tool_search`.
 
 use std::collections::{HashMap, HashSet};
@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::bot_sessions::{constant_time_eq, generate_secret_token};
 use super::{Server, lock};
-use crate::bot::{BotSessionAction, BotSessionHost as _};
+use crate::bot::{BotSessionAction, BotSessionHost as _, group_cli};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
 
@@ -622,7 +622,9 @@ impl BuiltinMcpHub {
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
             "tool_search" => self.tool_search(lease, &arguments),
-            other if other.starts_with("bot_") => self.tool_bot(lease, other, &arguments).await,
+            other if other.starts_with("bot_") || other.starts_with("room_") => {
+                self.tool_bot(lease, other, &arguments).await
+            }
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
     }
@@ -831,12 +833,28 @@ impl BuiltinMcpHub {
             "bot_worktree_stop" => BotSessionAction::WorktreeStop(
                 serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
             ),
-            other => return Err(format!("Unknown bot tool '{other}'")),
+            other => {
+                let (kind, ..) = group_cli::specs()
+                    .into_iter()
+                    .find(|(_, name, ..)| *name == other)
+                    .ok_or_else(|| format!("Unknown bot tool '{other}'"))?;
+                group_cli::tool_action(kind, arguments).map_err(|e| e.to_string())?
+            }
         };
+        let read_history = matches!(
+            action,
+            BotSessionAction::Group(crate::bot::GroupAction::Read(_))
+        );
         let result = server
             .bot_sessions
             .execute(&lease.thread_id.0, action)
             .await?;
+        if read_history {
+            return Ok(ToolReply::ok(
+                result["history"].as_str().unwrap_or_default().to_owned(),
+                Some(result),
+            ));
+        }
         Ok(ToolReply::json(result))
     }
 
@@ -2063,7 +2081,7 @@ fn core_tool_defs() -> Vec<Value> {
 }
 
 fn deferred_tool_defs() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "bot_session_list",
             "description": "List active and recent sessions across Tiechui bots.",
@@ -2122,7 +2140,11 @@ fn deferred_tool_defs() -> Vec<Value> {
             "description": "Stop a running bot worktree session.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
-    ]
+    ];
+    tools.extend(group_cli::specs().into_iter().map(|(_, name, description, schema)| {
+        json!({ "name": name, "description": description, "inputSchema": schema })
+    }));
+    tools
 }
 
 fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
@@ -2301,11 +2323,15 @@ fn json_response(status: StatusCode, session_id: &str, body: Value) -> Response 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app_server::Server;
 
-    async fn mcp_post(url: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    pub(in crate::app_server) async fn mcp_post(
+        url: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let client = reqwest::Client::new();
         let mut req = client.post(url).json(&body);
         if let Some(tok) = token {

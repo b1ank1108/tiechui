@@ -11,12 +11,34 @@ fn last_prompt(request: &wiremock::Request) -> (String, bool) {
     (text.to_owned(), messages.last().unwrap()["role"] == "tool")
 }
 
-fn trigger(prompt: &str) -> &str {
+fn chain(prompt: &str) -> &str {
     prompt
-        .rsplit("</quoted_room_history>")
-        .next()
+        .split_once("<quoted_room_history>\n")
         .unwrap()
-        .trim()
+        .1
+        .split_once("\n未读目录\n")
+        .unwrap()
+        .0
+}
+
+fn trigger(prompt: &str) -> &str {
+    let chain = chain(prompt);
+    chain
+        .rsplit_once(&format!("\n#{} ", trigger_seq(prompt)))
+        .unwrap()
+        .1
+}
+
+fn trigger_seq(prompt: &str) -> u64 {
+    chain(prompt)
+        .split_once("本次触发 #")
+        .unwrap()
+        .1
+        .split_once('）')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap()
 }
 
 fn sse(body: String) -> ResponseTemplate {
@@ -29,13 +51,13 @@ fn assign() -> String {
     sse_tool_calls(&[
         (
             "task",
-            "bot_group_handoff",
-            json!({"to":"开发","task":"实现登录，参考 @测试 的建议"}),
+            "room_post",
+            json!({"intent":"handoff","to":"开发","text":"实现登录，参考 @测试 的建议"}),
         ),
         (
             "review",
-            "bot_group_ask",
-            json!({"to":"测试","question":"复核登录方案"}),
+            "room_post",
+            json!({"intent":"ask","to":"测试","text":"复核登录方案"}),
         ),
     ])
 }
@@ -149,7 +171,7 @@ impl Room {
 
 fn requests(rows: &[Value]) -> Vec<&Value> {
     rows.iter()
-        .filter(|m| !m["peer_request"].is_null())
+        .filter(|m| matches!(m["intent"].as_str(), Some("ask" | "handoff")))
         .collect()
 }
 
@@ -160,7 +182,108 @@ fn results(rows: &[Value]) -> Vec<&Value> {
 }
 
 #[tokio::test]
-async fn bot_group_peer_requests_join_after_creator_and_silent_ask() {
+async fn bot_group_room_read_scopes_all_three_modes_to_the_active_thread() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if tool {
+            return sse(sse_chat("已核对")).set_delay(Duration::from_secs(3));
+        }
+        if prompt.contains("拉取全文") {
+            return sse(sse_tool_calls(&[
+                ("pick", "room_read", json!({"seqs":[1, 3]})),
+                ("chain", "room_read", json!({"ancestors_of":3})),
+                ("after", "room_read", json!({"since":1})),
+                ("other", "room_read", json!({"seqs":[4]})),
+                (
+                    "override",
+                    "room_read",
+                    json!({"seqs":[1], "thread_id":"other"}),
+                ),
+                ("mixed", "room_read", json!({"seqs":[1],"since":1})),
+            ]));
+        }
+        sse(sse_chat(if prompt.contains("子话题正文") {
+            "成员全文"
+        } else {
+            "主房间私有"
+        }))
+    })
+    .await;
+    for text in ["主房间第一条", "主房间第二条"] {
+        room.send(text).await;
+        room.settled().await;
+    }
+    let sub = room
+        .client
+        .ok("bots/groups/create_thread", room.params.clone())
+        .await;
+    room.params["thread_id"] = sub["thread"]["id"].clone();
+    room.members = sub["thread"]["members"].clone();
+    room.send("子话题正文\n第二行").await;
+    room.settled().await;
+    room.send("拉取全文 #2").await;
+    room.wait(|rows| rows[1]["turns"][0]["status"] == "running")
+        .await;
+    let selected = room.cli(0, &["read", "--seqs", "1,3"]).await.unwrap();
+    let chain = room.cli(0, &["read", "--ancestors-of", "3"]).await.unwrap();
+    let after = room.cli(0, &["read", "--since", "1"]).await.unwrap();
+    assert!(
+        room.cli(0, &["read", "--seqs", "4"])
+            .await
+            .unwrap_err()
+            .contains("本房间")
+    );
+    assert!(
+        room.cli(0, &["read", "--since", "1", "--seqs", "1"])
+            .await
+            .is_err()
+    );
+    room.settled().await;
+    let calls = room.mock.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&calls.last().unwrap().body).unwrap();
+    let output = |id: &str| {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    for (id, cli, expected) in [
+        (
+            "pick",
+            selected,
+            "#1 用户 子话题正文\n第二行\n#3 用户 拉取全文 #2\n",
+        ),
+        (
+            "chain",
+            chain,
+            "#1 用户 子话题正文\n第二行\n#2 产品 成员全文\n#3 用户 拉取全文 #2\n",
+        ),
+        ("after", after, "#2 产品 成员全文\n#3 用户 拉取全文 #2\n"),
+    ] {
+        let expected = format!("<quoted_room_history>\n{expected}</quoted_room_history>");
+        assert_eq!(cli["history"], expected);
+        assert_eq!(output(id), expected);
+    }
+    assert!(output("other").contains("本房间"));
+    for id in ["other", "override", "mixed"] {
+        assert!(!output(id).contains("主房间私有"));
+        assert!(!output(id).contains("<quoted_room_history>"));
+    }
+    assert!(
+        room.cli(0, &["read", "--since", "0"])
+            .await
+            .unwrap_err()
+            .contains("只能在群聊成员的回合中使用")
+    );
+    assert!(room.client.finish().await.success());
+}
+
+#[tokio::test]
+async fn bot_group_requests_join_after_creator_and_silent_ask() {
     let mut room = Room::new(|req: &wiremock::Request| {
         let (prompt, tool) = last_prompt(req);
         let text = trigger(&prompt);
@@ -170,7 +293,7 @@ async fn bot_group_peer_requests_join_after_creator_and_silent_ask() {
         if text.contains("已回答") || text.contains("未作答") {
             return sse(sse_chat("汇总完成"));
         }
-        if text.contains("rq-") {
+        if text.contains("[ask]") || text.contains("[handoff]") {
             return sse(sse_chat(if text.contains("实现登录") {
                 "实现完成"
             } else if text.contains("静默") {
@@ -182,8 +305,8 @@ async fn bot_group_peer_requests_join_after_creator_and_silent_ask() {
         if text.contains("静默") {
             return sse(sse_tool_calls(&[(
                 "quiet",
-                "bot_group_ask",
-                json!({"to":"测试","question":"静默检查"}),
+                "room_post",
+                json!({"intent":"ask","to":"测试","text":"静默检查"}),
             )]));
         }
         sse(assign())
@@ -209,15 +332,27 @@ async fn bot_group_peer_requests_join_after_creator_and_silent_ask() {
             < wake["turns"][0]["snapshot_event_seq"].as_u64().unwrap()
     );
     for m in requests(&rows) {
-        let r = &m["peer_request"];
-        assert_eq!(m["id"], r["id"]);
+        let r = &m["request_view"];
+        assert_eq!(m["refs"], json!([root["seq"]]));
         assert_eq!(m["author"]["bot_id"], room.members[0]["bot_id"]);
         assert_eq!(m["root_message_id"], root["id"]);
         assert_eq!(m["root_seq"], root["seq"]);
         assert!(m["mention_spans"].is_null());
-        assert_eq!(r["delivered_in"], wake["id"]);
-        assert_eq!(m["turns"][0]["bot_id"], r["to_bot_id"]);
-        let (status, result) = if r["kind"] == "ask" {
+        assert!(
+            wake["notice"]["request_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&m["id"])
+        );
+        assert!(
+            wake["refs"]
+                .as_array()
+                .unwrap()
+                .contains(&m["turns"][0]["seq"])
+        );
+        assert_eq!(m["turns"][0]["refs"], json!([m["seq"]]));
+        assert_eq!(m["turns"][0]["bot_id"], m["to"]);
+        let (status, result) = if m["intent"] == "ask" {
             ("answered", "方案可行")
         } else {
             ("done", "实现完成")
@@ -231,19 +366,19 @@ async fn bot_group_peer_requests_join_after_creator_and_silent_ask() {
     for req in calls.iter().skip(1) {
         let (prompt, tool) = last_prompt(req);
         if !tool {
-            eprintln!("群聊回合输入\n{prompt}\n");
-            assert!(trigger(&prompt).contains("重构登录模块"));
+            assert!(chain(&prompt).contains("重构登录模块"));
         }
     }
     room.send("静默").await;
     let rows = room.settled().await;
-    assert_eq!(requests(&rows)[2]["peer_request"]["status"], "unanswered");
+    assert_eq!(requests(&rows)[2]["request_view"]["status"], "unanswered");
+    assert!(requests(&rows)[2]["turns"][0]["seq"].is_null());
     assert_eq!(results(&rows).len(), 2);
     assert!(room.client.finish().await.success());
 }
 
 #[tokio::test]
-async fn bot_group_peer_roots_overlap_without_mixing_results() {
+async fn bot_group_roots_overlap_without_mixing_results() {
     let mut room = Room::new(|req: &wiremock::Request| {
         let (prompt, tool) = last_prompt(req);
         let text = trigger(&prompt);
@@ -253,8 +388,8 @@ async fn bot_group_peer_roots_overlap_without_mixing_results() {
         if text.contains("已完成") {
             return sse(sse_chat("已汇总"));
         }
-        if text.contains("rq-") {
-            return sse(sse_chat(if text.contains("注册页") {
+        if text.contains("[handoff]") {
+            return sse(sse_chat(if chain(&prompt).contains("注册页") {
                 "注册修复"
             } else {
                 "登录修复"
@@ -263,8 +398,8 @@ async fn bot_group_peer_roots_overlap_without_mixing_results() {
         }
         sse(sse_tool_calls(&[(
             "task",
-            "bot_group_handoff",
-            json!({"to":"开发","task":"修复页面"}),
+            "room_post",
+            json!({"intent":"handoff","to":"开发","text":"修复页面"}),
         )]))
     })
     .await;
@@ -293,16 +428,16 @@ async fn bot_group_peer_roots_overlap_without_mixing_results() {
         let prompts: Vec<_> = calls
             .iter()
             .map(|req| last_prompt(req).0)
-            .filter(|p| trigger(p) == text)
+            .filter(|p| trigger(p) == format!("系统 {text}"))
             .collect();
         assert_eq!(prompts.len(), 1);
-        assert!(!prompts[0].contains(no));
+        assert!(!chain(&prompts[0]).contains(no));
     }
     assert!(room.client.finish().await.success());
 }
 
 #[tokio::test]
-async fn bot_group_peer_reports_native_cli_and_member_stop() {
+async fn bot_group_blocked_via_native_cli_and_member_stop() {
     for native in [true, false] {
         let mut room = Room::new(move |req: &wiremock::Request| {
             let (prompt, tool) = last_prompt(req);
@@ -313,12 +448,11 @@ async fn bot_group_peer_reports_native_cli_and_member_stop() {
             if text.contains("受阻") && text.contains("已被用户停止") {
                 return sse(sse_chat("等待决定"));
             }
-            if text.contains("rq-") {
+            if text.contains("[handoff]") || text.contains("[ask]") {
                 if native && text.contains("实现登录") {
-                    let (_, request) = text.split_once("请求 ID：").unwrap();
-                    let (id, _) = request.split_once('）').unwrap();
-                    let args = json!({"request_id":id,"status":"blocked","result":"缺少测试账号"});
-                    return sse(sse_tool_calls(&[("report", "bot_group_report", args)]));
+                    let seq = trigger_seq(&prompt);
+                    let args = json!({"refs":[seq],"intent":"blocked","text":"缺少测试账号"});
+                    return sse(sse_tool_calls(&[("report", "room_post", args)]));
                 }
                 return sse(sse_chat("迟到回复")).set_delay(Duration::from_secs(4));
             }
@@ -332,18 +466,24 @@ async fn bot_group_peer_reports_native_cli_and_member_stop() {
                 reqs.len() == 2
                     && reqs.iter().all(|m| {
                         m["turns"][0]["status"] == "running"
-                            || m["peer_request"]["status"] == "blocked"
+                            || m["request_view"]["status"] == "blocked"
                     })
             })
             .await;
-        let id = requests(&rows)
+        let seq = requests(&rows)
             .into_iter()
-            .find(|m| m["peer_request"]["kind"] == "handoff")
-            .unwrap()["id"]
-            .as_str()
-            .unwrap();
+            .find(|m| m["intent"] == "handoff")
+            .unwrap()["seq"]
+            .to_string();
         if !native {
-            let cmd = ["report", id, "--status", "blocked", "缺少测试账号"];
+            let cmd = [
+                "post",
+                "缺少测试账号",
+                "--refs",
+                &seq,
+                "--intent",
+                "blocked",
+            ];
             assert!(
                 room.cli(2, &cmd)
                     .await
@@ -353,16 +493,19 @@ async fn bot_group_peer_reports_native_cli_and_member_stop() {
             assert_eq!(room.cli(1, &cmd).await.unwrap()["status"], "blocked");
             assert!(room.cli(1, &cmd).await.unwrap_err().contains("请求已结束"));
             assert!(
-                room.cli(1, &["ask", "开发", "问题"])
+                room.cli(1, &["post", "问题", "--intent", "ask", "--to", "开发"])
                     .await
                     .unwrap_err()
                     .contains("不能向自己提问或交办")
             );
             assert!(
-                room.cli(1, &["handoff", "陌生人", "任务"])
-                    .await
-                    .unwrap_err()
-                    .contains("对方不在本房间")
+                room.cli(
+                    1,
+                    &["post", "任务", "--intent", "handoff", "--to", "陌生人"]
+                )
+                .await
+                .unwrap_err()
+                .contains("对方不在本房间")
             );
         }
         let mut stop = room.params.clone();
@@ -372,13 +515,13 @@ async fn bot_group_peer_reports_native_cli_and_member_stop() {
         assert!(
             requests(&rows)
                 .iter()
-                .all(|m| m["peer_request"]["status"] == "blocked")
+                .all(|m| m["request_view"]["status"] == "blocked")
         );
         assert_eq!(results(&rows).len(), 1);
         let text = results(&rows)[0]["text"].as_str().unwrap();
         assert!(text.contains("缺少测试账号") && text.contains("已被用户停止"));
         assert!(
-            room.cli(1, &["ask", "测试", "问题"])
+            room.cli(1, &["post", "问题", "--intent", "ask", "--to", "测试"])
                 .await
                 .unwrap_err()
                 .contains("只能在群聊成员的回合中使用")
@@ -388,7 +531,79 @@ async fn bot_group_peer_reports_native_cli_and_member_stop() {
 }
 
 #[tokio::test]
-async fn bot_group_peer_stop_and_late_cli_report() {
+async fn bot_group_explicit_results_outlive_turn_replies_and_subsequent_stops() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if tool {
+            return sse(sse_chat("回合结束时的普通发言"));
+        }
+        let text = trigger(&prompt);
+        if text.starts_with("系统 ") {
+            return sse(sse_chat("结果已汇总"));
+        }
+        if text.contains("[ask]") || text.contains("[handoff]") {
+            let (intent, result) = if text.contains("[ask]") {
+                ("blocked", "缺少设计稿")
+            } else {
+                ("done", "登录已实现")
+            };
+            return sse(sse_tool_calls(&[(
+                "report",
+                "room_post",
+                json!({"intent":intent, "refs":[trigger_seq(&prompt)], "text":result}),
+            )]));
+        }
+        sse(assign())
+    })
+    .await;
+    room.send("重构登录模块").await;
+    let rows = room.settled().await;
+    assert_eq!(requests(&rows).len(), 2);
+    assert_eq!(results(&rows).len(), 1);
+    let summary = results(&rows)[0];
+    assert_eq!(summary["turns"][0]["reply"], "结果已汇总");
+    assert_eq!(summary["refs"].as_array().unwrap().len(), 2);
+    for request in requests(&rows) {
+        let (status, text) = if request["intent"] == "ask" {
+            ("blocked", "缺少设计稿")
+        } else {
+            ("done", "登录已实现")
+        };
+        assert_eq!(
+            request["request_view"],
+            json!({"status":status,"result":text})
+        );
+        let report = rows.iter().find(|r| r["intent"] == status).unwrap();
+        assert_eq!(report["author"]["bot_id"], request["to"]);
+        assert_eq!(report["refs"], json!([request["seq"]]));
+        assert!(summary["refs"].as_array().unwrap().contains(&report["seq"]));
+        assert!(report["turns"].as_array().unwrap().is_empty());
+    }
+    let stopped = room
+        .client
+        .ok("bots/groups/stop", room.params.clone())
+        .await;
+    let last = summary["turns"][0]["seq"].as_u64().unwrap();
+    assert!(
+        stopped["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["stopped_through_seq"].as_u64().unwrap() >= last)
+    );
+    let after = room.settled().await;
+    assert_eq!(requests(&after), requests(&rows));
+    assert_eq!(results(&after).len(), 1);
+    let log = std::fs::read_to_string(
+        Path::new(stopped["path"].as_str().unwrap()).join("messages.jsonl"),
+    )
+    .unwrap();
+    assert!(!log.contains("request_view"));
+    assert!(room.client.finish().await.success());
+}
+
+#[tokio::test]
+async fn bot_group_stop_and_late_cli_report() {
     let mut room = Room::new(|_: &wiremock::Request| {
         sse(sse_chat("回合结束")).set_delay(Duration::from_secs(2))
     })
@@ -396,30 +611,68 @@ async fn bot_group_peer_stop_and_late_cli_report() {
     room.send("执行").await;
     room.wait(|rows| rows[0]["turns"][0]["status"] == "running")
         .await;
-    let request = room.cli(0, &["handoff", "开发", "实现"]).await.unwrap();
+    let request = room
+        .cli(0, &["post", "实现", "--intent", "handoff", "--to", "开发"])
+        .await
+        .unwrap();
+    let ask = room
+        .cli(0, &["post", "核对", "--intent", "ask", "--to", "测试"])
+        .await
+        .unwrap();
+    room.wait(|rows| {
+        rows[1]["turns"][0]["status"] == "running" && rows[2]["turns"][0]["status"] == "running"
+    })
+    .await;
     room.client
         .ok("bots/groups/stop", room.params.clone())
         .await;
     let rows = room.settled().await;
-    assert_eq!(requests(&rows)[0]["peer_request"]["status"], "canceled");
+    assert_eq!(requests(&rows)[0]["request_view"]["status"], "canceled");
+    assert_eq!(requests(&rows)[1]["seq"], ask["seq"]);
+    assert_eq!(requests(&rows)[1]["request_view"]["status"], "canceled");
     room.send("@开发 记录结果").await;
     room.wait(|rows| rows.last().unwrap()["turns"][0]["status"] == "running")
         .await;
     room.cli(
         1,
         &[
-            "report",
-            request["request_id"].as_str().unwrap(),
+            "post",
             "迟到的结果",
+            "--intent",
+            "done",
+            "--refs",
+            &request["seq"].to_string(),
         ],
     )
     .await
     .unwrap();
     let rows = room.settled().await;
-    let r = &requests(&rows)[0]["peer_request"];
+    let r = &requests(&rows)[0]["request_view"];
+    assert_eq!(r["status"], "canceled");
     assert_eq!(r["late"], true);
     assert_eq!(r["result"], "迟到的结果");
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[4]["intent"], "done");
+    assert_eq!(rows[4]["refs"], json!([request["seq"]]));
+    assert!(results(&rows).is_empty());
+    room.client
+        .ok("bots/groups/stop", room.params.clone())
+        .await;
+    assert!(room.client.finish().await.success());
+    room.client = spawn_app_server(room.temp.path(), &room.home, room.temp.path());
+    let reloaded = room.settled().await;
+    assert_eq!(reloaded[1]["request_view"], *r);
+    let mut retry = room.params.clone();
+    retry["operation_id"] = reloaded[1]["turns"][0]["operation_id"].clone();
+    let retried = room.client.ok("bots/groups/retry_turn", retry).await;
+    assert_eq!(retried["message"]["request_view"]["status"], "open");
+    let finished = room.settled().await;
+    assert_eq!(
+        finished[1]["request_view"],
+        json!({"status":"done","result":"回合结束"})
+    );
+    assert_eq!(finished[2]["request_view"]["status"], "canceled");
+    assert!(results(&finished).is_empty());
     assert!(room.client.finish().await.success());
 }
 
@@ -433,7 +686,10 @@ async fn bot_group_cli_ask_by_id_and_report_after_initiator_stop() {
     room.wait(|rows| rows[0]["turns"][0]["status"] == "running")
         .await;
     let target = room.members[1]["bot_id"].as_str().unwrap();
-    let request = room.cli(0, &["ask", target, "能否发布"]).await.unwrap();
+    let request = room
+        .cli(0, &["post", "能否发布", "--intent", "ask", "--to", target])
+        .await
+        .unwrap();
     assert_eq!(request["status"], "open");
     room.wait(|rows| rows[1]["turns"][0]["status"] == "running")
         .await;
@@ -444,23 +700,28 @@ async fn bot_group_cli_ask_by_id_and_report_after_initiator_stop() {
         .cli(
             1,
             &[
-                "report",
-                request["request_id"].as_str().unwrap(),
+                "post",
                 "可以发布",
+                "--intent",
+                "done",
+                "--refs",
+                &request["seq"].to_string(),
             ],
         )
         .await
         .unwrap();
     assert_eq!(reported["status"], "answered");
     let rows = room.settled().await;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1]["peer_request"]["result"], "可以发布");
-    assert!(rows[1]["peer_request"]["delivered_in"].is_null());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["request_view"]["status"], "answered");
+    assert_eq!(rows[1]["request_view"]["result"], "可以发布");
+    assert_eq!(rows[2]["refs"], json!([request["seq"]]));
+    assert!(results(&rows).is_empty());
     assert!(room.client.finish().await.success());
 }
 
 #[tokio::test]
-async fn bot_group_peer_rounds_and_relays_share_budget() {
+async fn bot_group_request_rounds_and_relays_share_budget() {
     let rounds = std::sync::atomic::AtomicUsize::new(0);
     let mut room = Room::new(move |req: &wiremock::Request| {
         let (prompt, tool) = last_prompt(req);
@@ -468,10 +729,10 @@ async fn bot_group_peer_rounds_and_relays_share_budget() {
         if tool {
             return sse(sse_chat("等待结果"));
         }
-        if text.contains("rq-") {
+        if text.contains("[ask]") {
             return sse(sse_chat(&"验".repeat(4001)));
         }
-        if text.contains("点名请你接力") {
+        if text.contains("点名 开发") {
             return sse(sse_chat("接力完成"));
         }
         let round = rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -480,8 +741,8 @@ async fn bot_group_peer_rounds_and_relays_share_budget() {
         }
         sse(sse_tool_calls(&[(
             &format!("ask-{round}"),
-            "bot_group_ask",
-            json!({"to":"测试","question":format!("确认第{round}项")}),
+            "room_post",
+            json!({"intent":"ask","to":"测试","text":format!("确认第{round}项")}),
         )]))
     })
     .await;
@@ -490,9 +751,9 @@ async fn bot_group_peer_rounds_and_relays_share_budget() {
     assert_eq!(requests(&rows).len(), 8);
     assert_eq!(results(&rows).len(), 8);
     for (request, wake) in requests(&rows).into_iter().zip(results(&rows)) {
-        assert_eq!(request["peer_request"]["delivered_in"], wake["id"]);
+        assert_eq!(wake["refs"], json!([request["turns"][0]["seq"]]));
         assert_eq!(
-            request["peer_request"]["result"]
+            request["request_view"]["result"]
                 .as_str()
                 .unwrap()
                 .chars()
@@ -588,8 +849,10 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
     for case in ["thread", "room", "cancel", "deleted", "unlinked"] {
         let mut room = Room::new(|req: &wiremock::Request| {
             let (prompt, tool) = last_prompt(req);
-            let text = trigger(&prompt);
             if req.url.path().contains("/beta/") {
+                if prompt.contains("追加独立工作") {
+                    return sse(sse_chat("第二次工作完成"));
+                }
                 if tool {
                     return sse(sse_chat("后台已完成"));
                 }
@@ -602,9 +865,12 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             if tool {
                 return sse(sse_chat("已派出"));
             }
+            let text = trigger(&prompt);
             if text.contains("bot_worktree_notification") {
                 return sse(sse_chat(if text.contains("waiting_approval") {
                     "等待审批"
+                } else if text.contains("第二次工作完成") {
+                    "追加验收通过"
                 } else {
                     "开发验收通过"
                 }));
@@ -612,7 +878,7 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             if text.contains("开发验收通过") {
                 return sse(sse_chat("产品汇总"));
             }
-            if text.contains("rq-") || text.contains("独立工作") {
+            if text.contains("[handoff]") || text.contains("独立工作") {
                 return sse(sse_tool_calls(&[(
                     "start",
                     "bot_worktree_start",
@@ -621,8 +887,8 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             }
             sse(sse_tool_calls(&[(
                 "task",
-                "bot_group_handoff",
-                json!({"to":"开发","task":"派发工作"}),
+                "room_post",
+                json!({"intent":"handoff","to":"开发","text":"派发工作"}),
             )]))
         })
         .await;
@@ -677,12 +943,10 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             assert!(waiting["root_message_id"].is_null());
         } else {
             let task = requests(&rows)[0];
-            assert_eq!(
-                task["peer_request"]["worktree_session_ids"],
-                json!([worker])
-            );
+            assert_eq!(task["worktree_session_ids"], json!([worker]));
             assert_eq!(task["turns"][0]["status"], "completed");
-            assert_eq!(task["peer_request"]["status"], "open");
+            assert_eq!(task["request_view"]["status"], "open");
+            assert_eq!(waiting["refs"], json!([task["seq"]]));
             assert_eq!(waiting["notice"]["request_id"], task["id"]);
         }
         let EventKind::ApprovalRequested { approval_id, .. } =
@@ -736,11 +1000,15 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             );
         } else if case == "cancel" {
             let after = room
-                .wait(|rows| requests(rows)[0]["peer_request"]["late"] == true)
+                .wait(|rows| requests(rows)[0]["request_view"]["late"] == true)
                 .await;
-            assert_eq!(after.len(), rows.len());
-            assert_eq!(requests(&after)[0]["peer_request"]["status"], "canceled");
-            assert_eq!(requests(&after)[0]["peer_request"]["result"], "后台已完成");
+            assert_eq!(after.len(), rows.len() + 1);
+            let late = after.last().unwrap();
+            assert_eq!(late["refs"], json!([requests(&after)[0]["seq"]]));
+            assert_eq!(late["turns"], json!([]));
+            assert!(results(&after).is_empty());
+            assert_eq!(requests(&after)[0]["request_view"]["status"], "canceled");
+            assert_eq!(requests(&after)[0]["request_view"]["result"], "后台已完成");
         } else {
             room.wait(|rows| !results(rows).is_empty()).await;
             let after = room.settled().await;
@@ -754,13 +1022,45 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
                 completed["turns"][0]["session_id"],
                 room.members[1]["session_id"]
             );
-            assert_eq!(requests(&after)[0]["peer_request"]["status"], "done");
+            assert_eq!(completed["refs"], json!([requests(&after)[0]["seq"]]));
             assert_eq!(
-                requests(&after)[0]["peer_request"]["result"],
+                results(&after)[0]["refs"],
+                json!([completed["turns"][0]["seq"]])
+            );
+            assert_eq!(requests(&after)[0]["request_view"]["status"], "done");
+            assert_eq!(
+                requests(&after)[0]["request_view"]["result"],
                 "开发验收通过"
             );
             assert_eq!(results(&after).len(), 1);
             assert_eq!(results(&after)[0]["turns"][0]["reply"], "产品汇总");
+            if case == "room" {
+                let sessions = room.client.ok("session/list", json!({"cwd":repo})).await;
+                let session = sessions
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["thread_id"] == worker)
+                    .unwrap();
+                room.client
+                    .ok("session/open", json!({"path":session["path"]}))
+                    .await;
+                room.client
+                    .ok(
+                        "session/submit",
+                        json!({"thread_id":worker, "op":user_input("追加独立工作")}),
+                    )
+                    .await;
+                let later = room
+                    .wait(|rows| rows.last().unwrap()["turns"][0]["reply"] == "追加验收通过")
+                    .await;
+                assert_eq!(
+                    requests(&later)[0]["request_view"]["result"],
+                    "开发验收通过"
+                );
+                assert!(later.last().unwrap()["notice"]["request_id"].is_null());
+                assert_eq!(results(&later).len(), 1);
+            }
         }
         if case != "deleted" {
             assert_eq!(std::fs::read(main_path).unwrap(), main_before);

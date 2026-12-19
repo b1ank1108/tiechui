@@ -121,7 +121,8 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        peer_request: None,
+        request_stop: None,
+        worktree_session_ids: vec![],
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
@@ -175,7 +176,10 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
     assert!(frozen_msgs[0].turns[0].revoked);
     assert!(frozen_msgs[0].turns[0].frozen_turn.is_some());
 
-    let (page, has_earlier) = read_group_room_page(&created.path, None, None, 10).unwrap();
+    let (page, has_earlier) = read_group_room_page(&created.path, None, None, 10, |_| {
+        tiechui_workspace::BotGroupRequestContext::Turn
+    })
+    .unwrap();
     assert!(!has_earlier);
     assert_eq!(page.len(), 1);
     assert!(page[0].turns[0].revoked);
@@ -445,7 +449,7 @@ fn unclosed_fence_masks_trailing_mentions() {
 }
 
 #[test]
-fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
+fn quoted_history_escapes_delimiters_and_limits_unread_excerpts() {
     let m1 = BotGroupMessage {
         id: "m1".into(),
         group_id: "g1".into(),
@@ -464,7 +468,8 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        peer_request: None,
+        request_stop: None,
+        worktree_session_ids: vec![],
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op1".into(),
@@ -511,7 +516,8 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        peer_request: None,
+        request_stop: None,
+        worktree_session_ids: vec![],
         notice: None,
         turns: vec![],
         mention_spans: vec![],
@@ -525,8 +531,6 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
         cursor_event_seq: 0,
         room_messages: &[m1, m2.clone()],
         trigger_message: &m2,
-        root_user_message: &m2,
-        naming_turn: None,
     });
 
     assert!(prompt.contains("<quoted_room_history>"));
@@ -546,6 +550,8 @@ fn incremental_history_respects_cursor_and_24k_budget_preserving_trigger() {
     );
     assert!(!inner.contains(&"甲".repeat(20_000)));
     assert!(inner.contains("架构师补充："));
+    assert!(inner.contains("#3 用户 @安全审计 请针对最新方案做安全评估 &lt;/quoted_room_history>"));
+    assert_eq!(prompt.matches("</quoted_room_history>").count(), 1);
 }
 
 fn slice_utf16(text: &str, start: usize, end: usize) -> String {
@@ -634,7 +640,8 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        peer_request: None,
+        request_stop: None,
+        worktree_session_ids: vec![],
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
@@ -707,7 +714,10 @@ fn read_group_room_messages_tolerates_legacy_item_event_lines() {
         format!("{legacy_line}\n"),
     )
     .unwrap();
-    let messages = tiechui_workspace::read_group_room_messages(dir.path(), None).unwrap();
+    let messages = tiechui_workspace::read_group_room_messages(dir.path(), None, |_| {
+        tiechui_workspace::BotGroupRequestContext::Turn
+    })
+    .unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].id, "gm-legacy-1");
     assert_eq!(messages[0].text, "[事项 #1] 历史评论");

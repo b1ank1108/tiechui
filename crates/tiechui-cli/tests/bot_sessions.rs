@@ -4,7 +4,7 @@
 mod agy_support;
 
 #[path = "bot_sessions/group.rs"]
-mod bot_group;
+mod bot_groups;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

@@ -156,13 +156,9 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
 /**
  * Computed on read/event for `text` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, refs?: Array<number>, intent?: BotGroupIntent | null, to?: string | null, ref_spans?: Array<BotGroupRefSpan>, request_view?: BotGroupRequestView | null, peer_request?: BotGroupPeerRequest | null, notice?: BotGroupNotice | null, };
+mention_spans?: Array<BotGroupMentionSpan>, refs?: Array<number>, intent?: BotGroupIntent | null, to?: string | null, ref_spans?: Array<BotGroupRefSpan>, request_view?: BotGroupRequestView | null, request_stop?: BotGroupRequestStop | null, worktree_session_ids?: Array<ThreadId>, notice?: BotGroupNotice | null, };
 
 export type BotGroupNotice = { "kind": "peer_results", bot_id: string, bot_name: string, request_ids: Array<string>, } | { "kind": "worktree", bot_id: string, bot_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
-
-export type BotGroupPeerRequest = { id: string, kind: BotGroupPeerRequestKind, from_bot_id: string, from_bot_name: string, to_bot_id: string, to_bot_name: string, status: BotGroupRequestStatus, result?: string | null, late?: boolean, worktree_session_ids?: Array<ThreadId>, delivered_in?: string | null, updated_at: number, };
-
-export type BotGroupPeerRequestKind = "ask" | "handoff";
 
 export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
 
@@ -183,6 +179,8 @@ export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, 
 export type BotGroupReplyMode = { "kind": "bot", bot_id: string, } | { "kind": "all" } | { "kind": "mentions" };
 
 export type BotGroupRequestStatus = "open" | "answered" | "done" | "blocked" | "unanswered" | "canceled";
+
+export type BotGroupRequestStop = { "scope": "room", through_seq: number, } | { "scope": "member", through_seq: number, };
 
 export type BotGroupRequestView = { status: BotGroupRequestStatus, result?: string | null, late?: boolean, };
 

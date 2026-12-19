@@ -429,12 +429,20 @@ pub enum BotGroupIntent {
     Blocked,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BotGroupHistoryQuery {
+    Seqs { seqs: Vec<u64> },
+    AncestorsOf { ancestors_of: u64 },
+    Since { since: u64 },
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BotGroupPeerRequestKind {
-    Ask,
-    Handoff,
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum BotGroupRequestStop {
+    Room { through_seq: u64 },
+    Member { through_seq: u64 },
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -457,27 +465,6 @@ pub struct BotGroupRequestView {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late: bool,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotGroupPeerRequest {
-    pub id: String,
-    pub kind: BotGroupPeerRequestKind,
-    pub from_bot_id: String,
-    pub from_bot_name: String,
-    pub to_bot_id: String,
-    pub to_bot_name: String,
-    pub status: BotGroupRequestStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub late: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub worktree_session_ids: Vec<ThreadId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivered_in: Option<String>,
-    pub updated_at: u64,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -558,7 +545,9 @@ pub struct BotGroupMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_view: Option<BotGroupRequestView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_request: Option<BotGroupPeerRequest>,
+    pub request_stop: Option<BotGroupRequestStop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_session_ids: Vec<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<BotGroupNotice>,
 }
@@ -959,7 +948,8 @@ mod tests {
             created_at: 200,
             root_message_id: Some("gm-0".into()),
             root_seq: Some(1),
-            peer_request: None,
+            request_stop: None,
+            worktree_session_ids: vec![],
             notice: None,
             handoff_from: Some(BotGroupHandoffSource {
                 mention_offset: None,
