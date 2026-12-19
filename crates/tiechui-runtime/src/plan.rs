@@ -1,12 +1,32 @@
 use serde_json::Value;
 use tiechui_protocol::{PlanSource, PlanStep, PlanStepStatus, SessionPlanView};
 
-pub(crate) fn text(value: &Value) -> Option<String> {
+pub fn text(value: &Value) -> Option<String> {
     value
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+pub fn step(
+    source: PlanSource,
+    index: usize,
+    entry: &Value,
+    title: String,
+    status: PlanStepStatus,
+) -> PlanStep {
+    let (active_form, owner) = match source {
+        PlanSource::SetPlan => (text(&entry["active_form"]), text(&entry["owner"])),
+        _ => (text(&entry["activeForm"]), None),
+    };
+    PlanStep {
+        id: text(&entry["id"]).unwrap_or_else(|| format!("p{}", index + 1)),
+        title,
+        status,
+        active_form,
+        owner,
+    }
 }
 
 pub(crate) fn from_entries(
@@ -23,13 +43,8 @@ pub(crate) fn from_entries(
                 (PlanSource::Agy, "done") => PlanStepStatus::Completed,
                 _ => serde_json::from_value(entry["status"].clone()).ok()?,
             };
-            Some(PlanStep {
-                id: text(&entry["id"]).unwrap_or_else(|| format!("p{}", index + 1)),
-                title: text(&entry[title_field])?,
-                status,
-                active_form: text(&entry["activeForm"]),
-                owner: None,
-            })
+            let title = text(&entry[title_field])?;
+            Some(step(source, index, entry, title, status))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(SessionPlanView {

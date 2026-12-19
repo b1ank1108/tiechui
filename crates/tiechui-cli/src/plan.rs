@@ -5,8 +5,9 @@ use tiechui_plugin_api::{
     Concurrency, Module, ModuleConfig, Registry, Tool, ToolContext, ToolError, ToolOutput,
     async_trait,
     model::{ToolCall, ToolSpec},
-    protocol::{PLAN_EVENT, PlanSource, PlanStep, PlanStepStatus, SessionPlanView},
+    protocol::{PLAN_EVENT, PlanSource, PlanStepStatus, SessionPlanView},
 };
+use tiechui_runtime::plan::{step, text};
 
 pub(crate) fn plan_tool_spec() -> ToolSpec {
     ToolSpec {
@@ -50,13 +51,7 @@ pub(crate) fn parse_plan_args(arguments: &Value) -> Result<SessionPlanView, Stri
             .ok_or_else(|| format!("plan step {} is missing non-empty `title`", idx + 1))?;
         let status = serde_json::from_value(item["status"].clone())
             .map_err(|err| format!("plan step {} has invalid `status`: {err}", idx + 1))?;
-        steps.push(PlanStep {
-            id: text(&item["id"]).unwrap_or_else(|| format!("p{}", idx + 1)),
-            title,
-            status,
-            active_form: text(&item["active_form"]),
-            owner: text(&item["owner"]),
-        });
+        steps.push(step(PlanSource::SetPlan, idx, item, title, status));
     }
     Ok(SessionPlanView {
         source: PlanSource::SetPlan,
@@ -66,14 +61,6 @@ pub(crate) fn parse_plan_args(arguments: &Value) -> Result<SessionPlanView, Stri
         steps,
         updated_at: tiechui_session::now_ms() as i64,
     })
-}
-
-fn text(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 pub(crate) fn plan_summary(plan: &SessionPlanView) -> String {
@@ -131,5 +118,36 @@ impl Module for PlanModule {
         registry.register_tool(Arc::new(SetPlanTool {
             spec: plan_tool_spec(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_plan_trims_step_text_and_numbers_blank_ids_by_position() {
+        let plan = parse_plan_args(&json!({"steps": [
+            {"id": " read ", "title": "Read", "status": "completed"},
+            {"id": "  ", "title": " Check ", "status": "in_progress",
+             "active_form": " Checking ", "owner": " worker "}
+        ]}))
+        .unwrap();
+        assert_eq!(plan.steps[0].id, "read");
+        let step = &plan.steps[1];
+        assert_eq!(step.id, "p2");
+        assert_eq!(step.title, "Check");
+        assert_eq!(step.active_form.as_deref(), Some("Checking"));
+        assert_eq!(step.owner.as_deref(), Some("worker"));
+    }
+
+    #[test]
+    fn set_plan_reports_a_blank_title_before_an_invalid_status() {
+        let error = parse_plan_args(&json!({"steps": [
+            {"title": "Read", "status": "completed"},
+            {"title": "  ", "status": "done"}
+        ]}))
+        .unwrap_err();
+        assert_eq!(error, "plan step 2 is missing non-empty `title`");
     }
 }
