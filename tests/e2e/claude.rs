@@ -553,6 +553,298 @@ async fn native_turn_uses_only_the_last_live_root_assistant_uuid_of_each_turn() 
     );
 }
 
+const SECOND_UUID: &str = "45d597b0-a169-47d8-a69c-18377b285302";
+
+fn native_turn(text: &str, uuid: &str) -> [Value; 3] {
+    [
+        user_message(text),
+        frame(
+            "assistant",
+            json!({"uuid": uuid, "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "noted"}]}}),
+        ),
+        result_ok("noted"),
+    ]
+}
+
+async fn send_turn(client: &mut Client, session: &Snapshot, text: &str) -> String {
+    submit(client, &session.thread_id.0, text, "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    user_message_item_id(&events)
+}
+
+async fn three_turns(fixture: &Fixture) -> (Client, Snapshot, String, String) {
+    let mut steps = handshake();
+    steps.extend(native_turn("ALPHA", "45d597b0-a169-47d8-a69c-18377b285301"));
+    steps.extend(native_turn("BRAVO", SECOND_UUID));
+    steps.extend(native_turn(
+        "CHARLIE",
+        "45d597b0-a169-47d8-a69c-18377b285303",
+    ));
+    fixture.script_for_launch(0, steps);
+    let mut client = fixture.client();
+    let session = open(&mut client, fixture, None).await;
+    send_turn(&mut client, &session, "ALPHA").await;
+    let second = send_turn(&mut client, &session, "BRAVO").await;
+    let third = send_turn(&mut client, &session, "CHARLIE").await;
+    (client, session, second, third)
+}
+
+#[tokio::test]
+async fn fork_branch_rewind() {
+    let fixture = Fixture::new();
+    fixture.script(handshake());
+    let mut replacement = handshake();
+    replacement.extend(native_turn(
+        "edited",
+        "45d597b0-a169-47d8-a69c-18377b285304",
+    ));
+    fixture.script_for_launch(2, replacement);
+    let (mut client, source, second, third) = three_turns(&fixture).await;
+    let id = saved_claude_session_id(&source.path);
+    let at = json!({"thread_id": source.thread_id, "item_id": second});
+    let fork = snapshot(client.ok("session/fork", at).await);
+    let fork_id = saved_claude_session_id(&fork.path);
+    assert_ne!(fork_id, id);
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 2);
+    let argv = &launches[1];
+    assert_eq!(arg_after(argv, "--resume"), Some(id.as_str()));
+    assert_eq!(arg_after(argv, "--resume-session-at"), Some(SECOND_UUID));
+    assert!(argv.iter().any(|arg| arg == "--fork-session"));
+    assert_eq!(arg_after(argv, "--session-id"), Some(fork_id.as_str()));
+
+    let at = json!({"thread_id": source.thread_id, "item_id": third});
+    client.ok("session/branch", at).await;
+    let edited = send_turn(&mut client, &source, "edited").await;
+    let at = json!({"thread_id": source.thread_id, "item_id": edited, "mode": "chat_only"});
+    client.ok("session/rewind", at).await;
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 4);
+    for argv in &launches[2..] {
+        assert_eq!(arg_after(argv, "--resume"), Some(id.as_str()));
+        assert_eq!(arg_after(argv, "--resume-session-at"), Some(SECOND_UUID));
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--fork-session" || arg == "--session-id")
+        );
+    }
+    assert_eq!(saved_claude_session_id(&source.path), id);
+    for session in [&source, &fork] {
+        assert!(
+            entries(&session.path, "custom")
+                .iter()
+                .all(|entry| entry["custom_kind"] != "runtime.handoff")
+        );
+    }
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn failed_fork_handshake_leaves_only_the_unchanged_source_session() {
+    let fixture = Fixture::new();
+    fixture.script_for_launch(
+        1,
+        vec![
+            expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
+            json!({"exit": 1}),
+        ],
+    );
+    let (mut client, source, second, _) = three_turns(&fixture).await;
+    let files = || {
+        std::fs::read_dir(Path::new(&source.path).parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let list = json!({"cwd": fixture.cwd});
+    let sessions = client.ok("session/list", list.clone()).await;
+    let before = std::fs::read(&source.path).unwrap();
+    let before_files = files();
+
+    let at = json!({"thread_id": source.thread_id, "item_id": second});
+    let error = client.call("session/fork", at).await.unwrap_err();
+    assert_eq!(error["message"], "claude exited");
+    assert!(
+        fixture.launches()[1]
+            .iter()
+            .any(|arg| arg == "--fork-session")
+    );
+    assert_eq!(std::fs::read(&source.path).unwrap(), before);
+    assert_eq!(client.ok("session/list", list).await, sessions);
+    assert_eq!(files(), before_files);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn respawn_after_revert_keeps_the_position_until_a_turn_completes() {
+    let fixture = Fixture::new();
+    let mut interrupted = handshake();
+    interrupted.extend([
+        user_message("interrupt"),
+        expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+        result_error("error_during_execution", &["interrupted"]),
+        user_message("crash"),
+        json!({"exit": 1}),
+    ]);
+    fixture.script_for_launch(1, interrupted);
+    let mut retry = handshake();
+    retry.extend(native_turn("retry", "45d597b0-a169-47d8-a69c-18377b285305"));
+    fixture.script_for_launch(2, retry);
+    fixture.script_for_launch(3, handshake());
+    let (mut client, source, _, third) = three_turns(&fixture).await;
+    let thread = &source.thread_id.0;
+    let at = json!({"thread_id": thread, "item_id": third, "mode": "chat_only"});
+    client.ok("session/rewind", at).await;
+
+    submit(&mut client, thread, "interrupt", "follow_up").await;
+    let turn = until_turn_started(&mut client).await;
+    client.ok("session/submit", interrupt(thread, &turn)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Interrupted);
+    submit(&mut client, thread, "crash", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Failed);
+    send_turn(&mut client, &source, "retry").await;
+    submit_op(&mut client, thread, run_command_op("permissions", "auto")).await;
+    client.until(switched_to("auto")).await;
+
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 4);
+    let id = saved_claude_session_id(&source.path);
+    for argv in &launches[1..] {
+        assert_eq!(arg_after(argv, "--resume"), Some(id.as_str()));
+    }
+    assert_eq!(
+        arg_after(&launches[2], "--resume-session-at"),
+        Some(SECOND_UUID)
+    );
+    assert_eq!(arg_after(&launches[3], "--resume-session-at"), None);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn reopening_after_rewind_keeps_the_position_until_a_turn_completes() {
+    let fixture = Fixture::new();
+    fixture.script(handshake());
+    let mut failed = handshake();
+    failed.extend([user_message("try"), json!({"exit": 1})]);
+    fixture.script_for_launch(3, failed);
+    let mut retry = handshake();
+    retry.extend(native_turn("retry", "45d597b0-a169-47d8-a69c-18377b285307"));
+    fixture.script_for_launch(4, retry);
+    let (mut client, source, _, third) = three_turns(&fixture).await;
+    let id = saved_claude_session_id(&source.path);
+    let thread = &source.thread_id.0;
+    let at = json!({"thread_id": thread, "item_id": third, "mode": "chat_only"});
+    let close = json!({"thread_id": thread});
+    let reopen = json!({"path": source.path});
+    client.ok("session/rewind", at).await;
+    client.ok("session/close", close.clone()).await;
+    assert!(client.finish().await.success());
+
+    let mut client = fixture.client();
+    client.ok("session/open", reopen.clone()).await;
+    submit_op(&mut client, thread, run_command_op("permissions", "auto")).await;
+    client.until(switched_to("auto")).await;
+    submit(&mut client, thread, "try", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Failed);
+    client.ok("session/close", close.clone()).await;
+    let session = snapshot(client.ok("session/open", reopen.clone()).await);
+    send_turn(&mut client, &session, "retry").await;
+    client.ok("session/close", close).await;
+    client.ok("session/open", reopen).await;
+
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 6);
+    for argv in &launches[2..5] {
+        assert_eq!(arg_after(argv, "--resume"), Some(id.as_str()));
+        assert_eq!(arg_after(argv, "--resume-session-at"), Some(SECOND_UUID));
+    }
+    assert_eq!(arg_after(&launches[5], "--resume"), Some(id.as_str()));
+    assert_eq!(arg_after(&launches[5], "--resume-session-at"), None);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn native_revert_start_failure_returns_the_error_and_preserves_the_session() {
+    let fixture = Fixture::new();
+    let (mut client, source, _, third) = three_turns(&fixture).await;
+    let id = saved_claude_session_id(&source.path);
+    let reason = format!("No conversation found with session ID: {id}");
+    fixture.script_for_launch(
+        1,
+        vec![
+            expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
+            result_error("error_during_execution", &[&reason]),
+            json!({"exit": 1}),
+        ],
+    );
+    let mut continued = handshake();
+    continued.extend(native_turn(
+        "continue",
+        "45d597b0-a169-47d8-a69c-18377b285306",
+    ));
+    fixture.script_for_launch(2, continued);
+    let before = std::fs::read(&source.path).unwrap();
+    let at = json!({"thread_id": source.thread_id, "item_id": third, "mode": "chat_only"});
+    let error = client.call("session/rewind", at).await.unwrap_err();
+    assert_eq!(error["message"], reason);
+    assert_eq!(std::fs::read(&source.path).unwrap(), before);
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(arg_after(&launches[1], "--resume"), Some(id.as_str()));
+    assert_eq!(
+        arg_after(&launches[1], "--resume-session-at"),
+        Some(SECOND_UUID)
+    );
+
+    send_turn(&mut client, &source, "continue").await;
+    let launches = fixture.launches();
+    assert_eq!(arg_after(&launches[2], "--resume"), Some(id.as_str()));
+    assert_eq!(arg_after(&launches[2], "--resume-session-at"), None);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn a_fork_without_an_assistant_uuid_and_a_rewind_before_the_first_turn_start_fresh() {
+    let fixture = Fixture::new();
+    fixture.script(handshake());
+    let mut steps = handshake();
+    steps.extend(native_turn("first", "45d597b0-a169-47d8-a69c-18377b285301"));
+    steps.extend([user_message("legacy"), result_ok("")]);
+    fixture.script_for_launch(0, steps);
+    let mut client = fixture.client();
+    let source = open(&mut client, &fixture, None).await;
+    let first = send_turn(&mut client, &source, "first").await;
+    let last = send_turn(&mut client, &source, "legacy").await;
+    let id = saved_claude_session_id(&source.path);
+
+    let at = json!({"thread_id": source.thread_id, "item_id": last});
+    let fork = snapshot(client.ok("session/fork", at).await);
+    let handoff = entries(&fork.path, "custom")
+        .into_iter()
+        .find(|entry| entry["custom_kind"] == "runtime.handoff")
+        .unwrap();
+    assert_eq!(handoff["data"]["strategy"], "full_thread_summary");
+    assert_eq!(handoff["data"]["covered_turns"], 2);
+
+    let at = json!({"thread_id": source.thread_id, "item_id": first, "mode": "chat_only"});
+    client.ok("session/rewind", at).await;
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 3);
+    for (argv, session) in launches[1..].iter().zip([&fork, &source]) {
+        let new_id = saved_claude_session_id(&session.path);
+        assert_ne!(new_id, id);
+        assert_eq!(arg_after(argv, "--session-id"), Some(new_id.as_str()));
+        assert_eq!(arg_after(argv, "--resume"), None);
+    }
+    assert_script_followed(&fixture);
+}
+
 #[tokio::test]
 async fn a_recorded_turn_maps_like_the_synthetic_ones() {
     let fixture = Fixture::new();

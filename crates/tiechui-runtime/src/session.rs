@@ -160,6 +160,7 @@ pub enum SessionOrigin {
     },
     Fork {
         thread_id: String,
+        source: Option<history::NativeTurn>,
     },
     Handoff {
         from_thread_id: String,
@@ -380,10 +381,17 @@ pub async fn open_session(
         Open::From { origin, .. } => Some(origin),
         _ => None,
     };
-    let resume = match origin {
-        Some(SessionOrigin::Fork { thread_id }) => Some(thread_id.clone()),
-        Some(SessionOrigin::Handoff { .. }) => None,
-        _ => stored_thread.clone(),
+    let (resume, resume_at) = match origin {
+        Some(SessionOrigin::Fork { thread_id, source }) => {
+            (Some(thread_id.clone()), source.clone())
+        }
+        Some(SessionOrigin::Handoff { .. }) => (None, None),
+        _ => (
+            stored_thread.clone(),
+            stored_thread
+                .as_deref()
+                .and_then(|thread| history::pending_revert(&store, thread)),
+        ),
     };
     let is_subagent = matches!(config.open, Open::Subagent { .. });
     let is_new =
@@ -417,6 +425,7 @@ pub async fn open_session(
             model: requested_model.clone(),
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
+            resume_at,
             env,
             builtin_mcp,
         })

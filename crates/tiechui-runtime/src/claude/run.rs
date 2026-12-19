@@ -43,6 +43,7 @@ pub enum ActiveTurn {
 pub struct Shared {
     pub handshake: watch::Sender<Handshake>,
     pub initialize_request_id: String,
+    pub resume_at: Arc<Mutex<Option<String>>>,
     pub user_message_sent: AtomicBool,
     starting: Mutex<Option<u64>>,
     /// A turn was started (or joined) and its `result` has not arrived.
@@ -63,6 +64,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(
         initialize_request_id: String,
+        resume_at: Arc<Mutex<Option<String>>>,
     ) -> (
         Arc<Self>,
         mpsc::UnboundedReceiver<SupervisorCommand>,
@@ -73,6 +75,7 @@ impl Shared {
         let shared = Arc::new(Self {
             handshake: watch::channel(Handshake::Pending).0,
             initialize_request_id,
+            resume_at,
             user_message_sent: AtomicBool::new(false),
             starting: Mutex::default(),
             turn: Mutex::default(),

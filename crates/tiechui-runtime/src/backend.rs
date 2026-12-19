@@ -194,6 +194,9 @@ pub struct StartParams {
     pub mode: Option<String>,
     /// The external thread of an earlier run of this session; resume it instead of starting one.
     pub resume: Option<String>,
+    /// Last retained turn for drivers that position the thread at startup.
+    /// A turn from a different thread is the source of a new fork.
+    pub resume_at: Option<crate::NativeTurn>,
     /// Session-scoped environment variables injected into the runtime process.
     pub env: Vec<(String, String)>,
     /// Optional built-in local Streamable HTTP MCP server injected by `chui app-server`.
