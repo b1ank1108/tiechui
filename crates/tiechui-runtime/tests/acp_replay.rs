@@ -108,6 +108,7 @@ impl AcpRig {
                 model: None,
                 mode: None,
                 resume,
+                resume_at: None,
                 env: vec![],
                 builtin_mcp: Some(BuiltinMcpConfig {
                     name: "tiechui".into(),
