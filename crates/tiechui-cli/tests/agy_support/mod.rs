@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-const FAKE_AGY_MJS: &str =
-    include_str!("../../../tiechui-runtime/tests/fixtures/fake-acp-server.mjs");
+#[path = "../../../../tests/e2e/support/fake_agy.rs"]
+mod fake_agy;
 
 pub struct Client {
     child: Child,
@@ -152,11 +152,10 @@ impl AgyFixture {
         )
         .unwrap();
         let mjs_path = root.path().join("fake-agy.mjs");
-        std::fs::write(&mjs_path, FAKE_AGY_MJS).unwrap();
         let scenario_path = root.path().join("scenario.json");
         std::fs::write(&scenario_path, "{}").unwrap();
         let log_path = root.path().join("fake-agy.log");
-        install_fake_agy(&bin, &mjs_path);
+        fake_agy::install_fake_agy(&bin, &mjs_path);
         Self {
             root,
             home,
@@ -240,58 +239,6 @@ impl AgyFixture {
         }
         Client::spawn(cmd)
     }
-}
-
-fn find_node() -> PathBuf {
-    let path = std::env::var_os("PATH").expect("PATH is set");
-    for dir in std::env::split_paths(&path) {
-        let candidate = if cfg!(windows) {
-            dir.join("node.exe")
-        } else {
-            dir.join("node")
-        };
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("node executable not found on PATH");
-}
-
-fn install_fake_agy(bin_dir: &Path, mjs_path: &Path) {
-    let node = find_node();
-    #[cfg(unix)]
-    let wrapper = {
-        use std::os::unix::fs::PermissionsExt;
-        let wrapper = bin_dir.join("agy");
-        let script = format!(
-            "#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n",
-            node.display(),
-            mjs_path.display()
-        );
-        std::fs::write(&wrapper, script).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        wrapper
-    };
-    #[cfg(windows)]
-    let wrapper = {
-        let wrapper = bin_dir.join("agy.cmd");
-        let script = format!(
-            "@echo off\r\n\"{}\" \"{}\" %*\r\n",
-            node.display(),
-            mjs_path.display()
-        );
-        std::fs::write(&wrapper, script).unwrap();
-        wrapper
-    };
-    let out = std::process::Command::new(&wrapper)
-        .arg("--version")
-        .env_remove("FAKE_AGY_SCENARIO")
-        .env_remove("FAKE_ACP_SCENARIO")
-        .env_remove("FAKE_AGY_LOG")
-        .env_remove("FAKE_ACP_LOG")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "warm fake agy failed: {out:?}");
 }
 
 pub fn snapshot(value: Value) -> Snapshot {

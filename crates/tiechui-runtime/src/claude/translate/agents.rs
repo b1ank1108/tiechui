@@ -29,6 +29,7 @@ pub struct ChildCall {
     agent: String,
     native_tool_name: String,
     open: bool,
+    todo_input: Option<serde_json::Value>,
 }
 
 fn ended(status: &str) -> SubagentState {
@@ -262,6 +263,7 @@ impl Translator {
                 agent: agent.to_owned(),
                 native_tool_name: name.clone(),
                 open: true,
+                todo_input: (tool == "TodoWrite").then(|| input.clone()),
             },
         );
         let call = ScopedKnownItem::ToolCall {
@@ -277,10 +279,10 @@ impl Translator {
             if block.kind != "tool_result" {
                 continue;
             }
-            let name = match self.child_calls.get_mut(&block.tool_use_id) {
+            let (name, todo_input) = match self.child_calls.get_mut(&block.tool_use_id) {
                 Some(call) if call.open && call.agent == agent => {
                     call.open = false;
-                    call.native_tool_name.clone()
+                    (call.native_tool_name.clone(), call.todo_input.take())
                 }
                 _ => continue,
             };
@@ -288,6 +290,12 @@ impl Translator {
             if !self
                 .child_result(agent, &block.tool_use_id, output, block.is_error)
                 .await
+            {
+                return false;
+            }
+            if !block.is_error
+                && let Some(input) = todo_input
+                && !self.publish_todos(&input, Some(agent)).await
             {
                 return false;
             }

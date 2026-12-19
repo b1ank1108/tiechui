@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use client::Client;
 use runtime_e2e::{
-    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, effort_op, emit,
-    entries, errors, event_errors, expect, init_git_repo_with_file, is_completed, known, listed,
+    CLAUDE, RuntimeFixture, assert_script_followed, completed_status, effort_op, emit, entries,
+    errors, event_errors, expect, init_git_repo_with_file, is_completed, known, listed,
     next_approval, open, permission_mode_of, recorded_efforts, session_state, snapshot, submit,
     submit_op, until_effort, until_error, until_model, until_turn_started, user_message_item_id,
 };
@@ -31,18 +31,6 @@ use tiechui_protocol::{
 
 const SESSION: &str = "fake-session";
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-
-const SPEC: RuntimeSpec = RuntimeSpec {
-    runtime_id: "claude",
-    bin_name: if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    },
-    fake_exe: env!("CARGO_BIN_EXE_fake-claude"),
-    script_env: FAKE_CLAUDE_SCRIPT,
-    log_env: FAKE_CLAUDE_LOG,
-};
 
 fn handshake() -> Vec<Value> {
     initialize_with(json!({"commands": []}))
@@ -218,7 +206,7 @@ impl Deref for Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self(RuntimeFixture::new(SPEC))
+        Self(RuntimeFixture::new(CLAUDE))
     }
 
     fn launches(&self) -> Vec<Vec<String>> {
@@ -288,7 +276,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     assert_eq!(claude["label"], "Claude Code");
     assert_eq!(claude["available"], true, "{claude}");
     assert_eq!(claude["version"], "2.1.322");
-    assert!(claude["path"].as_str().unwrap().ends_with(SPEC.bin_name));
+    assert!(claude["path"].as_str().unwrap().ends_with(CLAUDE.bin_name));
     assert_eq!(claude["capabilities"]["steering"], "inject");
     for gated in ["commands", "runtime_options", "model", "permissions"] {
         assert_eq!(claude["capabilities"][gated], true, "{gated}");

@@ -1367,6 +1367,16 @@ impl Session {
         Ok(())
     }
 
+    async fn accept_pending_start(&mut self, id: u64) -> Result<(), String> {
+        if let Some(pending) = self.pending_turn_start.as_mut().filter(|p| p.id == id)
+            && let Some(batch) = pending.queued.take()
+        {
+            let turn_id = pending.turn_id.clone();
+            self.accept_queued_start(&turn_id, batch).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_starting_turn(&mut self) -> Result<(), String> {
         let Some(starting) = self.starting_turn.take() else {
             return Ok(());
@@ -2119,6 +2129,7 @@ impl Session {
                 Ok(())
             }
             BackendEvent::ItemCompleted(item) => self.item_completed(item).await,
+            BackendEvent::Plan(plan) => self.record_plan(plan).await,
             BackendEvent::Usage(usage) => self.usage(usage).await,
             BackendEvent::ContextWindow(window) => {
                 self.context_window(window);
@@ -2147,15 +2158,7 @@ impl Session {
             BackendEvent::TurnSettings { id, options } => {
                 self.handle_turn_settings(id, options).await
             }
-            BackendEvent::TurnStartAccepted { id } => {
-                if let Some(pending) = self.pending_turn_start.as_mut().filter(|p| p.id == id)
-                    && let Some(batch) = pending.queued.take()
-                {
-                    let turn_id = pending.turn_id.clone();
-                    self.accept_queued_start(&turn_id, batch).await?;
-                }
-                Ok(())
-            }
+            BackendEvent::TurnStartAccepted { id } => self.accept_pending_start(id).await,
             BackendEvent::TurnStartFailed {
                 id,
                 error,
@@ -2317,6 +2320,7 @@ impl Session {
             BackendEvent::ItemStarted(_)
             | BackendEvent::ItemDelta { .. }
             | BackendEvent::ItemCompleted(_)
+            | BackendEvent::Plan(_)
             | BackendEvent::Usage(_)
             | BackendEvent::ContextWindow(_)
             | BackendEvent::Approval { .. }
@@ -2358,6 +2362,11 @@ impl Session {
     }
 
     async fn record_plan(&mut self, plan: SessionPlanView) -> Result<(), String> {
+        if plan.source == tiechui_protocol::PlanSource::SetPlan
+            && let Some(pending) = &self.pending_turn_start
+        {
+            self.accept_pending_start(pending.id).await?;
+        }
         let Some(data) = self.turns.plan_update(&plan) else {
             return Ok(());
         };

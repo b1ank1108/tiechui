@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use client::Client;
 use runtime_e2e::{
-    RuntimeFixture, RuntimeSpec, assert_script_followed, completed_status, effort_op, emit,
-    entries, expect, git, init_git_repo_with_file, is_completed, known, listed, next_approval,
-    open, permission_mode_of, recorded_efforts, runtime_entry, session_state, snapshot, submit,
+    CODEX, RuntimeFixture, assert_script_followed, completed_status, effort_op, emit, entries,
+    expect, git, init_git_repo_with_file, is_completed, known, listed, next_approval, open,
+    permission_mode_of, recorded_efforts, runtime_entry, session_state, snapshot, submit,
     submit_op, until_effort, until_error, until_model, until_turn_started, user_message_item_id,
 };
 #[cfg(unix)]
@@ -29,14 +29,6 @@ use tiechui_protocol::{
 
 const THREAD: &str = "thr-root";
 const TURN: &str = "turn-1";
-
-const SPEC: RuntimeSpec = RuntimeSpec {
-    runtime_id: "codex",
-    bin_name: if cfg!(windows) { "codex.exe" } else { "codex" },
-    fake_exe: env!("CARGO_BIN_EXE_fake-codex"),
-    script_env: FAKE_CODEX_SCRIPT,
-    log_env: FAKE_CODEX_LOG,
-};
 
 fn notify(method: &str, params: Value) -> Value {
     emit(json!({ "method": method, "params": params }))
@@ -540,7 +532,7 @@ impl Deref for Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self(RuntimeFixture::new(SPEC))
+        Self(RuntimeFixture::new(CODEX))
     }
 }
 

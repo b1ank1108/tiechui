@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use tiechui_protocol::{ItemId, KnownItem, TurnStatus};
+use tiechui_protocol::{ItemId, KnownItem, PlanSource, TurnStatus};
 use tokio::sync::mpsc;
 
 use super::catalogue::SharedCatalogue;
@@ -591,7 +591,24 @@ impl Translator {
         };
         let call = self.unresolved_calls.remove(position);
         let output = items::tool_result(&call.native_name, &block.content, block.is_error);
-        self.emit_result(call.id, output, block.is_error).await
+        if !self.emit_result(call.id, output, block.is_error).await {
+            return false;
+        }
+        if !block.is_error && call.native_name == "TodoWrite" {
+            return self.publish_todos(&call.input, None).await;
+        }
+        true
+    }
+
+    async fn publish_todos(&mut self, input: &Value, agent: Option<&str>) -> bool {
+        let Some(mut plan) = input["todos"]
+            .as_array()
+            .and_then(|todos| crate::plan::from_entries(PlanSource::Claude, todos, "content"))
+        else {
+            return true;
+        };
+        plan.agent_id = agent.map(str::to_owned);
+        self.out.emit_after_flush(BackendEvent::Plan(plan)).await
     }
 
     async fn emit_result(&mut self, call: String, output: Value, is_error: bool) -> bool {

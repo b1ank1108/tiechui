@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, CommandInfo, InputContent, ItemId, KnownItem, ModelInfo,
-    QueueError, RuntimeOptions, SteeringMode, SubagentState, TokenUsage, TurnStatus,
+    QueueError, RuntimeOptions, SessionPlanView, SteeringMode, SubagentState, TokenUsage,
+    TurnStatus,
 };
 use tokio::sync::mpsc;
 
@@ -390,6 +391,7 @@ pub enum BackendEvent {
         delta: String,
     },
     ItemCompleted(BackendItem),
+    Plan(SessionPlanView),
     /// Usage of one model request; send it once per request.
     Usage(TokenUsage),
     /// The model's context window in tokens, when the runtime learns it after `Started`.

@@ -59,6 +59,7 @@ function send(frame) {
 }
 
 let promptCount = 0;
+let builtinMcp;
 const activePrompts = new Set();
 const pendingServerRequests = new Map();
 let nextServerReqId = 1;
@@ -112,6 +113,21 @@ async function runSteps(steps, sessionId, promptId) {
     }
     if (step.rawFrame) {
       send(step.rawFrame);
+    }
+    if (step.setPlan) {
+      const response = await fetch(builtinMcp.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...Object.fromEntries(builtinMcp.headers.map(({ name, value }) => [name, value])),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: promptId, method: "tools/call",
+          params: { name: "set_plan", arguments: step.setPlan },
+        }),
+      });
+      const { result } = await response.json();
+      if (result.isError) throw new Error(result.content[0].text);
     }
     if (step.notify) {
       send({
@@ -217,6 +233,9 @@ rl.on("line", async (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   logEntry({ kind: "inbound", argv: args, msg });
+  if (["session/new", "session/resume", "session/load"].includes(msg.method)) {
+    builtinMcp = msg.params.mcpServers.find((server) => server.name === "tiechui");
+  }
 
   if (msg.id !== undefined && msg.method === undefined) {
     const waiter = pendingServerRequests.get(String(msg.id));

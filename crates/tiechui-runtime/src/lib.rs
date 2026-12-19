@@ -15,6 +15,7 @@ pub mod fake;
 pub mod handoff;
 mod history;
 mod options;
+mod plan;
 mod process;
 mod registry;
 mod rpc;
