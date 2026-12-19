@@ -12,10 +12,12 @@ use crate::claude::cache::{HOUR_SECS, now_ms, wait_until};
 const HOUR_MS: u64 = HOUR_SECS * 1000;
 const MIN_CONTEXT: u64 = 200_000;
 
+type HostCheckFn = dyn Fn(&ThreadId) -> Option<IdleCompactionSkip> + Send + Sync;
+
 #[derive(Clone)]
 pub struct IdleCompactionPolicy {
     pub enabled: watch::Receiver<bool>,
-    pub check_host: Arc<dyn Fn(&ThreadId) -> Option<IdleCompactionSkip> + Send + Sync>,
+    pub check_host: Arc<HostCheckFn>,
 }
 
 impl std::fmt::Debug for IdleCompactionPolicy {
