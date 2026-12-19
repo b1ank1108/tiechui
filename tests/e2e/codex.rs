@@ -29,6 +29,7 @@ use tiechui_protocol::{
 
 const THREAD: &str = "thr-root";
 const TURN: &str = "turn-1";
+const VERSION: &str = "0.171.0";
 
 fn notify(method: &str, params: Value) -> Value {
     emit(json!({ "method": method, "params": params }))
@@ -39,16 +40,22 @@ fn answer(result: Value) -> Value {
 }
 
 fn handshake(mode: (&str, &str)) -> Vec<Value> {
+    start_handshake(mode, VERSION, THREAD)
+}
+
+fn start_handshake(mode: (&str, &str), version: &str, thread: &str) -> Vec<Value> {
+    let mut response = thread_response();
+    response["thread"]["id"] = json!(thread);
     vec![
         expect(json!({"method": "initialize", "params": {"clientInfo": {"name": "tiechui"}}})),
         answer(
-            json!({"userAgent": "fake/0.171.0 (test)", "codexHome": "/x",
+            json!({"userAgent": format!("fake/{version} (test)"), "codexHome": "/x",
             "platformFamily": "unix", "platformOs": "test"}),
         ),
         expect(json!({"method": "initialized"})),
         expect(json!({"method": "thread/start", "params": {
             "approvalPolicy": mode.0, "sandbox": mode.1}})),
-        answer(thread_response()),
+        answer(response),
     ]
     .into_iter()
     .chain(listings())
@@ -58,7 +65,7 @@ fn handshake(mode: (&str, &str)) -> Vec<Value> {
 fn resume_handshake(params: Value, response: Value) -> Vec<Value> {
     let mut steps = vec![
         expect(json!({"method": "initialize"})),
-        answer(json!({"userAgent": "fake/0.171.0 (test)"})),
+        answer(json!({"userAgent": format!("fake/{VERSION} (test)")})),
         expect(json!({"method": "initialized"})),
         expect(json!({"method": "thread/resume", "params": params})),
         answer(response),
@@ -72,7 +79,7 @@ fn resumed() -> Vec<Value> {
 }
 
 fn thread_response() -> Value {
-    json!({"thread": {"id": THREAD, "turns": []}, "model": "gpt-fake",
+    json!({"thread": {"id": THREAD, "turns": [], "historyMode": "paginated"}, "model": "gpt-fake",
         "modelProvider": "openai", "approvalPolicy": "untrusted", "sandbox": {"type": "readOnly"},
         "cwd": "/x"})
 }
@@ -2035,11 +2042,278 @@ fn successful_turn(text: &str) -> impl Iterator<Item = Value> {
         .chain([turn_done(text, "completed")])
 }
 
-async fn complete_turn(client: &mut Client, thread: &str, text: &str) {
+async fn complete_turn(client: &mut Client, thread: &str, text: &str) -> String {
     submit(client, thread, text, "follow_up").await;
     let events = client.until(is_completed).await;
     assert_eq!(completed_status(&events), TurnStatus::Completed);
     assert!(runtime_e2e::errors(&events).is_empty());
+    user_message_item_id(&events)
+}
+
+fn history_entries(session: &Snapshot, kind: &str) -> Vec<Value> {
+    entries(&session.path, "custom")
+        .into_iter()
+        .filter(|entry| entry["custom_kind"] == kind)
+        .map(|mut entry| entry["data"].take())
+        .collect()
+}
+
+fn history_script(version: &str) -> Vec<Value> {
+    let mut steps = start_handshake(("untrusted", "read-only"), version, THREAD);
+    for (text, id) in [("ALPHA", TURN), ("BRAVO", "turn-2"), ("CHARLIE", "turn-3")] {
+        steps.extend(turn_start(text, id));
+        steps.push(turn_done(id, "completed"));
+    }
+    steps
+}
+
+async fn three_turns(fixture: &Fixture) -> (Client, Snapshot, String, String) {
+    let mut client = fixture.client();
+    let session = open(&mut client, fixture, None).await;
+    let thread = &session.thread_id.0;
+    complete_turn(&mut client, thread, "ALPHA").await;
+    let second = complete_turn(&mut client, thread, "BRAVO").await;
+    let third = complete_turn(&mut client, thread, "CHARLIE").await;
+    (client, session, second, third)
+}
+
+fn expect_revert(turn: &str) -> Value {
+    expect(json!({"method":"thread/revert", "params":{"threadId":THREAD, "beforeTurnId":turn}}))
+}
+
+fn rewind_params(session: &Snapshot, item: &str) -> Value {
+    json!({"thread_id":session.thread_id, "item_id":item, "mode":"chat_only"})
+}
+
+fn fork_response(fixture: &Fixture, launch: usize) -> Value {
+    let mut copied = thread_response();
+    copied["thread"]["id"] = json!("thr-copy");
+    fixture.script_for_launch(
+        launch,
+        resume_handshake(json!({"threadId":"thr-copy"}), copied.clone()),
+    );
+    answer(copied)
+}
+
+#[tokio::test]
+async fn fork_branch_rewind() {
+    let fixture = Fixture::new();
+    let mut steps = history_script("0.156.1");
+    steps.push(expect(json!({"method":"thread/fork", "params":{
+        "threadId":THREAD, "lastTurnId":"turn-2", "excludeTurns":true
+    }})));
+    steps.push(fork_response(&fixture, 1));
+    steps.push(expect_revert("turn-3"));
+    steps.push(answer(thread_response()));
+    steps.extend(turn_start("edited", "turn-3-edited"));
+    steps.push(turn_done("turn-3-edited", "completed"));
+    steps.push(expect_revert("turn-3-edited"));
+    steps.push(answer(thread_response()));
+    fixture.script(steps);
+
+    let (mut client, session, second, third) = three_turns(&fixture).await;
+    let thread = &session.thread_id;
+    let at = json!({"thread_id":thread, "item_id":second});
+    let result = client.call("session/fork", at).await;
+    assert_script_followed(&fixture);
+    let fork = snapshot(result.unwrap());
+    assert_eq!(
+        history_entries(&fork, "runtime.thread").last().unwrap()["id"],
+        "thr-copy"
+    );
+    assert!(history_entries(&fork, "runtime.handoff").is_empty());
+
+    let edit = json!({"thread_id":thread, "item_id":third});
+    client.ok("session/branch", edit).await;
+    let edited = complete_turn(&mut client, &thread.0, "edited").await;
+    client
+        .ok("session/rewind", rewind_params(&session, &edited))
+        .await;
+    assert!(history_entries(&session, "runtime.handoff").is_empty());
+    assert_eq!(history_entries(&session, "runtime.thread").len(), 1);
+    assert_eq!(
+        fixture
+            .received()
+            .iter()
+            .filter(|frame| frame["method"] == "thread/revert")
+            .count(),
+        2
+    );
+    assert_script_followed(&fixture);
+}
+
+async fn assert_rewind_handoff(
+    fixture: &Fixture,
+    client: &mut Client,
+    session: &Snapshot,
+    third: &str,
+) {
+    client
+        .ok("session/rewind", rewind_params(session, third))
+        .await;
+    assert!(
+        !fixture
+            .received()
+            .iter()
+            .any(|frame| frame["method"] == "thread/revert")
+    );
+    let handoffs = history_entries(session, "runtime.handoff");
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0]["from_thread_id"], THREAD);
+    assert_eq!(handoffs[0]["to_thread_id"], "thr-new");
+    assert_eq!(handoffs[0]["strategy"], "full_thread_summary");
+    assert_eq!(handoffs[0]["covered_turns"], 2);
+    assert_script_followed(fixture);
+}
+
+#[tokio::test]
+async fn rewind_without_a_reported_protocol_version() {
+    let fixture = Fixture::new();
+    fixture.script(history_script("unknown"));
+    fixture.script_for_launch(
+        1,
+        start_handshake(("untrusted", "read-only"), "unknown", "thr-new"),
+    );
+    let (mut client, session, _, third) = three_turns(&fixture).await;
+    assert_rewind_handoff(&fixture, &mut client, &session, &third).await;
+}
+
+#[tokio::test]
+async fn rewind_below_version_floor_for_targeted_interrupts() {
+    let fixture = Fixture::new();
+    let mut steps = start_handshake(("untrusted", "read-only"), "0.170.0", THREAD);
+    steps.extend(successful_turn("ALPHA"));
+    steps.extend(successful_turn("BRAVO"));
+    steps.extend(turn_with_open_child("CHARLIE"));
+    fixture.script(steps);
+    fixture.script_for_launch(
+        1,
+        start_handshake(("untrusted", "read-only"), "0.170.0", "thr-new"),
+    );
+    let (mut client, session, _, third) = three_turns(&fixture).await;
+    assert_rewind_handoff(&fixture, &mut client, &session, &third).await;
+    assert!(
+        !fixture
+            .received()
+            .iter()
+            .any(|frame| frame["method"] == "turn/interrupt")
+    );
+}
+
+#[tokio::test]
+async fn rewind_legacy_thread() {
+    let fixture = Fixture::new();
+    fixture.script(history_script(VERSION));
+    let (mut client, session, _, third) = three_turns(&fixture).await;
+    client
+        .ok("session/close", json!({"thread_id":session.thread_id}))
+        .await;
+
+    let mut legacy = thread_response();
+    legacy["thread"]["historyMode"] = json!("legacy");
+    fixture.script_for_launch(1, resume_handshake(json!({"threadId":THREAD}), legacy));
+    fixture.script_for_launch(
+        2,
+        start_handshake(("untrusted", "read-only"), VERSION, "thr-new"),
+    );
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path":session.path}))
+            .await,
+    );
+    assert_rewind_handoff(&fixture, &mut client, &reopened, &third).await;
+}
+
+async fn reopen_without_native_id(
+    fixture: &Fixture,
+    steps: Vec<Value>,
+) -> (Client, Snapshot, String) {
+    fixture.script_for_launch(0, history_script(VERSION));
+    fixture.script_for_launch(1, steps);
+    let (mut client, session, _, third) = three_turns(fixture).await;
+    client
+        .ok("session/close", json!({"thread_id":session.thread_id}))
+        .await;
+    let mut log = String::new();
+    for line in std::fs::read_to_string(&session.path).unwrap().lines() {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if entry["custom_kind"] == "runtime.turn_end"
+            && entry["data"]["native_turn"]["id"] == "turn-3"
+        {
+            entry["data"].as_object_mut().unwrap().remove("native_turn");
+        }
+        log.push_str(&entry.to_string());
+        log.push('\n');
+    }
+    std::fs::write(&session.path, log).unwrap();
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path":session.path}))
+            .await,
+    );
+    (client, reopened, third)
+}
+
+#[tokio::test]
+async fn rewind_without_native_id() {
+    let fixture = Fixture::new();
+    fixture.script_for_launch(
+        2,
+        start_handshake(("untrusted", "read-only"), VERSION, "thr-new"),
+    );
+    let (mut client, session, third) = reopen_without_native_id(&fixture, resumed()).await;
+    assert_rewind_handoff(&fixture, &mut client, &session, &third).await;
+}
+
+#[tokio::test]
+async fn fork_at_tip_without_native_id_copies_the_whole_thread() {
+    let fixture = Fixture::new();
+    let mut steps = resumed();
+    steps.push(expect(json!({"method":"thread/fork"})));
+    steps.push(fork_response(&fixture, 2));
+    let (mut client, session, third) = reopen_without_native_id(&fixture, steps).await;
+    let at = json!({"thread_id":session.thread_id, "item_id":third});
+    let fork = snapshot(client.ok("session/fork", at).await);
+    let frames = fixture.received();
+    let request = frames
+        .iter()
+        .find(|frame| frame["method"] == "thread/fork")
+        .unwrap();
+    assert_eq!(
+        request["params"],
+        json!({"threadId":THREAD, "excludeTurns":true})
+    );
+    assert!(history_entries(&fork, "runtime.handoff").is_empty());
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
+async fn rewind_native_error() {
+    let fixture = Fixture::new();
+    let mut steps = history_script(VERSION);
+    steps.push(expect_revert("turn-3"));
+    steps.push(emit(
+        json!({"id":"$id", "error":{"code":-32600, "message":"unknown beforeTurnId"}}),
+    ));
+    steps.extend(successful_turn("continue"));
+    fixture.script(steps);
+    let (mut client, session, _, third) = three_turns(&fixture).await;
+    let before = std::fs::read(&session.path).unwrap();
+    let error = client
+        .call("session/rewind", rewind_params(&session, &third))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error["message"],
+        "codex thread/revert: unknown beforeTurnId"
+    );
+    assert_eq!(std::fs::read(&session.path).unwrap(), before);
+    assert_eq!(
+        history_entries(&session, "runtime.thread").last().unwrap()["id"],
+        THREAD
+    );
+    complete_turn(&mut client, &session.thread_id.0, "continue").await;
+    assert_script_followed(&fixture);
 }
 
 #[tokio::test]
@@ -3333,6 +3607,67 @@ fn child_turn_done(text: &str) -> Value {
         json!({"threadId": CHILD, "turn": {"id": CHILD_TURN, "status": "completed",
             "items": [{"type": "agentMessage", "id": "msg-sub", "text": text}]}}),
     )
+}
+
+fn turn_with_open_child(text: &str) -> Vec<Value> {
+    let mut steps = turn_start(text, TURN);
+    steps.extend(v2_spawn());
+    steps.push(child_turn_started());
+    steps.extend(v2_finished());
+    steps.push(turn_done(TURN, "completed"));
+    steps
+}
+
+#[tokio::test]
+async fn rewind_interrupts_a_child_turn_still_open_after_the_parent_reports_completion() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_with_open_child("go"));
+    let interrupt = expect(json!({"method":"turn/interrupt", "params":{
+        "threadId":CHILD, "turnId":CHILD_TURN
+    }}));
+    steps.push(interrupt.clone());
+    steps.push(emit(
+        json!({"id":"$id", "error":{"code":-32603, "message":"interrupt failed"}}),
+    ));
+    steps.push(interrupt);
+    steps.push(notify(
+        "turn/completed",
+        json!({
+            "threadId":CHILD, "turn":{"id":CHILD_TURN, "status":"interrupted", "items":[]}
+        }),
+    ));
+    steps.push(answer(json!({})));
+    steps.push(expect_revert(TURN));
+    steps.push(answer(thread_response()));
+    steps.extend(successful_turn("after rewind"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let session = open(&mut client, &fixture, None).await;
+    let item = complete_turn(&mut client, &session.thread_id.0, "go").await;
+    let params = rewind_params(&session, &item);
+    let before = std::fs::read(&session.path).unwrap();
+    let error = client
+        .call("session/rewind", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error["message"], "codex turn/interrupt: interrupt failed");
+    assert_eq!(std::fs::read(&session.path).unwrap(), before);
+    let result = client.call("session/rewind", params).await;
+    assert_script_followed(&fixture);
+    result.unwrap();
+    submit(
+        &mut client,
+        &session.thread_id.0,
+        "after rewind",
+        "follow_up",
+    )
+    .await;
+    let events = client.until(is_completed).await;
+    assert!(history_entries(&session, "runtime.derived_turn").is_empty());
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(history_entries(&session, "runtime.handoff").is_empty());
 }
 
 fn custom_items(events: &[tiechui_protocol::Event]) -> (Vec<SubagentItem>, Vec<SubagentStatus>) {

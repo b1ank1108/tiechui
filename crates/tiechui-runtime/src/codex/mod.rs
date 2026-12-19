@@ -24,12 +24,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BuiltinMcpConfig, CommandAction, StartParams,
-    Started, SteerOutcome, Steered, TurnStart,
+    BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BuiltinMcpConfig, CommandAction, NativeOutcome,
+    StartParams, Started, SteerOutcome, Steered, TurnStart,
 };
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{
-    Driver, Launch, Probe, parse_version, probe_at_least, resolve_in_path, too_old,
+    Driver, Launch, Probe, at_least, parse_version, probe_at_least, resolve_in_path, too_old,
 };
 use crate::rpc::{CallError, Rpc, RpcError};
 use items::Policy;
@@ -39,6 +39,13 @@ use translate::{Shared, Translator};
 /// (0.156.1, which has `turn/steer`, `thread/resume` without turns and sub-agent items). The
 /// newest verified live is 0.171.0.
 pub const MIN_VERSION: &str = "0.156.1";
+
+/// First release with both `thread/fork.lastTurnId` and `thread/revert` (experimental
+/// until 0.151.0). The driver enables experimentalApi and still requires MIN_VERSION.
+const MIN_HISTORY_VERSION: &str = "0.148.0";
+/// Earlier releases can acknowledge an interrupt with an unrelated turn's terminal event
+/// (openai/codex#62066). Only reverts with an outstanding child turn need this fix.
+const MIN_TARGETED_INTERRUPT_VERSION: &str = "0.171.0";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// `thread/start` and `thread/resume` load models, MCP servers and history.
@@ -119,6 +126,7 @@ impl Driver for CodexDriver {
             run: None,
             events_tx: None,
             resume_thread: None,
+            history: HistorySupport::Handoff,
             policy: Policy::of(None),
             visuals: None,
             cwd: String::new(),
@@ -145,6 +153,24 @@ impl Run {
     fn spawn(&mut self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(tokio::spawn(future));
+    }
+
+    async fn interrupt_agent_turns(&self, timeout: Duration) -> Result<(), String> {
+        while let Some((thread, turn)) = self.shared.begin_agent_interrupt() {
+            if let Err(error) = self
+                .rpc
+                .call(
+                    "turn/interrupt",
+                    json!({"threadId": thread, "turnId": turn}),
+                    timeout,
+                )
+                .await
+            {
+                self.shared.cancel_agent_interrupt(&thread, &turn);
+                return Err(error.describe("codex", "turn/interrupt"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -355,12 +381,19 @@ async fn await_turn_and_interrupt(
     }
 }
 
+enum HistorySupport {
+    Handoff,
+    ForkOnly,
+    ForkAndRevert { targeted_interrupts: bool },
+}
+
 struct CodexBackend {
     launch: Launch,
     timeouts: Timeouts,
     run: Option<Run>,
     events_tx: Option<mpsc::Sender<BackendEvent>>,
     resume_thread: Option<String>,
+    history: HistorySupport,
     policy: Policy,
     visuals: Option<tiechui_session::SessionVisuals>,
     cwd: String,
@@ -398,15 +431,34 @@ impl CodexBackend {
         }
     }
 
-    async fn handshake(&mut self, params: &StartParams) -> Result<Started, String> {
+    async fn connect(
+        &mut self,
+        resume: Option<&str>,
+    ) -> Result<(wire::ThreadResponse, bool), String> {
         let run = self.running()?;
-        let (rpc, shared, events) = (run.rpc.clone(), run.shared.clone(), run.events.clone());
-        self.initialize(&rpc, &shared).await?;
-        let (value, resumed) = self.open_thread(&rpc, params.resume.as_deref()).await?;
+        let version = self.initialize(&run.rpc, &run.shared).await?;
+        let (value, resumed) = self.open_thread(&run.rpc, resume).await?;
         let thread: wire::ThreadResponse = serde_json::from_value(value)
             .map_err(|error| format!("codex thread response: {error}"))?;
-        *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread.thread.id.clone());
+        *run.shared.thread.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(thread.thread.id.clone());
+        self.history = match version.filter(|v| at_least(v, MIN_HISTORY_VERSION)) {
+            None => HistorySupport::Handoff,
+            Some(_) if thread.thread.history_mode == wire::HistoryMode::Legacy => {
+                HistorySupport::ForkOnly
+            }
+            Some(version) => HistorySupport::ForkAndRevert {
+                targeted_interrupts: at_least(&version, MIN_TARGETED_INTERRUPT_VERSION),
+            },
+        };
         self.resume_thread = Some(thread.thread.id.clone());
+        Ok((thread, resumed))
+    }
+
+    async fn handshake(&mut self, params: &StartParams) -> Result<Started, String> {
+        let (thread, resumed) = self.connect(params.resume.as_deref()).await?;
+        let run = self.running()?;
+        let (rpc, events) = (run.rpc.clone(), run.events.clone());
         let thread_model = if thread.model.is_empty() {
             self.model.as_deref().unwrap_or("codex")
         } else {
@@ -519,7 +571,7 @@ impl CodexBackend {
         wire::user_input(&content)
     }
 
-    async fn initialize(&self, rpc: &Rpc, shared: &Shared) -> Result<(), String> {
+    async fn initialize(&self, rpc: &Rpc, shared: &Shared) -> Result<Option<String>, String> {
         let timeouts = self.timeouts;
         let (_, initialized) = rpc
             .send("initialize", wire::initialize_params())
@@ -544,8 +596,9 @@ impl CodexBackend {
             .map_err(|_| "codex exited before it answered initialize".to_owned())?
             .map_err(|error| format!("codex initialize: {}", error.message))?;
         let agent = response["userAgent"].as_str().unwrap_or_default();
-        if let Some(version) = parse_version(agent)
-            && let Some(reason) = too_old("codex", &version, MIN_VERSION)
+        let version = parse_version(agent);
+        if let Some(version) = &version
+            && let Some(reason) = too_old("codex", version, MIN_VERSION)
         {
             return Err(reason);
         }
@@ -560,7 +613,7 @@ impl CodexBackend {
             .await
             .map_err(|error| error.describe("codex", "skills/extraRoots/set"))?;
         }
-        Ok(())
+        Ok(version)
     }
 
     async fn open_thread(
@@ -659,24 +712,11 @@ impl CodexBackend {
             .ok_or_else(|| "codex is not running".to_owned())?;
         self.spawn_run(events.clone())?;
         let resume = self.resume_thread.clone();
-        let run = self.running()?;
-        let (rpc, shared) = (run.rpc.clone(), run.shared.clone());
-        if let Err(error) = async {
-            self.initialize(&rpc, &shared).await?;
-            let (value, _) = self.open_thread(&rpc, resume.as_deref()).await?;
-            let thread: wire::ThreadResponse = serde_json::from_value(value)
-                .map_err(|error| format!("codex thread response: {error}"))?;
-            *shared.thread.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(thread.thread.id.clone());
-            self.resume_thread = Some(thread.thread.id);
-            self.refresh_commands(&events).await;
-            Ok::<(), String>(())
-        }
-        .await
-        {
+        if let Err(error) = self.connect(resume.as_deref()).await {
             self.isolate_run().await;
             return Err(error);
         }
+        self.refresh_commands(&events).await;
         Ok(())
     }
 }
@@ -709,6 +749,58 @@ impl Backend for CodexBackend {
                 Err(error)
             }
         }
+    }
+
+    async fn fork_thread(
+        &mut self,
+        last_turn_id: Option<&str>,
+        at_tip: bool,
+    ) -> Result<NativeOutcome<String>, String> {
+        if matches!(self.history, HistorySupport::Handoff) || (last_turn_id.is_none() && !at_tip) {
+            return Ok(NativeOutcome::Handoff);
+        }
+        let params = wire::ThreadForkParams {
+            thread_id: &self.thread_id()?,
+            last_turn_id,
+            exclude_turns: true,
+        };
+        let value = self
+            .running()?
+            .rpc
+            .call("thread/fork", params, self.timeouts.thread)
+            .await
+            .map_err(|error| error.describe("codex", "thread/fork"))?;
+        let fork: wire::ThreadResponse = serde_json::from_value(value)
+            .map_err(|error| format!("codex thread/fork response: {error}"))?;
+        Ok(NativeOutcome::Native(fork.thread.id))
+    }
+
+    async fn revert_thread(
+        &mut self,
+        before_turn_id: &str,
+        _last_turn_id: Option<&str>,
+    ) -> Result<NativeOutcome<()>, String> {
+        let HistorySupport::ForkAndRevert {
+            targeted_interrupts,
+        } = self.history
+        else {
+            return Ok(NativeOutcome::Handoff);
+        };
+        let run = self.running()?;
+        if targeted_interrupts {
+            run.interrupt_agent_turns(self.timeouts.request).await?;
+        } else if run.shared.has_agent_turns() {
+            return Ok(NativeOutcome::Handoff);
+        }
+        let params = wire::ThreadRevertParams {
+            thread_id: &self.thread_id()?,
+            before_turn_id,
+        };
+        run.rpc
+            .call("thread/revert", params, self.timeouts.thread)
+            .await
+            .map_err(|error| error.describe("codex", "thread/revert"))?;
+        Ok(NativeOutcome::Native(()))
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
