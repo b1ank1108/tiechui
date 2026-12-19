@@ -292,8 +292,20 @@ impl Policy {
         }
     }
 
-    pub fn sandbox_policy(&self) -> Value {
-        json!({"type": self.sandbox_type})
+    pub fn sandbox_policy(
+        &self,
+        visuals: Option<&tiechui_session::SessionVisuals>,
+    ) -> Result<Value, String> {
+        let mut policy = json!({"type": self.sandbox_type});
+        if self.sandbox_type == "workspaceWrite"
+            && let Some(visuals) = visuals
+        {
+            visuals
+                .open_directory()
+                .map_err(|_| "Visual directory unavailable")?;
+            policy["writableRoots"] = json!([visuals.directory()]);
+        }
+        Ok(policy)
     }
 }
 
@@ -679,7 +691,7 @@ mod tests {
         assert_eq!(Policy::of(Some("rules")).approval, "untrusted");
         assert_eq!(Policy::of(Some("auto")).reviewer, "auto_review");
         assert_eq!(
-            Policy::of(Some("yolo")).sandbox_policy(),
+            Policy::of(Some("yolo")).sandbox_policy(None).unwrap(),
             json!({"type": "dangerFullAccess"})
         );
     }

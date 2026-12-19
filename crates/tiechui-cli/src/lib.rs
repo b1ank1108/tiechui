@@ -18,6 +18,7 @@ mod subagents;
 mod task_cli;
 mod trust;
 pub mod usage;
+mod visuals;
 
 use clap::{Arg, Command};
 

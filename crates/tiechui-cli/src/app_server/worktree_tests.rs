@@ -1771,7 +1771,10 @@ async fn managed_worktree_inherits_project_root_trust_and_blocks_home_ancestor_l
         },
         CancellationToken::new(),
         true,
-        crate::exec::Open::New(Path::new(&wt_trusted.path).to_path_buf()),
+        crate::exec::Open::New {
+            cwd: Path::new(&wt_trusted.path).to_path_buf(),
+            inline_visuals: false,
+        },
         tiechui_protocol::SessionEpoch(0),
         &schedules,
         &mut prep_warnings,

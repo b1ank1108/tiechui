@@ -48,6 +48,8 @@ enum CodexAction {
     Exit(i32),
     SelfPid(String),
     Write(WriteFile),
+    WriteVisual(WriteFile),
+    Mcp(Value),
     Remove(String),
     Grandchild(String),
 }
@@ -79,8 +81,43 @@ fn main() {
 fn log_argv(args: &[String]) {
     fake_runtime::log(
         &std::env::var(FAKE_CODEX_LOG).ok(),
-        &serde_json::json!({ "argv": args }).to_string(),
+        &serde_json::json!({
+            "argv": args,
+            "codex_home": std::env::var("CODEX_HOME").ok(),
+        })
+        .to_string(),
     );
+}
+
+fn call_mcp(args: &[String], request: Value) -> Value {
+    let value = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("mcp_servers.tiechui.url="))
+        .unwrap();
+    let url: String = serde_json::from_str(value).unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let token = std::env::var("TIECHUI_MCP_TOKEN").unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(url)
+                .bearer_auth(token)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        })
 }
 
 fn launch_index() -> usize {
@@ -112,6 +149,7 @@ fn serve(args: &[String]) {
     let mut inbound = stdin.lock().lines();
     let mut stdout = std::io::stdout();
     let mut last_id = Value::Null;
+    let mut sandbox = Value::Null;
     let mut saved_ids: HashMap<String, Value> = HashMap::new();
     for (index, line) in script.lines().enumerate() {
         if line.trim().is_empty() {
@@ -144,6 +182,9 @@ fn serve(args: &[String]) {
                         saved_ids.insert(alias, id.clone());
                     }
                 }
+                if actual["method"] == "turn/start" {
+                    sandbox = actual["params"]["sandboxPolicy"].clone();
+                }
             }
             CodexStep::Action(CodexAction::Emit(mut frame)) => {
                 if let Some(raw_id) = frame.get("id").and_then(Value::as_str) {
@@ -166,6 +207,17 @@ fn serve(args: &[String]) {
             CodexStep::Action(CodexAction::Exit(code)) => std::process::exit(code),
             CodexStep::Action(CodexAction::SelfPid(file)) => fake_runtime::write_self_pid(&file),
             CodexStep::Action(CodexAction::Write(write)) => fake_runtime::write_file(&write),
+            CodexStep::Action(CodexAction::WriteVisual(write)) => {
+                assert_eq!(sandbox["type"], "workspaceWrite");
+                let roots = sandbox["writableRoots"].as_array().unwrap();
+                assert_eq!(roots.len(), 1);
+                let dir = std::path::Path::new(roots[0].as_str().unwrap());
+                std::fs::write(dir.join(write.path), write.content).unwrap();
+            }
+            CodexStep::Action(CodexAction::Mcp(request)) => {
+                let reply = call_mcp(args, request);
+                fake_runtime::log(&log_path, &serde_json::json!({"mcp":reply}).to_string());
+            }
             CodexStep::Action(CodexAction::Remove(path)) => std::fs::remove_file(path).unwrap(),
             CodexStep::Action(CodexAction::Grandchild(file)) => {
                 fake_runtime::spawn_grandchild(&mut sleeper, &file);

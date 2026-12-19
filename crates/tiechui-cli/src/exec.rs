@@ -170,17 +170,19 @@ pub(crate) fn locations_with_home(
 }
 
 /// Which session `prepare` opens.
+#[derive(Clone)]
 pub(crate) enum Open {
     /// `--resume <ID>` when given, otherwise a new session, in `--cwd`.
     Args,
     /// A new session in this directory.
-    New(PathBuf),
+    New { cwd: PathBuf, inline_visuals: bool },
     /// This session file, in its own working directory.
     Path(PathBuf),
 }
 
 pub(crate) struct Prepared {
     pub handle: SessionHandle,
+    pub visuals: Option<tiechui_session::SessionVisuals>,
     pub subprocesses: crate::prepare::SessionSubprocesses,
     pub mcp_hot: Option<crate::prepare::McpHotReload>,
     /// The session's thread id.

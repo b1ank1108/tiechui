@@ -64,6 +64,7 @@ fn make_live(
 ) -> Arc<Live> {
     Arc::new(Live {
         thread_id: ThreadId("t-multi".into()),
+        visuals: None,
         path,
         cwd,
         runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),

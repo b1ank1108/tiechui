@@ -343,6 +343,7 @@ impl SessionStore {
         cwd: &Path,
         parent_session: Option<PathBuf>,
         runtime: Option<String>,
+        inline_visuals: bool,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
         check_cancel(directory, cancel)?;
@@ -361,6 +362,7 @@ impl SessionStore {
             created_at: now_ms(),
             parent_session,
             runtime,
+            inline_visuals,
         };
         init_created_store(&directory, path, header)
     }
@@ -391,6 +393,7 @@ impl SessionStore {
             created_at: now_ms(),
             parent_session: None,
             runtime,
+            inline_visuals: false,
         };
         init_created_store(&canonical_dir, full_path, header)
     }

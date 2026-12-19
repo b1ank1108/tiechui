@@ -42,6 +42,7 @@ mod turns;
 mod usage;
 #[cfg(test)]
 mod usage_tests;
+mod visuals;
 #[cfg(feature = "workspace")]
 mod workspace;
 #[cfg(all(test, feature = "workspace"))]
@@ -106,16 +107,6 @@ struct SessionClients {
 }
 
 impl SessionClients {
-    fn carry_over(&self) -> Self {
-        Self {
-            holders: self.holders.clone(),
-            input_blockers: self.input_blockers.clone(),
-            input_seqs: self.input_seqs.clone(),
-            effective_input_blocked: false,
-            close_pending: self.close_pending,
-        }
-    }
-
     fn merge_connected(
         &mut self,
         carried: Self,
@@ -246,6 +237,7 @@ struct DetachedSessions {
 
 struct Live {
     thread_id: ThreadId,
+    visuals: Option<tiechui_session::SessionVisuals>,
     path: PathBuf,
     cwd: PathBuf,
     runtime: String,
@@ -273,6 +265,25 @@ struct Live {
 }
 
 impl Live {
+    fn held_by(&self, client_id: u64) -> bool {
+        !self.shutdown.is_cancelled() && lock(&self.clients).holders.contains(&client_id)
+    }
+
+    fn clients_for_reload(&self, initiator: Option<u64>) -> Result<SessionClients, rpc::Error> {
+        let clients = lock(&self.clients);
+        // Reload and runtime switches reattach their initiator by thread ID.
+        if self.visuals.is_some() && initiator.is_some_and(|id| !clients.holders.contains(&id)) {
+            return Err(invalid("session is not open on this connection"));
+        }
+        Ok(SessionClients {
+            holders: clients.holders.clone(),
+            input_blockers: clients.input_blockers.clone(),
+            input_seqs: clients.input_seqs.clone(),
+            effective_input_blocked: false,
+            close_pending: clients.close_pending,
+        })
+    }
+
     fn has_background_work(&self) -> bool {
         self.background_work
             .as_ref()
@@ -326,6 +337,7 @@ impl Live {
             .unwrap_or_else(|| ThreadId("t-test".into()));
         Arc::new(Self {
             thread_id,
+            visuals: None,
             path,
             cwd,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
@@ -354,6 +366,7 @@ impl Live {
 
 struct Attached {
     handle: tiechui_core::SessionHandle,
+    visuals: Option<tiechui_session::SessionVisuals>,
     id: String,
     cwd: PathBuf,
     path: PathBuf,
@@ -855,6 +868,7 @@ fn session_event_notification_line(seq: u64, event_json: &str) -> String {
 #[derive(Serialize)]
 struct SnapshotEnvelope<'a> {
     thread_id: &'a ThreadId,
+    inline_visuals: bool,
     path: String,
     cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -879,6 +893,7 @@ fn build_delta_reply_line(
 ) -> Result<String, rpc::Error> {
     let header = SnapshotEnvelope {
         thread_id: &live.thread_id,
+        inline_visuals: live.visuals.is_some(),
         path: live.path.display().to_string(),
         cwd: live.cwd.display().to_string(),
         worktree,
@@ -924,6 +939,7 @@ fn build_snapshot_reply(
     };
     value(Snapshot {
         thread_id: first.thread_id.clone(),
+        inline_visuals: live.visuals.is_some(),
         path: live.path.display().to_string(),
         cwd: live.cwd.display().to_string(),
         worktree,
@@ -1485,9 +1501,36 @@ impl Server {
         client_id: u64,
         params: SessionOpenParams,
     ) -> Result<(Arc<Live>, bool), rpc::Error> {
-        let (lease, changed) = self.open(client_id, params).await?;
+        let config = SessionConfigParams {
+            model: params.model,
+            thinking: params.thinking,
+            runtime_options: params.runtime_options,
+            mode: params.mode,
+        };
+        let lease = match (params.path, params.cwd) {
+            (Some(path), None) => self.open_existing(client_id, path.into(), config).await?,
+            (None, Some(cwd)) => {
+                let (thread, live) = self
+                    .start_new(
+                        requested_runtime(params.runtime.as_deref()),
+                        cwd.into(),
+                        config,
+                        params.inline_visuals,
+                        AttachHolder::Open(client_id),
+                    )
+                    .await?;
+                HolderLease {
+                    thread,
+                    live,
+                    inserted: true,
+                    prev_close_pending: false,
+                    started_here: true,
+                }
+            }
+            _ => return Err(invalid("give exactly one of path and cwd")),
+        };
         let live = self.finalize_holder_lease(client_id, lease).await?;
-        Ok((live, changed))
+        Ok((live, false))
     }
 
     async fn open_snapshot(
@@ -1500,7 +1543,7 @@ impl Server {
         projection::SnapshotOptions,
     ) {
         match method {
-            "session/snapshot" => {
+            "session/snapshot" | "session/reload" => {
                 let p: ThreadParams = match parse(params) {
                     Ok(p) => p,
                     Err(err) => return (Err(err), Default::default()),
@@ -1509,23 +1552,12 @@ impl Server {
                     defer_outputs: p.defer_outputs,
                     defer_images: p.defer_images,
                 };
-                (self.live(&p.thread_id).map(|live| (live, false)), opts)
-            }
-            "session/reload" => {
-                let p: ThreadParams = match parse(params) {
-                    Ok(p) => p,
-                    Err(err) => return (Err(err), Default::default()),
+                let live = if method == "session/reload" {
+                    self.reload_for(&p.thread_id, Some(client_id)).await
+                } else {
+                    self.live(&p.thread_id)
                 };
-                let opts = projection::SnapshotOptions {
-                    defer_outputs: p.defer_outputs,
-                    defer_images: p.defer_images,
-                };
-                (
-                    self.reload_for(&p.thread_id, Some(client_id))
-                        .await
-                        .map(|live| (live, false)),
-                    opts,
-                )
+                (live.map(|live| (live, false)), opts)
             }
             _ => {
                 let opened = match self.fork(client_id, params).await {
@@ -1561,6 +1593,7 @@ impl Server {
             }
             "session/branch" => self.branch(params).await,
             "session/rewind" => self.session_rewind(params).await,
+            "session/visual_read" => visuals::read(self, client_id, parse(params)?).await,
             "session/read_tool_output" => {
                 let p: ReadToolOutputParams = parse(params)?;
                 let live = self.live(&p.thread_id)?;
@@ -2084,49 +2117,22 @@ impl Server {
         value(listed)
     }
 
-    async fn open(
-        self: &Arc<Self>,
-        client_id: u64,
-        params: SessionOpenParams,
-    ) -> Result<(HolderLease, bool), rpc::Error> {
-        let config = SessionConfigParams {
-            model: params.model,
-            thinking: params.thinking,
-            runtime_options: params.runtime_options,
-            mode: params.mode,
-        };
-        let lease = match (params.path, params.cwd) {
-            (Some(path), None) => self.open_existing(client_id, path.into(), config).await?,
-            (None, Some(cwd)) => {
-                let runtime = requested_runtime(params.runtime.as_deref());
-                let (thread, live) = self
-                    .start_new(runtime, cwd.into(), config, AttachHolder::Open(client_id))
-                    .await?;
-                HolderLease {
-                    thread,
-                    live,
-                    inserted: true,
-                    prev_close_pending: false,
-                    started_here: true,
-                }
-            }
-            _ => return Err(invalid("give exactly one of path and cwd")),
-        };
-        Ok((lease, false))
-    }
-
     async fn start_new(
         self: &Arc<Self>,
         runtime: Option<&str>,
         cwd: PathBuf,
         config: SessionConfigParams,
+        inline_visuals: bool,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         match runtime {
             Some(runtime) => {
                 self.start_external(
                     runtime,
-                    ExternalOpen::New { cwd },
+                    ExternalOpen::New {
+                        cwd,
+                        inline_visuals,
+                    },
                     config,
                     SessionEpoch(0),
                     None,
@@ -2142,8 +2148,17 @@ impl Server {
                     config.runtime_options.as_ref(),
                 )?;
                 let options = chui_options(config.model, config.thinking, config.mode);
-                self.start(options, Open::New(cwd), SessionEpoch(0), None, holder)
-                    .await
+                self.start(
+                    options,
+                    Open::New {
+                        cwd,
+                        inline_visuals,
+                    },
+                    SessionEpoch(0),
+                    None,
+                    holder,
+                )
+                .await
             }
         }
     }
@@ -2468,6 +2483,7 @@ impl Server {
         }
         let Prepared {
             handle,
+            visuals,
             id,
             cwd,
             path,
@@ -2478,6 +2494,7 @@ impl Server {
         } = prepared.map_err(|(_, message)| internal(message))?;
         let session = Attached {
             handle,
+            visuals,
             id,
             cwd,
             path,
@@ -2547,11 +2564,13 @@ impl Server {
         let hub = self.builtin_mcp.clone();
         let slot_ref = slot.clone();
         let runtime_id = runtime.to_owned();
-        config.mcp_hook = Some(tiechui_runtime::McpHook::new(move |id, cwd, plans| {
-            let (cfg, lease) = hub.issue_lease(id, cwd, &runtime_id, plans)?;
-            *lock(&slot_ref) = Some(lease);
-            Ok(Some(cfg))
-        }));
+        config.mcp_hook = Some(tiechui_runtime::McpHook::new(
+            move |id, cwd, visuals, plans| {
+                let (cfg, lease) = hub.issue_lease(id, cwd, &runtime_id, visuals, plans)?;
+                *lock(&slot_ref) = Some(lease);
+                Ok(Some(cfg))
+            },
+        ));
         slot
     }
 
@@ -2612,6 +2631,7 @@ impl Server {
                 .map_err(internal)?;
         let session = Attached {
             handle: opened.handle,
+            visuals: opened.visuals,
             id: opened.id,
             cwd: opened.cwd,
             path: opened.path,
@@ -2666,6 +2686,7 @@ impl Server {
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         let Attached {
             handle,
+            visuals,
             id,
             cwd,
             path,
@@ -2695,6 +2716,7 @@ impl Server {
         let (ready, mut started) = watch::channel(None);
         let live = Arc::new(Live {
             thread_id: thread.clone(),
+            visuals,
             path,
             cwd,
             runtime,
@@ -3032,7 +3054,7 @@ impl Server {
         let path = live.path.clone();
         let projection = live.projection.clone();
         let epoch = SessionEpoch(lock(&projection).epoch().0 + 1);
-        let carried = lock(&live.clients).carry_over();
+        let carried = live.clients_for_reload(Some(client_id))?;
         let _switch_guard = self.retention_coordinator.begin_open(path.clone());
         self.force_close(thread).await;
 
@@ -3554,7 +3576,7 @@ impl Server {
         if let Some(waiter) = &live.end_snapshots {
             waiter.wait().await;
         }
-        let carried = lock(&live.clients).carry_over();
+        let carried = live.clients_for_reload(initiator)?;
         let _reload_guard = self.retention_coordinator.begin_open(live.path.clone());
         self.force_close(thread).await;
         let reloaded = self
@@ -5003,6 +5025,7 @@ pub(super) mod tests {
         let (_, started) = watch::channel(None);
         Arc::new(Live {
             thread_id: ThreadId("t-stub".into()),
+            visuals: None,
             path: PathBuf::new(),
             cwd: PathBuf::new(),
             runtime: "stub".into(),

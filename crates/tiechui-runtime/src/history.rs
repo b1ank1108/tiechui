@@ -931,9 +931,14 @@ mod tests {
         let home = dir.path().join("home");
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
-        let store =
-            SessionStore::create_for_runtime(&home, &cwd, "mock", &CancellationToken::new())
-                .unwrap();
+        let store = SessionStore::create_for_runtime(
+            &home,
+            &cwd,
+            Some("mock"),
+            false,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         (dir, store)
     }
 

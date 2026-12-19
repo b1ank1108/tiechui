@@ -320,7 +320,18 @@ impl ClaudeBackend {
         };
         let binary = resolve_in_path("claude", self.launch.path.as_deref())
             .ok_or_else(|| SpawnFailure::Other("claude is not on PATH".into()))?;
-        let args = self.args(params, id, resume);
+        let mut args = self.args(params, id, resume);
+        if let Some(visuals) = &params.visuals {
+            let plugin = crate::visuals::install_plugin(visuals)
+                .await
+                .map_err(SpawnFailure::Other)?;
+            args.extend([
+                "--plugin-dir".into(),
+                plugin.display().to_string(),
+                "--add-dir".into(),
+                visuals.directory().display().to_string(),
+            ]);
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut process = Process::spawn_env(
             &binary,
@@ -894,6 +905,7 @@ mod tests {
         };
         let params = StartParams {
             cwd: PathBuf::from("/tmp"),
+            visuals: None,
             model: None,
             mode: Some("auto".into()),
             resume: None,

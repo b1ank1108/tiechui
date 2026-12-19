@@ -82,7 +82,8 @@ fn seed_runtime_session(
     prompt: &str,
 ) -> String {
     let cancel = CancellationToken::new();
-    let mut store = SessionStore::create_for_runtime(home, cwd, runtime, &cancel).unwrap();
+    let mut store =
+        SessionStore::create_for_runtime(home, cwd, Some(runtime), false, &cancel).unwrap();
     store
         .append(msg_entry(Role::User, prompt, None), &cancel)
         .unwrap();
