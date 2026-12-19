@@ -292,6 +292,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ShellsView>();
         d.visit::<tiechui_protocol::SubagentsView>();
         d.visit::<tiechui_protocol::PlanStepStatus>();
+        d.visit::<tiechui_protocol::PlanSource>();
         d.visit::<tiechui_protocol::PlanStep>();
         d.visit::<tiechui_protocol::SessionPlanView>();
         d.visit::<tiechui_protocol::BtwView>();

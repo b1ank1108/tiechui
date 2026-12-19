@@ -612,6 +612,13 @@ impl SessionActor {
                 continue;
             }
             if let EntryKind::Custom { kind, data } = &entry.kind {
+                if kind == PLAN_EVENT
+                    && let Some(turn) = turns.last_mut()
+                {
+                    turn.items.push(plan_item(entry.id.clone(), data.clone()));
+                    seen_entry_ids.insert(entry_id);
+                    continue;
+                }
                 if kind == tiechui_protocol::HANDOFF_KIND
                     && let Ok(handoff) =
                         serde_json::from_value::<tiechui_protocol::RuntimeHandoff>(data.clone())
@@ -2972,16 +2979,7 @@ impl SessionActor {
             self.tool_update(update);
         }
         while let Ok(entry) = entries.try_recv() {
-            self.append(EntryKind::Custom {
-                kind: entry.kind.clone(),
-                data: entry.data.clone(),
-            })
-            .await?;
-            self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
-                name: entry.kind,
-                data: entry.data,
-            })
-            .await?;
+            self.record_tool_entry(entry).await?;
         }
         for (call, immediate) in calls.iter().zip(immediate) {
             let output = match immediate {
@@ -2991,6 +2989,34 @@ impl SessionActor {
             self.tool_result(call, output).await?;
         }
         Ok(())
+    }
+
+    async fn record_tool_entry(
+        &mut self,
+        entry: tiechui_tools::CustomSessionEntry,
+    ) -> Result<(), String> {
+        let tiechui_tools::CustomSessionEntry { kind, data } = entry;
+        if kind == PLAN_EVENT {
+            let plan = serde_json::from_value(data.clone()).map_err(|e| e.to_string())?;
+            if !self.events.plan_changed(&plan) {
+                return Ok(());
+            }
+        }
+        let id = self
+            .append(EntryKind::Custom {
+                kind: kind.clone(),
+                data: data.clone(),
+            })
+            .await?;
+        if kind == PLAN_EVENT {
+            self.custom_item(plan_item(id, data.clone()));
+            self.emit(EventKind::Extension {
+                name: kind.clone(),
+                data: data.clone(),
+            });
+        }
+        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension { name: kind, data })
+            .await
     }
 
     fn clear_fork_snapshot(&mut self) {

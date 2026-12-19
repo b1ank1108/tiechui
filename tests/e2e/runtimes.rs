@@ -3,6 +3,8 @@
 mod client;
 #[cfg(all(unix, feature = "workspace"))]
 mod github;
+#[path = "runtimes/plans.rs"]
+mod plans;
 #[cfg(unix)]
 #[path = "runtimes/queue_recovery.rs"]
 mod queue_recovery;

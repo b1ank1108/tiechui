@@ -664,6 +664,14 @@ impl TurnBuilder {
                 self.mark_open();
             }
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
+            tiechui_protocol::PLAN_EVENT => {
+                if let Some(built) = self.turns.last_mut() {
+                    built
+                        .turn
+                        .items
+                        .push(tiechui_protocol::plan_item(entry.id.clone(), data.clone()));
+                }
+            }
             HANDOFF_KIND => {
                 if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
                     && crate::handoff::handoff_valid_for_branch(&handoff, &self.seen_entry_ids)

@@ -24,10 +24,12 @@ use tiechui_module_subagents::child_session_path;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
     DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,
-    PERMISSION_MODE_EVENT, PLAN_EVENT, RuntimeOptions, SUBAGENTS_EVENT, SessionEpoch,
-    SubagentsView, Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
+    PERMISSION_MODE_EVENT, RuntimeOptions, SUBAGENTS_EVENT, SessionEpoch, SubagentsView,
+    Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
 };
-use tiechui_runtime::{BuiltinMcpConfig, Open as ExternalOpen, clamp_child_permission_mode};
+use tiechui_runtime::{
+    BuiltinMcpConfig, McpPlanRequest, Open as ExternalOpen, clamp_child_permission_mode,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -60,6 +62,7 @@ struct ActiveMcpLease {
     runtime: String,
     is_bot: bool,
     unlocked_tools: HashSet<String>,
+    plans: mpsc::Sender<McpPlanRequest>,
 }
 
 pub(super) struct BuiltinMcpLease {
@@ -320,6 +323,7 @@ impl BuiltinMcpHub {
         thread_id: &str,
         cwd: &Path,
         runtime: &str,
+        plans: mpsc::Sender<McpPlanRequest>,
     ) -> Result<(BuiltinMcpConfig, Arc<BuiltinMcpLease>), String> {
         let addr = self.ensure_endpoint()?;
         let lease_id = self.next_lease.fetch_add(1, Ordering::Relaxed);
@@ -339,6 +343,7 @@ impl BuiltinMcpHub {
                 runtime: runtime.to_owned(),
                 is_bot,
                 unlocked_tools: HashSet::new(),
+                plans,
             },
         );
         let lease = Arc::new(BuiltinMcpLease {
@@ -402,15 +407,6 @@ impl BuiltinMcpHub {
         let Some(server) = self.server.upgrade() else {
             return;
         };
-        if let Some(plan) = crate::plan::load_persisted_plan(&self.home, &thread_id.0) {
-            server.emit_synthetic_event(
-                thread_id,
-                EventKind::Extension {
-                    name: PLAN_EVENT.into(),
-                    data: json!(plan),
-                },
-            );
-        }
         let records = load_external_records(&self.home, &thread_id.0);
         if !records.is_empty() {
             let view = {
@@ -589,7 +585,7 @@ impl BuiltinMcpHub {
         arguments: Value,
     ) -> Result<ToolReply, String> {
         match name {
-            "set_plan" => self.tool_set_plan(lease, &arguments),
+            "set_plan" => Self::tool_set_plan(lease, &arguments).await,
             "subagent" => self.tool_subagent(lease, &arguments).await,
             "subagent_send" => self.tool_subagent_send(lease, &arguments).await,
             "subagent_result" => self.tool_subagent_result(lease, &arguments),
@@ -605,34 +601,17 @@ impl BuiltinMcpHub {
         }
     }
 
-    fn tool_set_plan(
-        &self,
-        lease: &ActiveMcpLease,
-        arguments: &Value,
-    ) -> Result<ToolReply, String> {
-        let view = crate::plan::parse_plan_args(arguments)?;
-        let _ = crate::plan::save_persisted_plan(&self.home, &lease.thread_id.0, &view);
-        if let Some(server) = self.server.upgrade() {
-            server.emit_synthetic_event(
-                &lease.thread_id,
-                EventKind::Extension {
-                    name: PLAN_EVENT.into(),
-                    data: json!(&view),
-                },
-            );
-        }
-        let completed = view
-            .steps
-            .iter()
-            .filter(|s| s.status == tiechui_protocol::PlanStepStatus::Completed)
-            .count();
-        Ok(ToolReply::ok(
-            format!(
-                "Plan updated: {completed}/{} steps completed.",
-                view.steps.len()
-            ),
-            Some(json!(view)),
-        ))
+    async fn tool_set_plan(lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
+        let plan = crate::plan::parse_plan_args(arguments)?;
+        let result = ToolReply::ok(crate::plan::plan_summary(&plan), Some(json!(&plan)));
+        let (reply, saved) = oneshot::channel();
+        lease
+            .plans
+            .send(McpPlanRequest { plan, reply })
+            .await
+            .map_err(|_| "session closed")?;
+        saved.await.map_err(|_| "session closed")??;
+        Ok(result)
     }
 
     fn tool_search(&self, lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
@@ -1920,6 +1899,7 @@ fn load_external_records(home: &Path, thread_id: &str) -> Vec<AgentDispatch> {
 }
 
 fn core_tool_defs() -> Vec<Value> {
+    let plan = crate::plan::plan_tool_spec();
     let runtime_options = RuntimeOptions::tool_schema();
     vec![
         json!({
@@ -1980,9 +1960,9 @@ fn core_tool_defs() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "set_plan",
-            "description": "Publish or update the structured session plan displayed in the floating status card.",
-            "inputSchema": crate::plan::plan_tool_spec().input_schema
+            "name": plan.name,
+            "description": plan.description,
+            "inputSchema": plan.input_schema
         }),
         json!({
             "name": "task_list",
@@ -2313,7 +2293,7 @@ mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-1", &cwd, "codex")
+            .issue_lease("thr-mcp-1", &cwd, "codex", mpsc::channel(1).0)
             .expect("issue lease");
 
         // Reject missing and wrong bearer tokens.
@@ -2363,6 +2343,17 @@ mod tests {
             .collect();
         assert!(names_before.contains(&"subagent"));
         assert!(names_before.contains(&"set_plan"));
+        let plan_schema = &list_before["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "set_plan")
+            .unwrap()["inputSchema"]["properties"]["steps"]["items"]["properties"];
+        assert_eq!(
+            plan_schema["status"]["enum"],
+            json!(["pending", "in_progress", "completed", "skipped", "failed"])
+        );
+        assert_eq!(plan_schema["active_form"]["type"], "string");
         assert!(names_before.contains(&"task_list"));
         assert!(!names_before.contains(&"task_delete"));
         assert!(names_before.contains(&"tool_search"));
@@ -2395,33 +2386,6 @@ mod tests {
             .collect();
         assert!(names_after.contains(&"bot_session_list"));
 
-        // set_plan persists plan state to disk (#6).
-        let (_, plan_resp) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "set_plan",
-                    "arguments": {
-                        "steps": [
-                            { "title": "Inspect schema", "status": "completed" },
-                            { "title": "Implement MCP", "status": "in_progress", "owner": "ag1" }
-                        ],
-                        "note": "Cross-runtime plan"
-                    }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(plan_resp["result"]["isError"], false);
-        let saved =
-            crate::plan::load_persisted_plan(dir.path(), "thr-mcp-1").expect("persisted plan");
-        assert_eq!(saved.steps.len(), 2);
-        assert_eq!(saved.steps[1].owner.as_deref(), Some("ag1"));
-
         // Revoking lease immediately invalidates the bearer token.
         lease.revoke();
         let (status_revoked, _) = mcp_post(
@@ -2443,7 +2407,7 @@ mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-2", &cwd, "codex")
+            .issue_lease("thr-mcp-2", &cwd, "codex", mpsc::channel(1).0)
             .expect("issue lease");
         {
             let mut map = lock(&server.builtin_mcp.subagents);
@@ -2530,7 +2494,7 @@ mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-tasks", &cwd, "codex")
+            .issue_lease("thr-mcp-tasks", &cwd, "codex", mpsc::channel(1).0)
             .expect("issue lease");
 
         let call = async |name: &str, arguments: Value| {
@@ -2588,7 +2552,7 @@ mod tests {
         let tid = ThreadId("thr-mcp-3".into());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex")
+            .issue_lease(&tid.0, &cwd, "codex", mpsc::channel(1).0)
             .expect("issue lease");
 
         let cancel = CancellationToken::new();

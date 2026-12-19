@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalRequest, ItemId, KnownItem, RuntimeOptions, TurnStatus,
+    ApprovalDecision, ApprovalRequest, ItemId, KnownItem, PlanSource, RuntimeOptions, TurnStatus,
 };
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ use agents::Agent;
 use super::wire::{
     AgentMessageItem, Breakdown, CommandApproval, CommandItem, DeltaNotification, Elicitation,
     FileApproval, FileChangeItem, ItemNotification, ItemTiming, McpItem,
-    McpStartupStatusNotification, OtherItem, PermissionsApproval, ReasoningItem,
+    McpStartupStatusNotification, OtherItem, PermissionsApproval, PlanNotification, ReasoningItem,
     ResolvedNotification, SleepItem, StatusNotification, ThreadClosedNotification,
     ThreadSettingsUpdated, TurnBody, TurnError, TurnNotification, TurnResponse, UsageNotification,
     UserInputRequest,
@@ -589,6 +589,7 @@ impl Translator {
         match method {
             "turn/started" => self.on_turn_started(params).await,
             "turn/completed" => self.on_turn_completed(params).await,
+            "turn/plan/updated" => self.on_plan(params).await,
             "thread/settings/updated" => self.on_thread_settings(params).await,
             "thread/goal/updated" | "thread/goal/cleared" => self.on_goal(method, params).await,
             "thread/tokenUsage/updated" => self.on_token_usage(params).await,
@@ -598,6 +599,30 @@ impl Translator {
             "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
             _ => true,
         }
+    }
+
+    async fn on_plan(&mut self, params: Value) -> bool {
+        let Some(note) = Self::parse::<PlanNotification>(params, "turn/plan/updated") else {
+            return true;
+        };
+        let root = self.is_root(&note.thread_id);
+        let active = if root {
+            self.shared.turn.borrow().active.as_ref() == Some(&note.turn_id)
+        } else {
+            self.agents
+                .get(&note.thread_id)
+                .is_some_and(|agent| agent.accepts_plan(&note.turn_id))
+        };
+        if !active {
+            return true;
+        }
+        let Some(mut plan) = crate::plan::from_entries(PlanSource::Codex, &note.plan, "step")
+        else {
+            return true;
+        };
+        plan.agent_id = (!root).then_some(note.thread_id);
+        plan.explanation = note.explanation;
+        self.out.emit_after_flush(BackendEvent::Plan(plan)).await
     }
 
     async fn on_goal(&mut self, method: &str, mut params: Value) -> bool {

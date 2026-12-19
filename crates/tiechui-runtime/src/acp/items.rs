@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
-use tiechui_protocol::{CommandInfo, ModelInfo, TokenUsage};
+use tiechui_protocol::{CommandInfo, ModelInfo, PlanSource, SessionPlanView, TokenUsage};
 
 use super::dialect::{AcpDialect, ToolLocation, ToolState};
 use super::wire::{AcpUsageWire, AvailableCommandWire, SessionSetupWire};
@@ -41,15 +41,24 @@ impl ToolState {
         if let Some(content) = raw["content"].as_array() {
             self.content = content.clone();
         }
-        if let Some(meta) = raw.get("_meta")
-            && !meta.is_null()
-        {
-            self.meta = Some(meta.clone());
+        if let Some(Value::Object(meta)) = raw.get("_meta") {
+            match &mut self.meta {
+                Some(Value::Object(current)) => current.extend(meta.clone()),
+                _ => self.meta = Some(Value::Object(meta.clone())),
+            }
         }
     }
 
     pub fn is_terminal(&self) -> bool {
         matches!(self.status.as_deref(), Some("completed" | "failed"))
+    }
+
+    pub(super) fn updates_steps(&self) -> bool {
+        self.name.as_deref() == Some("update_steps")
+            && !self
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta["is_mcp_tool_call"] == true)
     }
 
     pub(crate) fn raw_output_text(&self) -> String {
@@ -305,50 +314,41 @@ fn format_bash_text(raw: &str, exit_code: Option<i64>, failed: bool) -> String {
     }
 }
 
-pub fn plan_summary(kind: &str, update: &Value) -> Option<(String, Value, bool)> {
-    match kind {
-        "plan" => entries_plan(&update["entries"]),
-        "plan_update" => structured_plan(&update["plan"]),
-        _ => None,
+pub fn plan_update(kind: &str, update: &Value, meta: Option<&Value>) -> Option<SessionPlanView> {
+    let payload = match kind {
+        "plan" | "plan_removed" | "update_steps" => update,
+        "plan_update" if update["plan"]["type"] == "items" => &update["plan"],
+        _ => return None,
+    };
+    let plan_id = match payload.get("planId") {
+        Some(id) => Some(crate::plan::text(id)?),
+        None if kind == "plan_removed" => return None,
+        None => None,
+    };
+    let mut plan = match kind {
+        "plan_removed" => crate::plan::from_entries(PlanSource::Agy, &[], "content"),
+        "update_steps" => update_steps(&payload["steps"]),
+        _ => crate::plan::from_entries(PlanSource::Agy, payload["entries"].as_array()?, "content"),
+    }?;
+    plan.plan_id = plan_id;
+    if let Some(agent) = meta.and_then(|meta| meta.get("agentId")) {
+        plan.agent_id = Some(crate::plan::text(agent)?);
     }
+    plan.explanation = crate::plan::text(&payload["explanation"]);
+    Some(plan)
 }
 
-fn entries_plan(entries_val: &Value) -> Option<(String, Value, bool)> {
-    let entries = entries_val.as_array()?;
-    let lines: Vec<String> = entries
-        .iter()
-        .map(|entry| {
-            let mark = match entry["status"].as_str() {
-                Some("completed") => "x",
-                Some("in_progress") => "~",
-                _ => " ",
-            };
-            let content = entry["content"].as_str().unwrap_or_default();
-            format!("- [{mark}] {content}")
-        })
-        .collect();
-    let all_done = !entries.is_empty() && entries.iter().all(|e| e["status"] == "completed");
-    let markdown = lines.join("\n");
-    let args = json!({ "plan": markdown, "entries": entries });
-    Some((markdown, args, all_done))
-}
-
-fn structured_plan(plan: &Value) -> Option<(String, Value, bool)> {
-    match plan["type"].as_str()? {
-        "items" => entries_plan(&plan["entries"]),
-        "markdown" => {
-            let content = plan["content"].as_str()?.to_owned();
-            let args = json!({ "plan": content });
-            Some((content, args, false))
+fn update_steps(steps: &Value) -> Option<SessionPlanView> {
+    let decoded;
+    let entries = match steps {
+        Value::Array(steps) => steps,
+        Value::String(json) => {
+            decoded = serde_json::from_str::<Vec<Value>>(json).ok()?;
+            &decoded
         }
-        "file" => {
-            let uri = plan["uri"].as_str()?;
-            let text = format!("Plan: {uri}");
-            let args = json!({ "plan": text, "uri": uri });
-            Some((text, args, false))
-        }
-        _ => None,
-    }
+        _ => return None,
+    };
+    crate::plan::from_entries(PlanSource::Agy, entries, "title")
 }
 
 pub fn map_usage(wire: &AcpUsageWire) -> TokenUsage {

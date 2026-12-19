@@ -230,6 +230,119 @@ async fn send_now_uses_a_concurrent_agy_prompt_without_settling_the_root_or_appr
 }
 
 #[tokio::test]
+async fn a_queued_turn_that_starts_with_mcp_keeps_both_plan_sources_in_their_own_turns() {
+    let fixture = AgyFixture::new();
+    fixture.write_scenario(&json!({"turns":[
+        {"steps":[{"notify":{"params":{"update":{
+            "sessionUpdate":"plan","entries":[{"content":"Build","status":"in_progress"}]
+        }}}}]},
+        {"steps":[
+            {"setPlan":{"steps":[{"title":"Build","status":"in_progress"}]}},
+            {"setPlan":{"steps":[{"title":"Build","status":"completed"}]}}
+        ]},
+        {"steps":[]}
+    ]}));
+    let mut client = fixture.client();
+    let opened = snapshot(
+        client
+            .ok("session/open", json!({"cwd":fixture.cwd,"runtime":"agy"}))
+            .await,
+    );
+    let thread = &opened.thread_id.0;
+    let finished = |event: &EventKind| matches!(event, EventKind::TurnCompleted { .. });
+    submit_text(&mut client, thread, "first").await;
+    client.until(finished).await;
+    let pause =
+        |paused| json!({"thread_id":thread,"op":{"kind":"set_queue_paused","paused":paused}});
+    client.ok("session/submit", pause(true)).await;
+    submit_text(&mut client, thread, "queued").await;
+    client
+        .until(|event| {
+            matches!(event,
+                EventKind::QueueUpdated { follow_up, paused:true, .. } if follow_up.len() == 1
+            )
+        })
+        .await;
+    let view = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    assert_eq!(turns_from_snapshot(&view).len(), 1);
+    assert!(
+        view.events
+            .iter()
+            .any(|e| matches!(&e.event, EventKind::Extension { name, data }
+        if name == tiechui_protocol::PLAN_EVENT && data["steps"][0]["status"] == "in_progress"))
+    );
+    client.ok("session/submit", pause(false)).await;
+    let queued = client.until(finished).await;
+    let EventKind::TurnCompleted { turn } = &queued.last().unwrap().event.event else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            turn.items.first(),
+            Some(Item::Known(KnownItem::UserMessage { .. }))
+        ),
+        "queued user entry must precede its plan: {:?}",
+        turn.items
+    );
+    submit_text(&mut client, thread, "next").await;
+    client.until(finished).await;
+    let current = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id":thread}))
+            .await,
+    );
+    client
+        .ok("session/close", json!({"thread_id":thread}))
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path":opened.path})).await);
+    for snap in [current, reopened] {
+        let turns = turns_from_snapshot(&snap);
+        assert_eq!(turns.len(), 3);
+        let by_turn: Vec<Vec<_>> = turns
+            .iter()
+            .map(|turn| {
+                turn.items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Custom { kind, payload } if kind == tiechui_protocol::PLAN_EVENT => {
+                            Some((
+                                payload["data"]["source"].as_str().unwrap(),
+                                payload["data"]["steps"][0]["status"].as_str().unwrap(),
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            by_turn,
+            [
+                vec![("agy", "in_progress")],
+                vec![("set_plan", "in_progress"), ("set_plan", "completed")],
+                vec![],
+            ]
+        );
+        let active: Vec<_> = snap
+            .events
+            .iter()
+            .filter_map(|e| match &e.event {
+                EventKind::Extension { name, data } if name == tiechui_protocol::PLAN_EVENT => {
+                    data["source"].as_str()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(active, ["agy", "set_plan"]);
+    }
+    assert!(client.finish().await.success());
+}
+
+#[tokio::test]
 async fn agy_only_requeues_a_batch_refused_before_execution() {
     let fixture = AgyFixture::new();
     fixture.write_scenario(&json!({"turns":[

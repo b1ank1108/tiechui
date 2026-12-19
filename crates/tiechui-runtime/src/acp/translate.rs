@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use super::debug;
 use super::dialect::{AcpDialect, AcpSubagent, TextDisposition, ToolState};
-use super::items::{map_commands, map_usage, normalized_call, normalized_result, plan_summary};
+use super::items::{map_commands, map_usage, normalized_call, normalized_result, plan_update};
 use super::reap::DescendantTracker;
 use super::requests::{
     PendingApproval, Responder, build_elicitation_approval, build_permission_approval,
@@ -174,12 +174,6 @@ struct StreamSegment {
     text: String,
 }
 
-struct OpenPlan {
-    id: String,
-    markdown: String,
-    arguments: Value,
-}
-
 struct ActiveSubagent {
     parent_call_id: ItemId,
     name: Option<String>,
@@ -204,12 +198,11 @@ pub struct AcpTranslator {
     idle_at: Option<Instant>,
     seq: u64,
     segment: Option<StreamSegment>,
-    plan: Option<OpenPlan>,
     tools: HashMap<String, ToolState>,
     open_tools: HashSet<String>,
     backgrounded_tools: HashSet<String>,
     active_subagents: HashMap<String, ActiveSubagent>,
-    completed_subagent_calls: HashSet<String>,
+    completed_calls: HashSet<String>,
     last_commands: Option<Vec<CommandInfo>>,
     context_window: Option<u64>,
     turn_failure: Option<String>,
@@ -252,12 +245,11 @@ impl AcpTranslator {
             idle_at: None,
             seq: 0,
             segment: None,
-            plan: None,
             tools: HashMap::new(),
             open_tools: HashSet::new(),
             backgrounded_tools: HashSet::new(),
             active_subagents: HashMap::new(),
-            completed_subagent_calls: HashSet::new(),
+            completed_calls: HashSet::new(),
             last_commands: None,
             context_window: None,
             turn_failure: None,
@@ -307,7 +299,7 @@ impl AcpTranslator {
                 self.outside_turn_active = false;
                 self.idle_at = None;
                 self.wakeup_failed = false;
-                let mut ok = self.seal_wakeup_items().await;
+                let mut ok = self.close_segment().await;
                 if ok && emit_idle && had_derived {
                     ok = self.out.emit_after_flush(BackendEvent::Idle).await;
                 }
@@ -319,7 +311,7 @@ impl AcpTranslator {
                     self.outside_turn_active = false;
                     self.idle_at = None;
                     self.wakeup_failed = false;
-                    return self.seal_wakeup_items().await
+                    return self.close_segment().await
                         && self
                             .finish_active_subagents(SubagentState::Interrupted)
                             .await
@@ -387,11 +379,7 @@ impl AcpTranslator {
         }
         self.outside_turn_active = false;
         self.wakeup_failed = false;
-        self.seal_wakeup_items().await && self.out.emit_after_flush(BackendEvent::Idle).await
-    }
-
-    async fn seal_wakeup_items(&mut self) -> bool {
-        self.close_segment().await && self.close_plan().await
+        self.close_segment().await && self.out.emit_after_flush(BackendEvent::Idle).await
     }
 
     async fn on_frame(&mut self, frame: &[u8]) -> bool {
@@ -519,7 +507,7 @@ impl AcpTranslator {
     }
 
     async fn settle_prompt_items(&mut self, status: TurnStatus) -> bool {
-        if !self.close_segment().await || !self.close_plan().await {
+        if !self.close_segment().await {
             return false;
         }
         if !self.finish_turn_tools(status).await || !self.withdraw_all_approvals().await {
@@ -592,6 +580,9 @@ impl AcpTranslator {
             let Some(state) = state else {
                 continue;
             };
+            if state.updates_steps() {
+                continue;
+            }
             let (name, args) = normalized_call(&state);
             if background && self.dialect.tool_subagent(&state).is_some() {
                 if !self.out.complete_root_call(&id, &name, args).await {
@@ -606,7 +597,8 @@ impl AcpTranslator {
             };
             let out = tool_output(msg, is_err, Value::Null);
             if !self
-                .emit_completed_tool(&id, &name, args, out, is_err)
+                .out
+                .complete_root_tool(&id, &name, args, out, is_err)
                 .await
             {
                 return false;
@@ -710,7 +702,7 @@ impl AcpTranslator {
             "tool_call" | "tool_call_update" => {
                 self.accept_prompt().await && self.on_tool_update(update).await
             }
-            "plan" | "plan_update" => {
+            "plan" | "plan_update" | "plan_removed" | "update_steps" => {
                 self.accept_prompt().await && self.on_plan_update(kind, update).await
             }
             "available_commands_update" => self.on_commands_update(update).await,
@@ -821,7 +813,7 @@ impl AcpTranslator {
         let Some(call_id) = update["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
             return true;
         };
-        if self.completed_subagent_calls.contains(call_id) {
+        if self.completed_calls.contains(call_id) {
             return true;
         }
         if !self.close_segment().await {
@@ -836,10 +828,29 @@ impl AcpTranslator {
         }
         let ok = match self.dialect.tool_subagent(&state) {
             Some(sub) => self.subagent_tool(call_id, state, sub).await,
+            None if state.updates_steps() => self.update_steps_tool(call_id, state).await,
             None => self.emit_tool_state(call_id, state).await,
         };
         self.refresh_idle_deadline();
         ok
+    }
+
+    async fn update_steps_tool(&mut self, call_id: &str, state: ToolState) -> bool {
+        if !state.is_terminal() {
+            self.open_tools.insert(call_id.to_owned());
+            self.tools.insert(call_id.to_owned(), state);
+            return true;
+        }
+        self.open_tools.remove(call_id);
+        self.backgrounded_tools.remove(call_id);
+        self.completed_calls.insert(call_id.to_owned());
+        if state.status.as_deref() == Some("completed")
+            && let Some(input) = &state.raw_input
+            && let Some(plan) = plan_update("update_steps", input, state.meta.as_ref())
+        {
+            return self.out.emit_after_flush(BackendEvent::Plan(plan)).await;
+        }
+        true
     }
 
     async fn subagent_tool(&mut self, call_id: &str, state: ToolState, sub: AcpSubagent) -> bool {
@@ -866,7 +877,7 @@ impl AcpTranslator {
             }
         } else {
             self.backgrounded_tools.remove(call_id);
-            self.completed_subagent_calls.insert(call_id.to_owned());
+            self.completed_calls.insert(call_id.to_owned());
             let output = tool_output(&text, failed, Value::Null);
             if !self.out.complete_root_result(call_id, output, failed).await {
                 return false;
@@ -888,7 +899,8 @@ impl AcpTranslator {
             let (text, is_err) = normalized_result(&name, &state);
             let out = tool_output(&text, is_err, Value::Null);
             return self
-                .emit_completed_tool(&emit_id, &name, args, out, is_err)
+                .out
+                .complete_root_tool(&emit_id, &name, args, out, is_err)
                 .await;
         }
         let emit_id = if self.backgrounded_tools.contains(call_id) {
@@ -933,57 +945,15 @@ impl AcpTranslator {
             .await
     }
 
-    async fn emit_completed_tool(
-        &mut self,
-        id: &str,
-        name: &str,
-        arguments: Value,
-        output: Value,
-        is_error: bool,
-    ) -> bool {
-        self.out
-            .complete_root_tool(id, name, arguments, output, is_error)
-            .await
-    }
-
     async fn on_plan_update(&mut self, kind: &str, update: &Value) -> bool {
-        let Some((markdown, arguments, all_done)) = plan_summary(kind, update) else {
+        let Some(plan) = plan_update(kind, update, update.get("_meta")) else {
             return true;
         };
         if !self.close_segment().await {
             return false;
         }
         self.note_wakeup_activity();
-        let id = match &self.plan {
-            Some(open) => open.id.clone(),
-            None => self.next_item_id("plan"),
-        };
-        self.plan = Some(OpenPlan {
-            id: id.clone(),
-            markdown,
-            arguments: arguments.clone(),
-        });
-        if all_done {
-            return self.close_plan().await;
-        }
-        self.out
-            .emit_after_flush(BackendEvent::ItemStarted(BackendItem::root(
-                KnownItem::ToolCall {
-                    id: ItemId(id),
-                    name: "plan".into(),
-                    arguments,
-                },
-            )))
-            .await
-    }
-
-    async fn close_plan(&mut self) -> bool {
-        let Some(plan) = self.plan.take() else {
-            return true;
-        };
-        let out = tool_output(&plan.markdown, false, Value::Null);
-        self.emit_completed_tool(&plan.id, "plan", plan.arguments, out, false)
-            .await
+        self.out.emit_after_flush(BackendEvent::Plan(plan)).await
     }
 
     async fn on_commands_update(&mut self, update: &Value) -> bool {
@@ -1065,7 +1035,10 @@ impl AcpTranslator {
                 .await;
             return true;
         };
-        if !self.open_tools.contains(&state.id) {
+        if state.updates_steps() {
+            self.open_tools.insert(state.id.clone());
+            self.tools.insert(state.id.clone(), state);
+        } else if !self.open_tools.contains(&state.id) {
             let (name, args) = normalized_call(&state);
             let started = KnownItem::ToolCall {
                 id: ItemId(state.id.clone()),

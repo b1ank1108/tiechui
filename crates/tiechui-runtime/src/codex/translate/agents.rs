@@ -39,6 +39,10 @@ impl Agent {
         matches!(self.state, SubagentState::Running | SubagentState::Waiting)
     }
 
+    pub(super) fn accepts_plan(&self, turn_id: &str) -> bool {
+        self.running() && self.matches_active_turn(Some(turn_id))
+    }
+
     fn clear_turn_fallbacks(&mut self) {
         self.turn_send_to_parent = None;
     }

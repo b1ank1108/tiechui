@@ -15,6 +15,7 @@ pub mod fake;
 pub mod handoff;
 mod history;
 mod options;
+pub mod plan;
 mod process;
 mod registry;
 mod rpc;
@@ -40,8 +41,8 @@ pub use registry::{
     probe_binary, resolve_in_path,
 };
 pub use session::{
-    EnvHook, INTERRUPT_WINDOW, McpHook, Open, Opened, SessionConfig, SnapshotWaiter, SwitchOrigin,
-    open_session,
+    EnvHook, INTERRUPT_WINDOW, McpHook, McpPlanRequest, Open, Opened, SessionConfig,
+    SnapshotWaiter, SwitchOrigin, open_session,
 };
 
 /// A tool result's `output` in the shape native tools use, so every client renders it alike.

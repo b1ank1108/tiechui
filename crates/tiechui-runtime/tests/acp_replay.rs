@@ -409,13 +409,31 @@ async fn streaming_text_thinking_tools_plan_commands_and_usage_map_to_session_ev
         Item::Known(KnownItem::ToolCall { name, arguments, .. })
             if name == "bash" && arguments["command"] == "npm test"
     )));
-    assert!(turn.items.iter().any(|item| matches!(
-        item,
-        Item::Known(KnownItem::ToolCall { name, arguments, .. })
-            if name == "plan"
-                && arguments["plan"]
-                    .as_str()
-                    .is_some_and(|p| p.contains("- [x] Read greeting") && p.contains("- [x] Update greeting"))
+    let plans: Vec<_> = turn
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Custom { kind, payload } if kind == tiechui_protocol::PLAN_EVENT => {
+                Some(&payload["data"]["steps"])
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [
+            &json!([
+                {"id":"p1","title":"Read greeting","status":"in_progress"},
+                {"id":"p2","title":"Update greeting","status":"pending"}
+            ]),
+            &json!([
+                {"id":"p1","title":"Read greeting","status":"completed"},
+                {"id":"p2","title":"Update greeting","status":"completed"}
+            ]),
+        ]
+    );
+    assert!(!turn.items.iter().any(|item| matches!(item,
+        Item::Known(KnownItem::ToolCall {name, ..}) if name == "plan"
     )));
     assert!(turn.items.iter().any(|item| matches!(
         item,

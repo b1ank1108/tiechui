@@ -22,6 +22,26 @@ pub struct RuntimeSpec {
     pub log_env: &'static str,
 }
 
+pub const CLAUDE: RuntimeSpec = RuntimeSpec {
+    runtime_id: "claude",
+    bin_name: if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    },
+    fake_exe: env!("CARGO_BIN_EXE_fake-claude"),
+    script_env: support::fake_runtime::FAKE_CLAUDE_SCRIPT,
+    log_env: support::fake_runtime::FAKE_CLAUDE_LOG,
+};
+
+pub const CODEX: RuntimeSpec = RuntimeSpec {
+    runtime_id: "codex",
+    bin_name: if cfg!(windows) { "codex.exe" } else { "codex" },
+    fake_exe: env!("CARGO_BIN_EXE_fake-codex"),
+    script_env: support::fake_runtime::FAKE_CODEX_SCRIPT,
+    log_env: support::fake_runtime::FAKE_CODEX_LOG,
+};
+
 pub struct RuntimeFixture {
     pub root: TempDir,
     pub cwd: PathBuf,

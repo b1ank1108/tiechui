@@ -759,9 +759,11 @@ export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
 export type PathParams = { path: string, };
 
-export type PlanStep = { id: string, title: string, status: PlanStepStatus, owner?: string, };
+export type PlanSource = "set_plan" | "claude" | "codex" | "agy";
 
-export type PlanStepStatus = "pending" | "in_progress" | "completed";
+export type PlanStep = { id: string, title: string, status: PlanStepStatus, active_form?: string, owner?: string, };
+
+export type PlanStepStatus = "pending" | "in_progress" | "completed" | "skipped" | "failed";
 
 export type PortEntry = { root: string, port: number, pid: number, process: string, address: string, 
 /**
@@ -1142,7 +1144,7 @@ defer_outputs?: boolean,
  */
 defer_images?: boolean, };
 
-export type SessionPlanView = { steps: Array<PlanStep>, updated_at: number, };
+export type SessionPlanView = { source: PlanSource, agent_id?: string, plan_id?: string, explanation?: string, steps: Array<PlanStep>, updated_at: number, };
 
 export type SessionResync = { thread_id: ThreadId, 
 /**
