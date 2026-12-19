@@ -160,7 +160,7 @@ impl Session {
             .branch_to(&entry_id)
             .map_err(|error| error.to_string())?;
         self.append(EntryKind::Custom {
-            kind: "session.branch".into(),
+            kind: history::BRANCH_ENTRY.into(),
             data: serde_json::Value::Null,
         })
         .await?;

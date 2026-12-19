@@ -119,7 +119,6 @@ impl Driver for ClaudeDriver {
             timeouts: Timeouts::current(),
             params: None,
             session_id: String::new(),
-            fork_source: None,
             resume_at: Arc::default(),
             events: None,
             usage: Arc::default(),
@@ -229,7 +228,6 @@ struct ClaudeBackend {
     timeouts: Timeouts,
     params: Option<StartParams>,
     session_id: String,
-    fork_source: Option<NativeTurn>,
     resume_at: Arc<Mutex<Option<String>>>,
     events: Option<mpsc::Sender<BackendEvent>>,
     usage: Arc<Mutex<UsageHistory>>,
@@ -446,15 +444,25 @@ impl ClaudeBackend {
         Err(failure)
     }
 
-    async fn open(&mut self, resume: Option<String>) -> Result<OpenedRun, String> {
+    async fn open(
+        &mut self,
+        resume: Option<String>,
+        resume_at: Option<NativeTurn>,
+    ) -> Result<OpenedRun, String> {
         if let Some(id) = resume {
             self.session_id = id;
-            let fork = self.fork_source.take();
-            let start = fork
-                .as_ref()
-                .map_or(SessionStart::Resume, SessionStart::Fork);
+            let start = match &resume_at {
+                Some(turn) if turn.thread == self.session_id => SessionStart::Revert(&turn.id),
+                Some(source) => SessionStart::Fork(source),
+                None => SessionStart::Resume,
+            };
             match self.spawn_run(start).await {
-                Ok(run) => return Ok(OpenedRun { run, resumed: true }),
+                Ok(run) => {
+                    if let SessionStart::Revert(turn) = start {
+                        self.remember_revert(turn);
+                    }
+                    return Ok(OpenedRun { run, resumed: true });
+                }
                 Err(SpawnFailure::ResumeNotFound) => debug("--resume found no conversation"),
                 Err(SpawnFailure::Other(error)) => return Err(error),
             }
@@ -465,6 +473,10 @@ impl ClaudeBackend {
             run,
             resumed: false,
         })
+    }
+
+    fn remember_revert(&self, turn: &str) {
+        *self.resume_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn.to_owned());
     }
 
     async fn respawn_resuming(&mut self) -> Result<(), String> {
@@ -734,10 +746,6 @@ impl ClaudeBackend {
 
 #[async_trait]
 impl Backend for ClaudeBackend {
-    fn set_fork_source(&mut self, source: &NativeTurn) {
-        self.fork_source = Some(source.clone());
-    }
-
     async fn start(
         &mut self,
         mut params: StartParams,
@@ -748,8 +756,9 @@ impl Backend for ClaudeBackend {
             .lock()
             .set_skill_roots(catalogue::skill_roots(&params.cwd));
         let resume = params.resume.take();
+        let resume_at = params.resume_at.take();
         self.params = Some(params);
-        let opened = self.open(resume).await?;
+        let opened = self.open(resume, resume_at).await?;
         self.run = Some(opened.run);
         let model = self.current_model();
         let runtime_options = crate::options::resolve(
@@ -789,7 +798,7 @@ impl Backend for ClaudeBackend {
             return Ok(NativeOutcome::Handoff);
         };
         self.restart(SessionStart::Revert(last)).await?;
-        *self.resume_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(last.to_owned());
+        self.remember_revert(last);
         Ok(NativeOutcome::Native(()))
     }
 
@@ -1014,7 +1023,6 @@ mod tests {
             timeouts: Timeouts::current(),
             params: None,
             session_id: "sess-1".into(),
-            fork_source: None,
             resume_at: Arc::default(),
             events: None,
             usage: Arc::default(),
@@ -1030,6 +1038,7 @@ mod tests {
             model: None,
             mode: Some("auto".into()),
             resume: None,
+            resume_at: None,
             env: Vec::new(),
             builtin_mcp: Some(BuiltinMcpConfig {
                 name: "tiechui".into(),

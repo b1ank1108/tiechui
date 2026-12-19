@@ -3796,19 +3796,20 @@ impl Server {
             }
             None => None,
         };
-        let forked = blocking(move |cancel| {
+        let (forked, inherited) = blocking(move |cancel| {
             let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
-            turns::inherit_fork_rewind(&home, &fork, cancel)?;
-            Ok(fork.path().to_owned())
+            let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);
+            Ok((fork.path().to_owned(), inherited))
         })
         .await?;
         let holder = AttachHolder::Open(client_id);
-        let (thread, live) = match origin {
-            Some(origin) => {
+        let started = match (inherited, origin) {
+            (Err(error), _) => Err(internal(error)),
+            (Ok(()), Some(origin)) => {
                 self.start_external(
                     &live.runtime,
                     ExternalOpen::From {
-                        path: forked,
+                        path: forked.clone(),
                         origin,
                     },
                     SessionConfigParams::default(),
@@ -3816,17 +3817,30 @@ impl Server {
                     None,
                     holder,
                 )
-                .await?
+                .await
             }
-            None => {
+            (Ok(()), None) => {
                 self.start(
                     Options::default(),
-                    Open::Path(forked),
+                    Open::Path(forked.clone()),
                     SessionEpoch(0),
                     None,
                     holder,
                 )
-                .await?
+                .await
+            }
+        };
+        let (thread, live) = match started {
+            Ok(opened) => opened,
+            Err(mut error) => {
+                if external && let Err(cleanup) = tokio::fs::remove_file(&forked).await {
+                    error.message = format!(
+                        "{}; failed to remove incomplete fork {}: {cleanup}",
+                        error.message,
+                        forked.display()
+                    );
+                }
+                return Err(error);
             }
         };
         Ok(HolderLease {

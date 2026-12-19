@@ -448,6 +448,7 @@ mod tests {
                     model: None,
                     mode: None,
                     resume: None,
+                    resume_at: None,
                     env: Vec::new(),
                     builtin_mcp: None,
                 },

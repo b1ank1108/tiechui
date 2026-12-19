@@ -194,6 +194,9 @@ pub struct StartParams {
     pub mode: Option<String>,
     /// The external thread of an earlier run of this session; resume it instead of starting one.
     pub resume: Option<String>,
+    /// Last retained turn for drivers that position the thread at startup.
+    /// A turn from a different thread is the source of a new fork.
+    pub resume_at: Option<crate::NativeTurn>,
     /// Session-scoped environment variables injected into the runtime process.
     pub env: Vec<(String, String)>,
     /// Optional built-in local Streamable HTTP MCP server injected by `chui app-server`.
@@ -468,10 +471,6 @@ pub enum BackendEvent {
 /// their own timeouts. Dropping the backend must stop whatever it spawned.
 #[async_trait]
 pub trait Backend: Send {
-    /// Drivers that create the fork at startup need the source turn in addition to
-    /// the destination thread id in `StartParams.resume`.
-    fn set_fork_source(&mut self, _source: &crate::NativeTurn) {}
-
     /// Starts the runtime, then starts or resumes the thread. Events arrive on the channel;
     /// when it closes the runtime is gone.
     async fn start(
