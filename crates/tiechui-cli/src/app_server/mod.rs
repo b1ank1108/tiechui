@@ -1433,7 +1433,7 @@ impl Server {
         }
         if matches!(
             method,
-            "session/new" | "session/fork" | "session/reload" | "session/snapshot"
+            "session/fork" | "session/reload" | "session/snapshot"
         ) {
             let (opened, options) = self.open_snapshot(client_id, method, params).await;
             self.respond_opened_snapshot(client_id, out, id, opened, None, options);
@@ -1501,30 +1501,31 @@ impl Server {
         client_id: u64,
         params: SessionOpenParams,
     ) -> Result<(Arc<Live>, bool), rpc::Error> {
+        let config = SessionConfigParams {
+            model: params.model,
+            thinking: params.thinking,
+            runtime_options: params.runtime_options,
+            mode: params.mode,
+        };
         let lease = match (params.path, params.cwd) {
-            (Some(path), None) => {
-                let config = SessionConfigParams {
-                    model: params.model,
-                    thinking: params.thinking,
-                    runtime_options: params.runtime_options,
-                    mode: params.mode,
-                };
-                self.open_existing(client_id, path.into(), config).await?
-            }
+            (Some(path), None) => self.open_existing(client_id, path.into(), config).await?,
             (None, Some(cwd)) => {
-                self.create_session(
-                    client_id,
-                    SessionNewParams {
-                        cwd,
-                        runtime: params.runtime,
-                        model: params.model,
-                        thinking: params.thinking,
-                        runtime_options: params.runtime_options,
-                        mode: params.mode,
-                        inline_visuals: params.inline_visuals,
-                    },
-                )
-                .await?
+                let (thread, live) = self
+                    .start_new(
+                        requested_runtime(params.runtime.as_deref()),
+                        cwd.into(),
+                        config,
+                        params.inline_visuals,
+                        AttachHolder::Open(client_id),
+                    )
+                    .await?;
+                HolderLease {
+                    thread,
+                    live,
+                    inserted: true,
+                    prev_close_pending: false,
+                    started_here: true,
+                }
             }
             _ => return Err(invalid("give exactly one of path and cwd")),
         };
@@ -1559,16 +1560,7 @@ impl Server {
                 (live.map(|live| (live, false)), opts)
             }
             _ => {
-                let lease = if method == "session/new" {
-                    let p = match parse(params) {
-                        Ok(p) => p,
-                        Err(err) => return (Err(err), Default::default()),
-                    };
-                    self.create_session(client_id, p).await
-                } else {
-                    self.fork(client_id, params).await
-                };
-                let opened = match lease {
+                let opened = match self.fork(client_id, params).await {
                     Ok(lease) => self
                         .finalize_holder_lease(client_id, lease)
                         .await
@@ -2123,35 +2115,6 @@ impl Server {
         })
         .await?;
         value(listed)
-    }
-
-    async fn create_session(
-        self: &Arc<Self>,
-        client_id: u64,
-        params: SessionNewParams,
-    ) -> Result<HolderLease, rpc::Error> {
-        let config = SessionConfigParams {
-            model: params.model,
-            thinking: params.thinking,
-            runtime_options: params.runtime_options,
-            mode: params.mode,
-        };
-        let (thread, live) = self
-            .start_new(
-                requested_runtime(params.runtime.as_deref()),
-                params.cwd.into(),
-                config,
-                params.inline_visuals,
-                AttachHolder::Open(client_id),
-            )
-            .await?;
-        Ok(HolderLease {
-            thread,
-            live,
-            inserted: true,
-            prev_close_pending: false,
-            started_here: true,
-        })
     }
 
     async fn start_new(

@@ -133,7 +133,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ProjectTasksChanged>();
         d.visit::<app::SessionWorktree>();
         d.visit::<app::SessionSummary>();
-        d.visit::<app::SessionNewParams>();
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
         d.visit::<app::ThreadParams>();

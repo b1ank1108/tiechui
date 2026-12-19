@@ -1,5 +1,9 @@
 # 会话协议
 
+`session/open` 使用 `SessionOpenParams`，`cwd` 和 `path` 必须且只能提供一个。
+`cwd` 新建会话时记录 `inline_visuals`，`path` 重开时读取会话头。
+完整和增量快照都通过 `Snapshot.inline_visuals` 返回创建时的选择。
+
 原生模型用 `ModelInfo.thinking_levels` 声明七档中的可选值。
 外部模型用 `ModelInfo.runtime_options` 分别声明 `efforts` 和 `service_tiers`。
 客户端展示 `RuntimeOption.label` 与可选的 `description`，提交原始 `value`。

@@ -200,7 +200,7 @@ impl Client {
     async fn visual_session(&mut self, cwd: &Path, enabled: bool) -> Snapshot {
         snapshot(
             self.ok(
-                "session/new",
+                "session/open",
                 json!({"cwd": cwd, "inline_visuals": enabled}),
             )
             .await,
@@ -376,20 +376,14 @@ async fn inline_visuals_are_fixed_at_creation_across_resume_reload_and_restart()
     let fixture = Fixture::new().await;
     let mut client = fixture.client().await;
     let mut sessions = Vec::new();
-    for (method, params, enabled) in [
-        (
-            "session/new",
-            json!({"cwd": fixture.cwd, "inline_visuals": true}),
-            true,
-        ),
-        ("session/new", json!({"cwd": fixture.cwd}), false),
-        (
-            "session/open",
-            json!({"cwd": fixture.cwd, "inline_visuals": true}),
-            true,
-        ),
+    let with_visuals = json!({"cwd": fixture.cwd, "inline_visuals": true});
+    for (params, enabled) in [
+        (with_visuals.clone(), true),
+        (json!({"cwd": fixture.cwd, "inline_visuals": false}), false),
+        (with_visuals, true),
+        (json!({"cwd": fixture.cwd}), false),
     ] {
-        let opened = client.ok(method, params).await;
+        let opened = client.ok("session/open", params).await;
         assert_eq!(opened["inline_visuals"], enabled);
         let path = Path::new(opened["path"].as_str().unwrap());
         let header: Value = serde_json::from_str(
@@ -423,7 +417,7 @@ async fn inline_visuals_are_fixed_at_creation_across_resume_reload_and_restart()
     let mut restarted = fixture.client().await;
     for (path, enabled) in sessions {
         let err = restarted
-            .call("session/new", json!({"cwd": fixture.cwd, "path": path}))
+            .call("session/open", json!({"cwd": fixture.cwd, "path": path}))
             .await
             .unwrap_err();
         assert_eq!(err["code"], -32602);

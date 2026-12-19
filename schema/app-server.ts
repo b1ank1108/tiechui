@@ -1113,8 +1113,6 @@ export type SessionListParams = { cwd: string,
  */
 archived: boolean, };
 
-export type SessionNewParams = { cwd: string, runtime?: string, model?: string, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, mode?: string, inline_visuals?: boolean, };
-
 export type SessionOpenParams = { cwd: string | null, path: string | null, 
 /**
  * Only used for creation in `cwd`. An existing session uses its own header.

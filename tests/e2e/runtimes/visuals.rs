@@ -43,7 +43,7 @@ async fn start(
     let opened = snapshot(
         client
             .ok(
-                "session/new",
+                "session/open",
                 json!({
                     "cwd":cwd, "runtime":runtime, "inline_visuals":enabled, "mode":mode,
                 }),
