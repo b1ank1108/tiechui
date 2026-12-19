@@ -761,60 +761,14 @@ impl RoomEdit<'_> {
             return Err(BotError::invalid("只有提问和交办需要指定目标成员 to"));
         }
         let mut refs = resolve_group_refs(&self.rows, &post.text, &post.refs);
-        let mut root = job.root_seq;
-        let mut reported = None;
-        if matches!(post.intent, Some(Intent::Done | Intent::Blocked)) {
-            for (i, row) in self
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| refs.contains(&m.seq))
-            {
-                let Some(view) = &row.request_view else {
-                    continue;
-                };
-                if row.to.as_deref() != Some(&job.bot_id) {
-                    return Err(BotError::invalid("只能回报交给你的请求"));
-                }
-                if view.status != Status::Open && row.request_stop.is_none() {
-                    return Err(BotError::invalid("请求已结束"));
-                }
-                if reported.is_none() {
-                    reported = Some(i);
-                    root = row.root_seq.unwrap_or(row.seq);
-                }
-            }
-            if reported.is_none() {
-                return Err(BotError::invalid(
-                    "只能回报交给你的请求，请用 refs 引用提问或交办",
-                ));
-            }
-        } else if let Some(trigger) = self.rows.iter().find(|m| m.id == job.message_id)
-            && !refs.contains(&trigger.seq)
-        {
-            refs.insert(0, trigger.seq);
-        }
+        let (root, reported) = self.post_origin(job, post.intent, &mut refs)?;
         let mut row = self.row(Some(root), post.text)?;
         row.author = self.author(&job.bot_id, &self.bots[job.bot_id.as_str()].name);
         row.intent = post.intent;
         row.refs = refs;
         let index = self.rows.len();
         if let Some(to) = post.to {
-            let to = to.trim();
-            let target = self
-                .members
-                .iter()
-                .filter_map(|m| self.bots.get(m.bot_id.as_str()).copied())
-                .find(|b| b.id == to || b.name == to)
-                .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
-            if target.id == job.bot_id {
-                return Err(BotError::invalid("不能向自己提问或交办"));
-            }
-            if !self.available(&target.id, root) {
-                return Err(BotError::invalid("群聊成员已暂停或已被停止"));
-            }
-            row.to = Some(target.id.clone());
-            self.wake(&target.id, row)?;
+            self.post_request(&job.bot_id, &to, root, row)?;
         } else {
             self.append(row);
         }
@@ -825,6 +779,71 @@ impl RoomEdit<'_> {
             result["status"] = json!(view.status);
         }
         Ok(result)
+    }
+
+    fn post_origin(
+        &self,
+        job: &QueuedTurnJob,
+        intent: Option<Intent>,
+        refs: &mut Vec<u64>,
+    ) -> BotResult<(u64, Option<usize>)> {
+        if matches!(intent, Some(Intent::Done | Intent::Blocked)) {
+            let index = self.reported_request(&job.bot_id, refs)?;
+            let request = &self.rows[index];
+            return Ok((request.root_seq.unwrap_or(request.seq), Some(index)));
+        }
+        if let Some(trigger) = self.rows.iter().find(|m| m.id == job.message_id)
+            && !refs.contains(&trigger.seq)
+        {
+            refs.insert(0, trigger.seq);
+        }
+        Ok((job.root_seq, None))
+    }
+
+    fn reported_request(&self, bot_id: &str, refs: &[u64]) -> BotResult<usize> {
+        let mut reported = None;
+        for (i, row) in self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| refs.contains(&m.seq))
+        {
+            let Some(view) = &row.request_view else {
+                continue;
+            };
+            if row.to.as_deref() != Some(bot_id) {
+                return Err(BotError::invalid("只能回报交给你的请求"));
+            }
+            if view.status != Status::Open && row.request_stop.is_none() {
+                return Err(BotError::invalid("请求已结束"));
+            }
+            reported.get_or_insert(i);
+        }
+        reported.ok_or_else(|| BotError::invalid("只能回报交给你的请求，请用 refs 引用提问或交办"))
+    }
+
+    fn post_request(
+        &mut self,
+        bot_id: &str,
+        to: &str,
+        root: u64,
+        mut row: BotGroupMessage,
+    ) -> BotResult<()> {
+        let to = to.trim();
+        let target = self
+            .members
+            .iter()
+            .filter_map(|m| self.bots.get(m.bot_id.as_str()).copied())
+            .find(|b| b.id == to || b.name == to)
+            .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
+        if target.id == bot_id {
+            return Err(BotError::invalid("不能向自己提问或交办"));
+        }
+        if !self.available(&target.id, root) {
+            return Err(BotError::invalid("群聊成员已暂停或已被停止"));
+        }
+        row.to = Some(target.id.clone());
+        self.wake(&target.id, row)
     }
 
     fn stop(&mut self, filter: Option<&str>) -> BotResult<()> {

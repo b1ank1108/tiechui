@@ -444,6 +444,18 @@ fn upgrade_group_logs_locked(group_dir: &Path) -> BotResult<()> {
     }
     ensure_not_symlink(group_dir)?;
     let mut paths = HashSet::from([group_dir.join(MAIN_LOG_FILENAME)]);
+    let interrupted = collect_thread_logs(group_dir, &mut paths)?;
+    if interrupted {
+        add_registered_thread_logs(group_dir, &mut paths)?;
+    }
+    for path in paths {
+        upgrade_room_log(&path)?;
+    }
+    lock(&OPEN_GROUP_LOGS).insert(group_dir.to_owned());
+    Ok(())
+}
+
+fn collect_thread_logs(group_dir: &Path, paths: &mut HashSet<PathBuf>) -> BotResult<bool> {
     let mut interrupted = false;
     for entry in fs::read_dir(group_dir)? {
         let entry = entry?;
@@ -453,68 +465,85 @@ fn upgrade_group_logs_locked(group_dir: &Path) -> BotResult<()> {
         };
         if name.ends_with(".jsonl") {
             paths.insert(entry.path());
-        } else if let Some(original) = name.strip_suffix(".pre-graph.bak")
-            && original.ends_with(".jsonl")
+        } else if let Some(original) = name
+            .strip_suffix(".pre-graph.bak")
+            .filter(|name| name.ends_with(".jsonl"))
             && !group_dir.join(original).try_exists()?
         {
             interrupted = true;
         }
     }
-    if interrupted {
-        let slug = group_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let group = read_validated_group_json(&group_dir.join(GROUP_JSON_FILENAME), slug)?;
-        for thread in group.threads {
-            paths.insert(group_dir.join(room_log_filename(Some(&thread.id))?));
-        }
+    Ok(interrupted)
+}
+
+fn add_registered_thread_logs(group_dir: &Path, paths: &mut HashSet<PathBuf>) -> BotResult<()> {
+    let slug = group_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let group = read_validated_group_json(&group_dir.join(GROUP_JSON_FILENAME), slug)?;
+    for thread in group.threads {
+        paths.insert(group_dir.join(room_log_filename(Some(&thread.id))?));
     }
-    for path in paths {
-        let backup = path.with_extension("jsonl.pre-graph.bak");
-        let source = if path.try_exists()? {
-            &path
-        } else if backup.try_exists()? {
-            &backup
-        } else {
-            continue;
-        };
-        if !has_legacy_requests(source)? {
-            continue;
-        }
-        let snapshots = read_legacy_snapshots(source)?;
-        let bytes = upgraded_room_log(snapshots)?;
-        if source == &path {
-            ensure_not_symlink(&backup)?;
-            if backup.try_exists()? {
-                return Err(BotError::conflict(format!(
-                    "{} already exists",
-                    backup.display()
-                )));
-            }
-            fs::rename(&path, &backup)?;
-        }
-        write_atomic_private(&path, &bytes)?;
+    Ok(())
+}
+
+fn legacy_log_source<'a>(path: &'a Path, backup: &'a Path) -> BotResult<Option<&'a Path>> {
+    let source = if path.try_exists()? {
+        path
+    } else if backup.try_exists()? {
+        backup
+    } else {
+        return Ok(None);
+    };
+    Ok(has_legacy_requests(source)?.then_some(source))
+}
+
+fn upgrade_room_log(path: &Path) -> BotResult<()> {
+    let backup = path.with_extension("jsonl.pre-graph.bak");
+    let Some(source) = legacy_log_source(path, &backup)? else {
+        return Ok(());
+    };
+    let snapshots = read_legacy_snapshots(source)?;
+    let bytes = upgraded_room_log(snapshots)?;
+    if source == path {
+        backup_room_log(path, &backup)?;
     }
-    lock(&OPEN_GROUP_LOGS).insert(group_dir.to_owned());
+    write_atomic_private(path, &bytes)?;
+    Ok(())
+}
+
+fn backup_room_log(path: &Path, backup: &Path) -> BotResult<()> {
+    ensure_not_symlink(backup)?;
+    if backup.try_exists()? {
+        return Err(BotError::conflict(format!(
+            "{} already exists",
+            backup.display()
+        )));
+    }
+    fs::rename(path, backup)?;
     Ok(())
 }
 
 impl LegacyRequest {
-    fn restore_result(
-        self,
-        row: &mut BotGroupMessage,
-        through_seq: u64,
-    ) -> BotResult<Option<BotGroupMessage>> {
+    fn request_stop(&self, through_seq: u64) -> Option<BotGroupRequestStop> {
         use BotGroupRequestStatus::{Blocked, Canceled};
 
-        row.request_stop = match self.view.status {
+        match self.view.status {
             Canceled => Some(BotGroupRequestStop::Room { through_seq }),
             Blocked if self.view.result.as_deref() == Some(MEMBER_STOP_RESULT) => {
                 Some(BotGroupRequestStop::Member { through_seq })
             }
             _ => None,
-        };
+        }
+    }
+
+    fn restore_result(
+        self,
+        row: &mut BotGroupMessage,
+        through_seq: u64,
+    ) -> BotResult<Option<BotGroupMessage>> {
+        row.request_stop = self.request_stop(through_seq);
         if row.request_stop.is_some() && !self.view.late {
             return Ok(None);
         }
@@ -548,7 +577,7 @@ impl LegacyRequest {
             turns: vec![],
             mention_spans: vec![],
             refs: vec![row.seq],
-            intent: Some(if self.view.status == Blocked {
+            intent: Some(if self.view.status == BotGroupRequestStatus::Blocked {
                 BotGroupIntent::Blocked
             } else {
                 BotGroupIntent::Done
@@ -589,12 +618,15 @@ fn read_legacy_snapshots(path: &Path) -> BotResult<Vec<LegacySnapshot>> {
     Ok(snapshots)
 }
 
+enum LegacyCompletion {
+    Turn(usize),
+    Request(LegacyRequest),
+}
+
+type LegacyRequests = HashMap<String, (usize, BotGroupRequestView)>;
+
 fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
-    enum Completion {
-        Turn(usize),
-        Request(LegacyRequest),
-    }
-    let mut rows: Vec<BotGroupMessage> = Vec::with_capacity(snapshots.len());
+    let mut rows = Vec::with_capacity(snapshots.len());
     let mut known = HashSet::new();
     let mut events = Vec::new();
     let mut requests = HashMap::new();
@@ -606,7 +638,7 @@ fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
                     turn.completed_event_seq.unwrap_or(message.event_seq),
                     turn.completed_at.unwrap_or(message.created_at),
                     i,
-                    Completion::Turn(j),
+                    LegacyCompletion::Turn(j),
                 ));
             }
         }
@@ -620,25 +652,10 @@ fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
                 request.result_event_seq,
                 request.updated_at,
                 i,
-                Completion::Request(request),
+                LegacyCompletion::Request(request),
             ));
-        } else if let Some(BotGroupNotice::Worktree {
-            request_id: Some(id),
-            event,
-            worker_session_id,
-            ..
-        }) = &message.notice
-            && let Some(&(index, _)) = requests.get(id)
-        {
-            let request = &mut rows[index];
-            message.refs = vec![request.seq];
-            if *event == BotGroupWorktreeEvent::Completed {
-                request
-                    .worktree_session_ids
-                    .retain(|worker| worker != worker_session_id);
-            }
-        } else if message.author == BotGroupAuthor::User && message.refs.is_empty() {
-            message.refs = resolve_known_refs(&known, &message.text, &[]);
+        } else {
+            restore_legacy_refs(&mut message, &mut rows, &requests, &known);
         }
         known.insert(message.seq);
         known.extend(message.turns.iter().filter_map(|turn| turn.seq));
@@ -652,17 +669,54 @@ fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
         }
     };
     compute_group_request_views(&mut rows, context);
+    restore_legacy_completions(&mut rows, known, events)?;
+    let results = compute_group_request_views(&mut rows, context);
+    let results_by_id = verify_upgraded_requests(&rows, requests, &results)?;
+    encode_upgraded_room_log(&mut rows, &results_by_id)
+}
+
+fn restore_legacy_refs(
+    message: &mut BotGroupMessage,
+    rows: &mut [BotGroupMessage],
+    requests: &LegacyRequests,
+    known: &HashSet<u64>,
+) {
+    if let Some(BotGroupNotice::Worktree {
+        request_id: Some(id),
+        event,
+        worker_session_id,
+        ..
+    }) = &message.notice
+        && let Some(&(index, _)) = requests.get(id)
+    {
+        let request = &mut rows[index];
+        message.refs = vec![request.seq];
+        if *event == BotGroupWorktreeEvent::Completed {
+            request
+                .worktree_session_ids
+                .retain(|worker| worker != worker_session_id);
+        }
+    } else if message.author == BotGroupAuthor::User && message.refs.is_empty() {
+        message.refs = resolve_known_refs(known, &message.text, &[]);
+    }
+}
+
+fn restore_legacy_completions(
+    rows: &mut Vec<BotGroupMessage>,
+    mut known: HashSet<u64>,
+    mut events: Vec<(u64, u64, usize, LegacyCompletion)>,
+) -> BotResult<()> {
     events.sort_by_key(|&(event, at, ..)| (event, at));
     let mut last = known.iter().copied().max().unwrap_or_default();
     for (_, _, i, completion) in events {
         match completion {
-            Completion::Turn(j) => {
+            LegacyCompletion::Turn(j) => {
                 last = next_seq_after(last)?;
                 let text = rows[i].turns[j].reply.as_deref().unwrap_or_default();
                 let refs = resolve_known_refs(&known, text, &[]);
                 number_group_turn(&mut rows[i], j, last, refs);
             }
-            Completion::Request(request) => {
+            LegacyCompletion::Request(request) => {
                 let Some(report) = request.restore_result(&mut rows[i], last)? else {
                     continue;
                 };
@@ -672,8 +726,14 @@ fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
         }
         known.insert(last);
     }
+    Ok(())
+}
 
-    let results = compute_group_request_views(&mut rows, context);
+fn verify_upgraded_requests(
+    rows: &[BotGroupMessage],
+    requests: LegacyRequests,
+    results: &HashMap<u64, u64>,
+) -> BotResult<HashMap<String, u64>> {
     let mut results_by_id = HashMap::new();
     for (id, (index, expected)) in requests {
         let row = &rows[index];
@@ -686,8 +746,15 @@ fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
             results_by_id.insert(id, seq);
         }
     }
+    Ok(results_by_id)
+}
+
+fn encode_upgraded_room_log(
+    rows: &mut [BotGroupMessage],
+    results_by_id: &HashMap<String, u64>,
+) -> BotResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    for row in &mut rows {
+    for row in rows {
         if let Some(BotGroupNotice::PeerResults { request_ids, .. }) = &row.notice {
             row.refs = request_ids
                 .iter()
@@ -769,13 +836,7 @@ pub fn compute_group_request_views(
             }
         }
         match row.intent {
-            Some(Done | Blocked) => {
-                if let BotGroupAuthor::Bot { bot_id, .. } = &row.author {
-                    for &seq in &row.refs {
-                        reports.entry((seq, bot_id.as_str())).or_insert(&*row);
-                    }
-                }
-            }
+            Some(Done | Blocked) => record_request_report(&mut reports, row),
             Some(intent @ (Ask | Handoff)) => {
                 let Some(to) = row.to.as_deref() else {
                     continue;
@@ -789,15 +850,10 @@ pub fn compute_group_request_views(
                     .remove(&(row.seq, to))
                     .filter(|t| t.snapshot_event_seq >= attempt)
                     .or(initial);
-                let context = match row.request_stop {
-                    Some(BotGroupRequestStop::Room { through_seq }) => {
-                        BotGroupRequestContext::RoomStopped { through_seq }
-                    }
-                    Some(BotGroupRequestStop::Member { through_seq }) => {
-                        BotGroupRequestContext::MemberStopped { through_seq }
-                    }
-                    None => context(row),
-                };
+                let context = row
+                    .request_stop
+                    .map(stop_context)
+                    .unwrap_or_else(|| context(row));
                 let view = request_view(intent, report, turn, context);
                 if view.status != BotGroupRequestStatus::Open {
                     let seq = report
@@ -815,6 +871,28 @@ pub fn compute_group_request_views(
         }
     }
     result_refs
+}
+
+fn record_request_report<'a>(
+    reports: &mut HashMap<(u64, &'a str), &'a BotGroupMessage>,
+    row: &'a BotGroupMessage,
+) {
+    if let BotGroupAuthor::Bot { bot_id, .. } = &row.author {
+        for &seq in &row.refs {
+            reports.entry((seq, bot_id.as_str())).or_insert(row);
+        }
+    }
+}
+
+fn stop_context(stop: BotGroupRequestStop) -> BotGroupRequestContext {
+    match stop {
+        BotGroupRequestStop::Room { through_seq } => {
+            BotGroupRequestContext::RoomStopped { through_seq }
+        }
+        BotGroupRequestStop::Member { through_seq } => {
+            BotGroupRequestContext::MemberStopped { through_seq }
+        }
+    }
 }
 
 fn request_view(
@@ -868,10 +946,19 @@ fn turn_outcome(
     match turn.status {
         Failed => (Status::Blocked, turn.error.clone()),
         _ if success == Status::Done && active_worktree => (Status::Open, None),
-        Silent if success == Status::Answered => (Status::Unanswered, None),
-        Silent => (Status::Done, Some("（无文本回复）".into())),
+        Silent => silent_turn_outcome(success),
         Completed => (success, turn.reply.clone()),
         _ => (Status::Open, None),
+    }
+}
+
+fn silent_turn_outcome(success: BotGroupRequestStatus) -> (BotGroupRequestStatus, Option<String>) {
+    use BotGroupRequestStatus as Status;
+
+    if success == Status::Answered {
+        (Status::Unanswered, None)
+    } else {
+        (Status::Done, Some("（无文本回复）".into()))
     }
 }
 
@@ -1418,14 +1505,22 @@ pub fn read_group_history(
     query: BotGroupHistoryQuery,
 ) -> BotResult<String> {
     let history = room_history(messages);
-    let require_seq = |seq| {
-        if history.contains_key(&seq) {
-            Ok(())
-        } else {
-            Err(BotError::invalid(format!("本房间不存在消息 #{seq}")))
-        }
-    };
-    let priority = match query {
+    let priority = history_priority(&history, query)?;
+    let mut remaining = BOT_GROUP_CONTEXT_MAX_CHARS - HISTORY_START.len() - HISTORY_END.len();
+    let text = fit_history(&history, &priority, &mut remaining);
+    Ok(format!("{HISTORY_START}{text}{HISTORY_END}"))
+}
+
+fn require_history_seq(history: &RoomHistory<'_>, seq: u64) -> BotResult<()> {
+    if history.contains_key(&seq) {
+        Ok(())
+    } else {
+        Err(BotError::invalid(format!("本房间不存在消息 #{seq}")))
+    }
+}
+
+fn history_priority(history: &RoomHistory<'_>, query: BotGroupHistoryQuery) -> BotResult<Vec<u64>> {
+    match query {
         BotGroupHistoryQuery::Seqs { mut seqs } => {
             if seqs.is_empty() {
                 return Err(BotError::invalid("seqs 不能为空"));
@@ -1433,24 +1528,21 @@ pub fn read_group_history(
             seqs.sort_unstable();
             seqs.dedup();
             for &seq in &seqs {
-                require_seq(seq)?;
+                require_history_seq(history, seq)?;
             }
-            seqs
+            Ok(seqs)
         }
         BotGroupHistoryQuery::AncestorsOf { ancestors_of } => {
-            require_seq(ancestors_of)?;
-            causal_chain(&history, ancestors_of)
+            require_history_seq(history, ancestors_of)?;
+            Ok(causal_chain(history, ancestors_of))
         }
         BotGroupHistoryQuery::Since { since } => {
             if since != 0 {
-                require_seq(since)?;
+                require_history_seq(history, since)?;
             }
-            history.keys().copied().filter(|seq| *seq > since).collect()
+            Ok(history.keys().copied().filter(|seq| *seq > since).collect())
         }
-    };
-    let mut remaining = BOT_GROUP_CONTEXT_MAX_CHARS - HISTORY_START.len() - HISTORY_END.len();
-    let text = fit_history(&history, &priority, &mut remaining);
-    Ok(format!("{HISTORY_START}{text}{HISTORY_END}"))
+    }
 }
 
 pub fn build_member_turn_prompt(input: &MemberTurnPromptInput<'_>) -> String {
