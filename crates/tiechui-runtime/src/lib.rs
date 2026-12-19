@@ -26,15 +26,15 @@ pub use agents::ScopedItemId;
 pub use agy::AgyDriver;
 pub use backend::{
     BOT_SESSION_FILE_ENV, BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BackendItem,
-    BuiltinMcpConfig, ChildOf, CommandAction, PermissionRank, ScopedKnownItem, StartParams,
-    Started, Steered, SubagentUpdate, TASK_CHUI_ENV, TASK_CREDENTIAL_ENV, TurnActivity, WaitReason,
-    clamp_child_permission_mode, is_safe_for_session_allow,
+    BuiltinMcpConfig, ChildOf, CommandAction, NativeOutcome, PermissionRank, ScopedKnownItem,
+    StartParams, Started, Steered, SubagentUpdate, TASK_CHUI_ENV, TASK_CREDENTIAL_ENV,
+    TurnActivity, WaitReason, clamp_child_permission_mode, is_safe_for_session_allow,
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use history::{
-    DERIVED_ENTRY, ITEM_ENTRY, THREAD_ENTRY, external_id, external_id_for, handoff_entry, item_id,
-    read_external_id_for, runtime_options_entry, turns,
+    DERIVED_ENTRY, ITEM_ENTRY, NativeTurn, THREAD_ENTRY, external_id, external_id_for,
+    handoff_entry, item_id, native_turn_for, read_external_id_for, runtime_options_entry, turns,
 };
 pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process};
 pub use registry::{

@@ -280,19 +280,18 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     assert_eq!(claude["version"], "2.1.322");
     assert!(claude["path"].as_str().unwrap().ends_with(CLAUDE.bin_name));
     assert_eq!(claude["capabilities"]["steering"], "inject");
-    for gated in ["commands", "runtime_options", "model", "permissions"] {
-        assert_eq!(claude["capabilities"][gated], true, "{gated}");
-    }
     for gated in [
-        "thinking",
         "branch",
         "fork",
         "rewind",
-        "retry",
-        "compact",
-        "side_chat",
-        "shell",
+        "commands",
+        "runtime_options",
+        "model",
+        "permissions",
     ] {
+        assert_eq!(claude["capabilities"][gated], true, "{gated}");
+    }
+    for gated in ["thinking", "retry", "compact", "side_chat", "shell"] {
         assert_eq!(claude["capabilities"][gated], false, "{gated}");
     }
     let argv: Vec<_> = fixture
@@ -503,7 +502,7 @@ async fn a_turn_streams_text_and_thinking_maps_tools_counts_usage_once_and_ends_
 }
 
 /// Frames of a real 2.1.322 turn (thinking summary, Write, Bash, Read, Edit, final text) as
-/// recorded, with paths and signatures scrubbed.
+/// recorded, with paths and signatures scrubbed and fixed test UUIDs.
 async fn recorded_tools_turn(fixture: &Fixture) -> Vec<SessionEvent> {
     fixture.script(recorded_script(include_str!(
         "fixtures/claude-tools-turn.ndjson"
@@ -512,6 +511,46 @@ async fn recorded_tools_turn(fixture: &Fixture) -> Vec<SessionEvent> {
     let opened = open(&mut client, fixture, None).await;
     submit(&mut client, &opened.thread_id.0, "go", "follow_up").await;
     client.until(is_completed).await
+}
+
+#[tokio::test]
+async fn native_turn_uses_only_the_last_live_root_assistant_uuid_of_each_turn() {
+    let fixture = Fixture::new();
+    let mut steps = recorded_script(include_str!("fixtures/claude-tools-turn.ndjson"));
+    steps.extend([
+        user_message("next"),
+        frame(
+            "assistant",
+            json!({
+                "isReplay": true, "uuid": "d93a4afa-b881-4ff7-b74c-a978433d5273",
+                "message": {"role": "assistant", "content": []}
+            }),
+        ),
+        frame(
+            "assistant",
+            json!({
+                "parent_tool_use_id": "child", "uuid": "44b85a62-0fc8-49cb-b412-815adec1acd2",
+                "message": {"role": "assistant", "content": []}
+            }),
+        ),
+        result_ok(""),
+    ]);
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    for text in ["go", "next"] {
+        submit(&mut client, &opened.thread_id.0, text, "follow_up").await;
+        let events = client.until(is_completed).await;
+        assert_eq!(completed_status(&events), TurnStatus::Completed);
+    }
+    assert_eq!(
+        runtime_e2e::recorded_native_turns(&opened.path),
+        [
+            json!({"thread": saved_claude_session_id(&opened.path),
+                   "id": "a6a95337-7fac-4add-ac58-000000000010"}),
+            Value::Null,
+        ]
+    );
 }
 
 #[tokio::test]

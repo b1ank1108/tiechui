@@ -713,7 +713,7 @@ impl Translator {
             if state.awaiting_turn_started {
                 accepted = Some(state.generation);
             }
-            state.active = Some(id);
+            state.active = Some(id.clone());
             state.awaiting_turn_started = false;
             state.started_gen = state.generation;
             true
@@ -732,6 +732,10 @@ impl Translator {
         self.sleep = None;
         self.waiting = None;
         self.report_activity().await
+            && self
+                .out
+                .send_now(BackendEvent::NativeTurnId(Some(id)))
+                .await
     }
 
     async fn report_activity(&mut self) -> bool {

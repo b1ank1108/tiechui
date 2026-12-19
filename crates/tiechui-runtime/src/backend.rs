@@ -211,6 +211,14 @@ pub struct Started {
     pub runtime_options: RuntimeOptions,
 }
 
+/// A native operation either succeeded or requires a fresh thread with handoff context.
+/// A failed native call returns `Err` and must not be retried as a handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeOutcome<T> {
+    Native(T),
+    Handoff,
+}
+
 /// The immediate outcome of `Backend::start_turn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnStart {
@@ -422,6 +430,8 @@ pub enum BackendEvent {
     },
     Subagent(SubagentUpdate),
     TurnActivity(TurnActivity),
+    /// Replaces the open turn's native id when the root thread reports a new resume point.
+    NativeTurnId(Option<String>),
     /// The root thread's turn ended. Nothing else ends a turn.
     TurnCompleted {
         status: TurnStatus,
@@ -464,6 +474,25 @@ pub trait Backend: Send {
         &mut self,
         params: StartParams,
     ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String>;
+
+    /// Forks through the last retained turn and returns the new thread id. A runtime
+    /// without turn ids may still be able to copy the entire thread at its tip.
+    async fn fork_thread(
+        &mut self,
+        _last_turn_id: Option<&str>,
+        _at_tip: bool,
+    ) -> Result<NativeOutcome<String>, String> {
+        Ok(NativeOutcome::Handoff)
+    }
+
+    /// Reverts before the first discarded turn. Some runtimes resume at the last retained turn.
+    async fn revert_thread(
+        &mut self,
+        _before_turn_id: &str,
+        _last_turn_id: Option<&str>,
+    ) -> Result<NativeOutcome<()>, String> {
+        Ok(NativeOutcome::Handoff)
+    }
 
     /// Starts a turn on the thread. The turn ends with `BackendEvent::TurnCompleted`.
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String>;
@@ -564,6 +593,20 @@ pub trait Backend: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "fake-runtime")]
+    #[tokio::test]
+    async fn backends_without_native_history_operations_request_handoff() {
+        let mut backend = crate::fake::backend_for_script(serde_json::json!({}), None);
+        assert_eq!(
+            backend.fork_thread(Some("second"), false).await,
+            Ok(NativeOutcome::Handoff)
+        );
+        assert_eq!(
+            backend.revert_thread("third", Some("second")).await,
+            Ok(NativeOutcome::Handoff)
+        );
+    }
 
     #[test]
     fn permission_rank_is_monotonic_and_never_escalates() {

@@ -297,21 +297,28 @@ async fn rejected_runtime_options_do_not_reach_the_driver_or_replace_either_sele
 }
 
 #[tokio::test]
-async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_natively() {
+async fn external_history_capabilities_are_enabled_and_other_gates_still_apply() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
     let mut client = fixture.client().await;
+    let list = client.ok("runtimes/list", json!({})).await;
+    for id in ["codex", "claude", "agy"] {
+        let caps = &runtime(&list, id)["capabilities"];
+        for feature in ["branch", "fork", "rewind"] {
+            assert_eq!(caps[feature], true, "{id} {feature}");
+        }
+    }
     let fake = open_fake(&mut client, &fixture).await;
     assert_eq!(fake.runtime.as_deref(), Some("fake"));
     let caps = fake.capabilities.unwrap();
     assert_eq!(caps.steering, SteeringMode::Inject);
-    assert!(!caps.branch && !caps.shell);
+    assert!(caps.branch && caps.fork && caps.rewind && !caps.shell);
     assert!(
         caps.commands && caps.permissions && !caps.thinking && caps.runtime_options && caps.model
     );
     let thread = fake.thread_id.0.clone();
 
-    let refused = [
+    for (method, params) in [
         (
             "session/branch",
             json!({"thread_id": thread, "item_id": "x"}),
@@ -321,6 +328,22 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
             "session/rewind",
             json!({"thread_id": thread, "item_id": "x", "mode": "chat_only"}),
         ),
+        (
+            "session/submit",
+            json!({"thread_id": thread, "op": {"kind": "branch", "entry_id": "x"}}),
+        ),
+    ] {
+        let error = client.call(method, params).await.unwrap_err();
+        assert_eq!(error["code"], -32000, "{method}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("not implemented yet"),
+            "{method}: {error}"
+        );
+    }
+    let refused = [
         ("btw/open", json!({"thread_id": thread})),
         ("btw/ask", json!({"thread_id": thread, "content": []})),
     ];
@@ -341,7 +364,6 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
         ),
         (json!({"kind": "compact", "instructions": null}), "compact"),
         (json!({"kind": "run_shell", "command": "ls"}), "run_shell"),
-        (json!({"kind": "branch", "entry_id": "x"}), "branch"),
     ];
     for (op, feature) in ops {
         let error = client

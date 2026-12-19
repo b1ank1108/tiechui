@@ -3432,6 +3432,10 @@ async fn a_subagent_that_finishes_first_folds_under_its_spawn_and_the_parent_tur
         1,
         "only the root thread's turn/completed ends a turn"
     );
+    assert_eq!(
+        runtime_e2e::recorded_native_turns(&opened.path),
+        [json!({"thread": THREAD, "id": TURN})]
+    );
     let (children, statuses) = custom_items(&live);
     assert!(
         children

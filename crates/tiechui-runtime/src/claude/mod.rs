@@ -84,6 +84,9 @@ impl Driver for ClaudeDriver {
         RuntimeCapabilities {
             // A message written while a turn runs joins that turn (recordings of 2.1.322).
             steering: SteeringMode::Inject,
+            branch: true,
+            fork: true,
+            rewind: true,
             model: true,
             runtime_options: true,
             commands: true,
@@ -95,6 +98,7 @@ impl Driver for ClaudeDriver {
 
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
+            "branch",
             "set_model",
             "set_runtime_options",
             "run_command",

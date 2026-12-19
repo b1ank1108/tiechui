@@ -544,6 +544,9 @@ mod tests {
         assert_eq!(
             registry.capabilities("codex"),
             Some(RuntimeCapabilities {
+                branch: true,
+                fork: true,
+                rewind: true,
                 commands: true,
                 permissions: true,
                 runtime_options: true,
@@ -556,6 +559,9 @@ mod tests {
             registry.capabilities("claude"),
             Some(RuntimeCapabilities {
                 steering: tiechui_protocol::SteeringMode::Inject,
+                branch: true,
+                fork: true,
+                rewind: true,
                 model: true,
                 runtime_options: true,
                 commands: true,
@@ -568,6 +574,9 @@ mod tests {
             registry.capabilities("agy"),
             Some(RuntimeCapabilities {
                 steering: tiechui_protocol::SteeringMode::Queue,
+                branch: true,
+                fork: true,
+                rewind: true,
                 commands: true,
                 permissions: true,
                 model: true,

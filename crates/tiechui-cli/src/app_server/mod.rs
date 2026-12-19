@@ -1804,14 +1804,20 @@ impl Server {
         };
         match live.capabilities.unsupported_op(&params.op) {
             Some(feature) => Err(unsupported(&live.runtime, feature)),
+            None if live.runtime != tiechui_protocol::DEFAULT_RUNTIME
+                && matches!(params.op, Op::Branch { .. }) =>
+            {
+                Err(internal(
+                    "branch is not implemented yet for external sessions",
+                ))
+            }
             None => Ok(()),
         }
     }
 
     fn gate(&self, method: &str, params: &Value) -> Result<(), rpc::Error> {
-        let gated = matches!(method, "session/branch" | "session/fork" | "session/rewind")
-            || method.starts_with("btw/");
-        if !gated {
+        let history = matches!(method, "session/branch" | "session/fork" | "session/rewind");
+        if !history && !method.starts_with("btw/") {
             return Ok(());
         }
         let Some(thread) = params.get("thread_id").and_then(Value::as_str) else {
@@ -1822,6 +1828,9 @@ impl Server {
         };
         match live.capabilities.unsupported_method(method) {
             Some(feature) => Err(unsupported(&live.runtime, feature)),
+            None if history && live.runtime != tiechui_protocol::DEFAULT_RUNTIME => Err(internal(
+                format!("{method} is not implemented yet for external sessions"),
+            )),
             None => Ok(()),
         }
     }

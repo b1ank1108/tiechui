@@ -7,6 +7,12 @@
 重开时只恢复当前 runtime 的选择。某个值不再可用时优先采用线程报告的可用值，
 其次用模型默认值。切换模型时保留显式偏好，以便切回原模型后恢复。
 
+`runtime.turn_end` 的可选字段 `native_turn` 保存外部线程 ID 和该轮的原生标识。
+Codex 记录根线程的 turn ID，Claude Code 记录本轮最后一条根助手消息的 `uuid`。
+`native_turn_for` 按本地回合 ID 查询活动分支，旧记录没有标识时返回 `None`。
+`Backend::fork_thread` 和 `Backend::revert_thread` 默认返回 `NativeOutcome::Handoff`。
+原生调用失败时返回错误。
+
 排队消息保存入队时的模型和生效选项。立即发送只向设置匹配且支持插话的活动
 回合投递，不能接收时保留原消息。驱动先报告回合结束时，会话等异步插话
 回执到达再结算，接受的输入归入原回合，拒绝的输入保留原 ID 和位置。

@@ -532,7 +532,7 @@ mod turn_state {
         QueueTarget, QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId,
         TokenUsage, Turn, TurnId, TurnStatus,
     };
-    use tiechui_session::ModelRef;
+    use tiechui_session::{EntryKind, ModelRef};
 
     use crate::{TurnActivity, history};
 
@@ -541,6 +541,7 @@ mod turn_state {
     struct OpenTurn {
         turn: Turn,
         derived: bool,
+        native_turn_id: Option<String>,
         model_ref: ModelRef,
         runtime_options: RuntimeOptions,
         activity: Option<TurnActivity>,
@@ -549,6 +550,7 @@ mod turn_state {
     pub(super) struct ClosingTurn {
         turn: Turn,
         derived: bool,
+        native_turn_id: Option<String>,
     }
 
     impl ClosingTurn {
@@ -556,20 +558,18 @@ mod turn_state {
             &self.turn.id
         }
 
-        pub(super) fn status(&self) -> TurnStatus {
-            self.turn.status
-        }
-
-        pub(super) fn error(&self) -> Option<&str> {
-            self.turn.error.as_deref()
-        }
-
-        pub(super) fn model(&self) -> Option<&str> {
-            self.turn.model.as_deref()
-        }
-
-        pub(super) fn empty_started_at(&self) -> Option<u64> {
-            self.turn.items.is_empty().then_some(self.turn.started_at)
+        pub(super) fn end_entry(&self, thread: &str) -> EntryKind {
+            history::turn_end_entry(
+                &self.turn.id,
+                self.turn.status,
+                self.turn.error.as_deref(),
+                self.turn.model.as_deref(),
+                self.turn.items.is_empty().then_some(self.turn.started_at),
+                self.native_turn_id.as_ref().map(|id| history::NativeTurn {
+                    thread: thread.to_owned(),
+                    id: id.clone(),
+                }),
+            )
         }
 
         pub(super) fn is_derived(&self) -> bool {
@@ -684,10 +684,17 @@ mod turn_state {
             self.turn = Some(OpenTurn {
                 turn,
                 derived,
+                native_turn_id: None,
                 model_ref,
                 runtime_options,
                 activity: None,
             });
+        }
+
+        pub(super) fn set_native_turn_id(&mut self, id: Option<String>) {
+            if let Some(open) = &mut self.turn {
+                open.native_turn_id = id;
+            }
         }
 
         pub(super) fn activity(&mut self, activity: TurnActivity) {
@@ -753,6 +760,7 @@ mod turn_state {
             Some(ClosingTurn {
                 turn,
                 derived: open.derived,
+                native_turn_id: open.native_turn_id,
             })
         }
 
@@ -1567,13 +1575,7 @@ impl Session {
         self.in_flight_handoff = None;
         if let Some(closing) = self.turns.begin_close(status, error) {
             self.last_turn = Some(closing.turn_id().clone());
-            let entry = history::turn_end_entry(
-                closing.turn_id(),
-                closing.status(),
-                closing.error(),
-                closing.model(),
-                closing.empty_started_at(),
-            );
+            let entry = closing.end_entry(&self.started.external_id);
             if let Err(message) = self.append(entry).await {
                 self.turns.emit_error(message);
             } else {
@@ -2214,6 +2216,10 @@ impl Session {
                 self.turns.activity(activity);
                 Ok(())
             }
+            BackendEvent::NativeTurnId(id) => {
+                self.turns.set_native_turn_id(id);
+                Ok(())
+            }
             BackendEvent::TurnCompleted { status, error } => {
                 self.handle_turn_completed(status, error).await
             }
@@ -2435,6 +2441,7 @@ impl Session {
             | BackendEvent::ApprovalWithdrawn { .. }
             | BackendEvent::Subagent(_)
             | BackendEvent::TurnActivity(_)
+            | BackendEvent::NativeTurnId(_)
             | BackendEvent::TurnCompleted { .. }
             | BackendEvent::TurnSettings { .. }
             | BackendEvent::TurnStartAccepted { .. }

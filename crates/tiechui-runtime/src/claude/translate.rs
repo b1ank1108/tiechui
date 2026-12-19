@@ -614,6 +614,14 @@ impl Translator {
         let Some(message) = incoming.message else {
             return true;
         };
+        if !incoming.is_replay
+            && !self
+                .out
+                .emit_after_flush(BackendEvent::NativeTurnId(incoming.uuid))
+                .await
+        {
+            return false;
+        }
         for block in message.blocks() {
             if block.kind == "tool_use"
                 && !self

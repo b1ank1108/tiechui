@@ -67,6 +67,9 @@ impl Driver for FakeDriver {
 
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
+            branch: true,
+            fork: true,
+            rewind: true,
             model: true,
             runtime_options: true,
             commands: true,
@@ -78,6 +81,7 @@ impl Driver for FakeDriver {
 
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
+            "branch",
             "run_command",
             "command_input",
             "permissions",
