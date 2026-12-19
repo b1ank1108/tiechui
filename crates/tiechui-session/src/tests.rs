@@ -1808,6 +1808,7 @@ fn relocate_sessions_rewrites_parent_session_in_non_renamed_dir_and_handles_edge
         created_at: 42,
         parent_session: Some(old_parent),
         runtime: None,
+        inline_visuals: false,
     })
     .unwrap();
     fs::write(&child_path, &single_line).unwrap();
@@ -1896,6 +1897,7 @@ fn relocate_sessions_merges_into_existing_target_dir() {
             created_at: 1,
             parent_session: None,
             runtime: None,
+            inline_visuals: false,
         })
         .unwrap();
         bytes.push(b'\n');

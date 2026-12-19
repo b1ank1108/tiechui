@@ -133,6 +133,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ProjectTasksChanged>();
         d.visit::<app::SessionWorktree>();
         d.visit::<app::SessionSummary>();
+        d.visit::<app::SessionNewParams>();
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
         d.visit::<app::ThreadParams>();
@@ -140,6 +141,9 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::ReadToolOutputResult>();
         d.visit::<app::ReadImageParams>();
         d.visit::<app::ReadImageResult>();
+        d.visit::<app::VisualReadParams>();
+        d.visit::<app::VisualReadResult>();
+        d.visit::<app::VisualReadError>();
         d.visit::<app::SubmitParams>();
         d.visit::<app::SubmitResult>();
         d.visit::<app::TurnParams>();
@@ -316,9 +320,15 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
     });
     let generated = format!(
         "{generated}\nexport const QUEUE_ERROR_CODE = {};\n\
+         export const VISUAL_READ_ERROR_CODE = {};\n\
+         export const VISUAL_MAX_BYTES = {};\n\
+         export const VISUAL_MAX_PER_REPLY = {};\n\
          export const BOT_GROUP_MENTION_INVALID_CODE = {};\n\
          export const BOT_GROUP_AUDIENCE_CHANGED_CODE = {};\n",
         app::QUEUE_ERROR_CODE,
+        app::VISUAL_READ_ERROR_CODE,
+        app::VISUAL_MAX_BYTES,
+        app::VISUAL_MAX_PER_REPLY,
         app::BOT_GROUP_MENTION_INVALID_CODE,
         app::BOT_GROUP_AUDIENCE_CHANGED_CODE,
     );

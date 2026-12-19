@@ -277,8 +277,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let server = Server::new(home.path().to_owned());
         let cancel = CancellationToken::new();
-        let mut store =
-            SessionStore::create_for_runtime(home.path(), home.path(), "claude", &cancel).unwrap();
+        let mut store = SessionStore::create_for_runtime(
+            home.path(),
+            home.path(),
+            Some("claude"),
+            false,
+            &cancel,
+        )
+        .unwrap();
         let thread = ThreadId(store.header().id.clone());
         let entry = |data| EntryKind::Custom {
             kind: tiechui_runtime::THREAD_ENTRY.into(),

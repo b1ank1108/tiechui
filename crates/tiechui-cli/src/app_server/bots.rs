@@ -518,11 +518,13 @@ async fn create_main_chat_session(
     let runtime_options = defaults.runtime_options.clone();
     let mode = defaults.permission_mode.clone();
     blocking(move |cancel| {
-        let mut store = if runtime == DEFAULT_RUNTIME {
-            SessionStore::create(&home, &bot_dir, cancel)
-        } else {
-            SessionStore::create_for_runtime(&home, &bot_dir, &runtime, cancel)
-        }
+        let mut store = SessionStore::create_for_runtime(
+            &home,
+            &bot_dir,
+            super::requested_runtime(Some(&runtime)),
+            false,
+            cancel,
+        )
         .map_err(|e| e.to_string())?;
         seed_session_defaults(
             &mut store,
@@ -565,11 +567,13 @@ pub(super) fn create_bot_member_session(
     title: &str,
     cancel: &CancellationToken,
 ) -> Result<(ThreadId, String), String> {
-    let mut store = if bot.runtime == DEFAULT_RUNTIME {
-        SessionStore::create(home, &bot.path, cancel)
-    } else {
-        SessionStore::create_for_runtime(home, &bot.path, &bot.runtime, cancel)
-    }
+    let mut store = SessionStore::create_for_runtime(
+        home,
+        &bot.path,
+        super::requested_runtime(Some(&bot.runtime)),
+        false,
+        cancel,
+    )
     .map_err(|e| e.to_string())?;
     seed_session_defaults(
         &mut store,

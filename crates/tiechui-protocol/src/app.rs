@@ -23,6 +23,9 @@ pub const APP_MIN_COMPATIBLE_VERSION: u32 = 1;
 /// The JSON-RPC error code of `ProtocolIncompatible`.
 pub const PROTOCOL_INCOMPATIBLE_CODE: i64 = -32011;
 pub const QUEUE_ERROR_CODE: i64 = -32012;
+pub const VISUAL_READ_ERROR_CODE: i64 = -32013;
+pub const VISUAL_MAX_BYTES: u64 = 512 * 1024;
+pub const VISUAL_MAX_PER_REPLY: usize = 8;
 /// JSON-RPC error code returned when bots are disabled on the execution host.
 pub const BOTS_DISABLED_CODE: i64 = -32048;
 pub const BOT_GROUP_MENTION_INVALID_CODE: i64 = -32051;
@@ -194,6 +197,32 @@ pub enum ResumeMode {
     Delta,
 }
 
+/// `session/new` creates a session, never resumes one.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNewParams {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime_options: Option<RuntimeOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub inline_visuals: bool,
+}
+
 /// Opens the session file at `path` or starts a new session in `cwd`.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -201,6 +230,10 @@ pub enum ResumeMode {
 pub struct SessionOpenParams {
     pub cwd: Option<String>,
     pub path: Option<String>,
+    /// Only used for creation in `cwd`. An existing session uses its own header.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub inline_visuals: bool,
     /// `<provider>/<model id>`.
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
@@ -552,6 +585,10 @@ fn validate_bot_id_and_slug(id: &str, slug: &str, expected_slug: &str) -> Result
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Snapshot {
     pub thread_id: ThreadId,
+    /// Creation-time choice, including in delta snapshots. Absent on older hosts.
+    #[serde(default)]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub inline_visuals: bool,
     pub path: String,
     pub cwd: String,
     /// Present when `cwd` is a `chui`-managed session worktree.
@@ -640,6 +677,34 @@ pub struct ReadImageResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub height: Option<u32>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VisualReadParams {
+    pub thread_id: ThreadId,
+    /// Slash-separated relative HTML path within the session's visual directory.
+    pub file: String,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VisualReadResult {
+    pub html: String,
+}
+
+/// The JSON-RPC error data for `session/visual_read`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VisualReadError {
+    NotEnabled,
+    InvalidPath,
+    NotFound,
+    NotFile,
+    TooLarge,
+    NotText,
+    ReadFailed,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

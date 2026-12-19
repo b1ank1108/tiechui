@@ -1113,7 +1113,13 @@ export type SessionListParams = { cwd: string,
  */
 archived: boolean, };
 
+export type SessionNewParams = { cwd: string, runtime?: string, model?: string, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, mode?: string, inline_visuals?: boolean, };
+
 export type SessionOpenParams = { cwd: string | null, path: string | null, 
+/**
+ * Only used for creation in `cwd`. An existing session uses its own header.
+ */
+inline_visuals?: boolean, 
 /**
  * `<provider>/<model id>`.
  */
@@ -1270,7 +1276,11 @@ created_at: number,
  */
 last_active_at: number, reason_kind: WorktreeSkipReason, reason: string, };
 
-export type Snapshot = { thread_id: ThreadId, path: string, cwd: string, 
+export type Snapshot = { thread_id: ThreadId, 
+/**
+ * Creation-time choice, including in delta snapshots. Absent on older hosts.
+ */
+inline_visuals?: boolean, path: string, cwd: string, 
 /**
  * Present when `cwd` is a `chui`-managed session worktree.
  */
@@ -1540,6 +1550,16 @@ export type UsageTokens = { input: number, output: number, cache_read: number, c
 
 export type Version = "2.0";
 
+export type VisualReadError = { "kind": "not_enabled" } | { "kind": "invalid_path" } | { "kind": "not_found" } | { "kind": "not_file" } | { "kind": "too_large" } | { "kind": "not_text" } | { "kind": "read_failed" };
+
+export type VisualReadParams = { thread_id: ThreadId, 
+/**
+ * Slash-separated relative HTML path within the session's visual directory.
+ */
+file: string, };
+
+export type VisualReadResult = { html: string, };
+
 export type WorktreeCleanupStatus = { removed: Array<WorktreeRemoveResult>, skipped: Array<SkippedWorktree>, last_checked_at: number | null, };
 
 export type WorktreeCreateParams = { root: string, 
@@ -1587,5 +1607,8 @@ expected: string | null, };
 export type WriteResult = { hash: string, };
 
 export const QUEUE_ERROR_CODE = -32012;
+export const VISUAL_READ_ERROR_CODE = -32013;
+export const VISUAL_MAX_BYTES = 524288;
+export const VISUAL_MAX_PER_REPLY = 8;
 export const BOT_GROUP_MENTION_INVALID_CODE = -32051;
 export const BOT_GROUP_AUDIENCE_CHANGED_CODE = -32052;

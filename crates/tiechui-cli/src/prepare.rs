@@ -179,6 +179,7 @@ struct EnvironmentStage {
 
 struct SessionStage {
     store: SessionStore,
+    visuals: Option<tiechui_session::SessionVisuals>,
     given: PathBuf,
     model: ModelRef,
     provider: Box<dyn ModelProvider>,
@@ -388,7 +389,7 @@ async fn resolve_locations(
                 .await
                 .map_err(runtime_error)?
         }
-        Open::New(cwd) => {
+        Open::New { cwd, .. } => {
             let (cwd, explicit_home) = (cwd.clone(), options.home.clone());
             tokio::task::spawn_blocking(move || locations_with_home(cwd, explicit_home.as_deref()))
                 .await
@@ -630,14 +631,8 @@ async fn open_and_resolve_session(
     cancel: &CancellationToken,
     warnings: &mut Vec<String>,
 ) -> Result<SessionStage, Failure> {
-    let resume = match open {
-        Open::Args => options.resume.clone(),
-        _ => None,
-    };
-    let session = match open {
-        Open::Path(path) => Some(path.clone()),
-        _ => None,
-    };
+    let resume = options.resume.clone();
+    let target = open.clone();
     let (home, cwd, session_cwd, explicit_mode, storage_cancel) = (
         env.home.clone(),
         env.cwd.clone(),
@@ -645,16 +640,18 @@ async fn open_and_resolve_session(
         env.explicit_mode,
         cancel.clone(),
     );
-    let (store, stored_mode) = tokio::task::spawn_blocking(move || {
-        open_session_store(
+    let (store, stored_mode, visuals) = tokio::task::spawn_blocking(move || {
+        let mut store = load_session_store(
             &home,
             &cwd,
             &session_cwd,
-            session.as_deref(),
+            &target,
             resume.as_deref(),
-            explicit_mode,
             &storage_cancel,
-        )
+        )?;
+        let stored_mode = sync_permission_mode(&mut store, explicit_mode, &storage_cancel)?;
+        let visuals = store.visuals(&home).map_err(runtime_error)?;
+        Ok::<_, Failure>((store, stored_mode, visuals))
     })
     .await
     .map_err(runtime_error)??;
@@ -675,6 +672,7 @@ async fn open_and_resolve_session(
     let provider = build_primary_provider(&model, env)?;
     Ok(SessionStage {
         store,
+        visuals,
         given,
         model,
         provider,
@@ -1267,6 +1265,7 @@ fn finalize_session(
     );
     Ok(Prepared {
         handle,
+        visuals: session.visuals,
         subprocesses: SessionSubprocesses::default(),
         mcp_hot,
         id,
@@ -1414,26 +1413,31 @@ fn load_session_store(
     home: &Path,
     cwd: &Path,
     session_cwd: &Path,
-    session: Option<&Path>,
+    open: &Open,
     resume: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<SessionStore, Failure> {
-    if let Some(path) = session {
-        let ro = SessionStore::open_read_only(path, cancel).map_err(runtime_error)?;
-        let runtime = tiechui_session::stored_runtime(&ro);
-        reject_external_runtime(runtime.as_deref())?;
-        drop(ro);
-        return SessionStore::open(path, cancel).map_err(runtime_error);
-    }
-    if let Some(id) = resume {
-        let session = find_resume_session(home, cwd, id, cancel)?;
-        let ro = SessionStore::open_read_only(&session.path, cancel).map_err(runtime_error)?;
-        let runtime = tiechui_session::stored_runtime(&ro);
-        reject_external_runtime(runtime.as_deref())?;
-        drop(ro);
-        return SessionStore::open(&session.path, cancel).map_err(runtime_error);
-    }
-    SessionStore::create(home, session_cwd, cancel).map_err(runtime_error)
+    let path = match (open, resume) {
+        (Open::Path(path), _) => path.clone(),
+        (Open::Args, Some(id)) => find_resume_session(home, cwd, id, cancel)?.path,
+        (Open::New { inline_visuals, .. }, _) => {
+            return SessionStore::create_for_runtime(
+                home,
+                session_cwd,
+                None,
+                *inline_visuals,
+                cancel,
+            )
+            .map_err(runtime_error);
+        }
+        (Open::Args, None) => {
+            return SessionStore::create(home, session_cwd, cancel).map_err(runtime_error);
+        }
+    };
+    let store = SessionStore::open_read_only(&path, cancel).map_err(runtime_error)?;
+    reject_external_runtime(tiechui_session::stored_runtime(&store).as_deref())?;
+    drop(store);
+    SessionStore::open(&path, cancel).map_err(runtime_error)
 }
 
 fn sync_permission_mode(
@@ -1449,20 +1453,6 @@ fn sync_permission_mode(
         store.append(entry, cancel).map_err(runtime_error)?;
     }
     Ok(stored_mode)
-}
-
-fn open_session_store(
-    home: &Path,
-    cwd: &Path,
-    session_cwd: &Path,
-    session: Option<&Path>,
-    resume: Option<&str>,
-    explicit_mode: Option<PermissionMode>,
-    cancel: &CancellationToken,
-) -> Result<(SessionStore, Option<PermissionMode>), Failure> {
-    let mut store = load_session_store(home, cwd, session_cwd, session, resume, cancel)?;
-    let stored_mode = sync_permission_mode(&mut store, explicit_mode, cancel)?;
-    Ok((store, stored_mode))
 }
 
 fn reasoning(level: tiechui_config::ThinkingLevel) -> Option<ReasoningLevel> {
@@ -1909,7 +1899,7 @@ pub(crate) mod resume_tests {
             &fx.home,
             &fx.project,
             &fx.project,
-            None,
+            &Open::Args,
             Some(&wt_id),
             &cancel,
         )
@@ -1925,7 +1915,7 @@ pub(crate) mod resume_tests {
             &fx.home,
             &fx.project,
             &fx.project,
-            None,
+            &Open::Args,
             Some(&other_id),
             &cancel,
         )
@@ -1936,7 +1926,7 @@ pub(crate) mod resume_tests {
             &fx.home,
             &fx.bot_dir,
             &fx.bot_dir,
-            None,
+            &Open::Args,
             Some(&bot_id),
             &cancel,
         )
@@ -1958,15 +1948,21 @@ pub(crate) mod resume_tests {
         assert_eq!(resolved_cwd, fx.wt_path.canonicalize().unwrap());
 
         let (codex_id, codex_path) = {
-            let store =
-                SessionStore::create_for_runtime(&fx.home, &fx.project, "codex", &cancel).unwrap();
+            let store = SessionStore::create_for_runtime(
+                &fx.home,
+                &fx.project,
+                Some("codex"),
+                false,
+                &cancel,
+            )
+            .unwrap();
             (store.header().id.clone(), store.path().to_path_buf())
         };
         let by_id = load_session_store(
             &fx.home,
             &fx.project,
             &fx.project,
-            None,
+            &Open::Args,
             Some(&codex_id),
             &cancel,
         )
@@ -1978,7 +1974,7 @@ pub(crate) mod resume_tests {
             &fx.home,
             &fx.project,
             &fx.project,
-            Some(&codex_path),
+            &Open::Path(codex_path),
             None,
             &cancel,
         )
@@ -1987,7 +1983,7 @@ pub(crate) mod resume_tests {
         assert!(by_path.1.contains("codex") && by_path.1.contains("desktop app"));
 
         let native_explicit_id =
-            SessionStore::create_for_runtime(&fx.home, &fx.project, "chui", &cancel)
+            SessionStore::create_for_runtime(&fx.home, &fx.project, Some("chui"), false, &cancel)
                 .unwrap()
                 .header()
                 .id
@@ -1996,7 +1992,7 @@ pub(crate) mod resume_tests {
             &fx.home,
             &fx.project,
             &fx.project,
-            None,
+            &Open::Args,
             Some(&native_explicit_id),
             &cancel,
         )

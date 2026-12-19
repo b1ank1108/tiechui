@@ -192,6 +192,254 @@ fn snapshot(value: Value) -> Snapshot {
     serde_json::from_value(value).unwrap()
 }
 
+fn visual_dir(session: &Snapshot) -> PathBuf {
+    Path::new(&session.path).with_extension("").join("visuals")
+}
+
+impl Client {
+    async fn visual_session(&mut self, cwd: &Path, enabled: bool) -> Snapshot {
+        snapshot(
+            self.ok(
+                "session/new",
+                json!({"cwd": cwd, "inline_visuals": enabled}),
+            )
+            .await,
+        )
+    }
+
+    async fn read_visual(&mut self, session: &Snapshot, file: &str) -> Result<Value, Value> {
+        self.call(
+            "session/visual_read",
+            json!({"thread_id": session.thread_id, "file": file}),
+        )
+        .await
+    }
+
+    async fn visual_error(&mut self, session: &Snapshot, file: &str, kind: &str) {
+        let err = self.read_visual(session, file).await.unwrap_err();
+        assert_eq!(err["code"], -32013, "{file:?}: {err}");
+        assert_eq!(err["data"], json!({"kind": kind}), "{file:?}: {err}");
+        assert!(!err.to_string().contains(&session.path));
+    }
+}
+
+#[tokio::test]
+async fn visual_read_resolves_only_the_enabled_sessions_own_html() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let first = client.visual_session(&fixture.cwd, true).await;
+    let second = client.visual_session(&fixture.cwd, true).await;
+    let disabled = client.visual_session(&fixture.cwd, false).await;
+    let dir = visual_dir(&first);
+    std::fs::create_dir(dir.join("charts")).unwrap();
+    std::fs::write(dir.join("charts/report.htm"), "<p>性能</p>").unwrap();
+    std::fs::write(dir.join("report.html"), "first").unwrap();
+    std::fs::write(visual_dir(&second).join("report.html"), "second").unwrap();
+    assert_eq!(
+        client
+            .read_visual(&first, "charts/report.htm")
+            .await
+            .unwrap(),
+        json!({"html": "<p>性能</p>"})
+    );
+    assert_eq!(
+        client.read_visual(&first, "report.html").await.unwrap(),
+        json!({"html": "first"})
+    );
+    assert_eq!(
+        client.read_visual(&second, "report.html").await.unwrap(),
+        json!({"html": "second"})
+    );
+    client
+        .visual_error(&second, "charts/report.htm", "not_found")
+        .await;
+    client
+        .visual_error(&disabled, "report.html", "not_enabled")
+        .await;
+    client
+        .ok("session/close", json!({"thread_id": first.thread_id}))
+        .await;
+    client
+        .visual_error(&first, "report.html", "not_found")
+        .await;
+    let reopened = snapshot(client.ok("session/open", json!({"path": first.path})).await);
+    assert_eq!(
+        client.read_visual(&reopened, "report.html").await.unwrap(),
+        json!({"html": "first"})
+    );
+}
+
+#[tokio::test]
+async fn visual_read_rejects_paths_outside_its_html_namespace() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let session = client.visual_session(&fixture.cwd, true).await;
+    let other = client.visual_session(&fixture.cwd, true).await;
+    let target = visual_dir(&other).join("report.html");
+    std::fs::write(&target, "other").unwrap();
+    std::fs::write(visual_dir(&session).join("report.txt"), "private").unwrap();
+    let cross_session = format!("../../{}/visuals/report.html", other.thread_id.0);
+    for file in [
+        "report.txt",
+        "report.html.js",
+        "",
+        ".",
+        "./report.html",
+        "../report.html",
+        "/report.html",
+        "file:///report.html",
+        "C:/report.html",
+        r"C:\report.html",
+        "x//report.html",
+        "x/../report.html",
+        "x/./report.html",
+        "report.html/",
+        "bad\0.html",
+        "report:stream.html",
+        target.to_str().unwrap(),
+        &cross_session,
+    ] {
+        client.visual_error(&session, file, "invalid_path").await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn visual_read_rejects_links_special_files_and_a_replaced_root() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let session = client.visual_session(&fixture.cwd, true).await;
+    let other = client.visual_session(&fixture.cwd, true).await;
+    let root = visual_dir(&session);
+    let foreign = visual_dir(&other);
+    assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    std::fs::write(foreign.join("report.html"), "other").unwrap();
+    std::fs::write(root.join("own.html"), "own").unwrap();
+    symlink("own.html", root.join("link.html")).unwrap();
+    symlink(&foreign, root.join("alias")).unwrap();
+    std::fs::hard_link(foreign.join("report.html"), root.join("hard.html")).unwrap();
+    for path in ["link.html", "alias/report.html", "hard.html"] {
+        client.visual_error(&session, path, "invalid_path").await;
+    }
+    std::fs::create_dir(root.join("directory.html")).unwrap();
+    client
+        .visual_error(&session, "directory.html", "not_file")
+        .await;
+    let socket = fixture.root.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    std::fs::rename(socket, root.join("socket.html")).unwrap();
+    client
+        .visual_error(&session, "socket.html", "not_file")
+        .await;
+
+    std::fs::rename(&root, root.with_file_name("old")).unwrap();
+    symlink(&foreign, &root).unwrap();
+    client
+        .visual_error(&session, "report.html", "invalid_path")
+        .await;
+    std::fs::rename(&root, root.with_file_name("alias")).unwrap();
+    std::fs::rename(&foreign, &root).unwrap();
+    client
+        .visual_error(&session, "report.html", "invalid_path")
+        .await;
+}
+
+#[tokio::test]
+async fn visual_read_bounds_utf8_bytes_including_the_exact_limit() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let session = client.visual_session(&fixture.cwd, true).await;
+    let file = visual_dir(&session).join("report.html");
+    let exact = "é".repeat(262_144);
+    std::fs::write(&file, &exact).unwrap();
+    assert_eq!(
+        client.read_visual(&session, "report.html").await.unwrap()["html"],
+        exact
+    );
+    std::fs::write(&file, format!("{exact}x")).unwrap();
+    client
+        .visual_error(&session, "report.html", "too_large")
+        .await;
+    for invalid in [b"\xff".as_slice(), b"a\0b"] {
+        std::fs::write(&file, invalid).unwrap();
+        client
+            .visual_error(&session, "report.html", "not_text")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn inline_visuals_are_fixed_at_creation_across_resume_reload_and_restart() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let mut sessions = Vec::new();
+    for (method, params, enabled) in [
+        (
+            "session/new",
+            json!({"cwd": fixture.cwd, "inline_visuals": true}),
+            true,
+        ),
+        ("session/new", json!({"cwd": fixture.cwd}), false),
+        (
+            "session/open",
+            json!({"cwd": fixture.cwd, "inline_visuals": true}),
+            true,
+        ),
+    ] {
+        let opened = client.ok(method, params).await;
+        assert_eq!(opened["inline_visuals"], enabled);
+        let path = Path::new(opened["path"].as_str().unwrap());
+        let header: Value = serde_json::from_str(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header["inline_visuals"], enabled);
+        assert_eq!(path.with_extension("").join("visuals").is_dir(), enabled);
+        let delta = client
+            .ok(
+                "session/open",
+                json!({
+                    "path": path, "inline_visuals": !enabled,
+                    "resume_token": opened["resume_token"], "since_seq": opened["seq"]
+                }),
+            )
+            .await;
+        assert_eq!(delta["mode"], "delta");
+        assert_eq!(delta["inline_visuals"], enabled);
+        let thread = json!({"thread_id": opened["thread_id"]});
+        let reloaded = client.ok("session/reload", thread.clone()).await;
+        assert_eq!(reloaded["inline_visuals"], enabled);
+        client.ok("session/close", thread).await;
+        sessions.push((path.to_owned(), enabled));
+    }
+    drop(client);
+    let mut restarted = fixture.client().await;
+    for (path, enabled) in sessions {
+        let err = restarted
+            .call("session/new", json!({"cwd": fixture.cwd, "path": path}))
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], -32602);
+        let reopened = restarted
+            .ok(
+                "session/open",
+                json!({
+                    "path": path, "inline_visuals": !enabled
+                }),
+            )
+            .await;
+        assert_eq!(reopened["inline_visuals"], enabled);
+        assert_eq!(path.with_extension("").join("visuals").is_dir(), enabled);
+    }
+}
+
 #[cfg(all(unix, feature = "workspace"))]
 #[tokio::test]
 async fn github_details_selects_the_requested_repo_and_pr_independently_of_the_git_panel() {
@@ -2400,6 +2648,72 @@ async fn disconnect_bridge(client: Client) {
         .expect("bridge process hung after stdin EOF")
         .unwrap();
     assert!(status.success(), "bridge exited with {status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn visual_read_requires_a_live_lease_on_the_calling_connection() {
+    let fixture = Fixture::new().await;
+    let short_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = short_dir.path().join("app.sock");
+    let mut daemon = fixture.spawn_daemon(&sock, None);
+    wait_for_socket(&sock).await;
+    let mut owner = fixture.connect_client(&sock);
+    let mut peer = fixture.connect_client(&sock);
+    let session = owner.visual_session(&fixture.cwd, true).await;
+    std::fs::write(visual_dir(&session).join("report.html"), "private").unwrap();
+    let other = peer.visual_session(&fixture.cwd, true).await;
+    peer.visual_error(&session, "report.html", "not_found")
+        .await;
+    let thread = json!({"thread_id": session.thread_id});
+    assert!(peer.call("session/reload", thread).await.is_err());
+    peer.visual_error(&session, "report.html", "not_found")
+        .await;
+    let resumed = peer
+        .ok(
+            "session/open",
+            json!({
+                "path": session.path,
+                "resume_token": session.resume_token,
+                "since_seq": session.seq,
+                "inline_visuals": false
+            }),
+        )
+        .await;
+    assert_eq!(resumed["inline_visuals"], true);
+    assert_eq!(
+        peer.read_visual(&session, "report.html").await.unwrap(),
+        json!({"html": "private"})
+    );
+    peer.ok("session/close", json!({"thread_id": session.thread_id}))
+        .await;
+    peer.visual_error(&session, "report.html", "not_found")
+        .await;
+    assert_eq!(
+        owner.read_visual(&session, "report.html").await.unwrap(),
+        json!({"html": "private"})
+    );
+    disconnect_bridge(owner).await;
+    let mut reconnected = fixture.connect_client(&sock);
+    reconnected
+        .visual_error(&other, "report.html", "not_found")
+        .await;
+    reconnected
+        .visual_error(&session, "report.html", "not_found")
+        .await;
+    reconnected
+        .ok("session/open", json!({"path": session.path}))
+        .await;
+    assert_eq!(
+        reconnected
+            .read_visual(&session, "report.html")
+            .await
+            .unwrap(),
+        json!({"html": "private"})
+    );
+    disconnect_bridge(reconnected).await;
+    disconnect_bridge(peer).await;
+    daemon.kill().await.unwrap();
 }
 
 #[cfg(unix)]
@@ -6486,6 +6800,7 @@ async fn usage_snapshot_and_refresh_work_over_app_server_stdio() {
         created_at: ts_recent,
         parent_session: None,
         runtime: Some("claude".into()),
+        inline_visuals: false,
     };
     let rt_entry = Entry {
         id: "rt1".into(),

@@ -1029,6 +1029,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp/work"),
                 parent_session: None,
                 runtime: None,
+                inline_visuals: false,
             },
             modified: 2,
             first_message: "hello".into(),

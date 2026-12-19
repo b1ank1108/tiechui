@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use tiechui_config::private::{FileIdentity, PrivateDir};
 use tiechui_model::{Content, Message, Role, StopReason};
 use tokio_util::sync::CancellationToken;
 
@@ -92,6 +93,47 @@ pub struct SessionStore {
     write_failed: bool,
 }
 
+/// Bound to the session file in the execution host's private profile.
+#[derive(Clone, Debug)]
+pub struct SessionVisuals {
+    home: PathBuf,
+    project: String,
+    id: String,
+    identity: FileIdentity,
+}
+
+impl SessionVisuals {
+    pub fn directory(&self) -> PathBuf {
+        self.home
+            .join("sessions")
+            .join(&self.project)
+            .join(&self.id)
+            .join("visuals")
+    }
+
+    fn project_dir(home: &Path, project: &str) -> std::io::Result<PrivateDir> {
+        let mut dir =
+            PrivateDir::open_existing_parent(home)?.ok_or(std::io::ErrorKind::NotFound)?;
+        for name in ["sessions", project] {
+            dir = dir
+                .open_parent_subdir(name)?
+                .ok_or(std::io::ErrorKind::NotFound)?;
+        }
+        Ok(dir)
+    }
+
+    pub fn open_directory(&self) -> std::io::Result<PrivateDir> {
+        let mut dir = Self::project_dir(&self.home, &self.project)?;
+        for part in [self.id.as_str(), "visuals"] {
+            dir = dir.open_subdir(part)?.ok_or(std::io::ErrorKind::NotFound)?;
+        }
+        if dir.identity()? != self.identity {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(dir)
+    }
+}
+
 impl SessionStore {
     /// Create under `<home>/sessions/<encoded-cwd>/`. Callers resolve TIECHUI_HOME.
     pub fn create(
@@ -99,21 +141,23 @@ impl SessionStore {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
-        Self::create_in(&session_dir(home, cwd)?, cwd, None, None, cancel)
+        Self::create_in(&session_dir(home, cwd)?, cwd, None, None, false, cancel)
     }
 
-    /// Like `create`, for a session an external agent runtime runs.
+    /// Record the initial runtime (None for native) and the session's visual policy.
     pub fn create_for_runtime(
         home: &Path,
         cwd: &Path,
-        runtime: &str,
+        runtime: Option<&str>,
+        inline_visuals: bool,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
         Self::create_in(
             &session_dir(home, cwd)?,
             cwd,
             None,
-            Some(runtime.to_owned()),
+            runtime.map(str::to_owned),
+            inline_visuals,
             cancel,
         )
     }
@@ -163,6 +207,36 @@ impl SessionStore {
     pub fn header(&self) -> &Header {
         &self.header
     }
+
+    pub fn visuals(&self, home: &Path) -> Result<Option<SessionVisuals>, SessionError> {
+        if !self.header.inline_visuals {
+            return Ok(None);
+        }
+        let error = |err| SessionError::new(&self.path, err);
+        let home = home.canonicalize().map_err(error)?;
+        let project = encode_cwd_dir_name(&self.header.cwd);
+        let id = self.header.id.clone();
+        if self.path.parent() != Some(&home.join("sessions").join(&project))
+            || self.path.file_name() != Some(format!("{id}.jsonl").as_ref())
+        {
+            return Err(SessionError::new(
+                &self.path,
+                "invalid visual session owner",
+            ));
+        }
+        let identity = SessionVisuals::project_dir(&home, &project)
+            .and_then(|dir| dir.ensure_subdir(&id))
+            .and_then(|dir| dir.ensure_subdir("visuals"))
+            .and_then(|dir| dir.identity())
+            .map_err(error)?;
+        Ok(Some(SessionVisuals {
+            home,
+            project,
+            id,
+            identity,
+        }))
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -359,6 +433,7 @@ impl SessionStore {
             &self.header.cwd,
             Some(self.path.clone()),
             self.header.runtime.clone(),
+            self.header.inline_visuals,
             cancel,
         )?;
         let result = (|| {
