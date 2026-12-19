@@ -48,6 +48,7 @@ fn write_tiechui_session(
         created_at,
         parent_session: None,
         runtime: runtime.map(str::to_owned),
+        inline_visuals: false,
     };
     let mut buf = serde_json::to_string(&header).unwrap();
     buf.push('\n');
@@ -82,6 +83,7 @@ fn write_subagent_session(
         created_at,
         parent_session: None,
         runtime: None,
+        inline_visuals: false,
     };
     let mut buf = serde_json::to_string(&header).unwrap();
     buf.push('\n');

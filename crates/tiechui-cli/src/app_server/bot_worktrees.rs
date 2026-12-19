@@ -366,7 +366,13 @@ async fn launch_worker_session(
 ) -> Result<ThreadId, String> {
     let ext_runtime = (runtime != DEFAULT_RUNTIME).then_some(runtime);
     let (worker_thread, _) = server
-        .start_new(ext_runtime, cwd, config, super::AttachHolder::Reload(None))
+        .start_new(
+            ext_runtime,
+            cwd,
+            config,
+            false,
+            super::AttachHolder::Reload(None),
+        )
         .await
         .map_err(|e| e.message)?;
     if let Err(err) = super::bot_groups::link_worktree(server, caller_id, &worker_thread).await {

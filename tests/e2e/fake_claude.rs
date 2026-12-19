@@ -140,6 +140,17 @@ fn serve(args: &[String]) {
             ClaudeStep::Exit(code) => std::process::exit(code),
             ClaudeStep::SelfPid(file) => fake_runtime::write_self_pid(&file),
             ClaudeStep::Write(write) => fake_runtime::write_file(&write),
+            ClaudeStep::WriteVisual(write) => {
+                let dir = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--add-dir")
+                    .expect("missing --add-dir");
+                std::fs::write(
+                    std::path::Path::new(&dir[1]).join(write.path),
+                    write.content,
+                )
+                .unwrap();
+            }
             ClaudeStep::Grandchild(file) => fake_runtime::spawn_grandchild(&mut sleeper, &file),
             ClaudeStep::CloseStdin(true) => fake_runtime::close_stdin(),
             ClaudeStep::CloseStdin(false) => {}

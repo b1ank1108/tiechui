@@ -3,6 +3,12 @@
 The `chui` and `tiechui` command-line entry points share a current-thread Tokio
 runtime. See the [root README](../../README.md) for configuration and usage.
 
+## 打开会话
+
+`chui app-server` 只通过 `session/open` 新建聊天。传入
+`{"cwd":"/project","inline_visuals":true}` 可为新会话开启内嵌可视化，省略开关时默认关闭。
+用 `path` 重开时，服务端沿用会话创建时的选择，忽略请求中的 `inline_visuals`。
+
 ## GitHub
 
 `chui app-server` 在执行主机上调用 `PATH` 中的 `gh`。`git/pr` 返回当前分支

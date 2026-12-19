@@ -78,6 +78,9 @@ pub struct Header {
     /// The agent runtime that runs the session; absent for the native one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// Fixed when the session is created. Pre-visuals sessions are disabled.
+    #[serde(default)]
+    pub inline_visuals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

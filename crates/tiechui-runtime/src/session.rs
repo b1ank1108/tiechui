@@ -48,6 +48,7 @@ const EVENT_CAPACITY: usize = 8192;
 pub enum Open {
     New {
         cwd: PathBuf,
+        inline_visuals: bool,
     },
     /// This session file, in its own working directory.
     Path(PathBuf),
@@ -114,6 +115,7 @@ pub struct McpPlanRequest {
 type McpHookFn = dyn Fn(
         &str,
         &std::path::Path,
+        Option<&tiechui_session::SessionVisuals>,
         mpsc::Sender<McpPlanRequest>,
     ) -> Result<Option<BuiltinMcpConfig>, String>
     + Send
@@ -127,6 +129,7 @@ impl McpHook {
         f: impl Fn(
             &str,
             &std::path::Path,
+            Option<&tiechui_session::SessionVisuals>,
             mpsc::Sender<McpPlanRequest>,
         ) -> Result<Option<BuiltinMcpConfig>, String>
         + Send
@@ -242,6 +245,7 @@ impl SnapshotWaiter {
 /// A started session.
 pub struct Opened {
     pub handle: SessionHandle,
+    pub visuals: Option<tiechui_session::SessionVisuals>,
     /// The local session id.
     pub id: String,
     /// The backend's actual thread id after starting or resuming.
@@ -256,31 +260,43 @@ async fn open_runtime_store(
     runtime: &str,
     config: &SessionConfig,
     shutdown: &CancellationToken,
-) -> Result<SessionStore, String> {
+) -> Result<(SessionStore, Option<tiechui_session::SessionVisuals>), String> {
     let runtime_id = runtime.to_owned();
     let switching = config.switch_from.is_some();
     let (home, open, cancel) = (config.home.clone(), config.open.clone(), shutdown.clone());
-    let store = tokio::task::spawn_blocking(move || match open {
-        Open::New { cwd } => SessionStore::create_for_runtime(&home, &cwd, &runtime_id, &cancel),
-        Open::Path(path) => SessionStore::open(&path, &cancel),
-        Open::Subagent { path, cwd } => {
-            SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
+    tokio::task::spawn_blocking(move || {
+        let store = match open {
+            Open::New {
+                cwd,
+                inline_visuals,
+            } => SessionStore::create_for_runtime(
+                &home,
+                &cwd,
+                Some(&runtime_id),
+                inline_visuals,
+                &cancel,
+            ),
+            Open::Path(path) => SessionStore::open(&path, &cancel),
+            Open::Subagent { path, cwd } => {
+                SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
+            }
         }
+        .map_err(|error| error.to_string())?;
+        if !switching {
+            let stored = tiechui_session::stored_runtime(&store);
+            if stored.as_deref() != Some(runtime_id.as_str()) {
+                return Err(format!(
+                    "{} belongs to runtime {}, not {runtime_id}",
+                    store.path().display(),
+                    stored.as_deref().unwrap_or("chui")
+                ));
+            }
+        }
+        let visuals = store.visuals(&home).map_err(|error| error.to_string())?;
+        Ok((store, visuals))
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    if switching {
-        return Ok(store);
-    }
-    match tiechui_session::stored_runtime(&store).as_deref() {
-        Some(stored) if stored == runtime => Ok(store),
-        stored => Err(format!(
-            "{} belongs to runtime {}, not {runtime}",
-            store.path().display(),
-            stored.unwrap_or("chui")
-        )),
-    }
 }
 
 fn resolve_start_env(
@@ -329,7 +345,7 @@ pub async fn open_session(
     config: SessionConfig,
     shutdown: CancellationToken,
 ) -> Result<Opened, String> {
-    let store = open_runtime_store(runtime, &config, &shutdown).await?;
+    let (store, visuals) = open_runtime_store(runtime, &config, &shutdown).await?;
     let path = store.path().to_owned();
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
@@ -357,12 +373,13 @@ pub async fn open_session(
     let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
     let (plan_tx, mcp_plans) = mpsc::channel(1);
     let builtin_mcp = match config.mcp_hook.as_ref() {
-        Some(hook) => (hook.0)(&id, &cwd, plan_tx)?,
+        Some(hook) => (hook.0)(&id, &cwd, visuals.as_ref(), plan_tx)?,
         None => None,
     };
     let (mut started, backend_events) = match backend
         .start(StartParams {
             cwd: cwd.clone(),
+            visuals: visuals.clone(),
             model: requested_model.clone(),
             mode: requested_mode.map(str::to_owned),
             resume: resume.clone(),
@@ -492,6 +509,7 @@ pub async fn open_session(
     };
     let task = tokio::spawn(session.run(ops, shutdown));
     Ok(Opened {
+        visuals,
         handle: SessionHandle {
             submissions,
             events: receiver,
@@ -2733,7 +2751,13 @@ mod tests {
         let (backend, rx) = mpsc::channel(64);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let starts = Arc::new(Mutex::new(VecDeque::new()));
-        let mut config = SessionConfig::new(home.path().join("home"), Open::New { cwd });
+        let mut config = SessionConfig::new(
+            home.path().join("home"),
+            Open::New {
+                cwd,
+                inline_visuals: false,
+            },
+        );
         config.interrupt_window = window;
         let shutdown = CancellationToken::new();
         let opened = open_session(
@@ -3277,9 +3301,14 @@ mod tests {
         let home = dir.path().join("home");
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
-        let mut store =
-            SessionStore::create_for_runtime(&home, &cwd, "mock", &CancellationToken::new())
-                .unwrap();
+        let mut store = SessionStore::create_for_runtime(
+            &home,
+            &cwd,
+            Some("mock"),
+            false,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         store
             .append(
                 EntryKind::Custom {
@@ -3583,7 +3612,13 @@ mod tests {
                 started_modes: started_modes.clone(),
                 events: Some(rx1),
             }),
-            SessionConfig::new(home.clone(), Open::New { cwd: cwd.clone() }),
+            SessionConfig::new(
+                home.clone(),
+                Open::New {
+                    cwd: cwd.clone(),
+                    inline_visuals: false,
+                },
+            ),
             shutdown1.clone(),
         )
         .await
@@ -3676,7 +3711,13 @@ mod tests {
 
         let (_tx4, rx4) = mpsc::channel(16);
         let shutdown4 = CancellationToken::new();
-        let mut config4 = SessionConfig::new(home.clone(), Open::New { cwd });
+        let mut config4 = SessionConfig::new(
+            home.clone(),
+            Open::New {
+                cwd,
+                inline_visuals: false,
+            },
+        );
         config4.mode = Some("yolo".into());
         let mut opened4 = open_session(
             "mock",
@@ -4073,7 +4114,13 @@ mod tests {
             starts: Arc::default(),
         };
         let shutdown = CancellationToken::new();
-        let mut config = SessionConfig::new(home.clone(), Open::New { cwd: cwd.clone() });
+        let mut config = SessionConfig::new(
+            home.clone(),
+            Open::New {
+                cwd: cwd.clone(),
+                inline_visuals: false,
+            },
+        );
         config.end_snapshot_delay = Some(Duration::from_millis(delay_ms));
         let mut opened = open_session(
             "mock",
@@ -4538,7 +4585,13 @@ mod tests {
             "fake",
             caps,
             crate::fake::backend_for_script(script.clone(), None),
-            SessionConfig::new(home.clone(), Open::New { cwd }),
+            SessionConfig::new(
+                home.clone(),
+                Open::New {
+                    cwd,
+                    inline_visuals: false,
+                },
+            ),
             shutdown.clone(),
         )
         .await
@@ -4796,6 +4849,7 @@ mod tests {
             dir.path().to_path_buf(),
             Open::New {
                 cwd: dir.path().to_path_buf(),
+                inline_visuals: false,
             },
         );
         config.push_env_hook(EnvHook::new(|id, _| {

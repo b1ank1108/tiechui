@@ -166,6 +166,27 @@ pub fn emit(frame: Value) -> Value {
     json!({ "emit": frame })
 }
 
+pub fn codex_handshake(method: &str, setup: Vec<Value>) -> Vec<Value> {
+    let reply = |result: Value| emit(json!({"id":"$id","result":result}));
+    let mut frames = vec![
+        expect(json!({"method":"initialize"})),
+        reply(json!({"userAgent":"fake/0.171.0 (test)"})),
+        expect(json!({"method":"initialized"})),
+    ];
+    frames.extend(setup);
+    frames.extend([
+        expect(json!({"method":method})),
+        reply(json!({"thread":{"id":"root","turns":[]},"model":"gpt-fake"})),
+        expect(json!({"method":"model/list"})),
+        reply(json!({"data":[],"nextCursor":null})),
+        expect(json!({"method":"skills/list"})),
+        reply(json!({"data":[]})),
+        expect(json!({"method":"thread/goal/get"})),
+        reply(json!({"goal":null})),
+    ]);
+    frames
+}
+
 pub fn snapshot(value: Value) -> Snapshot {
     serde_json::from_value(value).unwrap()
 }

@@ -578,9 +578,14 @@ async fn resume_rejects_external_runtime_sessions_in_exec_and_cli_without_modify
     let fixture = Fixture::new("anthropic-messages", "failure.json").await;
     let cancel = CancellationToken::new();
     let (id, path) = {
-        let mut store =
-            SessionStore::create_for_runtime(&fixture.home, &fixture.cwd, "codex", &cancel)
-                .unwrap();
+        let mut store = SessionStore::create_for_runtime(
+            &fixture.home,
+            &fixture.cwd,
+            Some("codex"),
+            false,
+            &cancel,
+        )
+        .unwrap();
         store
             .append(
                 tiechui_session::EntryKind::ModelChange {

@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod client;
+#[path = "support/fake_agy.rs"]
+mod fake_agy;
 #[cfg(all(unix, feature = "workspace"))]
 mod github;
 #[path = "runtimes/plans.rs"]
@@ -11,6 +13,8 @@ mod queue_recovery;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
 mod support;
+#[path = "runtimes/visuals.rs"]
+mod visuals;
 
 use std::path::PathBuf;
 

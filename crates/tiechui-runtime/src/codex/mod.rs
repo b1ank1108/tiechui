@@ -116,6 +116,7 @@ impl Driver for CodexDriver {
             events_tx: None,
             resume_thread: None,
             policy: Policy::of(None),
+            visuals: None,
             cwd: String::new(),
             env: Vec::new(),
             builtin_mcp: None,
@@ -357,6 +358,7 @@ struct CodexBackend {
     events_tx: Option<mpsc::Sender<BackendEvent>>,
     resume_thread: Option<String>,
     policy: Policy,
+    visuals: Option<tiechui_session::SessionVisuals>,
     cwd: String,
     env: Vec<(String, String)>,
     builtin_mcp: Option<BuiltinMcpConfig>,
@@ -543,7 +545,18 @@ impl CodexBackend {
         {
             return Err(reason);
         }
-        rpc.notify("initialized").await
+        rpc.notify("initialized").await?;
+        if let Some(visuals) = &self.visuals {
+            let plugin = crate::visuals::install_plugin(visuals).await?;
+            rpc.call(
+                "skills/extraRoots/set",
+                json!({"extraRoots": [plugin.join("skills")]}),
+                timeouts.request,
+            )
+            .await
+            .map_err(|error| error.describe("codex", "skills/extraRoots/set"))?;
+        }
+        Ok(())
     }
 
     async fn open_thread(
@@ -674,6 +687,7 @@ impl Backend for CodexBackend {
             return Err("codex is already running".into());
         }
         self.policy = Policy::of(params.mode.as_deref());
+        self.visuals = params.visuals.clone();
         self.cwd = params.cwd.display().to_string();
         self.env = params.env.clone();
         self.builtin_mcp = params.builtin_mcp.clone();
@@ -718,7 +732,7 @@ impl Backend for CodexBackend {
             model: self.model.as_deref(),
             approval_policy: self.policy.approval,
             approvals_reviewer: self.policy.reviewer,
-            sandbox_policy: self.policy.sandbox_policy(),
+            sandbox_policy: self.policy.sandbox_policy(self.visuals.as_ref())?,
             effort: self.runtime_options.effort.as_deref(),
             service_tier: self.runtime_options.service_tier.as_deref(),
             summary: "auto",

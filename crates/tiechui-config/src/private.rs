@@ -89,6 +89,11 @@ impl PrivateDir {
         self.inner.tighten()
     }
 
+    /// Identity of the opened directory, even if its name has since been reused.
+    pub fn identity(&self) -> io::Result<FileIdentity> {
+        self.inner.identity()
+    }
+
     /// Opens an existing regular child file read-only, rejecting symlinks and hardlinks.
     pub fn open_read(&self, name: &str) -> io::Result<Option<File>> {
         self.inner.open_read(name)
@@ -281,6 +286,10 @@ mod platform {
 
         pub(super) fn tighten(&self) -> io::Result<()> {
             tighten(&self.file, 0o700)
+        }
+
+        pub(super) fn identity(&self) -> io::Result<FileIdentity> {
+            Ok(fstat_file(&self.file)?.identity)
         }
 
         pub(super) fn open_read(&self, name: &str) -> io::Result<Option<File>> {
@@ -797,6 +806,10 @@ mod platform {
 
         pub(super) fn tighten(&self) -> io::Result<()> {
             verify_private_dacl(&self._file)
+        }
+
+        pub(super) fn identity(&self) -> io::Result<FileIdentity> {
+            Ok(file_handle_stat(&self._file)?.identity)
         }
 
         pub(super) fn open_read(&self, name: &str) -> io::Result<Option<File>> {

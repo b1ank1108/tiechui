@@ -48,6 +48,7 @@ pub enum ClaudeStep {
     Exit(i32),
     SelfPid(String),
     Write(WriteFile),
+    WriteVisual(WriteFile),
     Grandchild(String),
     CloseStdin(bool),
 }
