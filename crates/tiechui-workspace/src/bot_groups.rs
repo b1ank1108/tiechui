@@ -3,10 +3,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use pulldown_cmark::{Event as MdEvent, Options as MdOptions, Parser as MdParser, Tag};
 use regex::Regex;
+use serde::Deserialize;
 use tiechui_protocol::app::{
     BOT_GROUP_CONTEXT_MAX_CHARS, BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS,
     BotGroupAudiencePreview, BotGroupAudienceSource, BotGroupAudienceStatus, BotGroupAuthor,
@@ -17,7 +18,7 @@ use tiechui_protocol::app::{
     BotGroupTurnStatus, BotGroupWorktreeEvent, is_valid_bot_group_slug,
     validate_bot_group_name_str,
 };
-use tiechui_protocol::{TaskGroupOrigin, ThreadId, Turn};
+use tiechui_protocol::{InputContent, TaskGroupOrigin, ThreadId, Turn};
 
 use crate::bots::{BotError, BotResult, list_bots};
 use crate::ports::{clean_path, resolve_existing_prefix};
@@ -27,7 +28,10 @@ use crate::{Error, Result, fail, lock};
 const GROUPS_LOCK_FILENAME: &str = ".lock";
 const GROUP_JSON_FILENAME: &str = "group.json";
 const MAIN_LOG_FILENAME: &str = "messages.jsonl";
+const MEMBER_STOP_RESULT: &str = "已被用户停止";
 const MAX_SLUG_BASE_LEN: usize = 48;
+
+static OPEN_GROUP_LOGS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotGroupNamedMember {
@@ -78,10 +82,13 @@ impl BotGroupRegistry {
     }
 
     pub fn get(&self, group_id: &str) -> BotResult<BotGroupRecord> {
-        self.list()?
+        let group = self
+            .list()?
             .into_iter()
             .find(|item| item.id == group_id)
-            .ok_or_else(|| BotError::invalid(format!("bot group {group_id} does not exist")))
+            .ok_or_else(|| BotError::invalid(format!("bot group {group_id} does not exist")))?;
+        open_group_logs(&group.path)?;
+        Ok(group)
     }
 
     pub fn all_group_session_ids(&self) -> BotResult<HashSet<ThreadId>> {
@@ -167,6 +174,7 @@ impl BotGroupRegistry {
         let (updated, out) = with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
             let existing = list_bot_groups(&self.home)?;
             let mut group = find_mutable_group_checked(&existing, group_id, expected_revision)?;
+            upgrade_group_logs_locked(&group.path)?;
             let out = edit(&mut group, &existing)?;
             if should_persist(&out) {
                 persist_mutated_group(&mut group, bump_revision)?;
@@ -185,6 +193,7 @@ impl BotGroupRegistry {
             Ok(dir)
         })?;
         lock(&self.known_dirs).remove(group_id);
+        lock(&OPEN_GROUP_LOGS).remove(&target);
         Ok(BotGroupDeleteResult {
             group_id: group_id.to_owned(),
             path: target,
@@ -307,10 +316,11 @@ fn room_seqs(messages: &[BotGroupMessage]) -> impl Iterator<Item = u64> + '_ {
 }
 
 pub fn next_group_seq(messages: &[BotGroupMessage]) -> BotResult<u64> {
-    room_seqs(messages)
-        .max()
-        .unwrap_or_default()
-        .checked_add(1)
+    next_seq_after(room_seqs(messages).max().unwrap_or_default())
+}
+
+fn next_seq_after(last: u64) -> BotResult<u64> {
+    last.checked_add(1)
         .ok_or_else(|| BotError::internal("群聊消息序号已用尽"))
 }
 
@@ -325,14 +335,18 @@ pub fn assign_group_turn_seq(
         return Ok(());
     }
     let seq = next_group_seq(messages)?;
-    let refs = match &turn.reply {
-        Some(text) if text.contains('#') => resolve_group_refs(messages, text, &[message.seq]),
-        _ => vec![message.seq],
-    };
-    let turn = &mut messages[row_index].turns[turn_index];
+    let text = turn.reply.as_deref().unwrap_or_default();
+    let refs = resolve_group_refs(messages, text, &[]);
+    number_group_turn(&mut messages[row_index], turn_index, seq, refs);
+    Ok(())
+}
+
+fn number_group_turn(message: &mut BotGroupMessage, index: usize, seq: u64, mut refs: Vec<u64>) {
+    refs.retain(|&r| r != message.seq);
+    refs.insert(0, message.seq);
+    let turn = &mut message.turns[index];
     turn.seq = Some(seq);
     turn.refs = refs;
-    Ok(())
 }
 
 pub fn append_group_message_snapshot(
@@ -376,12 +390,324 @@ pub fn append_group_message_snapshot(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct LegacyRequest {
+    kind: BotGroupIntent,
+    to_bot_id: String,
+    to_bot_name: String,
+    #[serde(flatten)]
+    view: BotGroupRequestView,
+    #[serde(default)]
+    worktree_session_ids: Vec<ThreadId>,
+    updated_at: u64,
+    #[serde(skip)]
+    result_event_seq: u64,
+}
+
+#[derive(Deserialize)]
+struct LegacySnapshot {
+    peer_request: Option<LegacyRequest>,
+    #[serde(flatten)]
+    message: BotGroupMessage,
+}
+
+fn has_legacy_requests(path: &Path) -> BotResult<bool> {
+    ensure_regular_file(path)?;
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if line.contains("\"peer_request\"")
+            && serde_json::from_str::<serde_json::Value>(&line)?
+                .get("peer_request")
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_group_logs(group_dir: &Path) -> BotResult<()> {
+    if lock(&OPEN_GROUP_LOGS).contains(group_dir) || !group_dir.try_exists()? {
+        return Ok(());
+    }
+    let root = group_dir
+        .parent()
+        .ok_or_else(|| BotError::invalid("bot group path has no parent"))?;
+    with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
+        upgrade_group_logs_locked(group_dir)
+    })
+}
+
+fn upgrade_group_logs_locked(group_dir: &Path) -> BotResult<()> {
+    if lock(&OPEN_GROUP_LOGS).contains(group_dir) {
+        return Ok(());
+    }
+    ensure_not_symlink(group_dir)?;
+    let mut paths = HashSet::from([group_dir.join(MAIN_LOG_FILENAME)]);
+    let mut interrupted = false;
+    for entry in fs::read_dir(group_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.starts_with("thread-")) else {
+            continue;
+        };
+        if name.ends_with(".jsonl") {
+            paths.insert(entry.path());
+        } else if let Some(original) = name.strip_suffix(".pre-graph.bak")
+            && original.ends_with(".jsonl")
+            && !group_dir.join(original).try_exists()?
+        {
+            interrupted = true;
+        }
+    }
+    if interrupted {
+        let slug = group_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let group = read_validated_group_json(&group_dir.join(GROUP_JSON_FILENAME), slug)?;
+        for thread in group.threads {
+            paths.insert(group_dir.join(room_log_filename(Some(&thread.id))?));
+        }
+    }
+    for path in paths {
+        let backup = path.with_extension("jsonl.pre-graph.bak");
+        let source = if path.try_exists()? {
+            &path
+        } else if backup.try_exists()? {
+            &backup
+        } else {
+            continue;
+        };
+        if !has_legacy_requests(source)? {
+            continue;
+        }
+        let snapshots = read_legacy_snapshots(source)?;
+        let bytes = upgraded_room_log(snapshots)?;
+        if source == &path {
+            ensure_not_symlink(&backup)?;
+            if backup.try_exists()? {
+                return Err(BotError::conflict(format!(
+                    "{} already exists",
+                    backup.display()
+                )));
+            }
+            fs::rename(&path, &backup)?;
+        }
+        write_atomic_private(&path, &bytes)?;
+    }
+    lock(&OPEN_GROUP_LOGS).insert(group_dir.to_owned());
+    Ok(())
+}
+
+impl LegacyRequest {
+    fn restore_result(
+        self,
+        row: &mut BotGroupMessage,
+        through_seq: u64,
+    ) -> BotResult<Option<BotGroupMessage>> {
+        use BotGroupRequestStatus::{Blocked, Canceled};
+
+        row.request_stop = match self.view.status {
+            Canceled => Some(BotGroupRequestStop::Room { through_seq }),
+            Blocked if self.view.result.as_deref() == Some(MEMBER_STOP_RESULT) => {
+                Some(BotGroupRequestStop::Member { through_seq })
+            }
+            _ => None,
+        };
+        if row.request_stop.is_some() && !self.view.late {
+            return Ok(None);
+        }
+        let target = row.turns.iter().find(|t| t.bot_id == self.to_bot_id);
+        let reported_before_finish = target
+            .and_then(|t| t.completed_event_seq)
+            .is_some_and(|finish| self.result_event_seq < finish);
+        if !reported_before_finish && row.request_view.as_ref() == Some(&self.view) {
+            return Ok(None);
+        }
+        let Some(text) = self.view.result else {
+            return Ok(None);
+        };
+        Ok(Some(BotGroupMessage {
+            id: format!("report:{}", row.id),
+            group_id: row.group_id.clone(),
+            thread_id: row.thread_id.clone(),
+            seq: next_seq_after(through_seq)?,
+            event_seq: self.result_event_seq,
+            author: BotGroupAuthor::Bot {
+                bot_id: self.to_bot_id,
+                bot_name: self.to_bot_name,
+                avatar: target.and_then(|turn| turn.avatar.clone()),
+            },
+            content: vec![InputContent::Text { text: text.clone() }],
+            text,
+            created_at: self.updated_at,
+            root_message_id: row.root_message_id.clone(),
+            root_seq: row.root_seq,
+            handoff_from: None,
+            turns: vec![],
+            mention_spans: vec![],
+            refs: vec![row.seq],
+            intent: Some(if self.view.status == Blocked {
+                BotGroupIntent::Blocked
+            } else {
+                BotGroupIntent::Done
+            }),
+            to: None,
+            ref_spans: vec![],
+            request_view: None,
+            request_stop: None,
+            worktree_session_ids: vec![],
+            notice: None,
+        }))
+    }
+}
+
+fn read_legacy_snapshots(path: &Path) -> BotResult<Vec<LegacySnapshot>> {
+    let mut by_id: HashMap<String, LegacySnapshot> = HashMap::new();
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut snapshot: LegacySnapshot = serde_json::from_str(&line)
+            .map_err(|e| BotError::internal(format!("invalid {}: {e}", path.display())))?;
+        let id = &snapshot.message.id;
+        if let Some(request) = &mut snapshot.peer_request {
+            request.result_event_seq = snapshot.message.event_seq;
+            if let Some(previous) = by_id.get(id).and_then(|s| s.peer_request.as_ref())
+                && previous.view == request.view
+            {
+                request.result_event_seq = previous.result_event_seq;
+                request.updated_at = previous.updated_at;
+            }
+        }
+        by_id.insert(id.clone(), snapshot);
+    }
+    let mut snapshots: Vec<_> = by_id.into_values().collect();
+    snapshots.sort_by_key(|s| s.message.seq);
+    Ok(snapshots)
+}
+
+fn upgraded_room_log(snapshots: Vec<LegacySnapshot>) -> BotResult<Vec<u8>> {
+    enum Completion {
+        Turn(usize),
+        Request(LegacyRequest),
+    }
+    let mut rows: Vec<BotGroupMessage> = Vec::with_capacity(snapshots.len());
+    let mut known = HashSet::new();
+    let mut events = Vec::new();
+    let mut requests = HashMap::new();
+    for (i, snapshot) in snapshots.into_iter().enumerate() {
+        let mut message = snapshot.message;
+        for (j, turn) in message.turns.iter().enumerate() {
+            if turn.status == BotGroupTurnStatus::Completed && turn.seq.is_none() {
+                events.push((
+                    turn.completed_event_seq.unwrap_or(message.event_seq),
+                    turn.completed_at.unwrap_or(message.created_at),
+                    i,
+                    Completion::Turn(j),
+                ));
+            }
+        }
+        if let Some(mut request) = snapshot.peer_request {
+            requests.insert(message.id.clone(), (i, request.view.clone()));
+            message.intent = Some(request.kind);
+            message.to = Some(request.to_bot_id.clone());
+            message.worktree_session_ids = std::mem::take(&mut request.worktree_session_ids);
+            message.refs = resolve_known_refs(&known, &message.text, message.root_seq.as_slice());
+            events.push((
+                request.result_event_seq,
+                request.updated_at,
+                i,
+                Completion::Request(request),
+            ));
+        } else if let Some(BotGroupNotice::Worktree {
+            request_id: Some(id),
+            event,
+            worker_session_id,
+            ..
+        }) = &message.notice
+            && let Some(&(index, _)) = requests.get(id)
+        {
+            let request = &mut rows[index];
+            message.refs = vec![request.seq];
+            if *event == BotGroupWorktreeEvent::Completed {
+                request
+                    .worktree_session_ids
+                    .retain(|worker| worker != worker_session_id);
+            }
+        } else if message.author == BotGroupAuthor::User && message.refs.is_empty() {
+            message.refs = resolve_known_refs(&known, &message.text, &[]);
+        }
+        known.insert(message.seq);
+        known.extend(message.turns.iter().filter_map(|turn| turn.seq));
+        rows.push(message);
+    }
+    let context = |row: &BotGroupMessage| {
+        if row.worktree_session_ids.is_empty() {
+            BotGroupRequestContext::Turn
+        } else {
+            BotGroupRequestContext::ActiveWorktree
+        }
+    };
+    compute_group_request_views(&mut rows, context);
+    events.sort_by_key(|&(event, at, ..)| (event, at));
+    let mut last = known.iter().copied().max().unwrap_or_default();
+    for (_, _, i, completion) in events {
+        match completion {
+            Completion::Turn(j) => {
+                last = next_seq_after(last)?;
+                let text = rows[i].turns[j].reply.as_deref().unwrap_or_default();
+                let refs = resolve_known_refs(&known, text, &[]);
+                number_group_turn(&mut rows[i], j, last, refs);
+            }
+            Completion::Request(request) => {
+                let Some(report) = request.restore_result(&mut rows[i], last)? else {
+                    continue;
+                };
+                last = report.seq;
+                rows.push(report);
+            }
+        }
+        known.insert(last);
+    }
+
+    let results = compute_group_request_views(&mut rows, context);
+    let mut results_by_id = HashMap::new();
+    for (id, (index, expected)) in requests {
+        let row = &rows[index];
+        if row.request_view.as_ref() != Some(&expected) {
+            return Err(BotError::invalid(format!(
+                "群聊请求 {id} 升级前后的结果不一致"
+            )));
+        }
+        if let Some(&seq) = results.get(&row.seq) {
+            results_by_id.insert(id, seq);
+        }
+    }
+    let mut bytes = Vec::new();
+    for row in &mut rows {
+        if let Some(BotGroupNotice::PeerResults { request_ids, .. }) = &row.notice {
+            row.refs = request_ids
+                .iter()
+                .filter_map(|id| results_by_id.get(id).copied())
+                .collect();
+        }
+        clear_computed_fields(row);
+        serde_json::to_writer(&mut bytes, row)?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
 pub fn read_group_room_messages(
     group_dir: &Path,
     thread_id: Option<&str>,
     context: impl Fn(&BotGroupMessage) -> BotGroupRequestContext,
 ) -> BotResult<Vec<BotGroupMessage>> {
     let filename = room_log_filename(thread_id)?;
+    open_group_logs(group_dir)?;
     let path = group_dir.join(filename);
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -565,8 +891,9 @@ fn stopped_request_view(
     BotGroupRequestView {
         status,
         late: result.is_some(),
-        result: result
-            .or_else(|| (status == BotGroupRequestStatus::Blocked).then(|| "已被用户停止".into())),
+        result: result.or_else(|| {
+            (status == BotGroupRequestStatus::Blocked).then(|| MEMBER_STOP_RESULT.into())
+        }),
     }
 }
 
@@ -759,13 +1086,17 @@ pub fn resolve_group_refs(messages: &[BotGroupMessage], text: &str, explicit: &[
     if explicit.is_empty() && !text.contains('#') {
         return Vec::new();
     }
-    let mut available: HashSet<_> = room_seqs(messages).collect();
-    explicit
-        .iter()
-        .copied()
-        .chain(scan_refs(text).map(|(seq, _)| seq))
-        .filter(|seq| available.remove(seq))
-        .collect()
+    resolve_known_refs(&room_seqs(messages).collect(), text, explicit)
+}
+
+fn resolve_known_refs(known: &HashSet<u64>, text: &str, explicit: &[u64]) -> Vec<u64> {
+    let mut refs = explicit.to_vec();
+    if text.contains('#') {
+        refs.extend(scan_refs(text).map(|(seq, _)| seq));
+    }
+    let mut seen = HashSet::new();
+    refs.retain(|seq| known.contains(seq) && seen.insert(*seq));
+    refs
 }
 
 fn ref_spans(text: &str, refs: &[u64]) -> Vec<BotGroupRefSpan> {

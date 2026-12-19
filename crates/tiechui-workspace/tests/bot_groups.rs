@@ -1,18 +1,21 @@
 #![allow(clippy::unwrap_used)]
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use tiechui_protocol::app::{
     BOT_GROUP_CONTEXT_MAX_CHARS, BotGroupAudienceSource, BotGroupAudienceStatus, BotGroupAuthor,
-    BotGroupInvalidMentionReason, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
-    BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus,
+    BotGroupIntent, BotGroupInvalidMentionReason, BotGroupMember, BotGroupMentionSpan,
+    BotGroupMessage, BotGroupReplyMode, BotGroupRequestStatus as Status, BotGroupRequestStop,
+    BotGroupTurn, BotGroupTurnStatus,
 };
 use tiechui_protocol::{InputContent, ThreadId, Turn, TurnId, TurnStatus};
 use tiechui_workspace::{
-    BotGroupNamedMember, BotGroupRegistry, MemberTurnPromptInput, append_group_message_snapshot,
-    build_member_turn_prompt, compute_message_mention_spans, compute_turn_mention_spans,
-    freeze_member_turns_in_room, is_silent_reply, mask_non_mention_bytes, read_group_room_page,
-    resolve_reply_handoffs, resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans,
+    BotGroupNamedMember, BotGroupRegistry, BotGroupRequestContext, MemberTurnPromptInput,
+    append_group_message_snapshot, build_member_turn_prompt, compute_message_mention_spans,
+    compute_turn_mention_spans, freeze_member_turns_in_room, is_silent_reply,
+    mask_non_mention_bytes, read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
+    resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans,
 };
 
 #[cfg(unix)]
@@ -692,6 +695,244 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
 
     assert!(scan_mention_spans("```bash\n@安全审计 @all", &members, true, None).is_empty());
     assert!(scan_mention_spans("~~~bash\n@安全审计 @all", &members, true, None).is_empty());
+}
+
+const OLD_ROOM: &[u8] = include_bytes!("fixtures/bot-groups/messages.jsonl");
+const OLD_THREAD: &[u8] = include_bytes!("fixtures/bot-groups/thread-build.jsonl");
+const OLD_GROUP: &[u8] = include_bytes!("fixtures/bot-groups/group.json");
+
+fn old_group(logs: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("bot-groups/review");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("group.json"), OLD_GROUP).unwrap();
+    for (name, bytes) in logs {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    (home, dir)
+}
+
+fn read_old_room() -> Vec<BotGroupMessage> {
+    let (_home, dir) = old_group(&[("messages.jsonl", OLD_ROOM)]);
+    read_group_room_messages(&dir, None, |row| {
+        if row
+            .worktree_session_ids
+            .iter()
+            .any(|id| id.0 == "wt-pending")
+        {
+            BotGroupRequestContext::ActiveWorktree
+        } else {
+            BotGroupRequestContext::Turn
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn upgrade_preserves_the_last_request_snapshot_including_stops_and_late_results() {
+    let rows = read_old_room();
+    let requests: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let view = row.request_view.as_ref()?;
+            Some((
+                row.id.as_str(),
+                view.status,
+                view.result.as_deref(),
+                view.late,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("rq-answer", Status::Answered, Some("见 #1，可行"), false),
+            ("rq-done", Status::Done, Some("检查通过"), false),
+            ("rq-blocked", Status::Blocked, Some("缺少权限"), false),
+            ("rq-quiet", Status::Unanswered, None, false),
+            ("rq-stop", Status::Blocked, Some("已被用户停止"), false),
+            ("rq-cancel", Status::Canceled, None, false),
+            ("rq-late", Status::Canceled, Some("迟到的回复"), true),
+            ("rq-open", Status::Open, None, false),
+        ]
+    );
+    assert!(matches!(
+        rows[7].request_stop,
+        Some(BotGroupRequestStop::Member { .. })
+    ));
+    assert!(matches!(
+        rows[8].request_stop,
+        Some(BotGroupRequestStop::Room { .. })
+    ));
+    assert!(matches!(
+        rows[9].request_stop,
+        Some(BotGroupRequestStop::Room { .. })
+    ));
+}
+
+#[test]
+fn upgrade_numbers_turns_and_reports_in_completion_order_and_links_the_summary() {
+    use BotGroupIntent::{Ask, Blocked, Done, Handoff};
+
+    let rows = read_old_room();
+    let original_ids = [
+        "gm-1",
+        "rq-answer",
+        "rq-done",
+        "rq-blocked",
+        "rq-quiet",
+        "gm-6",
+        "gm-7",
+        "rq-stop",
+        "rq-cancel",
+        "rq-late",
+        "gm-11",
+        "rq-open",
+    ];
+    for (i, id) in original_ids.iter().enumerate() {
+        assert_eq!(rows[i].id, *id);
+        assert_eq!(rows[i].seq, i as u64 + 1);
+    }
+    let turns: Vec<_> = rows
+        .iter()
+        .flat_map(|row| &row.turns)
+        .filter_map(|t| Some((t.seq?, t.refs.as_slice())))
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            (17, &[1, 2][..]),
+            (14, &[2, 1]),
+            (16, &[3]),
+            (18, &[6]),
+            (19, &[8]),
+            (20, &[9]),
+            (22, &[12]),
+        ]
+    );
+    assert_eq!(rows[1].intent, Some(Ask));
+    assert_eq!(rows[2].intent, Some(Handoff));
+    assert_eq!(rows[2].to.as_deref(), Some("c"));
+    assert_eq!(rows[2].refs, [1]);
+    assert_eq!(rows[5].refs, [14, 13, 15, 5]);
+    assert_eq!(rows[6].refs, [1]);
+    assert_eq!(rows.len(), 15);
+    for (report, (seq, intent, target, request, result)) in rows[12..].iter().zip([
+        (13, Done, "c", 3, "检查通过"),
+        (15, Blocked, "b", 4, "缺少权限"),
+        (21, Done, "c", 10, "迟到的回复"),
+    ]) {
+        assert_eq!(report.seq, seq);
+        assert_eq!(report.intent, Some(intent));
+        assert!(matches!(&report.author, BotGroupAuthor::Bot { bot_id, .. } if bot_id == target));
+        assert_eq!(report.refs, [request]);
+        assert_eq!(report.text, result);
+        assert_eq!(report.root_seq, rows[request as usize - 1].root_seq);
+        assert!(report.turns.is_empty());
+    }
+}
+
+#[test]
+fn upgrade_on_open_backs_up_each_legacy_room_once_and_leaves_other_logs_untouched() {
+    let logs = [
+        ("messages.jsonl", OLD_ROOM),
+        ("thread-build.jsonl", OLD_THREAD),
+    ];
+    let (home, dir) = old_group(&logs);
+    let plain = dir.join("thread-plain.jsonl");
+    fs::write(
+        &plain,
+        include_bytes!("fixtures/bot-groups/thread-plain.jsonl"),
+    )
+    .unwrap();
+    let snapshot = |path: &Path| {
+        (
+            fs::read(path).unwrap(),
+            fs::metadata(path).unwrap().modified().unwrap(),
+        )
+    };
+    let untouched = snapshot(&plain);
+    let open = || {
+        BotGroupRegistry::new(home.path().to_owned())
+            .get("bg-old")
+            .unwrap()
+    };
+    let group = open();
+    let mut first_open = Vec::new();
+    for (name, original) in logs {
+        let path = dir.join(name);
+        let backup = dir.join(format!("{name}.pre-graph.bak"));
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        let upgraded = fs::read_to_string(&path).unwrap();
+        for line in upgraded.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(row.get("peer_request").is_none());
+            assert!(row.get("request_view").is_none());
+        }
+        #[cfg(unix)]
+        assert_mode(&path, 0o600);
+        for file in [path, backup] {
+            first_open.push((snapshot(&file), file));
+        }
+    }
+    assert_eq!(open(), group);
+    for (before, file) in first_open {
+        assert_eq!(snapshot(&file), before, "{}", file.display());
+    }
+    assert_eq!(snapshot(&plain), untouched);
+    assert!(!dir.join("thread-plain.jsonl.pre-graph.bak").exists());
+    assert_eq!(fs::read(dir.join("group.json")).unwrap(), OLD_GROUP);
+}
+
+#[test]
+fn upgrade_finds_a_legacy_thread_when_the_first_room_read_is_empty() {
+    for name in ["thread-build.jsonl", "thread-build.jsonl.pre-graph.bak"] {
+        let (_home, dir) = old_group(&[("messages.jsonl", b""), (name, OLD_THREAD)]);
+        let rows = read_group_room_messages(&dir, None, |_| BotGroupRequestContext::Turn).unwrap();
+        assert!(rows.is_empty());
+        assert!(!dir.join("messages.jsonl.pre-graph.bak").exists());
+        assert!(dir.join("thread-build.jsonl").is_file());
+        assert_eq!(
+            fs::read(dir.join("thread-build.jsonl.pre-graph.bak")).unwrap(),
+            OLD_THREAD
+        );
+    }
+}
+
+#[test]
+fn upgrade_uses_the_completed_worktree_turn_and_retires_its_pending_link() {
+    let (_home, dir) = old_group(&[("thread-build.jsonl", OLD_THREAD)]);
+    let thread =
+        read_group_room_messages(&dir, Some("build"), |_| BotGroupRequestContext::Turn).unwrap();
+    assert_eq!(thread[2].refs, [2]);
+    let view = thread[1].request_view.as_ref().unwrap();
+    assert_eq!(view.status, Status::Done);
+    assert_eq!(view.result.as_deref(), Some("构建通过"));
+    assert!(!view.late);
+    assert!(thread[1].worktree_session_ids.is_empty());
+    assert_eq!(thread[2].turns[0].seq, Some(5));
+    assert_eq!(thread.len(), 3);
+}
+
+#[test]
+fn upgrade_resumes_an_interrupted_rename_before_the_first_group_edit() {
+    let backup = "thread-build.jsonl.pre-graph.bak";
+    let (home, dir) = old_group(&[(backup, OLD_THREAD)]);
+    let registry = BotGroupRegistry::new(home.path().to_owned());
+    let (_, rows) = registry
+        .mutate("bg-old", None, false, |group, _| {
+            read_group_room_messages(&group.path, Some("build"), |_| BotGroupRequestContext::Turn)
+        })
+        .unwrap();
+    assert!(rows.iter().any(|row| {
+        row.id == "rq-build"
+            && row
+                .request_view
+                .as_ref()
+                .is_some_and(|v| v.status == Status::Done)
+    }));
+    assert!(dir.join("thread-build.jsonl").is_file());
+    assert_eq!(fs::read(dir.join(backup)).unwrap(), OLD_THREAD);
 }
 
 #[test]
