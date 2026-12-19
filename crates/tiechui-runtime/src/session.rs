@@ -160,6 +160,7 @@ pub enum SessionOrigin {
     },
     Fork {
         thread_id: String,
+        source: Option<history::NativeTurn>,
     },
     Handoff {
         from_thread_id: String,
@@ -381,7 +382,12 @@ pub async fn open_session(
         _ => None,
     };
     let resume = match origin {
-        Some(SessionOrigin::Fork { thread_id }) => Some(thread_id.clone()),
+        Some(SessionOrigin::Fork { thread_id, source }) => {
+            if let Some(source) = source {
+                backend.set_fork_source(source);
+            }
+            Some(thread_id.clone())
+        }
         Some(SessionOrigin::Handoff { .. }) => None,
         _ => stored_thread.clone(),
     };

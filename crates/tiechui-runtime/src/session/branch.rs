@@ -89,7 +89,7 @@ impl Session {
         self.check_history_idle()?;
         let at_tip = self.store()?.current_leaf() == Some(end);
         let native = history::native_turn_for(self.store()?, &turn);
-        let outcome = match native {
+        let outcome = match &native {
             Some(native) if native.thread == self.started.external_id => {
                 self.backend.fork_thread(Some(&native.id), at_tip).await?
             }
@@ -97,7 +97,10 @@ impl Session {
             _ => NativeOutcome::Handoff,
         };
         Ok(match outcome {
-            NativeOutcome::Native(thread_id) => SessionOrigin::Fork { thread_id },
+            NativeOutcome::Native(thread_id) => SessionOrigin::Fork {
+                thread_id,
+                source: native,
+            },
             NativeOutcome::Handoff => SessionOrigin::Handoff {
                 from_thread_id: self.started.external_id.clone(),
                 branch_to: None,

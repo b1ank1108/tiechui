@@ -468,6 +468,10 @@ pub enum BackendEvent {
 /// their own timeouts. Dropping the backend must stop whatever it spawned.
 #[async_trait]
 pub trait Backend: Send {
+    /// Drivers that create the fork at startup need the source turn in addition to
+    /// the destination thread id in `StartParams.resume`.
+    fn set_fork_source(&mut self, _source: &crate::NativeTurn) {}
+
     /// Starts the runtime, then starts or resumes the thread. Events arrive on the channel;
     /// when it closes the runtime is gone.
     async fn start(

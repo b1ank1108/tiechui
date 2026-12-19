@@ -22,8 +22,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::backend::{
-    Backend, BackendEvent, CommandAction, StartParams, Started, Steered, TurnStart,
+    Backend, BackendEvent, CommandAction, NativeOutcome, StartParams, Started, Steered, TurnStart,
 };
+use crate::history::NativeTurn;
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
@@ -118,6 +119,8 @@ impl Driver for ClaudeDriver {
             timeouts: Timeouts::current(),
             params: None,
             session_id: String::new(),
+            fork_source: None,
+            resume_at: Arc::default(),
             events: None,
             usage: Arc::default(),
             catalogue: SharedCatalogue::default(),
@@ -176,6 +179,14 @@ impl From<SpawnFailure> for String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SessionStart<'a> {
+    New,
+    Resume,
+    Fork(&'a NativeTurn),
+    Revert(&'a str),
+}
+
 struct OpenedRun {
     run: Run,
     resumed: bool,
@@ -218,6 +229,8 @@ struct ClaudeBackend {
     timeouts: Timeouts,
     params: Option<StartParams>,
     session_id: String,
+    fork_source: Option<NativeTurn>,
+    resume_at: Arc<Mutex<Option<String>>>,
     events: Option<mpsc::Sender<BackendEvent>>,
     usage: Arc<Mutex<UsageHistory>>,
     catalogue: SharedCatalogue,
@@ -228,7 +241,7 @@ struct ClaudeBackend {
 }
 
 impl ClaudeBackend {
-    fn args(&self, params: &StartParams, id: &str, resume: bool) -> Vec<String> {
+    fn args(&self, params: &StartParams, start: SessionStart<'_>) -> Vec<String> {
         let mut args: Vec<String> = [
             "-p",
             "--input-format",
@@ -243,11 +256,25 @@ impl ClaudeBackend {
             "summarized",
             "--permission-mode",
             items::permission_mode(params.mode.as_deref()),
-            if resume { "--resume" } else { "--session-id" },
-            id,
         ]
         .map(str::to_owned)
         .into();
+        let id = self.session_id.as_str();
+        let session_args: &[&str] = match start {
+            SessionStart::New => &["--session-id", id],
+            SessionStart::Resume => &["--resume", id],
+            SessionStart::Fork(source) => &[
+                "--resume",
+                &source.thread,
+                "--resume-session-at",
+                &source.id,
+                "--fork-session",
+                "--session-id",
+                id,
+            ],
+            SessionStart::Revert(turn) => &["--resume", id, "--resume-session-at", turn],
+        };
+        args.extend(session_args.iter().map(|arg| (*arg).to_owned()));
         if let Some(model) = &params.model {
             args.extend(["--model".to_owned(), model.clone()]);
         }
@@ -269,9 +296,9 @@ impl ClaudeBackend {
         args
     }
 
-    async fn spawn_run(&mut self, id: &str, resume: bool) -> Result<Run, SpawnFailure> {
-        let run = self.spawn_process(id, resume).await?;
-        let run = self.handshake(run, resume).await?;
+    async fn spawn_run(&mut self, start: SessionStart<'_>) -> Result<Run, SpawnFailure> {
+        let run = self.spawn_process(start).await?;
+        let run = self.handshake(run, start).await?;
         let applied = if self.catalogue.lock().has_ultracode_candidate() {
             let id = self.next_request_id();
             self.probe_settings(&run, id).await
@@ -319,13 +346,13 @@ impl ClaudeBackend {
         }
     }
 
-    async fn spawn_process(&self, id: &str, resume: bool) -> Result<Run, SpawnFailure> {
+    async fn spawn_process(&self, start: SessionStart<'_>) -> Result<Run, SpawnFailure> {
         let (Some(params), Some(events)) = (&self.params, &self.events) else {
             return Err(SpawnFailure::Other("claude is not started".into()));
         };
         let binary = resolve_in_path("claude", self.launch.path.as_deref())
             .ok_or_else(|| SpawnFailure::Other("claude is not on PATH".into()))?;
-        let mut args = self.args(params, id, resume);
+        let mut args = self.args(params, start);
         if let Some(visuals) = &params.visuals {
             let plugin = crate::visuals::install_plugin(visuals)
                 .await
@@ -358,7 +385,8 @@ impl ClaudeBackend {
                 "claude started without its stdio".into(),
             ));
         };
-        let (shared, commands, answered) = Shared::new("tiechui-init".into());
+        let (shared, commands, answered) =
+            Shared::new("tiechui-init".into(), self.resume_at.clone());
         let (writer, write_task) = Writer::spawn(stdin, shared.clone(), events.clone());
         let tail = StderrTail::default();
         let (frames, inbound) = mpsc::channel(256);
@@ -385,7 +413,7 @@ impl ClaudeBackend {
         })
     }
 
-    async fn handshake(&self, run: Run, resume: bool) -> Result<Run, SpawnFailure> {
+    async fn handshake(&self, run: Run, start: SessionStart<'_>) -> Result<Run, SpawnFailure> {
         let mut state = run.shared.handshake.subscribe();
         let sent = run
             .writer
@@ -402,7 +430,8 @@ impl ClaudeBackend {
         let failure = match outcome {
             Ok(Ok(Handshake::Ready)) => return Ok(run),
             Ok(Ok(Handshake::Failed(reason)))
-                if resume && reason.contains("No conversation found") =>
+                if matches!(start, SessionStart::Resume)
+                    && reason.contains("No conversation found") =>
             {
                 SpawnFailure::ResumeNotFound
             }
@@ -417,20 +446,21 @@ impl ClaudeBackend {
         Err(failure)
     }
 
-    async fn open(&mut self, resume: Option<&str>) -> Result<OpenedRun, String> {
+    async fn open(&mut self, resume: Option<String>) -> Result<OpenedRun, String> {
         if let Some(id) = resume {
-            match self.spawn_run(id, true).await {
-                Ok(run) => {
-                    self.session_id = id.to_owned();
-                    return Ok(OpenedRun { run, resumed: true });
-                }
+            self.session_id = id;
+            let fork = self.fork_source.take();
+            let start = fork
+                .as_ref()
+                .map_or(SessionStart::Resume, SessionStart::Fork);
+            match self.spawn_run(start).await {
+                Ok(run) => return Ok(OpenedRun { run, resumed: true }),
                 Err(SpawnFailure::ResumeNotFound) => debug("--resume found no conversation"),
                 Err(SpawnFailure::Other(error)) => return Err(error),
             }
         }
         self.session_id = items::new_session_id();
-        let id = self.session_id.clone();
-        let run = self.spawn_run(&id, false).await?;
+        let run = self.spawn_run(SessionStart::New).await?;
         Ok(OpenedRun {
             run,
             resumed: false,
@@ -438,16 +468,29 @@ impl ClaudeBackend {
     }
 
     async fn respawn_resuming(&mut self) -> Result<(), String> {
+        let point = self
+            .resume_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.restart(
+            point
+                .as_deref()
+                .map_or(SessionStart::Resume, SessionStart::Revert),
+        )
+        .await
+    }
+
+    async fn restart(&mut self, start: SessionStart<'_>) -> Result<(), String> {
         if let Some(old) = self.run.take() {
             old.close().await;
             self.invalidate_cache(IdleCompactionSkip::AccountChanged)
                 .await;
         }
         let desired = self.effort.clone();
-        let id = self.session_id.clone();
-        let run = match self.spawn_run(&id, true).await {
+        let run = match self.spawn_run(start).await {
             Ok(run) => run,
-            Err(SpawnFailure::ResumeNotFound) => self.spawn_run(&id, false).await?,
+            Err(SpawnFailure::ResumeNotFound) => self.spawn_run(SessionStart::New).await?,
             Err(SpawnFailure::Other(error)) => return Err(error),
         };
         self.run = Some(run);
@@ -691,18 +734,22 @@ impl ClaudeBackend {
 
 #[async_trait]
 impl Backend for ClaudeBackend {
+    fn set_fork_source(&mut self, source: &NativeTurn) {
+        self.fork_source = Some(source.clone());
+    }
+
     async fn start(
         &mut self,
-        params: StartParams,
+        mut params: StartParams,
     ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
         let (events, received) = mpsc::channel(1024);
         self.events = Some(events);
         self.catalogue
             .lock()
             .set_skill_roots(catalogue::skill_roots(&params.cwd));
-        let resume = params.resume.clone();
+        let resume = params.resume.take();
         self.params = Some(params);
-        let opened = self.open(resume.as_deref()).await?;
+        let opened = self.open(resume).await?;
         self.run = Some(opened.run);
         let model = self.current_model();
         let runtime_options = crate::options::resolve(
@@ -720,6 +767,30 @@ impl Backend for ClaudeBackend {
             runtime_options,
         };
         Ok((started, received))
+    }
+
+    async fn fork_thread(
+        &mut self,
+        last_turn_id: Option<&str>,
+        _at_tip: bool,
+    ) -> Result<NativeOutcome<String>, String> {
+        Ok(match last_turn_id {
+            Some(_) => NativeOutcome::Native(items::new_session_id()),
+            None => NativeOutcome::Handoff,
+        })
+    }
+
+    async fn revert_thread(
+        &mut self,
+        _before_turn_id: &str,
+        last_turn_id: Option<&str>,
+    ) -> Result<NativeOutcome<()>, String> {
+        let Some(last) = last_turn_id else {
+            return Ok(NativeOutcome::Handoff);
+        };
+        self.restart(SessionStart::Revert(last)).await?;
+        *self.resume_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(last.to_owned());
+        Ok(NativeOutcome::Native(()))
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
@@ -942,7 +1013,9 @@ mod tests {
             launch: Launch::default(),
             timeouts: Timeouts::current(),
             params: None,
-            session_id: String::new(),
+            session_id: "sess-1".into(),
+            fork_source: None,
+            resume_at: Arc::default(),
             events: None,
             usage: Arc::default(),
             catalogue: SharedCatalogue::default(),
@@ -964,7 +1037,7 @@ mod tests {
                 bearer_token: "claude-tok".into(),
             }),
         };
-        let args = backend.args(&params, "sess-1", false);
+        let args = backend.args(&params, SessionStart::New);
         assert!(
             !args.iter().any(|a| a == "--strict-mcp-config"),
             "must preserve user MCP configs"
