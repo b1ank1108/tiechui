@@ -136,6 +136,8 @@ export type BotGroupEventKind = { "kind": "message_upserted", group: BotGroupRec
 
 export type BotGroupHandoffSource = { mention_offset?: number | null, bot_id: string, bot_name: string, target_bot_id: string, target_bot_name: string, };
 
+export type BotGroupIntent = "ask" | "handoff" | "done" | "blocked";
+
 export type BotGroupInvalidMention = { start: number, end: number, text: string, reason: BotGroupInvalidMentionReason, };
 
 export type BotGroupInvalidMentionReason = "unknown" | "ambiguous";
@@ -154,15 +156,13 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
 /**
  * Computed on read/event for `text` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, peer_request?: BotGroupPeerRequest | null, notice?: BotGroupNotice | null, };
+mention_spans?: Array<BotGroupMentionSpan>, refs?: Array<number>, intent?: BotGroupIntent | null, to?: string | null, ref_spans?: Array<BotGroupRefSpan>, request_view?: BotGroupRequestView | null, peer_request?: BotGroupPeerRequest | null, notice?: BotGroupNotice | null, };
 
 export type BotGroupNotice = { "kind": "peer_results", bot_id: string, bot_name: string, request_ids: Array<string>, } | { "kind": "worktree", bot_id: string, bot_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
 
-export type BotGroupPeerRequest = { id: string, kind: BotGroupPeerRequestKind, from_bot_id: string, from_bot_name: string, to_bot_id: string, to_bot_name: string, status: BotGroupPeerRequestStatus, result?: string | null, late?: boolean, worktree_session_ids?: Array<ThreadId>, delivered_in?: string | null, updated_at: number, };
+export type BotGroupPeerRequest = { id: string, kind: BotGroupPeerRequestKind, from_bot_id: string, from_bot_name: string, to_bot_id: string, to_bot_name: string, status: BotGroupRequestStatus, result?: string | null, late?: boolean, worktree_session_ids?: Array<ThreadId>, delivered_in?: string | null, updated_at: number, };
 
 export type BotGroupPeerRequestKind = "ask" | "handoff";
-
-export type BotGroupPeerRequestStatus = "open" | "answered" | "done" | "blocked" | "unanswered" | "canceled";
 
 export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
 
@@ -176,9 +176,15 @@ export type BotGroupRecord = { id: string, name: string, slug: string,
  */
 path: string, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, member_live: Array<BotGroupMemberLive>, created_at: number, updated_at: number, };
 
+export type BotGroupRefSpan = { start: number, end: number, seq: number, };
+
 export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, title?: string | null, };
 
 export type BotGroupReplyMode = { "kind": "bot", bot_id: string, } | { "kind": "all" } | { "kind": "mentions" };
+
+export type BotGroupRequestStatus = "open" | "answered" | "done" | "blocked" | "unanswered" | "canceled";
+
+export type BotGroupRequestView = { status: BotGroupRequestStatus, result?: string | null, late?: boolean, };
 
 export type BotGroupRetryTurnParams = { group_id: string, thread_id?: string | null, operation_id: string, };
 
@@ -196,7 +202,7 @@ export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: str
 /**
  * Computed on read/event for `reply` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, };
+mention_spans?: Array<BotGroupMentionSpan>, seq?: number | null, refs?: Array<number>, ref_spans?: Array<BotGroupRefSpan>, };
 
 export type BotGroupTurnStatus = "queued" | "held" | "running" | "waiting" | "completed" | "silent" | "interrupted" | "failed";
 

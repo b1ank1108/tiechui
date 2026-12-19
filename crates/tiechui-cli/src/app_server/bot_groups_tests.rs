@@ -8,9 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
     BOTS_DISABLED_CODE, BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent,
-    BotGroupEventKind, BotGroupNotice, BotGroupPeerRequestStatus, BotGroupReadResult,
-    BotGroupRecord, BotGroupReplyMode, BotGroupRetryTurnResult, BotGroupSendResult,
-    BotGroupTurnStatus, BotRecord, LiveState, SessionSummary, Snapshot,
+    BotGroupEventKind, BotGroupNotice, BotGroupReadResult, BotGroupRecord, BotGroupReplyMode,
+    BotGroupRequestStatus, BotGroupRetryTurnResult, BotGroupSendResult, BotGroupTurnStatus,
+    BotRecord, LiveState, SessionSummary, Snapshot,
 };
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTasksChanged, TaskGroupOrigin, TaskScope,
@@ -2705,7 +2705,7 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
         .expect("expected peer_request message");
     assert_eq!(
         req_msg.peer_request.as_ref().unwrap().status,
-        BotGroupPeerRequestStatus::Blocked
+        BotGroupRequestStatus::Blocked
     );
     let fail_turn = &req_msg.turns[0];
     assert_eq!(fail_turn.bot_id, bot_b.id);
@@ -2729,7 +2729,7 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
         )
         .await;
     let reopened = retried.message.peer_request.as_ref().unwrap();
-    assert_eq!(reopened.status, BotGroupPeerRequestStatus::Open);
+    assert_eq!(reopened.status, BotGroupRequestStatus::Open);
     assert!(reopened.result.is_none());
     assert!(reopened.delivered_in.is_none());
 
@@ -2744,7 +2744,7 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
         .find(|m| m.id == req_msg.id)
         .unwrap();
     let updated_req = updated_req_msg.peer_request.as_ref().unwrap();
-    assert_eq!(updated_req.status, BotGroupPeerRequestStatus::Answered);
+    assert_eq!(updated_req.status, BotGroupRequestStatus::Answered);
     assert_eq!(updated_req.result.as_deref(), Some("端口确认为 8443"));
     assert!(updated_req.delivered_in.is_some());
     assert_eq!(

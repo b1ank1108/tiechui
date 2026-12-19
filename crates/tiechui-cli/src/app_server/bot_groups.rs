@@ -33,11 +33,12 @@ use tiechui_session::SessionStore;
 #[cfg(feature = "workspace")]
 use tiechui_workspace::{
     BotError, BotErrorKind, BotGroupNamedMember, BotGroupRegistry, BotResult,
-    MemberTurnPromptInput, append_group_message_snapshot, bot_group_message_body,
-    build_member_turn_prompt, compute_message_mention_spans, compute_turn_mention_spans,
-    ensure_unique_group_name, freeze_member_turns_in_room, is_silent_reply,
-    read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience,
+    MemberTurnPromptInput, append_group_message_snapshot, assign_group_turn_seq,
+    bot_group_message_body, build_member_turn_prompt, compute_group_ref_spans,
+    compute_message_mention_spans, compute_turn_mention_spans, ensure_unique_group_name,
+    freeze_member_turns_in_room, is_silent_reply, next_group_seq, read_group_room_messages,
+    read_group_room_page, resolve_group_refs, resolve_reply_handoffs, resolve_updated_reply_mode,
+    resolve_user_audience,
 };
 #[cfg(feature = "workspace")]
 use tokio::sync::mpsc;
@@ -531,6 +532,7 @@ fn emit_message_upserted(
     mut message: BotGroupMessage,
     all_bots: &[BotRecord],
 ) -> BotGroupMessage {
+    compute_group_ref_spans(&mut message);
     enrich_message_mentions(&group, thread_id, all_bots, &mut message);
     let group_id = group.id.clone();
     emit_group_event(
@@ -1193,6 +1195,9 @@ fn build_queued_turn(
         session_turn_id: None,
         submission_id: None,
         status: BotGroupTurnStatus::Queued,
+        seq: None,
+        refs: Vec::new(),
+        ref_spans: Vec::new(),
         reply: None,
         error: None,
         handed_off: Vec::new(),
@@ -1290,7 +1295,7 @@ fn prepare_send_in_group(
         Err(err) => return Ok(GroupSend::Rejected(err)),
     };
     let engine = &server.bot_groups;
-    let next_seq = existing.last().map_or(1, |last| last.seq.saturating_add(1));
+    let next_seq = next_group_seq(&existing)?;
     group.event_seq = group.event_seq.saturating_add(1);
     let msg_event_seq = group.event_seq;
     let msg_id = params
@@ -1322,6 +1327,11 @@ fn prepare_send_in_group(
         author: BotGroupAuthor::User,
         content,
         text: text.clone(),
+        refs: resolve_group_refs(&existing, &text, &[]),
+        intent: None,
+        to: None,
+        ref_spans: Vec::new(),
+        request_view: None,
         created_at: now,
         root_message_id: None,
         root_seq: None,
@@ -1420,6 +1430,7 @@ async fn enqueue_root_message(
         GroupSend::Rejected(err) => return Err(err),
         GroupSend::Replay(mut message) => {
             enrich_group_live_state(server, &mut updated, &all_bots);
+            compute_group_ref_spans(&mut message);
             enrich_message_mentions(&updated, thread_id.as_deref(), &all_bots, &mut message);
             return Ok(BotGroupSendResult {
                 group: updated,
@@ -2225,11 +2236,11 @@ fn apply_finished_turn_to_message(
     reply_text: &str,
     handed_off: Vec<String>,
     completed_seq: u64,
-) -> Option<String> {
-    let turn = msg
-        .turns
-        .iter_mut()
-        .find(|t| t.operation_id == operation_id && t.snapshot_event_seq == turn_snapshot_seq)?;
+) -> Option<usize> {
+    let index = msg.turns.iter().position(|t| {
+        t.operation_id == operation_id && t.snapshot_event_seq == turn_snapshot_seq
+    })?;
+    let turn = &mut msg.turns[index];
     turn.session_turn_id = Some(finished_turn.id.clone());
     turn.status = final_status;
     turn.reply = (final_status == BotGroupTurnStatus::Completed).then(|| reply_text.to_owned());
@@ -2241,7 +2252,7 @@ fn apply_finished_turn_to_message(
     turn.completed_at = Some(tiechui_session::now_ms());
     turn.frozen_turn = Some(finished_turn);
     msg.event_seq = completed_seq;
-    Some(turn.bot_name.clone())
+    Some(index)
 }
 
 #[cfg(feature = "workspace")]

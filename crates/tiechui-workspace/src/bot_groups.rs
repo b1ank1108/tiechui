@@ -11,8 +11,9 @@ use serde_json::json;
 use tiechui_protocol::app::{
     BOT_GROUP_CONTEXT_MAX_CHARS, BOT_GROUP_MAX_MEMBERS, BOT_GROUP_MIN_MEMBERS,
     BotGroupAudiencePreview, BotGroupAudienceSource, BotGroupAudienceStatus, BotGroupAuthor,
-    BotGroupDeleteResult, BotGroupDiskRecord, BotGroupInvalidMention, BotGroupInvalidMentionReason,
-    BotGroupMember, BotGroupMentionSpan, BotGroupMessage, BotGroupRecord, BotGroupReplyMode,
+    BotGroupDeleteResult, BotGroupDiskRecord, BotGroupIntent, BotGroupInvalidMention,
+    BotGroupInvalidMentionReason, BotGroupMember, BotGroupMentionSpan, BotGroupMessage,
+    BotGroupRecord, BotGroupRefSpan, BotGroupReplyMode, BotGroupRequestStatus, BotGroupRequestView,
     BotGroupTurn, BotGroupTurnStatus, is_valid_bot_group_slug, validate_bot_group_name_str,
 };
 use tiechui_protocol::{TaskGroupOrigin, ThreadId, Turn};
@@ -302,6 +303,41 @@ pub fn room_log_filename(thread_id: Option<&str>) -> BotResult<String> {
     Ok(format!("thread-{tid}.jsonl"))
 }
 
+fn room_seqs(messages: &[BotGroupMessage]) -> impl Iterator<Item = u64> + '_ {
+    messages.iter().flat_map(|row| {
+        std::iter::once(row.seq).chain(row.turns.iter().filter_map(|turn| turn.seq))
+    })
+}
+
+pub fn next_group_seq(messages: &[BotGroupMessage]) -> BotResult<u64> {
+    room_seqs(messages)
+        .max()
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or_else(|| BotError::internal("群聊消息序号已用尽"))
+}
+
+pub fn assign_group_turn_seq(
+    messages: &mut [BotGroupMessage],
+    row_index: usize,
+    turn_index: usize,
+) -> BotResult<()> {
+    let message = &messages[row_index];
+    let turn = &message.turns[turn_index];
+    if turn.status != BotGroupTurnStatus::Completed || turn.seq.is_some() {
+        return Ok(());
+    }
+    let seq = next_group_seq(messages)?;
+    let refs = match &turn.reply {
+        Some(text) if text.contains('#') => resolve_group_refs(messages, text, &[message.seq]),
+        _ => vec![message.seq],
+    };
+    let turn = &mut messages[row_index].turns[turn_index];
+    turn.seq = Some(seq);
+    turn.refs = refs;
+    Ok(())
+}
+
 pub fn append_group_message_snapshot(
     group_dir: &Path,
     thread_id: Option<&str>,
@@ -324,12 +360,17 @@ pub fn append_group_message_snapshot(
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     let mut line = if message.mention_spans.is_empty()
-        && message.turns.iter().all(|t| t.mention_spans.is_empty())
+        && message.ref_spans.is_empty()
+        && message.request_view.is_none()
+        && message
+            .turns
+            .iter()
+            .all(|t| t.mention_spans.is_empty() && t.ref_spans.is_empty())
     {
         serde_json::to_vec(message)?
     } else {
         let mut clean = message.clone();
-        clear_message_mention_spans(&mut clean);
+        clear_computed_fields(&mut clean);
         serde_json::to_vec(&clean)?
     };
     line.push(b'\n');
@@ -359,12 +400,132 @@ pub fn read_group_room_messages(
         }
         let mut parsed: BotGroupMessage = serde_json::from_str(&line)
             .map_err(|e| BotError::internal(format!("invalid {}: {e}", path.display())))?;
-        clear_message_mention_spans(&mut parsed);
+        clear_computed_fields(&mut parsed);
         by_id.insert(parsed.id.clone(), parsed);
     }
     let mut messages: Vec<BotGroupMessage> = by_id.into_values().collect();
     messages.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+    compute_group_request_views(&mut messages, |_| BotGroupRequestContext::Turn);
     Ok(messages)
+}
+
+/// Supply a stop only for a request that was still open at that cutoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotGroupRequestContext {
+    Turn,
+    ActiveWorktree,
+    RoomStopped { through_seq: u64 },
+    MemberStopped { through_seq: u64 },
+}
+
+/// Projects requests over one room in ascending sequence order, before pagination.
+pub fn compute_group_request_views(
+    messages: &mut [BotGroupMessage],
+    context: impl Fn(&BotGroupMessage) -> BotGroupRequestContext,
+) {
+    use BotGroupIntent::{Ask, Blocked, Done, Handoff};
+
+    let mut reports = HashMap::new();
+    for row in messages.iter_mut().rev() {
+        row.request_view = None;
+        match row.intent {
+            Some(Done | Blocked) => {
+                if let BotGroupAuthor::Bot { bot_id, .. } = &row.author {
+                    for &seq in &row.refs {
+                        reports.insert((seq, bot_id.as_str()), &*row);
+                    }
+                }
+            }
+            Some(intent @ (Ask | Handoff)) => {
+                let Some(to) = row.to.as_deref() else {
+                    continue;
+                };
+                let report = reports.remove(&(row.seq, to));
+                let turn = row.turns.iter().find(|turn| turn.bot_id == to);
+                row.request_view = Some(request_view(intent, report, turn, context(row)));
+            }
+            None => {}
+        }
+    }
+}
+
+fn request_view(
+    intent: BotGroupIntent,
+    report: Option<&BotGroupMessage>,
+    turn: Option<&BotGroupTurn>,
+    context: BotGroupRequestContext,
+) -> BotGroupRequestView {
+    use BotGroupRequestContext::{ActiveWorktree, MemberStopped, RoomStopped, Turn};
+    use BotGroupRequestStatus as Status;
+
+    match context {
+        RoomStopped { through_seq } => {
+            return stopped_request_view(Status::Canceled, through_seq, report, turn);
+        }
+        MemberStopped { through_seq } => {
+            return stopped_request_view(Status::Blocked, through_seq, report, turn);
+        }
+        ActiveWorktree | Turn => {}
+    }
+    let success = if intent == BotGroupIntent::Ask {
+        Status::Answered
+    } else {
+        Status::Done
+    };
+    let (status, result) = match report {
+        Some(row) if row.intent == Some(BotGroupIntent::Blocked) => {
+            (Status::Blocked, Some(row.text.clone()))
+        }
+        Some(row) => (success, Some(row.text.clone())),
+        None => turn_outcome(turn, success, context == ActiveWorktree),
+    };
+    BotGroupRequestView {
+        status,
+        result,
+        late: false,
+    }
+}
+
+fn turn_outcome(
+    turn: Option<&BotGroupTurn>,
+    success: BotGroupRequestStatus,
+    active_worktree: bool,
+) -> (BotGroupRequestStatus, Option<String>) {
+    use BotGroupRequestStatus as Status;
+    use BotGroupTurnStatus::{Completed, Failed, Silent};
+
+    let Some(turn) = turn else {
+        return (Status::Open, None);
+    };
+    match turn.status {
+        Failed => (Status::Blocked, turn.error.clone()),
+        _ if success == Status::Done && active_worktree => (Status::Open, None),
+        Silent if success == Status::Answered => (Status::Unanswered, None),
+        Silent => (Status::Done, Some("（无文本回复）".into())),
+        Completed => (success, turn.reply.clone()),
+        _ => (Status::Open, None),
+    }
+}
+
+fn stopped_request_view(
+    status: BotGroupRequestStatus,
+    through_seq: u64,
+    report: Option<&BotGroupMessage>,
+    turn: Option<&BotGroupTurn>,
+) -> BotGroupRequestView {
+    let result = report
+        .filter(|row| row.seq > through_seq)
+        .map(|row| row.text.clone())
+        .or_else(|| {
+            turn.filter(|t| t.seq.is_some_and(|seq| seq > through_seq))
+                .and_then(|t| t.reply.clone())
+        });
+    BotGroupRequestView {
+        status,
+        late: result.is_some(),
+        result: result
+            .or_else(|| (status == BotGroupRequestStatus::Blocked).then(|| "已被用户停止".into())),
+    }
 }
 
 pub fn read_group_room_page(
@@ -373,15 +534,17 @@ pub fn read_group_room_page(
     before_seq: Option<u64>,
     limit: usize,
 ) -> BotResult<(Vec<BotGroupMessage>, bool)> {
-    let all = read_group_room_messages(group_dir, thread_id)?;
-    let filtered: Vec<BotGroupMessage> = match before_seq {
-        Some(cutoff) => all.into_iter().filter(|m| m.seq < cutoff).collect(),
-        None => all,
-    };
+    let mut all = read_group_room_messages(group_dir, thread_id)?;
+    if let Some(cutoff) = before_seq {
+        all.truncate(all.partition_point(|row| row.seq < cutoff));
+    }
     let cap = limit.clamp(1, 200);
-    let has_earlier = filtered.len() > cap;
-    let start = filtered.len().saturating_sub(cap);
-    Ok((filtered[start..].to_vec(), has_earlier))
+    let start = all.len().saturating_sub(cap);
+    let mut page = all.split_off(start);
+    for message in &mut page {
+        compute_group_ref_spans(message);
+    }
+    Ok((page, start > 0))
 }
 
 fn freeze_single_member_turn(
@@ -520,7 +683,7 @@ fn mention_mask(text: &str) -> (Vec<bool>, usize) {
     let mut masked = vec![false; text.len()];
     let start = scan_pasted_text(text, |range| masked[range].fill(true));
     let body = &text[start..];
-    if body.contains('@') {
+    if body.contains(['@', '#']) {
         let mask = &mut masked[start..];
         mark_markdown_code_and_quotes(body, mask);
         mark_regex_matches(quoted_history_regex(), body, mask);
@@ -532,6 +695,55 @@ fn mention_mask(text: &str) -> (Vec<bool>, usize) {
 
 pub fn mask_non_mention_bytes(text: &str) -> Vec<bool> {
     mention_mask(text).0
+}
+
+fn scan_refs(text: &str) -> impl Iterator<Item = (u64, Range<usize>)> {
+    let masked = mask_non_mention_bytes(text);
+    text.match_indices('#').filter_map(move |(start, _)| {
+        if masked[start] || !is_valid_mention_prefix(text[..start].chars().next_back()) {
+            return None;
+        }
+        let rest = &text[start + 1..];
+        let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (digits, suffix) = rest.split_at(len);
+        let seq = digits.parse().ok()?;
+        is_valid_member_suffix(digits, suffix).then_some((seq, start..start + 1 + len))
+    })
+}
+
+pub fn resolve_group_refs(messages: &[BotGroupMessage], text: &str, explicit: &[u64]) -> Vec<u64> {
+    if explicit.is_empty() && !text.contains('#') {
+        return Vec::new();
+    }
+    let mut available: HashSet<_> = room_seqs(messages).collect();
+    explicit
+        .iter()
+        .copied()
+        .chain(scan_refs(text).map(|(seq, _)| seq))
+        .filter(|seq| available.remove(seq))
+        .collect()
+}
+
+fn ref_spans(text: &str, refs: &[u64]) -> Vec<BotGroupRefSpan> {
+    if refs.is_empty() || !text.contains('#') {
+        return Vec::new();
+    }
+    let refs: HashSet<_> = refs.iter().copied().collect();
+    let mut offsets = utf16_offsets(text);
+    scan_refs(text)
+        .filter(|(seq, _)| refs.contains(seq))
+        .map(|(seq, range)| {
+            let (start, end) = offsets(range);
+            BotGroupRefSpan { start, end, seq }
+        })
+        .collect()
+}
+
+pub fn compute_group_ref_spans(message: &mut BotGroupMessage) {
+    message.ref_spans = ref_spans(&message.text, &message.refs);
+    for turn in &mut message.turns {
+        turn.ref_spans = ref_spans(turn.reply.as_deref().unwrap_or_default(), &turn.refs);
+    }
 }
 
 pub fn scan_mention_spans(
@@ -548,7 +760,12 @@ pub fn compute_message_mention_spans(
     message: &BotGroupMessage,
     members: &[BotGroupNamedMember],
 ) -> Vec<BotGroupMentionSpan> {
-    if message.peer_request.is_some() {
+    if message.peer_request.is_some()
+        || matches!(
+            message.intent,
+            Some(BotGroupIntent::Ask | BotGroupIntent::Handoff)
+        )
+    {
         return Vec::new();
     }
     match &message.author {
@@ -570,10 +787,13 @@ pub fn compute_turn_mention_spans(
     scan_mention_spans(reply, members, false, Some(&turn.bot_id))
 }
 
-fn clear_message_mention_spans(message: &mut BotGroupMessage) {
+fn clear_computed_fields(message: &mut BotGroupMessage) {
     message.mention_spans.clear();
+    message.ref_spans.clear();
+    message.request_view = None;
     for turn in &mut message.turns {
         turn.mention_spans.clear();
+        turn.ref_spans.clear();
     }
 }
 
@@ -581,18 +801,26 @@ fn utf16_len(slice: &str) -> usize {
     slice.chars().map(char::len_utf16).sum()
 }
 
+fn utf16_offsets(text: &str) -> impl FnMut(Range<usize>) -> (usize, usize) + '_ {
+    let mut byte_cursor = 0_usize;
+    let mut utf16_cursor = 0_usize;
+    move |range| {
+        utf16_cursor += utf16_len(&text[byte_cursor..range.start]);
+        let start = utf16_cursor;
+        byte_cursor = range.end;
+        utf16_cursor += utf16_len(&text[range]);
+        (start, utf16_cursor)
+    }
+}
+
 fn mentions_with_utf16_offsets(
     text: &str,
     mentions: Vec<ScannedMention>,
 ) -> impl Iterator<Item = (ScannedMention, usize, usize)> {
-    let mut byte_cursor = 0_usize;
-    let mut utf16_cursor = 0_usize;
+    let mut offsets = utf16_offsets(text);
     mentions.into_iter().map(move |mention| {
-        utf16_cursor += utf16_len(&text[byte_cursor..mention.start_byte]);
-        let start = utf16_cursor;
-        utf16_cursor += utf16_len(&text[mention.start_byte..mention.end_byte]);
-        byte_cursor = mention.end_byte;
-        (mention, start, utf16_cursor)
+        let (start, end) = offsets(mention.start_byte..mention.end_byte);
+        (mention, start, end)
     })
 }
 
@@ -1220,7 +1448,7 @@ fn file_path_mention_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"@(?:"[^"\n]+"|(?:[\\/~]|\.\.?[\\/]|[A-Za-z]:[\\/])\S*|[A-Za-z0-9_.-]+[\\/][A-Za-z0-9_./\\-]+)"#,
+            r#"@(?:"[^"\n]+"|(?:[\\/~]|\.\.?[\\/]|[A-Za-z]:[\\/])\S*|[A-Za-z0-9_.-]+[\\/][A-Za-z0-9_./\\#-]+)|[\\/][\w.-]*#[0-9]+"#,
         )
         .unwrap_or_else(|_| unreachable!())
     })
@@ -1558,4 +1786,262 @@ pub fn list_bot_groups(home: &Path) -> BotResult<Vec<BotGroupRecord>> {
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(seq: u64, text: &str, refs: &[u64]) -> BotGroupMessage {
+        serde_json::from_value(json!({
+            "id": format!("m-{seq}"), "group_id": "group", "seq": seq, "event_seq": seq,
+            "author": { "kind": "user" }, "text": text, "content": [], "created_at": seq,
+            "refs": refs, "turns": [],
+        }))
+        .expect("group message")
+    }
+
+    fn reply(seq: Option<u64>, text: &str, refs: &[u64]) -> BotGroupTurn {
+        serde_json::from_value(json!({
+            "operation_id": "op", "bot_id": "b", "bot_name": "乙", "runtime": "chui",
+            "session_id": "s", "session_path": "/tmp/s", "status": "completed", "reply": text,
+            "seq": seq, "refs": refs,
+        }))
+        .expect("member turn")
+    }
+
+    fn post(
+        seq: u64,
+        bot_id: &str,
+        intent: BotGroupIntent,
+        text: &str,
+        refs: &[u64],
+    ) -> BotGroupMessage {
+        BotGroupMessage {
+            author: BotGroupAuthor::Bot {
+                bot_id: bot_id.into(),
+                bot_name: bot_id.into(),
+                avatar: None,
+            },
+            intent: Some(intent),
+            ..message(seq, text, refs)
+        }
+    }
+
+    fn request(intent: BotGroupIntent, turn: BotGroupTurn) -> BotGroupMessage {
+        BotGroupMessage {
+            to: Some("b".into()),
+            turns: vec![turn],
+            ..post(2, "a", intent, "请确认 #1", &[1])
+        }
+    }
+
+    #[test]
+    fn references_use_mention_masks_without_an_at_sign() {
+        let text = concat!(
+            "<pasted-text-2 label=\"日志\">\n#1\n</pasted-text-2>\n\n",
+            "```rust\n#2\n```\n\n> #3\n\n",
+            "行内 `#4`、引号 “#5” 和 \"#6\"、路径 src/#7.rs 与 C:\\logs\\#8.txt\n",
+            "<quoted_room_history>#9</quoted_room_history>\n\n",
+            "正文请看 #10。",
+        );
+        let mask = mask_non_mention_bytes(text);
+        let visible: Vec<_> = text
+            .match_indices('#')
+            .filter(|(at, _)| !mask[*at])
+            .map(|(at, _)| &text[at..])
+            .collect();
+        assert_eq!(visible, ["#10。"]);
+    }
+
+    #[test]
+    fn next_room_seq_counts_replies_that_finish_after_newer_messages() {
+        assert_eq!(next_group_seq(&[]).expect("empty room"), 1);
+        let mut first = message(1, "评审", &[]);
+        let second = message(2, "补充", &[1]);
+        first.turns.push(reply(Some(3), "已查", &[1]));
+        assert_eq!(next_group_seq(&[first, second]).expect("next seq"), 4);
+    }
+
+    #[test]
+    fn exhausted_room_sequence_never_reuses_the_last_number() {
+        let mut rows = [message(u64::MAX, "评审", &[])];
+        rows[0].turns.push(reply(None, "已查", &[]));
+        assert!(assign_group_turn_seq(&mut rows, 0, 0).is_err());
+        assert_eq!(rows[0].turns[0].seq, None);
+        assert!(rows[0].turns[0].refs.is_empty());
+    }
+
+    #[test]
+    fn only_a_completed_reply_takes_a_number_and_links_to_its_trigger() {
+        let mut rows = [message(1, "评审", &[]), message(2, "补充", &[])];
+        let turn = reply(None, "参考 #2、#1、#3", &[]);
+        let silent = BotGroupTurn {
+            operation_id: "quiet".into(),
+            status: BotGroupTurnStatus::Silent,
+            reply: None,
+            ..turn.clone()
+        };
+        rows[0].turns = vec![silent, turn];
+        assign_group_turn_seq(&mut rows, 0, 0).expect("silent turn");
+        assert_eq!(rows[0].turns[0].seq, None);
+        assert!(rows[0].turns[0].refs.is_empty());
+        assign_group_turn_seq(&mut rows, 0, 1).expect("completed turn");
+        assert_eq!(rows[0].turns[1].seq, Some(3));
+        assert_eq!(rows[0].turns[1].refs, [1, 2]);
+        assert_eq!(next_group_seq(&rows).expect("next seq"), 4);
+    }
+
+    #[test]
+    fn refs_keep_distinct_existing_room_targets_in_order() {
+        let first = message(1, "方案", &[]);
+        let mut second = message(2, "评审", &[]);
+        second.turns.push(reply(Some(3), "通过 #1", &[2, 1]));
+        let rows = [first, second, message(5, "补充", &[])];
+        let text = concat!(
+            "见#3、#1和 #3。#0 #4 #6 #18446744073709551616 #2abc a#2 #2/file\n",
+            "路径 @src/#2.md、/tmp/#2、`#2` 和 “#2”。\n\n> #2\n\n",
+            "<pasted-text label=\"附件\">\n#2\n</pasted-text>",
+        );
+        assert_eq!(resolve_group_refs(&rows, text, &[]), [3, 1]);
+        assert_eq!(resolve_group_refs(&rows, text, &[5, 3, 7, 5]), [5, 3, 1]);
+    }
+
+    #[test]
+    fn room_page_highlights_stored_refs_in_utf16_even_when_the_target_is_off_page() {
+        let dir = tempfile::tempdir().expect("room");
+        let first = message(1, "方案", &[]);
+        let mut second = message(2, "🚀看#1、`#1` 和 #1。#3", &[1]);
+        second.turns.push(reply(Some(3), "参考 #1，#4", &[2, 1]));
+        for row in [first, second] {
+            append_group_message_snapshot(dir.path(), None, &row).expect("append");
+        }
+        let (page, _) = read_group_room_page(dir.path(), None, None, 1).expect("page");
+        let row = serde_json::to_value(&page[0]).expect("wire message");
+        assert_eq!(
+            row["ref_spans"],
+            json!([{ "start": 3, "end": 5, "seq": 1 }, { "start": 13, "end": 15, "seq": 1 }])
+        );
+        assert_eq!(
+            row["turns"][0]["ref_spans"],
+            json!([{ "start": 3, "end": 5, "seq": 1 }])
+        );
+    }
+
+    #[test]
+    fn snapshots_preserve_graph_edges_but_drop_computed_fields() {
+        let dir = tempfile::tempdir().expect("room");
+        let mut request = request(BotGroupIntent::Ask, reply(Some(3), "同意 #1", &[2, 1]));
+        compute_group_ref_spans(&mut request);
+        request.request_view = Some(BotGroupRequestView {
+            status: BotGroupRequestStatus::Answered,
+            result: Some("同意 #1".into()),
+            late: false,
+        });
+        append_group_message_snapshot(dir.path(), None, &request).expect("append");
+        let bytes = fs::read(dir.path().join("messages.jsonl")).expect("log");
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).expect("snapshot");
+        assert!(stored.get("request_view").is_none());
+        assert!(stored.get("ref_spans").is_none());
+        assert!(stored["turns"][0].get("ref_spans").is_none());
+        assert_eq!(stored["intent"], "ask");
+        assert_eq!(stored["to"], "b");
+        assert_eq!(stored["refs"], json!([1]));
+        assert_eq!(stored["turns"][0]["seq"], 3);
+        assert_eq!(stored["turns"][0]["refs"], json!([2, 1]));
+    }
+
+    #[test]
+    fn request_view_uses_the_targets_report_before_paging() {
+        let dir = tempfile::tempdir().expect("room");
+        for row in [
+            message(1, "评审", &[]),
+            request(BotGroupIntent::Ask, reply(Some(7), "普通发言", &[2])),
+            post(4, "c", BotGroupIntent::Blocked, "其他成员", &[2]),
+            post(5, "b", BotGroupIntent::Blocked, "其他请求", &[1]),
+            post(6, "b", BotGroupIntent::Done, "确认通过", &[1, 2]),
+        ] {
+            append_group_message_snapshot(dir.path(), None, &row).expect("append");
+        }
+        let (page, _) = read_group_room_page(dir.path(), None, Some(4), 1).expect("page");
+        let view = page[0].request_view.as_ref().expect("ask view");
+        assert_eq!(view.status, BotGroupRequestStatus::Answered);
+        assert_eq!(view.result.as_deref(), Some("确认通过"));
+        assert!(!view.late);
+    }
+
+    #[test]
+    fn request_view_uses_the_target_turn_when_there_is_no_report() {
+        use BotGroupIntent::{Ask, Handoff};
+        use BotGroupRequestStatus as Status;
+        use BotGroupTurnStatus::{Completed, Failed, Running, Silent};
+
+        for (intent, outcome, status, result) in [
+            (Ask, Running, Status::Open, None),
+            (Ask, Completed, Status::Answered, Some("答复")),
+            (Ask, Silent, Status::Unanswered, None),
+            (Ask, Failed, Status::Blocked, Some("失败")),
+            (Handoff, Completed, Status::Done, Some("答复")),
+            (Handoff, Silent, Status::Done, Some("（无文本回复）")),
+            (Handoff, Failed, Status::Blocked, Some("失败")),
+        ] {
+            let turn = BotGroupTurn {
+                status: outcome,
+                seq: (outcome == Completed).then_some(3),
+                refs: if outcome == Completed {
+                    vec![2]
+                } else {
+                    vec![]
+                },
+                reply: (outcome == Completed).then(|| "答复".into()),
+                error: (outcome == Failed).then(|| "失败".into()),
+                ..reply(None, "", &[])
+            };
+            let mut rows = [request(intent, turn)];
+            compute_group_request_views(&mut rows, |_| BotGroupRequestContext::Turn);
+            let view = rows[0].request_view.as_ref().expect("request view");
+            assert_eq!(view.status, status, "{intent:?} {outcome:?}");
+            assert_eq!(view.result.as_deref(), result);
+        }
+    }
+
+    #[test]
+    fn active_worktree_defers_handoff_completion_until_an_explicit_report() {
+        let mut rows = vec![request(
+            BotGroupIntent::Handoff,
+            reply(Some(3), "已开始", &[2]),
+        )];
+        compute_group_request_views(&mut rows, |_| BotGroupRequestContext::ActiveWorktree);
+        let open = rows[0].request_view.as_ref().expect("handoff view");
+        assert_eq!(open.status, BotGroupRequestStatus::Open);
+        assert!(open.result.is_none());
+        rows.push(post(4, "b", BotGroupIntent::Blocked, "缺少权限", &[2]));
+        compute_group_request_views(&mut rows, |_| BotGroupRequestContext::ActiveWorktree);
+        let blocked = rows[0].request_view.as_ref().expect("handoff view");
+        assert_eq!(blocked.status, BotGroupRequestStatus::Blocked);
+        assert_eq!(blocked.result.as_deref(), Some("缺少权限"));
+        assert!(rows[1].request_view.is_none());
+    }
+
+    #[test]
+    fn stop_keeps_its_terminal_status_and_marks_only_later_results() {
+        use BotGroupRequestContext::{MemberStopped, RoomStopped};
+
+        let mut rows = vec![request(
+            BotGroupIntent::Handoff,
+            reply(Some(3), "后台检查中", &[2]),
+        )];
+        compute_group_request_views(&mut rows, |_| MemberStopped { through_seq: 3 });
+        let stopped = rows[0].request_view.as_ref().expect("member stop");
+        assert_eq!(stopped.status, BotGroupRequestStatus::Blocked);
+        assert_eq!(stopped.result.as_deref(), Some("已被用户停止"));
+        assert!(!stopped.late);
+
+        rows.push(post(4, "b", BotGroupIntent::Done, "检查通过", &[2]));
+        compute_group_request_views(&mut rows, |_| RoomStopped { through_seq: 3 });
+        let canceled = rows[0].request_view.as_ref().expect("room stop");
+        assert_eq!(canceled.status, BotGroupRequestStatus::Canceled);
+        assert_eq!(canceled.result.as_deref(), Some("检查通过"));
+        assert!(canceled.late);
+    }
 }

@@ -9,6 +9,12 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 `{"cwd":"/project","inline_visuals":true}` 可为新会话开启内嵌可视化，省略开关时默认关闭。
 用 `path` 重开时，服务端沿用会话创建时的选择，忽略请求中的 `inline_visuals`。
 
+## 群聊消息引用
+
+`bots/groups/send` 识别正文中指向当前房间已有消息或发言的 `#序号`。
+成员回合完成时为发言取号，自动引用触发消息。静默回合不取号。
+`bots/groups/read` 和 `bots/group_event` 返回正文中有效引用的位置。
+
 ## GitHub
 
 `chui app-server` 在执行主机上调用 `PATH` 中的 `gh`。`git/pr` 返回当前分支

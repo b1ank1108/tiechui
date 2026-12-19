@@ -5,7 +5,7 @@ use tiechui_protocol::TaskGroupOrigin;
 use tiechui_protocol::app::{
     BotGroupBudgetState as BudgetState, BotGroupContinueParams, BotGroupContinueResult,
     BotGroupNotice as Notice, BotGroupPeerRequest as Request, BotGroupPeerRequestKind as Kind,
-    BotGroupPeerRequestStatus as Status, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
+    BotGroupRequestStatus as Status, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
     BotGroupWorktreeEvent,
 };
 use tiechui_workspace::{BotSessionOrigin, bot_session_origin};
@@ -156,6 +156,7 @@ async fn edit_room<T: Send + 'static>(
 enum Wake {
     Relay {
         source: BotGroupHandoffSource,
+        source_seq: u64,
         operation_id: String,
     },
     Request(Request),
@@ -180,15 +181,20 @@ impl RoomEdit<'_> {
             && self.bots.get(bot_id).is_some_and(|b| !b.paused)
     }
 
-    fn row(&self, root: Option<u64>, text: String) -> BotGroupMessage {
-        BotGroupMessage {
+    fn row(&self, root: Option<u64>, text: String) -> BotResult<BotGroupMessage> {
+        Ok(BotGroupMessage {
             id: self.server.bot_groups.mint_id("gm"),
-            seq: self.rows.last().map_or(1, |m| m.seq + 1),
+            seq: next_group_seq(&self.rows)?,
             group_id: self.group.id.clone(),
             thread_id: self.thread.map(str::to_owned),
             author: BotGroupAuthor::System,
             content: vec![InputContent::Text { text: text.clone() }],
             text,
+            refs: vec![],
+            intent: None,
+            to: None,
+            ref_spans: vec![],
+            request_view: None,
             created_at: tiechui_session::now_ms(),
             root_seq: root,
             root_message_id: root
@@ -200,7 +206,7 @@ impl RoomEdit<'_> {
             peer_request: None,
             handoff_from: None,
             mention_spans: vec![],
-        }
+        })
     }
 
     fn budget(&self, root: u64) -> (bool, bool) {
@@ -239,7 +245,7 @@ impl RoomEdit<'_> {
             .get(target)
             .filter(|b| !b.paused)
             .ok_or_else(|| BotError::invalid("群聊成员不存在或已暂停"))?;
-        let mut row = self.row(root, text);
+        let mut row = self.row(root, text)?;
         let author = |id: &str, name: &str| BotGroupAuthor::Bot {
             bot_id: id.to_owned(),
             bot_name: name.to_owned(),
@@ -248,10 +254,12 @@ impl RoomEdit<'_> {
         match wake {
             Wake::Relay {
                 source,
+                source_seq,
                 operation_id,
             } => {
                 row.id = format!("handoff:{operation_id}:{target}");
                 row.author = author(&source.bot_id, &source.bot_name);
+                row.refs.push(source_seq);
                 row.handoff_from = Some(source);
             }
             Wake::Request(r) => {
@@ -283,7 +291,7 @@ impl RoomEdit<'_> {
             let mut pause = self.row(
                 root,
                 format!("这条消息的自动接力已达 {WAKE_LIMIT} 次，已暂停"),
-            );
+            )?;
             pause.notice = Some(Notice::BudgetPaused {
                 limit: WAKE_LIMIT,
                 state: BudgetState::Paused,
@@ -934,7 +942,7 @@ impl RoomEdit<'_> {
             &self.members,
             &self.bots,
         );
-        let Some(name) = apply_finished_turn_to_message(
+        let Some(turn_index) = apply_finished_turn_to_message(
             &mut self.rows[i],
             &job.operation_id,
             job.turn_snapshot_seq,
@@ -946,8 +954,11 @@ impl RoomEdit<'_> {
         ) else {
             return Ok(());
         };
+        assign_group_turn_seq(&mut self.rows, i, turn_index)?;
         self.save(i);
         let row = &self.rows[i];
+        let name = row.turns[turn_index].bot_name.clone();
+        let source_seq = row.turns[turn_index].seq;
         let show_latest = row.peer_request.is_none() && row.notice.is_none();
         sync_member_cursor_and_room_latest(
             self.group,
@@ -958,6 +969,9 @@ impl RoomEdit<'_> {
             show_latest.then_some(reply.as_str()),
         )?;
         self.finish_request(job, outcome, result)?;
+        let Some(source_seq) = source_seq else {
+            return Ok(());
+        };
         for target in handoffs {
             let bot = self.bots[target.bot_id.as_str()];
             let source = BotGroupHandoffSource {
@@ -973,6 +987,7 @@ impl RoomEdit<'_> {
                 format!("{name} 点名 {}", bot.name),
                 Wake::Relay {
                     source,
+                    source_seq,
                     operation_id: job.operation_id.clone(),
                 },
             )?;

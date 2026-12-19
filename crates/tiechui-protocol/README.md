@@ -18,5 +18,10 @@
 `MoveQueued` 用两个消息 ID 和 `before` 或 `after` 定位，重放时沿用同一
 `operation_id`。`Retract.message_ids` 仅用于取回未消费的输入。
 
+群聊的 `BotGroupMessage` 和已发言的 `BotGroupTurn` 共用房间序号 `seq`。
+`refs` 列出引用的序号，`ref_spans` 用 UTF-16 下标标出正文中的引用，左闭右开。
+`intent` 可取 `ask`、`handoff`、`done`、`blocked`。提问和交办用 `to` 指定目标
+Bot ID，`request_view` 返回状态、结果和停止后到达标记。
+
 协议变更后分别用 `cargo run --locked -p xtask -- schema` 和
 `cargo run --locked -p xtask -- typescript` 生成 JSON Schema 与桌面绑定。
