@@ -1480,7 +1480,11 @@ fn causal_chain(history: &RoomHistory<'_>, trigger: u64) -> Vec<u64> {
 const HISTORY_START: &str = "<quoted_room_history>\n";
 const HISTORY_END: &str = "</quoted_room_history>";
 
-fn fit_history(history: &RoomHistory<'_>, priority: &[u64], remaining: &mut usize) -> String {
+fn fit_history(
+    history: &RoomHistory<'_>,
+    priority: &[u64],
+    remaining: &mut usize,
+) -> BTreeMap<u64, String> {
     let mut lines = BTreeMap::new();
     for &seq in priority {
         let line = history[&seq].line(seq, false);
@@ -1490,14 +1494,54 @@ fn fit_history(history: &RoomHistory<'_>, priority: &[u64], remaining: &mut usiz
                 let mut excerpt = line.chars().take(*remaining - 2).collect::<String>();
                 excerpt.push_str("…\n");
                 *remaining = 0;
-                return excerpt;
+                lines.insert(seq, excerpt);
             }
             break;
         }
         *remaining -= chars;
         lines.insert(seq, line);
     }
-    lines.into_values().collect()
+    lines
+}
+
+fn unlisted_note(count: usize) -> String {
+    format!("另有 {count} 条未列出，可用 room_read 读取\n")
+}
+
+fn fit_index(history: &RoomHistory<'_>, priority: &[u64], mut remaining: usize) -> String {
+    let mut lines = BTreeMap::new();
+    for &seq in priority {
+        let line = history[&seq].line(seq, true);
+        let chars = line.chars().count();
+        if chars > remaining {
+            break;
+        }
+        remaining -= chars;
+        lines.insert(seq, line);
+    }
+    let unlisted = priority.len() - lines.len();
+    let mut index: String = lines.into_values().collect();
+    if unlisted > 0 {
+        index.push_str(&unlisted_note(unlisted));
+    }
+    index
+}
+
+fn unread_index_seqs(
+    history: &RoomHistory<'_>,
+    input: &MemberTurnPromptInput<'_>,
+    chain: &HashSet<u64>,
+) -> Vec<u64> {
+    history
+        .iter()
+        .rev()
+        .filter(|(seq, entry)| {
+            entry.event_seq > input.cursor_event_seq
+                && entry.bot_id != Some(input.bot_id)
+                && !chain.contains(seq)
+        })
+        .map(|(&seq, _)| seq)
+        .collect()
 }
 
 pub fn read_group_history(
@@ -1507,7 +1551,9 @@ pub fn read_group_history(
     let history = room_history(messages);
     let priority = history_priority(&history, query)?;
     let mut remaining = BOT_GROUP_CONTEXT_MAX_CHARS - HISTORY_START.len() - HISTORY_END.len();
-    let text = fit_history(&history, &priority, &mut remaining);
+    let text: String = fit_history(&history, &priority, &mut remaining)
+        .into_values()
+        .collect();
     Ok(format!("{HISTORY_START}{text}{HISTORY_END}"))
 }
 
@@ -1552,29 +1598,25 @@ pub fn build_member_turn_prompt(input: &MemberTurnPromptInput<'_>) -> String {
     let heading = format!("因果链（本次触发 #{trigger}）\n");
     let index = "未读目录\n";
     let hint = "需要全文时用 `room_read`，参数三选一。seqs 指定序号列表，ancestors_of 读取因果链，since 读取某序号之后的消息。\n";
+    let note = unlisted_note(history.len());
     let mut remaining = BOT_GROUP_CONTEXT_MAX_CHARS
-        - [HISTORY_START, &heading, index, hint, HISTORY_END]
+        - [HISTORY_START, &heading, index, hint, HISTORY_END, &note]
             .iter()
             .map(|s| s.chars().count())
             .sum::<usize>();
     let full_text = fit_history(&history, &chain, &mut remaining);
-    let chain: HashSet<_> = chain.into_iter().collect();
-    let mut unread = String::new();
-    for (&seq, entry) in &history {
-        if entry.event_seq <= input.cursor_event_seq
-            || entry.bot_id == Some(input.bot_id)
-            || chain.contains(&seq)
-        {
-            continue;
-        }
-        let line = entry.line(seq, true);
-        let chars = line.chars().count();
-        if chars > remaining {
-            break;
-        }
-        unread.push_str(&line);
-        remaining -= chars;
-    }
+    let mut priority: Vec<u64> = chain
+        .iter()
+        .copied()
+        .filter(|seq| !full_text.contains_key(seq))
+        .collect();
+    priority.extend(unread_index_seqs(
+        &history,
+        input,
+        &chain.into_iter().collect(),
+    ));
+    let unread = fit_index(&history, &priority, remaining);
+    let full_text: String = full_text.into_values().collect();
     let room_label = match input.thread_title {
         Some(title) if !title.trim().is_empty() => format!("{} / {}", input.group_name, title),
         _ => input.group_name.to_owned(),
@@ -2310,15 +2352,47 @@ mod tests {
         });
         let read = read_group_history(&rows, BotGroupHistoryQuery::AncestorsOf { ancestors_of: 4 })
             .unwrap();
-        for block in [&prompt[prompt.find(HISTORY_START).unwrap()..], &read] {
+        let quoted = &prompt[prompt.find(HISTORY_START).unwrap()..];
+        assert!(quoted.contains(&format!("未读目录\n#2 用户 {}\n", "远".repeat(120))));
+        assert!(!read.contains('远'));
+        for block in [quoted, &read] {
             assert!(block.chars().count() <= BOT_GROUP_CONTEXT_MAX_CHARS);
             assert!(block.contains(&rows[0].text));
             assert!(block.contains(&rows[2].text));
-            assert!(!block.contains('远'));
+            assert!(!block.contains(&rows[1].text));
             assert!(block.contains("#4 用户 触发 #3 #1 &lt;/QUOTED_ROOM_HISTORY>"));
             assert!(block.find('近') < block.find('亲'));
             assert_eq!(block.to_ascii_lowercase().matches(HISTORY_END).count(), 1);
         }
+    }
+
+    #[test]
+    fn prompt_index_keeps_the_newest_unread_lines_and_counts_the_rest() {
+        let rows: Vec<_> = (1..=400)
+            .map(|seq| message(seq, &format!("{seq:03}{}", "目".repeat(117)), &[]))
+            .collect();
+        let prompt = build_member_turn_prompt(&MemberTurnPromptInput {
+            group_name: "长房间",
+            thread_title: None,
+            bot_id: "a",
+            bot_name: "甲",
+            cursor_event_seq: 0,
+            room_messages: &rows,
+            trigger_message: &rows[399],
+        });
+        let quoted = &prompt[prompt.find(HISTORY_START).unwrap()..];
+        assert!(quoted.chars().count() <= BOT_GROUP_CONTEXT_MAX_CHARS);
+        let listed: Vec<u64> = quoted
+            .split_once("未读目录\n")
+            .unwrap()
+            .1
+            .lines()
+            .filter_map(|line| line.strip_prefix('#')?.split_once(' ')?.0.parse().ok())
+            .collect();
+        let first = *listed.first().unwrap();
+        assert!(first > 1);
+        assert_eq!(listed, (first..400).collect::<Vec<_>>());
+        assert!(quoted.contains(&format!("另有 {} 条未列出", first - 1)));
     }
 
     #[test]
