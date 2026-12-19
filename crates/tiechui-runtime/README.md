@@ -10,8 +10,11 @@
 `runtime.turn_end` 的可选字段 `native_turn` 保存外部线程 ID 和该轮的原生标识。
 Codex 记录根线程的 turn ID，Claude Code 记录本轮最后一条根助手消息的 `uuid`。
 `native_turn_for` 按本地回合 ID 查询活动分支，旧记录没有标识时返回 `None`。
+`SessionHistory` 让持有外部线程的会话处理分叉和回滚。原生回合标识只在所属
+线程内有效。驱动支持复制整个线程时，可以在末轮没有回合标识的情况下分叉。
 `Backend::fork_thread` 和 `Backend::revert_thread` 默认返回 `NativeOutcome::Handoff`。
-原生调用失败时返回错误。
+会话在新线程上用 `full_thread_summary` 交接保留分支的全部回合，只在第一条
+输入前附上交接文本。原生调用失败时直接返回错误，会话保持不变。
 
 排队消息保存入队时的模型和生效选项。立即发送只向设置匹配且支持插话的活动
 回合投递，不能接收时保留原消息。驱动先报告回合结束时，会话等异步插话

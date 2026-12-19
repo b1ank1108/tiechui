@@ -43,7 +43,7 @@ pub use registry::{
 };
 pub use session::{
     EnvHook, INTERRUPT_WINDOW, IdleCompactionPolicy, McpHook, McpPlanRequest, Open, Opened,
-    SessionConfig, SnapshotWaiter, SwitchOrigin, open_session,
+    SessionConfig, SessionHistory, SessionOrigin, SnapshotWaiter, open_session, starts_turn,
 };
 
 /// A tool result's `output` in the shape native tools use, so every client renders it alike.

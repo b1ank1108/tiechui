@@ -2,7 +2,9 @@
 //! submissions and publishes the same events as `tiechui_core::SessionActor`, so the
 //! app-server serves it through the same `SessionHandle`.
 
+mod branch;
 mod idle_compaction;
+pub use branch::{SessionHistory, starts_turn};
 pub use idle_compaction::IdleCompactionPolicy;
 
 use std::collections::{HashMap, HashSet, hash_map};
@@ -52,6 +54,10 @@ pub enum Open {
     },
     /// This session file, in its own working directory.
     Path(PathBuf),
+    From {
+        path: PathBuf,
+        origin: SessionOrigin,
+    },
     /// A child session with its own private store and no main-session side effects.
     Subagent {
         path: PathBuf,
@@ -146,11 +152,19 @@ impl std::fmt::Debug for McpHook {
     }
 }
 
-/// Origin metadata when opening an existing session while switching runtimes.
 #[derive(Debug, Clone)]
-pub struct SwitchOrigin {
-    pub from_runtime: String,
-    pub from_thread_id: Option<String>,
+pub enum SessionOrigin {
+    Switch {
+        from_runtime: String,
+        from_thread_id: Option<String>,
+    },
+    Fork {
+        thread_id: String,
+    },
+    Handoff {
+        from_thread_id: String,
+        branch_to: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +180,6 @@ pub struct SessionConfig {
     pub idle_compaction: Option<IdleCompactionPolicy>,
     pub env_hook: Option<EnvHook>,
     pub mcp_hook: Option<McpHook>,
-    pub switch_from: Option<SwitchOrigin>,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
 }
@@ -184,7 +197,6 @@ impl SessionConfig {
             idle_compaction: None,
             env_hook: None,
             mcp_hook: None,
-            switch_from: None,
             #[cfg(test)]
             end_snapshot_delay: None,
         }
@@ -245,6 +257,7 @@ impl SnapshotWaiter {
 /// A started session.
 pub struct Opened {
     pub handle: SessionHandle,
+    pub history: SessionHistory,
     pub visuals: Option<tiechui_session::SessionVisuals>,
     /// The local session id.
     pub id: String,
@@ -262,7 +275,7 @@ async fn open_runtime_store(
     shutdown: &CancellationToken,
 ) -> Result<(SessionStore, Option<tiechui_session::SessionVisuals>), String> {
     let runtime_id = runtime.to_owned();
-    let switching = config.switch_from.is_some();
+    let has_origin = matches!(config.open, Open::From { .. });
     let (home, open, cancel) = (config.home.clone(), config.open.clone(), shutdown.clone());
     tokio::task::spawn_blocking(move || {
         let store = match open {
@@ -277,12 +290,24 @@ async fn open_runtime_store(
                 &cancel,
             ),
             Open::Path(path) => SessionStore::open(&path, &cancel),
+            Open::From { path, origin } => {
+                SessionStore::open(&path, &cancel).and_then(|mut store| {
+                    if let SessionOrigin::Handoff {
+                        branch_to: Some(entry),
+                        ..
+                    } = origin
+                    {
+                        store.branch_to(&entry)?;
+                    }
+                    Ok(store)
+                })
+            }
             Open::Subagent { path, cwd } => {
                 SessionStore::open_or_create_for_runtime(&path, &cwd, &runtime_id, &cancel)
             }
         }
         .map_err(|error| error.to_string())?;
-        if !switching {
+        if !has_origin {
             let stored = tiechui_session::stored_runtime(&store);
             if stored.as_deref() != Some(runtime_id.as_str()) {
                 return Err(format!(
@@ -350,7 +375,16 @@ pub async fn open_session(
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
     let queue = InputQueue::restore(&store)?;
-    let resume = history::external_id_for(&store, runtime);
+    let stored_thread = history::external_id_for(&store, runtime);
+    let origin = match &config.open {
+        Open::From { origin, .. } => Some(origin),
+        _ => None,
+    };
+    let resume = match origin {
+        Some(SessionOrigin::Fork { thread_id }) => Some(thread_id.clone()),
+        Some(SessionOrigin::Handoff { .. }) => None,
+        _ => stored_thread.clone(),
+    };
     let is_subagent = matches!(config.open, Open::Subagent { .. });
     let is_new =
         matches!(config.open, Open::New { .. }) || (is_subagent && store.entries().is_empty());
@@ -394,6 +428,10 @@ pub async fn open_session(
             return Err(error);
         }
     };
+    if matches!(origin, Some(SessionOrigin::Fork { .. })) && !started.resumed {
+        backend.shutdown().await;
+        return Err(format!("{runtime} could not resume the forked thread"));
+    }
     let thread_options = started.runtime_options.clone();
     let requested_options = match configure_options(
         &mut *backend,
@@ -417,6 +455,7 @@ pub async fn open_session(
     }
     let (events, receiver, state) = EventBus::new_with_receipts(EVENT_CAPACITY);
     let (submissions, ops) = mpsc::channel(64);
+    let (history, history_requests) = branch::channel();
     let model_ref = ModelRef {
         provider: runtime.to_owned(),
         model: ModelId(started.model.id.clone()),
@@ -427,33 +466,42 @@ pub async fn open_session(
     let persist_initial_model = requested_model.is_some_and(|m| is_new || m != started.model.id);
     let end_snapshots = SnapshotWaiter::default();
     let background_work = Arc::new(AtomicBool::new(false));
-    let (initial_switch, initial_handoff, pending_handoff) = if let Some(origin) =
-        config.switch_from.clone()
-    {
-        let handoff = crate::handoff::build_handoff(
-            &store,
-            &origin.from_runtime,
-            origin.from_thread_id.as_deref(),
-            runtime,
-            Some(&started.external_id),
+    let initial_switch = origin.and_then(|_| {
+        let from = tiechui_session::stored_runtime(&store)
+            .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.to_owned());
+        (from != runtime).then_some(from)
+    });
+    let handoff_from = match origin {
+        Some(SessionOrigin::Switch {
+            from_runtime,
+            from_thread_id,
+        }) => Some((
+            from_runtime.as_str(),
+            from_thread_id.as_deref(),
             started.resumed,
-        );
-        (Some(origin.from_runtime), handoff.clone(), handoff)
-    } else if resume.is_some() && !started.resumed {
+        )),
+        Some(SessionOrigin::Handoff { from_thread_id, .. }) => {
+            Some((runtime, Some(from_thread_id.as_str()), false))
+        }
+        None if resume.is_some() && !started.resumed => Some((runtime, resume.as_deref(), false)),
+        _ => None,
+    };
+    let (initial_handoff, pending_handoff) = if let Some((from, thread, resumed)) = handoff_from {
         let handoff = crate::handoff::build_handoff(
             &store,
-            runtime,
-            resume.as_deref(),
+            from,
+            thread,
             runtime,
             Some(&started.external_id),
-            false,
+            resumed,
         );
-        (None, handoff.clone(), handoff)
+        (handoff.clone(), handoff)
     } else {
         let pending = crate::handoff::pending_handoff_for(&store, runtime, &started.external_id);
-        (None, None, pending)
+        (None, pending)
     };
-    let replay_on_start = config.switch_from.is_some();
+    let replay_on_start = origin.is_some();
+    let resume_failed = resume.is_some() && !started.resumed;
     let external_id = started.external_id.clone();
     let session = Session {
         runtime: runtime.to_owned(),
@@ -461,6 +509,7 @@ pub async fn open_session(
         backend,
         startup_events: backend_events.len(),
         backend_events,
+        history_requests,
         mcp_plans,
         store: Some(store),
         path: path.clone(),
@@ -496,7 +545,8 @@ pub async fn open_session(
         interrupt_at: None,
         interrupt_window: config.interrupt_window,
         persisted: HashSet::new(),
-        resume,
+        persist_thread: stored_thread.as_ref() != Some(&external_id),
+        resume_failed,
         home: config.home.clone(),
         cwd: cwd.clone(),
         cancel: shutdown.clone(),
@@ -509,6 +559,7 @@ pub async fn open_session(
     };
     let task = tokio::spawn(session.run(ops, shutdown));
     Ok(Opened {
+        history,
         visuals,
         handle: SessionHandle {
             submissions,
@@ -602,6 +653,10 @@ mod turn_state {
 
         pub(super) fn thread(&self) -> &ThreadId {
             &self.thread
+        }
+
+        pub(super) fn advance_epoch(&mut self) {
+            self.epoch.0 += 1;
         }
 
         pub(super) fn accepts(&self, submission: &tiechui_protocol::Submission) -> bool {
@@ -933,6 +988,7 @@ enum TurnOptions {
 
 enum DriveStep {
     Stop,
+    History(branch::Request),
     Op(Option<Submission>),
     Backend(Option<BackendEvent>),
     McpPlan(McpPlanRequest),
@@ -1037,6 +1093,7 @@ struct Session {
     backend: Box<dyn Backend>,
     startup_events: usize,
     backend_events: mpsc::Receiver<BackendEvent>,
+    history_requests: mpsc::Receiver<branch::Request>,
     mcp_plans: mpsc::Receiver<McpPlanRequest>,
     store: Option<SessionStore>,
     path: PathBuf,
@@ -1072,7 +1129,8 @@ struct Session {
     interrupt_at: Option<Instant>,
     interrupt_window: Duration,
     persisted: HashSet<ItemId>,
-    resume: Option<String>,
+    persist_thread: bool,
+    resume_failed: bool,
     home: PathBuf,
     cwd: PathBuf,
     cancel: CancellationToken,
@@ -1100,7 +1158,8 @@ impl Session {
         ops: &mut mpsc::Receiver<Box<Submission>>,
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
-        self.publish_thread().await?;
+        self.persist_initial_entries().await?;
+        self.publish_thread(self.replay_on_start).await?;
         loop {
             let deadline = self.interrupt_at;
             let waiting_end = self.waiting_on_end_snapshots();
@@ -1109,6 +1168,7 @@ impl Session {
                 biased;
                 () = shutdown.cancelled() => DriveStep::Stop,
                 submission = ops.recv() => DriveStep::Op(submission.map(|submission| *submission)),
+                Some(request) = self.history_requests.recv() => DriveStep::History(request),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
                 Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::McpPlan(request),
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
@@ -1138,6 +1198,10 @@ impl Session {
         let result = match step {
             DriveStep::Stop | DriveStep::Op(None) => return Ok(false),
             DriveStep::Op(Some(submission)) => self.handle_op(submission).await,
+            DriveStep::History(request) => {
+                self.handle_history(request).await;
+                Ok(())
+            }
             DriveStep::Backend(Some(event)) => self.handle_backend(event).await,
             DriveStep::Backend(None) => Err(format!("{} exited", self.runtime)),
             DriveStep::McpPlan(request) => {
@@ -1222,7 +1286,7 @@ impl Session {
             })
             .await;
         }
-        if self.resume.as_deref() != Some(self.started.external_id.as_str()) {
+        if self.persist_thread {
             let kind = history::thread_entry(&self.runtime, &self.started.external_id);
             self.append(kind).await?;
             self.tracks_turn_end = true;
@@ -1251,11 +1315,9 @@ impl Session {
         Ok(())
     }
 
-    async fn publish_thread(&mut self) -> Result<(), String> {
-        self.persist_initial_entries().await?;
+    async fn publish_thread(&mut self, replay: bool) -> Result<(), String> {
         let (turns, turn_usage) = history::turns_with_usage(self.store()?);
         self.last_turn = turns.last().map(|turn| turn.id.clone());
-        let replay = std::mem::take(&mut self.replay_on_start);
         self.turns.emit_thread_started(turns, replay);
         for entry in turn_usage {
             self.turns.emit_replayed_token_usage(
@@ -1271,8 +1333,9 @@ impl Session {
         self.turns.emit_models_updated(self.models.clone());
         self.turns.emit_commands_updated(self.commands.clone());
         self.publish_queue();
-        self.publish_pending_events(self.startup_events).await?;
-        if self.resume.is_some() && !self.started.resumed {
+        let pending = std::mem::take(&mut self.startup_events);
+        self.publish_pending_events(pending).await?;
+        if std::mem::take(&mut self.resume_failed) {
             self.turns.emit_error(format!(
                 "{} could not resume its thread; this session continues on a new one",
                 self.runtime

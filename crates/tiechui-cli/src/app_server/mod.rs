@@ -61,14 +61,17 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tiechui_config::TrustStore;
 use tiechui_core::{SessionProjection, SessionState};
+#[cfg(test)]
 use tiechui_model::Role;
 use tiechui_protocol::app::*;
 use tiechui_protocol::rpc::{self, Id, JsonRpcMessage};
 use tiechui_protocol::{
     Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeOptions,
-    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId,
+    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId, TurnId,
 };
-use tiechui_runtime::{Open as ExternalOpen, Registry, SessionConfig};
+use tiechui_runtime::{
+    Open as ExternalOpen, Registry, SessionConfig, SessionHistory, SessionOrigin, starts_turn,
+};
 use tiechui_session::{Entry, EntryKind, SessionStore};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -242,6 +245,7 @@ struct Live {
     cwd: PathBuf,
     runtime: String,
     external_id: Option<String>,
+    history: Option<SessionHistory>,
     capabilities: RuntimeCapabilities,
     submissions: mpsc::Sender<Box<Submission>>,
     shutdown: CancellationToken,
@@ -288,6 +292,19 @@ impl Live {
         self.background_work
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn check_history_idle(&self) -> Result<(), rpc::Error> {
+        if self.history.is_some() {
+            check_switch_safety(self, SwitchTarget::Runtime).map_err(invalid)?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_end_snapshots(&self) {
+        if let Some(waiter) = &self.end_snapshots {
+            waiter.wait().await;
+        }
     }
 
     fn revoke_bot_credential(&self) {
@@ -342,6 +359,7 @@ impl Live {
             cwd,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             external_id: None,
+            history: None,
             capabilities: RuntimeCapabilities::native(),
             submissions,
             shutdown: CancellationToken::new(),
@@ -372,6 +390,7 @@ struct Attached {
     path: PathBuf,
     runtime: String,
     external_id: Option<String>,
+    history: Option<SessionHistory>,
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
     background_work: Option<Arc<AtomicBool>>,
@@ -1595,8 +1614,8 @@ impl Server {
                     .await
                     .and_then(value)
             }
-            "session/branch" => self.branch(params).await,
-            "session/rewind" => self.session_rewind(params).await,
+            "session/branch" => self.branch(client_id, params).await,
+            "session/rewind" => self.session_rewind(client_id, params).await,
             "session/visual_read" => visuals::read(self, client_id, parse(params)?).await,
             "session/read_tool_output" => {
                 let p: ReadToolOutputParams = parse(params)?;
@@ -1804,13 +1823,7 @@ impl Server {
         };
         match live.capabilities.unsupported_op(&params.op) {
             Some(feature) => Err(unsupported(&live.runtime, feature)),
-            None if live.runtime != tiechui_protocol::DEFAULT_RUNTIME
-                && matches!(params.op, Op::Branch { .. }) =>
-            {
-                Err(internal(
-                    "branch is not implemented yet for external sessions",
-                ))
-            }
+            None if matches!(params.op, Op::Branch { .. }) => live.check_history_idle(),
             None => Ok(()),
         }
     }
@@ -1828,9 +1841,7 @@ impl Server {
         };
         match live.capabilities.unsupported_method(method) {
             Some(feature) => Err(unsupported(&live.runtime, feature)),
-            None if history && live.runtime != tiechui_protocol::DEFAULT_RUNTIME => Err(internal(
-                format!("{method} is not implemented yet for external sessions"),
-            )),
+            None if history => live.check_history_idle(),
             None => Ok(()),
         }
     }
@@ -2513,6 +2524,7 @@ impl Server {
             path,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             external_id: None,
+            history: None,
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
             background_work: None,
@@ -2596,23 +2608,10 @@ impl Server {
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
-        self.start_external_with_switch(runtime, open, params, None, epoch, projection, holder)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn start_external_with_switch(
-        self: &Arc<Self>,
-        runtime: &str,
-        open: ExternalOpen,
-        params: SessionConfigParams,
-        switch_from: Option<tiechui_runtime::SwitchOrigin>,
-        epoch: SessionEpoch,
-        projection: Option<Arc<Mutex<Projection>>>,
-        holder: AttachHolder,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         let _opening_guard = match &open {
-            ExternalOpen::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
+            ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
+                Some(self.retention_coordinator.begin_open(path.clone()))
+            }
             _ => None,
         };
         let driver = self
@@ -2648,7 +2647,6 @@ impl Server {
         config.model = params.model;
         config.runtime_options = params.runtime_options;
         config.mode = params.mode;
-        config.switch_from = switch_from;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime);
@@ -2664,6 +2662,7 @@ impl Server {
             path: opened.path,
             runtime: runtime.to_owned(),
             external_id: Some(opened.external_id),
+            history: Some(opened.history),
             capabilities,
             end_snapshots: Some(opened.end_snapshots),
             background_work: Some(opened.background_work),
@@ -2719,6 +2718,7 @@ impl Server {
             path,
             runtime,
             external_id,
+            history,
             capabilities,
             end_snapshots,
             background_work,
@@ -2748,6 +2748,7 @@ impl Server {
             cwd,
             runtime,
             external_id,
+            history,
             capabilities,
             submissions: handle.submissions,
             shutdown,
@@ -3007,6 +3008,12 @@ impl Server {
         if let Op::SwitchRuntime { runtime, model } = op {
             return self.switch_runtime(client_id, thread, runtime, model).await;
         }
+        if let Op::Branch { ref entry_id } = op {
+            let live = self.live(thread)?;
+            if live.history.is_some() {
+                return self.branch_to(client_id, &live, entry_id.clone()).await;
+            }
+        }
         self.submit(thread, op).await
     }
 
@@ -3074,10 +3081,28 @@ impl Server {
             }
         }
 
-        if let Some(waiter) = &live.end_snapshots {
-            waiter.wait().await;
-        }
-        let from_runtime = live.runtime.clone();
+        let origin = SessionOrigin::Switch {
+            from_runtime: live.runtime.clone(),
+            from_thread_id: live.external_id.clone(),
+        };
+        self.replace_runtime(client_id, &live, &target, model, origin, guard)
+            .await?;
+        Ok(SubmitResult {
+            submission_id: self.next_submission_id(),
+        })
+    }
+
+    async fn replace_runtime(
+        self: &Arc<Self>,
+        client_id: u64,
+        live: &Live,
+        target: &str,
+        model: Option<String>,
+        origin: SessionOrigin,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), rpc::Error> {
+        live.wait_for_end_snapshots().await;
+        let thread = &live.thread_id;
         let path = live.path.clone();
         let projection = live.projection.clone();
         let epoch = SessionEpoch(lock(&projection).epoch().0 + 1);
@@ -3086,15 +3111,7 @@ impl Server {
         self.force_close(thread).await;
 
         let started = self
-            .start_switched_runtime(
-                &from_runtime,
-                &target,
-                &path,
-                model,
-                epoch,
-                projection.clone(),
-                client_id,
-            )
+            .start_switched_runtime(live, target, model, origin, epoch, client_id)
             .await;
 
         let reloaded = match started {
@@ -3140,22 +3157,22 @@ impl Server {
             },
         );
         self.notify("sessions/changed", Value::Null);
-        let id = self.next_submission_id();
-        Ok(SubmitResult { submission_id: id })
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_switched_runtime(
         self: &Arc<Self>,
-        from_runtime: &str,
+        live: &Live,
         target: &str,
-        path: &Path,
         model: Option<String>,
+        origin: SessionOrigin,
         epoch: SessionEpoch,
-        projection: Arc<Mutex<Projection>>,
         client_id: u64,
     ) -> Result<Arc<Live>, rpc::Error> {
         let holder = AttachHolder::Reload(Some(client_id));
+        let from_runtime = &live.runtime;
+        let path = &live.path;
+        let projection = live.projection.clone();
         if target == tiechui_protocol::DEFAULT_RUNTIME {
             let path_buf = path.to_path_buf();
             let from_rt = from_runtime.to_owned();
@@ -3234,31 +3251,18 @@ impl Server {
                 }
             }
         } else {
-            let path_buf = path.to_path_buf();
-            let from_rt = from_runtime.to_owned();
-            let from_thread_id = blocking(move |cancel| {
-                if from_rt == tiechui_protocol::DEFAULT_RUNTIME {
-                    return Ok(None);
-                }
-                let store =
-                    SessionStore::open_read_only(&path_buf, cancel).map_err(|e| e.to_string())?;
-                Ok(tiechui_runtime::external_id_for(&store, &from_rt))
-            })
-            .await?;
-            let origin = tiechui_runtime::SwitchOrigin {
-                from_runtime: from_runtime.to_owned(),
-                from_thread_id,
-            };
             let params = SessionConfigParams {
                 model,
                 ..Default::default()
             };
             let (_, live) = self
-                .start_external_with_switch(
+                .start_external(
                     target,
-                    ExternalOpen::Path(path.to_path_buf()),
+                    ExternalOpen::From {
+                        path: path.clone(),
+                        origin,
+                    },
                     params,
-                    Some(origin),
                     epoch,
                     Some(projection),
                     holder,
@@ -3755,6 +3759,18 @@ impl Server {
         });
     }
 
+    async fn lock_history(
+        &self,
+        live: &Arc<Live>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, rpc::Error> {
+        let guard = self.reloading.lock().await;
+        if !Arc::ptr_eq(&self.live(&live.thread_id)?, live) {
+            return Err(invalid("session changed while processing request"));
+        }
+        live.check_history_idle()?;
+        Ok(guard)
+    }
+
     /// Copies the branch through the named turn into a new session and opens it.
     async fn fork(
         self: &Arc<Self>,
@@ -3765,24 +3781,54 @@ impl Server {
         let live = self.live(&params.thread_id)?;
         let path = live.path.clone();
         let home = self.home.clone();
-        let forked = blocking(move |cancel| {
+        live.wait_for_end_snapshots().await;
+        let external = live.history.is_some();
+        let (store, turn, end) = blocking(move |cancel| {
             let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-            let end = turn_end(&store, &params.item_id)?;
+            let (turn, end) = turn_end(&store, &params.item_id, external)?;
+            Ok((store, turn, end))
+        })
+        .await?;
+        let origin = match &live.history {
+            Some(history) => {
+                let _guard = self.lock_history(&live).await?;
+                Some(history.fork(turn, end.clone()).await.map_err(internal)?)
+            }
+            None => None,
+        };
+        let forked = blocking(move |cancel| {
             let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
             turns::inherit_fork_rewind(&home, &fork, cancel)?;
             Ok(fork.path().to_owned())
         })
         .await?;
-        let options = Options::default();
-        let (thread, live) = self
-            .start(
-                options,
-                Open::Path(forked),
-                SessionEpoch(0),
-                None,
-                AttachHolder::Open(client_id),
-            )
-            .await?;
+        let holder = AttachHolder::Open(client_id);
+        let (thread, live) = match origin {
+            Some(origin) => {
+                self.start_external(
+                    &live.runtime,
+                    ExternalOpen::From {
+                        path: forked,
+                        origin,
+                    },
+                    SessionConfigParams::default(),
+                    SessionEpoch(0),
+                    None,
+                    holder,
+                )
+                .await?
+            }
+            None => {
+                self.start(
+                    Options::default(),
+                    Open::Path(forked),
+                    SessionEpoch(0),
+                    None,
+                    holder,
+                )
+                .await?
+            }
+        };
         Ok(HolderLease {
             thread,
             live,
@@ -3794,11 +3840,10 @@ impl Server {
 
     /// Moves the session to just before the named turn and answers once the replay has been
     /// sent, so the next input carries the new epoch and replaces the turn.
-    async fn branch(&self, params: Value) -> Reply {
+    async fn branch(self: &Arc<Self>, client_id: u64, params: Value) -> Reply {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         let path = live.path.clone();
-        let before = lock(&live.projection).epoch();
         let item = params.item_id.clone();
         let target = blocking(move |cancel| {
             let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
@@ -3809,15 +3854,42 @@ impl Server {
                 .unwrap_or_else(|| store.header().id.clone()))
         })
         .await?;
+        value(self.branch_to(client_id, &live, target).await?)
+    }
+
+    async fn branch_to(
+        self: &Arc<Self>,
+        client_id: u64,
+        live: &Arc<Live>,
+        entry_id: String,
+    ) -> Result<SubmitResult, rpc::Error> {
+        if let Some(history) = &live.history {
+            live.wait_for_end_snapshots().await;
+            let guard = self.lock_history(live).await?;
+            let submission_id = self.next_submission_id();
+            if let Some(origin) = history
+                .branch(entry_id, submission_id.clone())
+                .await
+                .map_err(internal)?
+            {
+                self.replace_runtime(client_id, live, &live.runtime, None, origin, guard)
+                    .await?;
+            } else {
+                let watermark = live.state.watermark();
+                wait_projection(live, |projection| projection.applied_through(watermark)).await?;
+            }
+            return Ok(SubmitResult { submission_id });
+        }
+        let before = lock(&live.projection).epoch();
         let submitted = self
-            .submit(&params.thread_id, Op::Branch { entry_id: target })
+            .submit(&live.thread_id, Op::Branch { entry_id })
             .await?;
         live.started
             .clone()
             .wait_for(|epoch| epoch.is_some_and(|epoch| epoch.0 > before.0))
             .await
             .map_err(|_| internal("session ended"))?;
-        value(submitted)
+        Ok(submitted)
     }
 
     /// Archives sessions whose last message is older than `sessions.archive_after_days`, at start,
@@ -4136,10 +4208,10 @@ impl Server {
         .await
     }
 
-    async fn session_rewind(&self, params: Value) -> Reply {
+    async fn session_rewind(self: &Arc<Self>, client_id: u64, params: Value) -> Reply {
         let params: SessionRewindParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
-        let before = lock(&live.projection).epoch();
+        live.wait_for_end_snapshots().await;
         let path = live.path.clone();
         let home = self.home.clone();
         let item_id = params.item_id.clone();
@@ -4168,18 +4240,8 @@ impl Server {
             } => (at, discarded, snapshot_tree),
         };
         let submitted = self
-            .submit(
-                &params.thread_id,
-                Op::Branch {
-                    entry_id: at.branch_target.clone(),
-                },
-            )
+            .branch_to(client_id, &live, at.branch_target.clone())
             .await?;
-        live.started
-            .clone()
-            .wait_for(|epoch| epoch.is_some_and(|epoch| epoch.0 > before.0))
-            .await
-            .map_err(|_| internal("session ended"))?;
         let commands = at.rewind_commands.clone();
         let conflicts = blocking(move |cancel| {
             turns::apply_session_rewind_files(
@@ -4612,7 +4674,7 @@ fn user_entry<'a>(store: &'a SessionStore, item: &str) -> Result<&'a Entry, Stri
 }
 
 /// The last entry of the turn the item opens, on the current branch.
-fn turn_end(store: &SessionStore, item: &str) -> Result<String, String> {
+fn turn_end(store: &SessionStore, item: &str, external: bool) -> Result<(TurnId, String), String> {
     let start = user_entry(store, item)?.id.clone();
     let branch = store
         .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
@@ -4624,19 +4686,15 @@ fn turn_end(store: &SessionStore, item: &str) -> Result<String, String> {
     let end = branch[index + 1..]
         .iter()
         .take_while(|entry| !starts_turn(entry))
+        .take_while(|entry| {
+            !external || !matches!(
+                &entry.kind, EntryKind::Custom { kind, .. }
+                    if kind == tiechui_runtime::THREAD_ENTRY || kind == tiechui_session::RUNTIME_SWITCH_ENTRY
+            )
+        })
         .last()
         .unwrap_or(&branch[index]);
-    Ok(end.id.clone())
-}
-
-/// As replayed threads divide turns.
-fn starts_turn(entry: &Entry) -> bool {
-    matches!(
-        &entry.kind,
-        EntryKind::Message { message, details, .. }
-            if message.role == Role::User
-                && details.as_ref().and_then(|d| d.get("runtime.steer")) != Some(&Value::Bool(true))
-    )
+    Ok((TurnId(start), end.id.clone()))
 }
 
 fn requested_runtime(runtime: Option<&str>) -> Option<&str> {
@@ -5068,6 +5126,7 @@ pub(super) mod tests {
             cwd: PathBuf::new(),
             runtime: "stub".into(),
             external_id: None,
+            history: None,
             capabilities,
             submissions,
             shutdown: CancellationToken::new(),
