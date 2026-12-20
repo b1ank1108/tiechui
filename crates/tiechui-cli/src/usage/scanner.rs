@@ -295,7 +295,12 @@ pub fn scan_all(paths: &UsageScanPaths) -> (ScannedCorpus, ScanStats) {
             projection_version: USAGE_CACHE_PROJECTION_VERSION,
             files: new_cache_files,
         };
-        let _ = save_cache_atomic(&paths.cache_path, &updated);
+        if let Err(err) = save_cache_atomic(&paths.cache_path, &updated) {
+            eprintln!(
+                "chui: failed to save usage cache {}: {err}",
+                paths.cache_path.display()
+            );
+        }
     }
 
     let corpus = build_corpus(paths, parsed_files);

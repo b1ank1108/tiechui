@@ -49,8 +49,6 @@ const MAX_CONCURRENT_TASKS: usize = 8;
 const PREVIEW_BYTES: usize = 50 * 1024;
 const STREAM_BROADCAST_INTERVAL: Duration = Duration::from_millis(100);
 
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn now_ms_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -797,9 +795,19 @@ impl BuiltinMcpHub {
             let (seq, snapshot, flushed_tx) = next;
             let home = self.home.clone();
             let tid = thread_id.0.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || save_external_records(&home, &tid, &snapshot))
-                    .await;
+            match tokio::task::spawn_blocking(move || save_external_records(&home, &tid, &snapshot))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => eprintln!(
+                    "chui app-server: failed to persist external subagent records for {}: {err}",
+                    thread_id.0
+                ),
+                Err(err) => eprintln!(
+                    "chui app-server: external subagent record writer panicked for {}: {err}",
+                    thread_id.0
+                ),
+            }
             flushed_tx.send_replace(seq);
         }
     }
@@ -853,8 +861,13 @@ impl BuiltinMcpHub {
         plan: Option<ViewPublishPlan>,
     ) -> Option<DiskFlushWait> {
         let plan = plan?;
-        if let Some(snapshot) = plan.sync_snapshot {
-            let _ = save_external_records(&self.home, &thread_id.0, &snapshot);
+        if let Some(snapshot) = plan.sync_snapshot
+            && let Err(err) = save_external_records(&self.home, &thread_id.0, &snapshot)
+        {
+            eprintln!(
+                "chui app-server: failed to persist external subagent records for {}: {err}",
+                thread_id.0
+            );
         }
         if let Some(server) = self.server.upgrade() {
             server.emit_synthetic_event(
@@ -2893,22 +2906,8 @@ fn save_external_records(
     if let Some(parent) = target.parent() {
         tiechui_config::private::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
-    fs::write(&tmp, &bytes).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    tiechui_config::private::write_atomic(&target, &bytes).map_err(|e| e.to_string())
 }
 
 fn load_external_records(home: &Path, thread_id: &str) -> PersistedExternalRecords {

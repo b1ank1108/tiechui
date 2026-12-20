@@ -1099,6 +1099,10 @@ async fn recreated_file_with_identical_content_loses_overwrite_eligibility() {
 
     let replacement = cwd.join("replacement.txt");
     fs::write(&replacement, "same\n").unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test simulates external atomic file replacement"
+    )]
     fs::rename(&replacement, &path).unwrap();
     let ino_after = fs::metadata(&path).unwrap().ino();
     assert_ne!(ino_before, ino_after);

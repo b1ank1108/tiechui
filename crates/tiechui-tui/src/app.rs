@@ -1479,7 +1479,9 @@ impl App {
         self.resource_picker = None;
         self.clear_saved_refill();
         self.refilled = false;
-        self.command_usage.record(&name);
+        if let Some(warning) = self.command_usage.record(&name) {
+            self.notice = Some(warning);
+        }
         self.run_command(name, action, arguments);
         true
     }

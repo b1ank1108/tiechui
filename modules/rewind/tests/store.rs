@@ -191,6 +191,10 @@ fn external_files_keep_conflict_lease_and_link_guards() {
     }
     fs::remove_file(outside.join("hard")).unwrap();
     let moved = outside.with_file_name("moved");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves directory to simulate symlink parent swap"
+    )]
     fs::rename(&outside, &moved).unwrap();
     symlink(&moved, &outside).unwrap();
     assert!(

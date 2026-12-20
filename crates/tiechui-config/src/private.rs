@@ -1,9 +1,10 @@
 //! Private profile storage. Permission repairs operate on owned, opened inodes.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +194,134 @@ pub fn open_read(path: &Path) -> io::Result<File> {
 /// Creates a new private temporary file without following a symlink.
 pub fn create_temp(path: &Path) -> io::Result<File> {
     platform::create_temp(path)
+}
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn open_unique_atomic_temp(
+    parent: &Path,
+    file_name: &str,
+    #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: Option<u32>,
+) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+            if let Some(mode) = unix_mode {
+                options.mode(mode);
+            }
+        }
+        match options.open(&temp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                if let Some(mode) = unix_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                        drop(file);
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(err);
+                    }
+                }
+                return Ok((temp_path, file));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary file for atomic write",
+    ))
+}
+
+fn write_atomic_inner(
+    target: &Path,
+    unix_mode: Option<u32>,
+    #[cfg_attr(unix, allow(unused_variables))] readonly: bool,
+    write_fn: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().and_then(OsStr::to_str).unwrap_or("tmp");
+    let (temp_path, mut file) = open_unique_atomic_temp(parent, file_name, unix_mode)?;
+    let mut guard = TempFileGuard::new(temp_path.clone());
+    write_fn(&mut file)?;
+    file.sync_data()?;
+    drop(file);
+    #[cfg(not(unix))]
+    if readonly {
+        let mut perms = fs::metadata(&temp_path)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&temp_path, perms)?;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "centralized atomic write implementation"
+    )]
+    fs::rename(&temp_path, target)?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `target` using a unique sibling temporary file
+/// (`0600` on Unix), syncing file data before renaming and cleaning up on failure.
+pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(target, Some(0o600), false, |file| file.write_all(bytes))
+}
+
+/// Atomically writes `bytes` to `target` with an optional Unix permission mode
+/// (`Some(0o600)` for private files, `None` for the process default umask).
+pub fn write_atomic_with_mode(
+    target: &Path,
+    unix_mode: Option<u32>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    write_atomic_inner(target, unix_mode, false, |file| file.write_all(bytes))
+}
+
+/// Atomically writes to `target` via `write_fn` while preserving the file mode (Unix)
+/// or read-only attribute (non-Unix) from `meta`.
+pub fn write_atomic_preserving_metadata(
+    target: &Path,
+    meta: &fs::Metadata,
+    write_fn: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let (unix_mode, readonly) = {
+        use std::os::unix::fs::PermissionsExt;
+        (Some(meta.permissions().mode() & 0o7777), false)
+    };
+    #[cfg(not(unix))]
+    let (unix_mode, readonly) = (None, meta.permissions().readonly());
+    write_atomic_inner(target, unix_mode, readonly, write_fn)
 }
 
 #[cfg(unix)]
@@ -1647,6 +1776,10 @@ mod tests {
             let sub_path = dir.path().join("priv").join("sub");
             let moved_path = dir.path().join("priv").join("sub-moved");
             fs::set_permissions(&sub_path, fs::Permissions::from_mode(0o755)).unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test moves directory to verify handle-bound tighten"
+            )]
             fs::rename(&sub_path, &moved_path).unwrap();
             sub.tighten().unwrap();
             let mode = fs::symlink_metadata(&moved_path)
@@ -1656,5 +1789,51 @@ mod tests {
                 & 0o7777;
             assert_eq!(mode, 0o700);
         }
+    }
+
+    #[test]
+    fn write_atomic_handles_concurrent_writers_permissions_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+
+        std::thread::scope(|scope| {
+            for idx in 0..16 {
+                let target = &target;
+                scope.spawn(move || {
+                    let payload = format!(r#"{{"writer":{idx},"padding":"{}"}}"#, "x".repeat(256));
+                    write_atomic(target, payload.as_bytes()).unwrap();
+                });
+            }
+        });
+
+        let final_text = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+        assert!(parsed.get("writer").and_then(|v| v.as_u64()).is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Rename onto an existing directory fails and must clean up the temporary file.
+        let dir_target = dir.path().join("as-dir");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(write_atomic(&dir_target, b"cannot overwrite dir").is_err());
+
+        // Write closure failure must also clean up the temporary file.
+        let failed_target = dir.path().join("failed.json");
+        let err = write_atomic_inner(&failed_target, Some(0o600), false, |_| {
+            Err(io::Error::other("simulated write error"))
+        });
+        assert!(err.is_err());
+        assert!(!failed_target.exists());
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leaked temp files: {leftovers:?}");
     }
 }

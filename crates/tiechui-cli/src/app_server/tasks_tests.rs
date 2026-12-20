@@ -1233,5 +1233,46 @@ async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
     );
     assert_eq!(deleted.project_path, None);
 
+    // No-op update, reorder, and unlink must not broadcast tasks/changed.
+    let _: ProjectTask = client
+        .call_ok(
+            "tasks/update",
+            json!({
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "task_id": grp_task.id,
+                "title": grp_task.title
+            }),
+        )
+        .await;
+    let _: Vec<ProjectTask> = client
+        .call_ok(
+            "tasks/reorder",
+            json!({
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "status": "in_review",
+                "task_ids": [grp_task.id]
+            }),
+        )
+        .await;
+    let _: ProjectTask = client
+        .call_ok(
+            "tasks/unlink_session",
+            json!({
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "task_id": grp_task.id,
+                "session_id": "sess-never-linked"
+            }),
+        )
+        .await;
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(120),
+        wait_tasks_changed(&mut client),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "no-op task mutations must not broadcast tasks/changed: {unexpected:?}"
+    );
+
     client.close().await;
 }

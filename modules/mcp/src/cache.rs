@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -167,27 +166,6 @@ fn evict_excess(cache: &mut ToolCache, max_entries: usize) {
     }
 }
 
-fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) {
-    let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir) else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if temp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .is_err()
-        {
-            return;
-        }
-    }
-    if temp.write_all(bytes).is_err() || temp.as_file().sync_all().is_err() {
-        return;
-    }
-    let _ = temp.persist(target);
-}
-
 pub(crate) fn save_entry_guarded(
     home: &Path,
     fingerprint: &str,
@@ -215,15 +193,36 @@ pub(crate) fn save_entry_with_limit(
     resources: bool,
     max_entries: usize,
 ) {
-    let _ = save_entry_guarded_with_limit(
-        home,
-        fingerprint,
-        tools,
-        resources,
-        max_entries,
-        next_write_seq(),
-        || true,
+    assert!(
+        save_entry_guarded_with_limit(
+            home,
+            fingerprint,
+            tools,
+            resources,
+            max_entries,
+            next_write_seq(),
+            || true,
+        ),
+        "save_entry_with_limit failed for {fingerprint}"
     );
+}
+
+fn persist_cache(target: &Path, cache: &ToolCache) -> bool {
+    let bytes = match serde_json::to_vec(cache) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("chui mcp: failed to serialize tool cache: {err}");
+            return false;
+        }
+    };
+    if let Err(err) = tiechui_plugin_api::private::write_atomic(target, &bytes) {
+        eprintln!(
+            "chui mcp: failed to save tool cache {}: {err}",
+            target.display()
+        );
+        return false;
+    }
+    true
 }
 
 pub(crate) fn save_entry_guarded_with_limit(
@@ -249,10 +248,9 @@ pub(crate) fn save_entry_guarded_with_limit(
     let Some(_file_lock) = open_lock_file(home) else {
         return false;
     };
-    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return false;
-    }
-    if !is_current() {
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink())
+        || !is_current()
+    {
         return false;
     }
     let key = (home.to_owned(), fingerprint.to_owned());
@@ -281,15 +279,14 @@ pub(crate) fn save_entry_guarded_with_limit(
         },
     );
     evict_excess(&mut cache, max_entries);
-    if let Ok(bytes) = serde_json::to_vec(&cache) {
-        write_atomic(dir, &target, &bytes);
-        LAST_WRITE_SEQ
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, write_seq);
-        return true;
+    if !persist_cache(&target, &cache) {
+        return false;
     }
-    false
+    LAST_WRITE_SEQ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, write_seq);
+    true
 }
 
 #[cfg(test)]
@@ -481,5 +478,27 @@ mod tests {
         );
         let loaded = load(&home);
         assert_eq!(loaded.servers["lock-fp"].tools[0].name.as_ref(), "v2");
+    }
+
+    #[test]
+    fn guarded_save_returns_false_and_preserves_seq_when_atomic_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home-write-fail");
+        let target = path(&home);
+        fs::create_dir_all(&target).unwrap();
+
+        let seq_fail = next_write_seq();
+        assert!(
+            !save_entry_guarded(&home, "fail-fp", &[], false, seq_fail, || true),
+            "write failure onto directory target must return false"
+        );
+
+        fs::remove_dir(&target).unwrap();
+        assert!(
+            save_entry_guarded(&home, "fail-fp", &[], true, seq_fail, || true),
+            "failed write must not advance LAST_WRITE_SEQ"
+        );
+        let loaded = load(&home);
+        assert!(loaded.servers["fail-fp"].resources);
     }
 }

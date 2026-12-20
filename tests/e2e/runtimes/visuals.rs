@@ -244,6 +244,10 @@ async fn codex_never_grants_an_output_directory_replaced_between_turns() {
     ask(&mut client, &enabled).await;
     let root = directory(&enabled);
     let saved = root.with_file_name("saved");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves visuals root to simulate symlink replacement"
+    )]
     fs::rename(&root, &saved).unwrap();
     std::os::unix::fs::symlink(&fixture.cwd, &root).unwrap();
     client
@@ -256,7 +260,15 @@ async fn codex_never_grants_an_output_directory_replaced_between_turns() {
         .await;
     let failed = client.until(is_completed).await;
     assert_eq!(completed_status(&failed), TurnStatus::Failed);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves symlinked visuals root aside"
+    )]
     fs::rename(&root, root.with_file_name("alias")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test restores saved visuals root directory"
+    )]
     fs::rename(&saved, &root).unwrap();
     ask(&mut client, &enabled).await;
     assert_eq!(

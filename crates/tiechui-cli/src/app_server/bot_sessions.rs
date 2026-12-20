@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -440,7 +439,7 @@ impl BotSessionHost for BotSessionHub {
             bot_id,
         };
         let run_dir = self.home.join("run");
-        let file_path = write_credential_atomic(&run_dir, session_id, lease_id, &cred)?;
+        let file_path = write_credential_atomic(&run_dir, session_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
         let allow_worktree = self.allow_worktree_for_session(cred.bot_id.is_some(), &thread_id);
         if let Some(bot_id) = &cred.bot_id {
@@ -751,7 +750,6 @@ pub(super) fn validate_session_filename_id(session_id: &str) -> Result<(), Strin
 fn write_credential_atomic(
     run_dir: &Path,
     session_id: &str,
-    lease_id: u64,
     cred: &BotSessionCredential,
 ) -> Result<PathBuf, String> {
     validate_session_filename_id(session_id)?;
@@ -759,17 +757,10 @@ fn write_credential_atomic(
         .map_err(|e| format!("{}: {e}", run_dir.display()))?;
     let target = run_dir.join(format!("bot-session-{session_id}.json"));
     reject_if_symlink(&target)?;
-    let tmp = run_dir.join(format!(
-        ".bot-session-{session_id}.tmp.{}.{lease_id}",
-        std::process::id()
-    ));
     let mut bytes = serde_json::to_vec(cred).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    write_private_temp(&tmp, &bytes)?;
-    if let Err(err) = fs::rename(&tmp, &target) {
-        remove_file_quietly(&tmp);
-        return Err(format!("{}: {err}", target.display()));
-    }
+    tiechui_config::private::write_atomic(&target, &bytes)
+        .map_err(|err| format!("{}: {err}", target.display()))?;
     Ok(target)
 }
 
@@ -782,32 +773,6 @@ pub(super) fn reject_if_symlink(path: &Path) -> Result<(), String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("{}: {err}", path.display())),
     }
-}
-
-pub(super) fn write_private_temp(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
-    remove_file_quietly(tmp);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    }
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| {
-            remove_file_quietly(tmp);
-            format!("{}: {e}", tmp.display())
-        })
 }
 
 pub(super) fn remove_file_quietly(path: &Path) {

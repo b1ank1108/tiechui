@@ -1416,6 +1416,10 @@ mod tests {
         {
             let (_lock, ptc_dir) = store.acquire_write_state(&wait).unwrap();
             let target = load_existing_for_set(&ptc_dir, "s1").unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test moves directory to simulate TOCTOU swap"
+            )]
             fs::rename(&orig_dir, &moved_for_set).unwrap();
             fs::create_dir(&orig_dir).unwrap();
             fs::write(orig_dir.join(STORE_FILENAME), decoy_body).unwrap();
@@ -1442,12 +1446,20 @@ mod tests {
         assert_eq!(updated.entries.get("b"), Some(&json!(2)));
 
         fs::remove_dir_all(&orig_dir).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test restores moved directory between phases"
+        )]
         fs::rename(&moved_for_set, &orig_dir).unwrap();
         let moved_for_del = state_root.join("s1-moved-del");
         let del_line = encode_and_verify_del_record("a").unwrap();
 
         {
             let locked = store.lock_existing(&wait).unwrap().unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test moves directory to simulate TOCTOU swap"
+            )]
             fs::rename(&orig_dir, &moved_for_del).unwrap();
             fs::create_dir(&orig_dir).unwrap();
             fs::write(orig_dir.join(STORE_FILENAME), decoy_body).unwrap();

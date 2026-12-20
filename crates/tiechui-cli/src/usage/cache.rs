@@ -1,12 +1,8 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use super::types::{FileFingerprint, USAGE_CACHE_PROJECTION_VERSION, UsageCacheFile};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl FileFingerprint {
     pub fn from_path_and_meta(path: &Path, meta: &fs::Metadata) -> Self {
@@ -141,44 +137,6 @@ pub fn save_cache_atomic(path: &Path, cache: &UsageCacheFile) -> Result<(), Stri
         .map_err(|err| format!("create cache dir {}: {err}", parent.display()))?;
 
     let bytes = serde_json::to_vec(cache).map_err(|err| format!("serialize usage cache: {err}"))?;
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".usage-cache.json.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&tmp)
-        .map_err(|err| format!("open temp cache {}: {err}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("chmod temp cache {}: {err}", tmp.display()))?;
-    }
-
-    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write temp cache {}: {err}", tmp.display()));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "rename temp cache {} to {}: {err}",
-            tmp.display(),
-            path.display()
-        ));
-    }
-    Ok(())
+    tiechui_config::private::write_atomic(path, &bytes)
+        .map_err(|err| format!("write usage cache {}: {err}", path.display()))
 }

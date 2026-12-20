@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,29 +15,6 @@ pub struct SessionRelocateReport {
     pub files_rewritten: usize,
     pub paths_rewritten: usize,
     pub dir_renames: BTreeMap<String, String>,
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
 }
 
 /// Rewrite a session file path under the old home into its relocated location under `new_home`,
@@ -335,6 +312,10 @@ fn rename_or_merge_dir(
     let new_path = sessions_root.join(new_name);
     match fs::symlink_metadata(&new_path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "relocating session directory to new encoded path"
+            )]
             fs::rename(&old_path, &new_path).map_err(|e| SessionError::new(&old_path, e))?;
         }
         Err(err) => return Err(SessionError::new(&new_path, err)),
@@ -383,8 +364,20 @@ fn two_step_rename_dir(
 ) -> Result<(), SessionError> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = sessions_root.join(format!(".relocate-dir-{}-{seq}", std::process::id()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "two-step case-only session directory rename"
+    )]
     fs::rename(old_path, &staging).map_err(|e| SessionError::new(old_path, e))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "two-step case-only session directory rename"
+    )]
     if let Err(err) = fs::rename(&staging, new_path) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "rolling back two-step session directory rename"
+        )]
         let _ = fs::rename(&staging, old_path);
         return Err(SessionError::new(new_path, err));
     }
@@ -409,6 +402,10 @@ fn merge_dir_entries(src_dir: &Path, dst_dir: &Path) -> Result<(), SessionError>
     for entry in entries {
         let from = entry.path();
         let to = dst_dir.join(entry.file_name());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "moving session entry while merging relocated directories"
+        )]
         fs::rename(&from, &to).map_err(|e| SessionError::new(&from, e))?;
     }
     fs::remove_dir(src_dir).map_err(|e| SessionError::new(src_dir, e))
@@ -470,60 +467,14 @@ fn atomic_rewrite_with_tail(
     let parent = file_path
         .parent()
         .ok_or_else(|| SessionError::new(file_path, "missing parent directory"))?;
-    let name = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("session");
-    let (tmp_path, mut tmp_file) = create_temp_preserving_mode(parent, name, meta)
-        .map_err(|e| SessionError::new(file_path, e))?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-
-    tmp_file
-        .write_all(header_bytes)
-        .and_then(|()| io::copy(&mut reader, &mut tmp_file).map(|_| ()))
-        .and_then(|()| tmp_file.sync_all())
-        .map_err(|e| SessionError::new(file_path, e))?;
-    drop(tmp_file);
-    drop(reader);
-    fs::rename(&tmp_path, file_path).map_err(|e| SessionError::new(file_path, e))?;
-    guard.disarm();
+    tiechui_config::private::write_atomic_preserving_metadata(file_path, meta, |tmp_file| {
+        tmp_file.write_all(header_bytes)?;
+        io::copy(&mut reader, tmp_file)?;
+        drop(reader);
+        Ok(())
+    })
+    .map_err(|e| SessionError::new(file_path, e))?;
     sync_dir(parent).map_err(|e| SessionError::new(parent, e))
-}
-
-fn create_temp_preserving_mode(
-    dir: &Path,
-    file_name: &str,
-    meta: &fs::Metadata,
-) -> io::Result<(PathBuf, File)> {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(
-        ".{file_name}.relocate.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = meta.permissions().mode() & 0o7777;
-        options.mode(mode);
-        mode
-    };
-    let file = options.open(&tmp_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    {
-        if meta.permissions().readonly() {
-            let mut perms = file.metadata()?.permissions();
-            perms.set_readonly(true);
-            file.set_permissions(perms)?;
-        }
-    }
-    Ok((tmp_path, file))
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

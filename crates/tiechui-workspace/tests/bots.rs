@@ -170,6 +170,10 @@ fn create_validates_names_normalizes_slugs_and_writes_seed_and_managed_files() {
     }
 
     let moved_home = temp.path().join("moved-home");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves home directory to verify relative path resolution"
+    )]
     fs::rename(&home, &moved_home).unwrap();
     let relocated = list_bots(&moved_home).unwrap();
     assert_eq!(relocated[0].path, moved_home.join("bots/my-ops-bot"));

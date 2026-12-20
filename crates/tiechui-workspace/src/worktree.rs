@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -188,7 +187,12 @@ fn create_worktree_inner(
     );
     if post_create != PostCreateResult::default() {
         record.post_create = post_create;
-        let _ = update_record_post_create(home, &record);
+        if let Err(err) = update_record_post_create(home, &record) {
+            eprintln!(
+                "chui: failed to save worktree post-create result for {}: {}",
+                record.name, err.0
+            );
+        }
     }
     let dirty = is_worktree_dirty(&wt_path, env).unwrap_or(false);
     let branch = record.live_branch();
@@ -1285,20 +1289,7 @@ fn save_registry_file(wt_dir: &Path, records: &[Record]) -> Result<()> {
         "version": 1,
         "worktrees": records.iter().map(Record::to_json).collect::<Vec<_>>(),
     }))?;
-    let tmp_path = wt_dir.join(format!("{REGISTRY_FILENAME}.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp_path)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, wt_dir.join(REGISTRY_FILENAME))?;
+    tiechui_config::private::write_atomic(&wt_dir.join(REGISTRY_FILENAME), &payload)?;
     Ok(())
 }
 

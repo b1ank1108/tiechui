@@ -4816,6 +4816,10 @@ fn move_session_to_trash(
     });
     let moved = tiechui_session::trash(home, path).map_err(|e| e.to_string())?;
     if let Some(rewind) = rewind {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "moving rewind sidecar file to trash"
+        )]
         std::fs::rename(&rewind, moved.with_extension("rewind"))
             .map_err(|e| format!("{}: {e}", rewind.display()))?;
     }
