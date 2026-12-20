@@ -27,6 +27,7 @@ use tiechui_plugin_api::{
 use path::Access;
 use policy::Rule;
 
+pub use bash::is_safe_for_session_allow;
 pub const ENTRY_KIND: &str = "permissions.decision";
 
 /// How a session without an approval UI settles asks.
@@ -918,7 +919,7 @@ impl Permissions {
                 values: gate.values.clone(),
                 matched_pattern: matched_pattern(&gate.rule),
                 origin: gate.rule.origin.into(),
-                session_patterns,
+                session_patterns: session_patterns.clone(),
                 cwd: ctx.cwd.clone(),
             };
             let verdict = self.review_approvals(call, ctx).await?;
@@ -1001,13 +1002,13 @@ impl Permissions {
                             sessions.mcp_identities.insert(id.clone());
                             approved_mcp.push(id.clone());
                         } else {
-                            for pattern in &gate.patterns {
+                            for pattern in &session_patterns {
                                 sessions.mcp_literals.insert(pattern.clone());
                                 approved_mcp_literals.push(pattern.clone());
                             }
                         }
                     } else {
-                        for pattern in &gate.patterns {
+                        for pattern in &session_patterns {
                             let surface = if both_directions {
                                 gate.surface
                                     .strip_suffix("_read")
@@ -1046,7 +1047,14 @@ impl Permissions {
                             approved.push((gate.surface.clone(), pattern.clone()));
                         }
                     }
-                    audit.write(gate, "approved_for_session", "approval")?;
+                    let outcome = if session_patterns.is_empty()
+                        && !(gate.surface == "mcp" && gate.remote_identity.is_some())
+                    {
+                        "approved"
+                    } else {
+                        "approved_for_session"
+                    };
+                    audit.write(gate, outcome, "approval")?;
                 }
                 ApprovalDecision::Deny { reason } => {
                     audit.write(gate, "denied", "approval")?;

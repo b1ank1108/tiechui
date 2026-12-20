@@ -36,106 +36,637 @@ impl Program {
     }
 }
 
-pub(crate) fn is_safe_for_session_allow(command: &str) -> bool {
+/// Returns true only when a shell command is safe to remember under "allow for this session".
+/// Rejects compound commands, pipes, substitutions, redirections, variable command heads,
+/// subshells, and inline interpreter/eval payloads so broad or chained commands cannot silently
+/// grant session-wide approvals.
+pub fn is_safe_for_session_allow(command: &str) -> bool {
+    let Some(tokens) = tokenize_simple_command(command) else {
+        return false;
+    };
+    let Some(idx) = unwrap_session_allow_wrappers(&tokens) else {
+        return false;
+    };
+    let Some(head) = tokens.get(idx) else {
+        return false;
+    };
+    is_safe_session_allow_head(head, &tokens[idx + 1..])
+}
+
+fn is_shell_expansion_start(next: Option<char>) -> bool {
+    next.is_some_and(|n| {
+        matches!(
+            n,
+            '(' | '{' | '_' | '?' | '*' | '@' | '#' | '!' | '$' | '-' | '\'' | '"'
+        ) || n.is_ascii_alphanumeric()
+    })
+}
+
+fn consume_double_quote_char(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    c: char,
+    current: &mut String,
+) -> Option<bool> {
+    if c == '"' {
+        return Some(false);
+    }
+    if c == '\\' {
+        let next = chars.next()?;
+        if !matches!(next, '$' | '`' | '"' | '\\') {
+            current.push('\\');
+        }
+        current.push(next);
+        return Some(true);
+    }
+    if c == '`' || (c == '$' && is_shell_expansion_start(chars.peek().copied())) {
+        return None;
+    }
+    current.push(c);
+    Some(true)
+}
+
+#[derive(Default)]
+struct SimpleTokenState {
+    tokens: Vec<String>,
+    current: String,
+    in_token: bool,
+    quote: Option<char>,
+}
+
+impl SimpleTokenState {
+    fn flush(&mut self) {
+        if self.in_token {
+            self.tokens.push(std::mem::take(&mut self.current));
+            self.in_token = false;
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        self.current.push(c);
+        self.in_token = true;
+    }
+
+    fn step_quoted(
+        &mut self,
+        q: char,
+        c: char,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Option<()> {
+        if q == '\'' {
+            if c == '\'' {
+                self.quote = None;
+            } else {
+                self.current.push(c);
+            }
+            return Some(());
+        }
+        if !consume_double_quote_char(chars, c, &mut self.current)? {
+            self.quote = None;
+        }
+        Some(())
+    }
+
+    fn step_unquoted(
+        &mut self,
+        c: char,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Option<()> {
+        if matches!(c, ' ' | '\t') {
+            self.flush();
+            return Some(());
+        }
+        if is_unsafe_unquoted_char(c, self.in_token, chars.peek().copied()) {
+            return None;
+        }
+        if c == '\\' {
+            self.push_char(chars.next()?);
+        } else if matches!(c, '\'' | '"') {
+            self.quote = Some(c);
+            self.in_token = true;
+        } else {
+            self.push_char(c);
+        }
+        Some(())
+    }
+}
+
+fn is_unsafe_unquoted_char(c: char, in_token: bool, next: Option<char>) -> bool {
+    (c == '#' && !in_token)
+        || matches!(c, '|' | ';' | '&' | '>' | '<' | '(' | ')' | '{' | '}' | '`')
+        || (c == '$' && is_shell_expansion_start(next))
+}
+
+fn has_disallowed_control_byte(trimmed: &str) -> bool {
+    trimmed
+        .bytes()
+        .any(|b| matches!(b, b'\n' | b'\r' | b'\0' | 0x0b | 0x0c))
+}
+
+fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return false;
+    if trimmed.is_empty() || has_disallowed_control_byte(trimmed) {
+        return None;
     }
-    let bytes = trimmed.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
+    let mut chars = trimmed.chars().peekable();
+    let mut state = SimpleTokenState::default();
+    while let Some(c) = chars.next() {
+        match state.quote {
+            Some(q) => state.step_quoted(q, c, &mut chars)?,
+            None => state.step_unquoted(c, &mut chars)?,
         }
-        if !in_single && b == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if !in_double && b == b'\'' {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if !in_single && b == b'"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single {
-            if b == b'`' {
-                return false;
-            }
-            if b == b'$'
-                && bytes.get(i + 1).is_some_and(|&n| {
-                    matches!(n, b'(' | b'{' | b'_' | b'?' | b'*' | b'@' | b'#' | b'!')
-                        || n.is_ascii_alphanumeric()
-                })
-            {
-                return false;
-            }
-        }
-        if !in_single && !in_double {
-            match b {
-                b'|' | b';' | b'&' | b'>' | b'(' | b')' | b'{' | b'}' => return false,
-                b'<' if bytes.get(i + 1) == Some(&b'(') => return false,
-                _ => {}
-            }
-        }
-        i += 1;
     }
-    if in_single || in_double {
-        return false;
+    if state.quote.is_some() {
+        return None;
     }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    state.flush();
+    (!state.tokens.is_empty()).then_some(state.tokens)
+}
+
+struct SessionWrapperSpec {
+    short_val: &'static str,
+    short_bool: &'static str,
+    long_val: &'static [&'static str],
+    long_bool: &'static [&'static str],
+    allows_env_assign: bool,
+    allows_bare_dash: bool,
+    skip_positional: usize,
+}
+
+const ENV_SHORT_VALUE_FLAGS: &str = "uCSaP";
+const SUDO_SHORT_VALUE_FLAGS: &str = "ughpCTRDrtacU";
+const SUDO_LONG_VALUE_FLAGS: &[&str] = &[
+    "user",
+    "group",
+    "host",
+    "prompt",
+    "close-from",
+    "command-timeout",
+    "chroot",
+    "chdir",
+    "role",
+    "type",
+    "auth-type",
+    "login-class",
+    "other-user",
+];
+
+const SESSION_WRAPPER_SPECS: &[(&str, SessionWrapperSpec)] = &[
+    (
+        "env",
+        SessionWrapperSpec {
+            short_val: "uCaP",
+            short_bool: "i0v",
+            long_val: &["unset", "chdir", "argv0"],
+            long_bool: &["ignore-environment", "null", "debug"],
+            allows_env_assign: true,
+            allows_bare_dash: true,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "sudo",
+        SessionWrapperSpec {
+            short_val: SUDO_SHORT_VALUE_FLAGS,
+            short_bool: "AbBEHkKnNPSvV",
+            long_val: SUDO_LONG_VALUE_FLAGS,
+            long_bool: &[
+                "askpass",
+                "background",
+                "bell",
+                "preserve-env",
+                "set-home",
+                "reset-timestamp",
+                "remove-timestamp",
+                "non-interactive",
+                "no-update",
+                "preserve-groups",
+                "stdin",
+                "validate",
+                "version",
+            ],
+            allows_env_assign: true,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "doas",
+        SessionWrapperSpec {
+            short_val: "uC",
+            short_bool: "Ln",
+            long_val: &[],
+            long_bool: &[],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "timeout",
+        SessionWrapperSpec {
+            short_val: "ks",
+            short_bool: "fpv",
+            long_val: &["kill-after", "signal"],
+            long_bool: &["foreground", "preserve-status", "verbose"],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 1,
+        },
+    ),
+    (
+        "stdbuf",
+        SessionWrapperSpec {
+            short_val: "ioe",
+            short_bool: "",
+            long_val: &["input", "output", "error"],
+            long_bool: &[],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "nice",
+        SessionWrapperSpec {
+            short_val: "n",
+            short_bool: "",
+            long_val: &["adjustment"],
+            long_bool: &[],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "command",
+        SessionWrapperSpec {
+            short_val: "",
+            short_bool: "p",
+            long_val: &[],
+            long_bool: &[],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "setsid",
+        SessionWrapperSpec {
+            short_val: "",
+            short_bool: "cfw",
+            long_val: &[],
+            long_bool: &["ctty", "fork", "wait"],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "time",
+        SessionWrapperSpec {
+            short_val: "fo",
+            short_bool: "pavq",
+            long_val: &["format", "output"],
+            long_bool: &["portability", "append", "verbose", "quiet"],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "nohup",
+        SessionWrapperSpec {
+            short_val: "",
+            short_bool: "",
+            long_val: &[],
+            long_bool: &[],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+    (
+        "builtin",
+        SessionWrapperSpec {
+            short_val: "",
+            short_bool: "",
+            long_val: &[],
+            long_bool: &[],
+            allows_env_assign: false,
+            allows_bare_dash: false,
+            skip_positional: 0,
+        },
+    ),
+];
+
+fn session_wrapper_spec(base: &str) -> Option<&'static SessionWrapperSpec> {
+    SESSION_WRAPPER_SPECS
+        .iter()
+        .find_map(|(name, spec)| (*name == base).then_some(spec))
+}
+
+fn advance_long_wrapper_flag(spec: &SessionWrapperSpec, base: &str, rest: &str) -> Option<usize> {
+    if let Some((name, _)) = rest.split_once('=') {
+        let allowed = spec.long_val.contains(&name) || (base == "sudo" && name == "preserve-env");
+        return allowed.then_some(1);
+    }
+    if spec.long_val.contains(&rest) {
+        return Some(2);
+    }
+    spec.long_bool.contains(&rest).then_some(1)
+}
+
+fn advance_short_wrapper_flag(
+    spec: &SessionWrapperSpec,
+    base: &str,
+    cluster: &str,
+) -> Option<usize> {
+    if base == "nice" && !cluster.is_empty() && cluster.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(1);
+    }
+    for (pos, ch) in cluster.char_indices() {
+        if spec.short_val.contains(ch) {
+            let at_end = pos + ch.len_utf8() == cluster.len();
+            return Some(if at_end { 2 } else { 1 });
+        }
+        if !spec.short_bool.contains(ch) {
+            return None;
+        }
+    }
+    Some(1)
+}
+
+fn advance_session_wrapper_flag(
+    spec: &SessionWrapperSpec,
+    base: &str,
+    token: &str,
+) -> Option<usize> {
+    if let Some(rest) = token.strip_prefix("--") {
+        return advance_long_wrapper_flag(spec, base, rest);
+    }
+    let cluster = token.strip_prefix('-')?;
+    advance_short_wrapper_flag(spec, base, cluster)
+}
+
+enum WrapperTokenStep {
+    EndOptions,
+    Advance(usize),
+    Payload,
+    Reject,
+}
+
+fn classify_wrapper_option(
+    spec: &SessionWrapperSpec,
+    base: &str,
+    tok: &str,
+) -> Option<WrapperTokenStep> {
+    if tok == "--" {
+        return Some(WrapperTokenStep::EndOptions);
+    }
+    if tok == "-" {
+        return spec
+            .allows_bare_dash
+            .then_some(WrapperTokenStep::Advance(1));
+    }
+    tok.starts_with('-').then(|| {
+        advance_session_wrapper_flag(spec, base, tok)
+            .map_or(WrapperTokenStep::Reject, WrapperTokenStep::Advance)
+    })
+}
+
+fn classify_wrapper_token(
+    spec: &SessionWrapperSpec,
+    base: &str,
+    tok: &str,
+    options_done: bool,
+) -> WrapperTokenStep {
+    if !options_done && let Some(step) = classify_wrapper_option(spec, base, tok) {
+        return step;
+    }
+    if spec.allows_env_assign && is_env_assignment(tok) {
+        return WrapperTokenStep::Advance(1);
+    }
+    WrapperTokenStep::Payload
+}
+
+fn skip_session_wrapper(base: &str, tokens: &[String], start: usize) -> Option<Option<usize>> {
+    let spec = session_wrapper_spec(base)?;
+    let mut idx = start + 1;
+    let mut options_done = false;
+    while let Some(tok) = tokens.get(idx) {
+        match classify_wrapper_token(spec, base, tok, options_done) {
+            WrapperTokenStep::EndOptions => {
+                options_done = true;
+                idx += 1;
+            }
+            WrapperTokenStep::Advance(step) => idx += step,
+            WrapperTokenStep::Reject => return Some(None),
+            WrapperTokenStep::Payload => {
+                idx += spec.skip_positional;
+                return Some((idx < tokens.len()).then_some(idx));
+            }
+        }
+    }
+    Some(None)
+}
+
+fn unwrap_session_allow_wrappers(tokens: &[String]) -> Option<usize> {
     let mut idx = 0;
-    while idx < tokens.len() {
-        let tok = tokens[idx];
+    while let Some(tok) = tokens.get(idx) {
         if is_env_assignment(tok) {
             idx += 1;
             continue;
         }
-        let base = command_basename(tok);
-        if matches!(
-            base,
-            "env" | "sudo" | "command" | "nohup" | "time" | "builtin"
-        ) {
-            idx += 1;
-            while idx < tokens.len() && tokens[idx].starts_with('-') {
-                idx += 1;
-            }
+        let base = normalized_command_name(tok);
+        if let Some(next) = skip_session_wrapper(&base, tokens, idx) {
+            idx = next?;
             continue;
         }
-        break;
+        return Some(idx);
     }
-    let Some(&head) = tokens.get(idx) else {
+    None
+}
+
+fn normalized_command_name(token: &str) -> String {
+    let base = command_basename(token).to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_owned()
+}
+
+fn is_versioned_bin(base: &str, prefix: &str) -> bool {
+    base == prefix
+        || base
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+fn short_cluster_has_flag(token: &str, targets: &str, arg_flags: &str) -> bool {
+    if token.starts_with("--") {
+        return false;
+    }
+    let Some(cluster) = token.strip_prefix('-') else {
         return false;
     };
-    let rest = &tokens[idx + 1..];
-    let base = command_basename(head);
-    if matches!(base, "eval" | "exec" | "source" | "." | "xargs") {
-        return false;
+    for ch in cluster.chars() {
+        if targets.contains(ch) {
+            return true;
+        }
+        if arg_flags.contains(ch) {
+            break;
+        }
     }
-    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
-        && rest.iter().any(|t| *t == "-c" || *t == "-lc")
-    {
+    false
+}
+
+fn is_long_flag(token: &str, names: &[&str]) -> bool {
+    let Some(rest) = token.strip_prefix("--") else {
         return false;
+    };
+    let name = rest.split_once('=').map_or(rest, |(n, _)| n);
+    names.contains(&name)
+}
+
+fn has_inline_flag(
+    rest: &[String],
+    short_targets: &str,
+    short_arg_flags: &str,
+    long_names: &[&str],
+) -> bool {
+    rest.iter().take_while(|t| t.as_str() != "--").any(|t| {
+        t == "-"
+            || short_cluster_has_flag(t, short_targets, short_arg_flags)
+            || is_long_flag(t, long_names)
+    })
+}
+
+const POSIX_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "ksh93", "mksh", "ash", "csh", "tcsh", "rbash", "fish",
+];
+
+struct InterpreterInlineSpec {
+    exact: &'static [&'static str],
+    versioned: &'static [&'static str],
+    short_targets: &'static str,
+    short_arg_flags: &'static str,
+    long_names: &'static [&'static str],
+}
+
+const INTERPRETER_INLINE_SPECS: &[InterpreterInlineSpec] = &[
+    InterpreterInlineSpec {
+        exact: &["py"],
+        versioned: &["python", "pypy"],
+        short_targets: "c",
+        short_arg_flags: "WXm",
+        long_names: &[],
+    },
+    InterpreterInlineSpec {
+        exact: &["nodejs", "bun"],
+        versioned: &["node"],
+        short_targets: "ep",
+        short_arg_flags: "rC",
+        long_names: &["eval", "print"],
+    },
+    InterpreterInlineSpec {
+        exact: &[],
+        versioned: &["ruby"],
+        short_targets: "e",
+        short_arg_flags: "ICr",
+        long_names: &[],
+    },
+    InterpreterInlineSpec {
+        exact: &[],
+        versioned: &["perl"],
+        short_targets: "eE",
+        short_arg_flags: "IMm",
+        long_names: &[],
+    },
+    InterpreterInlineSpec {
+        exact: &[],
+        versioned: &["php"],
+        short_targets: "rRBEF",
+        short_arg_flags: "cdzf",
+        long_names: &["run"],
+    },
+    InterpreterInlineSpec {
+        exact: &["luajit"],
+        versioned: &["lua"],
+        short_targets: "e",
+        short_arg_flags: "l",
+        long_names: &[],
+    },
+];
+
+fn is_powershell_inline_flag(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower == "-"
+        || lower.starts_with("-c")
+        || lower.starts_with("-e")
+        || lower.starts_with("/c")
+        || lower.starts_with("/e")
+}
+
+fn check_shell_session_safety(base: &str, rest: &[String]) -> Option<bool> {
+    if POSIX_SHELLS.contains(&base) {
+        let short_targets = if base == "fish" { "cCs" } else { "cs" };
+        let safe = !rest.is_empty()
+            && !has_inline_flag(
+                rest,
+                short_targets,
+                "oO",
+                &["command", "init-command", "rcfile", "init-file"],
+            );
+        return Some(safe);
     }
-    if matches!(base, "python" | "python3" | "py") && rest.contains(&"-c") {
-        return false;
+    if matches!(base, "pwsh" | "powershell") {
+        let safe = !rest.is_empty()
+            && !rest
+                .iter()
+                .take_while(|t| t.as_str() != "--")
+                .any(|t| is_powershell_inline_flag(t));
+        return Some(safe);
     }
-    if matches!(base, "node" | "deno" | "bun" | "ruby" | "perl")
-        && rest
+    if base == "cmd" {
+        let safe = !rest.is_empty()
+            && !rest
+                .iter()
+                .any(|t| matches!(t.to_ascii_lowercase().as_str(), "/c" | "/k" | "-c" | "-k"));
+        return Some(safe);
+    }
+    None
+}
+
+fn matches_interpreter_spec(base: &str, spec: &InterpreterInlineSpec) -> bool {
+    spec.exact.contains(&base)
+        || spec
+            .versioned
             .iter()
-            .any(|t| *t == "-e" || *t == "--eval" || *t == "-E")
-    {
+            .any(|prefix| is_versioned_bin(base, prefix))
+}
+
+fn is_safe_session_allow_head(head: &str, rest: &[String]) -> bool {
+    let base = normalized_command_name(head);
+    if matches!(
+        base.as_str(),
+        "" | "eval" | "exec" | "source" | "." | "xargs"
+    ) {
         return false;
+    }
+    if let Some(safe) = check_shell_session_safety(&base, rest) {
+        return safe;
+    }
+    if base == "deno" {
+        return rest.first().map(String::as_str) != Some("eval")
+            && !has_inline_flag(rest, "e", "", &["eval"]);
+    }
+    if let Some(spec) = INTERPRETER_INLINE_SPECS
+        .iter()
+        .find(|spec| matches_interpreter_spec(&base, spec))
+    {
+        return !has_inline_flag(
+            rest,
+            spec.short_targets,
+            spec.short_arg_flags,
+            spec.long_names,
+        );
     }
     true
 }
@@ -624,11 +1155,48 @@ impl Inspector<'_> {
         if meta.head == "find" {
             return self.expand_find(&words[1..], cwd, depth);
         }
+        if let Some(split) = find_env_split(meta.head, words) {
+            return self.expand_env_split(words, split, cwd, depth);
+        }
         if let Some(text) = meta.inline.and_then(|at| words.get(at)?.value.as_deref()) {
             let mut inner_cwd = cwd.clone();
             return self.parse_with_cwd(text, &mut inner_cwd, depth + 1);
         }
         self.expand_outer_wrapper(meta.head, words, meta.payload, cwd, depth)
+    }
+
+    fn expand_env_split(
+        &mut self,
+        words: &[Word],
+        split: EnvSplit<'_>,
+        cwd: &BashCwd,
+        depth: usize,
+    ) -> Result<(), ToolError> {
+        let Some(split_words) = split.text.and_then(decode_env_split_words) else {
+            self.program.unresolved = true;
+            self.program.unresolved_write = true;
+            self.program.unresolved_read = true;
+            return Ok(());
+        };
+        let mut combined = Vec::with_capacity(words.len() + split_words.len());
+        combined.push(words[0].clone());
+        combined.extend_from_slice(&words[1..split.flag_index]);
+        if let Some(kept) = split.kept_short_flags {
+            combined.push(Word {
+                raw: kept.clone(),
+                value: Some(kept),
+            });
+        }
+        combined.extend(split_words);
+        let tail_start = (split.flag_index + split.step).min(words.len());
+        combined.extend_from_slice(&words[tail_start..]);
+        let text = combined
+            .iter()
+            .map(|w| w.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut inner_cwd = cwd.clone();
+        self.words(&combined, &text, &mut inner_cwd, depth + 1, false)
     }
 
     fn expand_outer_wrapper(
@@ -1371,6 +1939,45 @@ fn command_touches_path(head: &str, args: &[Word]) -> bool {
     })
 }
 
+fn is_env_clear_flag(token: &str) -> bool {
+    matches!(token, "-" | "-i" | "--ignore-environment")
+        || short_cluster_has_flag(token, "i", ENV_SHORT_VALUE_FLAGS)
+}
+
+fn inspect_env_word(prefix: &[Word], at: usize, token: &str) -> (usize, bool, bool) {
+    if is_env_clear_flag(token) {
+        let step = if token == "-" {
+            1
+        } else {
+            wrapper_flag_step("env", token).unwrap_or(1)
+        };
+        return (step, true, true);
+    }
+    if let Some((step, _)) = flag_value(prefix, at, Some(('P', ENV_SHORT_VALUE_FLAGS)), None) {
+        return (step, true, true);
+    }
+    if let Some((step, var)) = flag_value(
+        prefix,
+        at,
+        Some(('u', ENV_SHORT_VALUE_FLAGS)),
+        Some("unset"),
+    ) {
+        let taints = var.is_none_or(|v| v.eq_ignore_ascii_case("PATH"));
+        return (step, taints, true);
+    }
+    if !token.starts_with('-')
+        && let Some((name, _)) = token.split_once('=')
+    {
+        return (1, name.eq_ignore_ascii_case("PATH"), true);
+    }
+    let step = if token.starts_with('-') {
+        wrapper_flag_step("env", token).unwrap_or(1)
+    } else {
+        1
+    };
+    (step, false, false)
+}
+
 fn inspect_env_prefix(prefix: &[Word]) -> (bool, bool) {
     let mut taints_path = false;
     let mut has_assign = false;
@@ -1382,29 +1989,10 @@ fn inspect_env_prefix(prefix: &[Word]) -> (bool, bool) {
         if token == "--" {
             break;
         }
-        if matches!(token, "-i" | "--ignore-environment")
-            || (!token.starts_with("--") && token.starts_with('-') && token.contains('i'))
-        {
-            taints_path = true;
-            has_assign = true;
-            at += 1;
-        } else if let Some((step, var)) = flag_value(prefix, at, Some(('u', "u")), Some("unset")) {
-            has_assign = true;
-            if var.is_none_or(|v| v.eq_ignore_ascii_case("PATH")) {
-                taints_path = true;
-            }
-            at += step;
-        } else if !token.starts_with('-')
-            && let Some((name, _)) = token.split_once('=')
-        {
-            has_assign = true;
-            if name.eq_ignore_ascii_case("PATH") {
-                taints_path = true;
-            }
-            at += 1;
-        } else {
-            at += 1;
-        }
+        let (step, taints, assigns) = inspect_env_word(prefix, at, token);
+        taints_path |= taints;
+        has_assign |= assigns;
+        at += step;
     }
     (taints_path, has_assign)
 }
@@ -1479,6 +2067,7 @@ fn is_wrapper(head: &str, words: &[Word], payload: Option<usize>, inline: Option
         || inline.is_some()
         || head == "eval"
         || has_find_exec(head, words)
+        || find_env_split(head, words).is_some()
         || crate::powershell::is_wrapper_name(head)
 }
 
@@ -2576,6 +3165,7 @@ struct CommandMeta<'a> {
     has_env: bool,
 }
 
+#[derive(Clone)]
 struct Word {
     raw: String,
     value: Option<String>,
@@ -2619,20 +3209,203 @@ const PAYLOAD_WRAPPERS: &[&str] = &[
     "time",
 ];
 
+struct EnvSplit<'a> {
+    flag_index: usize,
+    step: usize,
+    kept_short_flags: Option<String>,
+    text: Option<&'a str>,
+}
+
+fn kept_short_flags_before_s(value: &str) -> Option<String> {
+    if value.starts_with("--") {
+        return None;
+    }
+    let cluster = value.trim_start_matches('-');
+    let prefix = &cluster[..cluster.find('S')?];
+    (!prefix.is_empty()).then(|| format!("-{prefix}"))
+}
+
+fn find_env_split<'a>(head: &str, words: &'a [Word]) -> Option<EnvSplit<'a>> {
+    if head != "env" {
+        return None;
+    }
+    let mut at = 1;
+    while let Some(value) = words.get(at).and_then(|w| w.value.as_deref()) {
+        if value == "--" || (!value.starts_with('-') && !value.contains('=')) {
+            return None;
+        }
+        if value == "-" || !value.starts_with('-') {
+            at += 1;
+            continue;
+        }
+        if let Some((step, text)) = flag_value(
+            words,
+            at,
+            Some(('S', ENV_SHORT_VALUE_FLAGS)),
+            Some("split-string"),
+        ) {
+            return Some(EnvSplit {
+                flag_index: at,
+                step,
+                kept_short_flags: kept_short_flags_before_s(value),
+                text,
+            });
+        }
+        at += wrapper_flag_step("env", value).unwrap_or(1);
+    }
+    None
+}
+
+enum SplitEscape {
+    Char(char),
+    Space,
+    Stop,
+}
+
+fn decode_env_split_escape(next: char, in_double: bool) -> SplitEscape {
+    match next {
+        '_' | 't' if !in_double => SplitEscape::Space,
+        '_' => SplitEscape::Char(' '),
+        't' => SplitEscape::Char('\t'),
+        'n' => SplitEscape::Char('\n'),
+        'r' => SplitEscape::Char('\r'),
+        'c' => SplitEscape::Stop,
+        other => SplitEscape::Char(other),
+    }
+}
+
+#[derive(Default)]
+struct EnvSplitState {
+    words: Vec<Word>,
+    current: String,
+    in_word: bool,
+    dynamic: bool,
+    quote: Option<char>,
+}
+
+impl EnvSplitState {
+    fn flush(&mut self) {
+        if !self.in_word {
+            return;
+        }
+        let raw = std::mem::take(&mut self.current);
+        let value = (!self.dynamic).then(|| raw.clone());
+        self.dynamic = false;
+        self.in_word = false;
+        self.words.push(Word { raw, value });
+    }
+
+    fn step_double(&mut self, c: char, chars: &mut std::str::Chars<'_>) -> Option<bool> {
+        match c {
+            '"' => self.quote = None,
+            '\\' => match decode_env_split_escape(chars.next()?, true) {
+                SplitEscape::Char(ch) => self.current.push(ch),
+                SplitEscape::Space => self.current.push(' '),
+                SplitEscape::Stop => return Some(true),
+            },
+            '$' => {
+                self.dynamic = true;
+                self.current.push(c);
+            }
+            _ => self.current.push(c),
+        }
+        Some(false)
+    }
+
+    fn step_unquoted_escape(&mut self, chars: &mut std::str::Chars<'_>) -> Option<bool> {
+        match decode_env_split_escape(chars.next()?, false) {
+            SplitEscape::Char(ch) => {
+                self.in_word = true;
+                self.current.push(ch);
+            }
+            SplitEscape::Space => self.flush(),
+            SplitEscape::Stop => return Some(true),
+        }
+        Some(false)
+    }
+
+    fn step_unquoted(&mut self, c: char, chars: &mut std::str::Chars<'_>) -> Option<bool> {
+        if c.is_ascii_whitespace() {
+            self.flush();
+            return Some(false);
+        }
+        if c == '#' && !self.in_word {
+            return Some(true);
+        }
+        if c == '\\' {
+            return self.step_unquoted_escape(chars);
+        }
+        if matches!(c, '\'' | '"') {
+            self.in_word = true;
+            self.quote = Some(c);
+            return Some(false);
+        }
+        self.dynamic |= c == '$';
+        self.in_word = true;
+        self.current.push(c);
+        Some(false)
+    }
+}
+
+fn decode_env_split_words(text: &str) -> Option<Vec<Word>> {
+    let mut chars = text.chars();
+    let mut state = EnvSplitState::default();
+    while let Some(c) = chars.next() {
+        let stop = match state.quote {
+            Some('\'') => {
+                if c == '\'' {
+                    state.quote = None;
+                } else {
+                    state.current.push(c);
+                }
+                false
+            }
+            Some('"') => state.step_double(c, &mut chars)?,
+            _ => state.step_unquoted(c, &mut chars)?,
+        };
+        if stop {
+            break;
+        }
+    }
+    if state.quote.is_some() {
+        return None;
+    }
+    state.flush();
+    Some(state.words)
+}
+
+fn is_wrapper_env_assign(head: &str, value: &str) -> bool {
+    matches!(head, "env" | "sudo") && !value.starts_with('-') && value.contains('=')
+}
+
+fn payload_step(head: &str, value: &str, options_done: bool) -> Option<Option<usize>> {
+    if !options_done && let Some(step) = wrapper_prefix_step(head, value) {
+        return Some(Some(step));
+    }
+    if options_done && is_wrapper_env_assign(head, value) {
+        return Some(Some(1));
+    }
+    if !options_done && value.starts_with('-') && value != "-" {
+        return Some(None);
+    }
+    None
+}
+
 fn payload_index(head: &str, words: &[Word]) -> Option<usize> {
     if !PAYLOAD_WRAPPERS.contains(&head) {
         return None;
     }
     let mut at = 1;
+    let mut options_done = false;
     while let Some(word) = words.get(at) {
         let value = word.value.as_deref()?;
-        if value == "--" {
-            return Some(at + 1);
+        if !options_done && value == "--" {
+            options_done = true;
+            at += 1;
+            continue;
         }
-        if let Some(step) = wrapper_prefix_step(head, value) {
-            at += step;
-        } else if value.starts_with('-') && value != "-" {
-            return None;
+        if let Some(step) = payload_step(head, value, options_done) {
+            at += step?;
         } else {
             return Some(at + usize::from(head == "timeout"));
         }
@@ -2642,14 +3415,14 @@ fn payload_index(head: &str, words: &[Word]) -> Option<usize> {
 
 fn wrapper_chdir_short(head: &str) -> Option<(char, &'static str)> {
     match head {
-        "env" => Some(('C', "Cu")),
-        "sudo" => Some(('D', "ughpCTRD")),
+        "env" => Some(('C', ENV_SHORT_VALUE_FLAGS)),
+        "sudo" => Some(('D', SUDO_SHORT_VALUE_FLAGS)),
         _ => None,
     }
 }
 
 fn wrapper_prefix_step(head: &str, value: &str) -> Option<usize> {
-    if head == "env" && !value.starts_with('-') && value.contains('=') {
+    if (head == "env" && value == "-") || is_wrapper_env_assign(head, value) {
         return Some(1);
     }
     if value.starts_with('-') && !matches!(value, "-" | "--") {
@@ -2658,31 +3431,32 @@ fn wrapper_prefix_step(head: &str, value: &str) -> Option<usize> {
     None
 }
 
+const WRAPPER_VALUE_FLAGS: &[(&str, &str, &[&str])] = &[
+    (
+        "env",
+        ENV_SHORT_VALUE_FLAGS,
+        &["unset", "chdir", "split-string", "argv0"],
+    ),
+    ("sudo", SUDO_SHORT_VALUE_FLAGS, SUDO_LONG_VALUE_FLAGS),
+    ("timeout", "ks", &["kill-after", "signal"]),
+    ("stdbuf", "ioe", &["input", "output", "error"]),
+    ("time", "fo", &["format", "output"]),
+    ("xargs", "IinPdsE", &[]),
+    ("nice", "n", &["adjustment"]),
+];
+
 fn wrapper_flag_step(head: &str, value: &str) -> Option<usize> {
-    match head {
-        "command" => value.chars().skip(1).all(|c| c == 'p').then_some(1),
-        "exec" => exec_flag_step(value),
-        "env" => Some(1 + usize::from(option_takes_next(value, "uC", &["unset", "chdir"]))),
-        "sudo" => Some(
-            1 + usize::from(option_takes_next(
-                value,
-                "ughpCTRD",
-                &[
-                    "user",
-                    "group",
-                    "host",
-                    "prompt",
-                    "close-from",
-                    "command-timeout",
-                    "chroot",
-                    "chdir",
-                ],
-            )),
-        ),
-        "xargs" => Some(1 + usize::from(option_takes_next(value, "IinPdsE", &[]))),
-        "nice" => Some(1 + usize::from(option_takes_next(value, "n", &["adjustment"]))),
-        _ => Some(1),
+    if head == "command" {
+        return value.chars().skip(1).all(|c| c == 'p').then_some(1);
     }
+    if head == "exec" {
+        return exec_flag_step(value);
+    }
+    let takes_next = WRAPPER_VALUE_FLAGS
+        .iter()
+        .find(|(name, _, _)| *name == head)
+        .is_some_and(|(_, short_val, long_val)| option_takes_next(value, short_val, long_val));
+    Some(1 + usize::from(takes_next))
 }
 
 fn exec_flag_step(value: &str) -> Option<usize> {
@@ -2865,5 +3639,87 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "inspecting 8000 mkdir commands took {elapsed:?} (possible O(n^2) regression)"
         );
+    }
+
+    #[test]
+    fn command_safety_analyzer_strips_dangerous_constructs_and_bypasses() {
+        for safe in [
+            "cargo test --lib",
+            "git status",
+            "git commit -m 'hello world'",
+            "git commit -m 'a < b'",
+            "echo SHOULD_NOT_ARRIVE",
+            "npm run build",
+            "pytest tests/test_auth.py",
+            "nohup printf hello",
+            "python3 -Wonce app.py",
+        ] {
+            assert!(is_safe_for_session_allow(safe), "expected safe: {safe}");
+        }
+        for unsafe_cmd in [
+            "",
+            "git status && echo SHOULD_NOT_ARRIVE",
+            "ls || echo fail",
+            "echo a; echo SHOULD_NOT_ARRIVE",
+            "cat foo | bash",
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "echo $(whoami)",
+            "echo `id`",
+            "diff <(ls a) <(ls b)",
+            "(cd /tmp && ls)",
+            "{ ls; pwd; }",
+            "$CMD --version",
+            "echo ${SECRET}",
+            "eval 'echo SHOULD_NOT_ARRIVE'",
+            "exec /bin/sh",
+            "xargs echo SHOULD_NOT_ARRIVE",
+            "sh -c 'echo hi'",
+            "bash -lc 'whoami'",
+            "bash -ec 'whoami'",
+            "bash -xeuc 'whoami'",
+            "FOO=1 bash -c 'whoami'",
+            "env python3 -c 'import os'",
+            "env -u X bash -c 'whoami'",
+            "env --unset X bash -c 'whoami'",
+            "env -C /tmp sh -c 'id'",
+            "env -S 'rm .env'",
+            "env --split-string='rm .env'",
+            "sudo node -e 'process.exit(0)'",
+            "sudo -u root sh -c 'id'",
+            "sudo --user root bash -ec 'id'",
+            "sudo -p 'enter pass: ' sh -c 'id'",
+            "sudo -s",
+            "sudo -i",
+            "timeout -s KILL 5 sh -c 'id'",
+            "timeout -k 1 5 bash -ec 'id'",
+            "stdbuf -o L node -p 'process.env'",
+            "nice -n 10 python3.12 -c 'import os'",
+            "python3.12 -c 'import os'",
+            "/usr/bin/python3.12 -uc 'import os'",
+            "pypy3 -c 'import os'",
+            "node -p 'process.exit(0)'",
+            "node -pe '1+1'",
+            "node --print '1+1'",
+            "deno eval 'console.log(1)'",
+            "ruby -ne 'puts $_'",
+            "perl -pe 's/a/b/'",
+            "php -r 'echo 1;'",
+            "'sh' -c 'id'",
+            "\"bash\" '-ec' 'id'",
+            "s\\h -c 'id'",
+            "sh < x.sh",
+            "bash <<< 'id'",
+            "sh -s",
+            "sh",
+            "echo a\necho b",
+            "echo 'unterminated",
+            "echo trailing\\",
+        ] {
+            assert!(
+                !is_safe_for_session_allow(unsafe_cmd),
+                "expected unsafe: {unsafe_cmd}"
+            );
+        }
     }
 }

@@ -778,19 +778,16 @@ async fn a_session_grant_for_a_workspace_change_covers_every_write_and_edit_ther
 async fn session_grant_for_a_wrapper_does_not_cover_an_asking_nested_command() {
     let f = Fixture::new(Some(json!([
         allow(),
-        rule("bash", "bash *", "ask"),
+        rule("bash", "nohup *", "ask"),
         rule("bash", "rm *", "ask")
     ])));
     *f.prompter.decision.lock().unwrap() = Some(ApprovalDecision::AllowSession {
         both_directions: false,
     });
-    assert_eq!(
-        f.bash("bash -c 'printf hello'").await,
-        BeforeToolCall::Allow
-    );
+    assert_eq!(f.bash("nohup printf hello").await, BeforeToolCall::Allow);
     assert_eq!(f.asks(), 1);
     *f.prompter.decision.lock().unwrap() = None;
-    denied(f.bash("bash -c 'rm secret'").await);
+    denied(f.bash("nohup rm secret").await);
     assert_eq!(f.asks(), 2);
     assert_eq!(
         f.prompter.requests.lock().unwrap()[1]
@@ -4805,4 +4802,122 @@ async fn command_safety_analyzer_clears_session_patterns_for_risky_bash_commands
     let requests = f_safe.prompter.requests.lock().unwrap();
     let bash_req = requests.iter().find(|r| r.surface == "bash").unwrap();
     assert_eq!(bash_req.session_patterns, vec!["rm *"]);
+}
+
+#[tokio::test]
+async fn unsafe_bash_bypasses_clear_session_patterns_and_do_not_persist_allow_session() {
+    for risky in [
+        "sudo -u root sh -c 'printf hi'",
+        "env -u X bash -c 'printf hi'",
+        "bash -ec 'printf hi'",
+        "python3.12 -c 'print(1)'",
+        "node -p '1+1'",
+        "'sh' -c 'printf hi'",
+        "sh < x.sh",
+        "env -S 'rm temporary.txt'",
+    ] {
+        let f = Fixture::new(None);
+        *f.prompter.decision.lock().unwrap() = Some(ApprovalDecision::AllowSession {
+            both_directions: false,
+        });
+        assert_eq!(f.bash(risky).await, BeforeToolCall::Allow, "{risky}");
+        let asks_after_first = f.asks();
+        assert!(asks_after_first >= 1, "{risky}");
+        {
+            let requests = f.prompter.requests.lock().unwrap();
+            let bash_req = requests
+                .iter()
+                .find(|r| r.surface == "bash")
+                .unwrap_or_else(|| panic!("expected bash approval for {risky}"));
+            assert!(
+                bash_req.session_patterns.is_empty(),
+                "expected empty session_patterns for {risky}, got {:?}",
+                bash_req.session_patterns
+            );
+        }
+        *f.prompter.decision.lock().unwrap() = None;
+        denied(f.bash(risky).await);
+        assert!(
+            f.asks() > asks_after_first,
+            "AllowSession must not persist session rule for unsafe command: {risky}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrapper_commands_with_value_flags_and_env_split_string_preserve_path_protection() {
+    for cmd in [
+        "rm .env",
+        "timeout 5 rm .env",
+        "nohup rm .env",
+        "timeout -s KILL 5 rm .env",
+        "timeout -k 1 5 rm .env",
+        "timeout --signal KILL 5 rm .env",
+        "timeout --kill-after 1 5 rm .env",
+        "timeout -- 5 rm .env",
+        "stdbuf -o L rm .env",
+        "stdbuf --output L rm .env",
+        "env -S 'rm .env'",
+        "env --split-string='rm .env'",
+        "env --split-string 'rm .env'",
+        "env -iS 'rm .env'",
+        "env -S 'rm\\_.env'",
+        "env -S 'FOO=1 rm' .env",
+        "env -C .git -S 'touch config'",
+        "env -S '-C .git touch config'",
+        "env -S \"$CMD\"",
+        "env - rm .env",
+        "env -- FOO=1 rm .env",
+        "sudo FOO=1 rm .env",
+        "touch .git/config",
+        "timeout -s KILL 5 touch .git/config",
+        "stdbuf -o L touch .claude/settings.json",
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        denied(f.bash(cmd).await);
+        assert!(
+            f.asks() >= 1,
+            "expected protected_path or unresolved ask for wrapped command: {cmd}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn subagent_policy_matches_trimmed_declared_name() {
+    for name_yaml in ["rev", "' rev '", "\"rev \"", "\"\\trev\\t\""] {
+        let f = Fixture::new(Some(json!([allow()])));
+        let agents_dir = f.home.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("file.md"),
+            format!(
+                "---\nname: {name_yaml}\ndescription: d\npermission:\n  write: deny\n---\nbody\n"
+            ),
+        )
+        .unwrap();
+        let module =
+            PermissionsModule::with_requester(f.cwd.clone(), f.home.clone(), f.prompter.clone());
+        let mut config = ModuleConfig::default();
+        config.permissions.rules = Some(serde_json::from_value(json!([allow()])).unwrap());
+        let mut registry = Registry::default();
+        module
+            .register_child(&mut registry, &config, &f.home, true, "rev", "Child rev")
+            .unwrap();
+        let call = ToolCall {
+            id: "x".into(),
+            name: "write".into(),
+            arguments: json!({"path": "a.txt", "content": "x"}),
+            opaque: None,
+        };
+        let verdict = registry.interceptors()[0]
+            .interceptor
+            .before(&call, f.context())
+            .await
+            .unwrap();
+        let reason = denied(verdict);
+        assert!(
+            reason.contains("Denied by policy"),
+            "name={name_yaml}: expected policy denial, got {reason}"
+        );
+    }
 }

@@ -417,10 +417,11 @@ fn mentioned<'a>(text: &str, skills: &'a [CommandInfo]) -> Option<&'a str> {
         .max_by_key(|name| name.len())
 }
 
-pub fn review_decision(decision: &ApprovalDecision) -> &'static str {
+pub fn review_decision(decision: &ApprovalDecision, allow_session: bool) -> &'static str {
     match decision {
         ApprovalDecision::AllowOnce | ApprovalDecision::Accept { .. } => "accept",
-        ApprovalDecision::AllowSession { .. } => "acceptForSession",
+        ApprovalDecision::AllowSession { .. } if allow_session => "acceptForSession",
+        ApprovalDecision::AllowSession { .. } => "accept",
         ApprovalDecision::Deny { .. } | ApprovalDecision::Decline => "decline",
         ApprovalDecision::Cancel => "cancel",
     }
@@ -770,15 +771,17 @@ mod tests {
     #[test]
     fn decisions_map_onto_codex_decisions() {
         let deny = ApprovalDecision::Deny { reason: None };
-        assert_eq!(review_decision(&ApprovalDecision::AllowOnce), "accept");
+        let allow_session = ApprovalDecision::AllowSession {
+            both_directions: false,
+        };
         assert_eq!(
-            review_decision(&ApprovalDecision::AllowSession {
-                both_directions: false
-            }),
-            "acceptForSession"
+            review_decision(&ApprovalDecision::AllowOnce, true),
+            "accept"
         );
-        assert_eq!(review_decision(&deny), "decline");
-        assert_eq!(review_decision(&ApprovalDecision::Cancel), "cancel");
+        assert_eq!(review_decision(&allow_session, true), "acceptForSession");
+        assert_eq!(review_decision(&allow_session, false), "accept");
+        assert_eq!(review_decision(&deny, true), "decline");
+        assert_eq!(review_decision(&ApprovalDecision::Cancel, true), "cancel");
         let requested = json!({"network": {"enabled": true}});
         assert_eq!(
             permissions_response(&requested, &ApprovalDecision::AllowOnce)["scope"],

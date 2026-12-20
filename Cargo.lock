@@ -3468,6 +3468,7 @@ dependencies = [
  "tiechui-core",
  "tiechui-exec",
  "tiechui-model",
+ "tiechui-module-permissions",
  "tiechui-module-rewind",
  "tiechui-protocol",
  "tiechui-session",

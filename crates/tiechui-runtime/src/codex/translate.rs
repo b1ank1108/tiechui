@@ -55,7 +55,7 @@ pub struct Pending {
 }
 
 enum Kind {
-    Review,
+    Review { allow_session: bool },
     Permissions(Value),
     Elicitation,
     UserInput,
@@ -68,7 +68,9 @@ impl Pending {
 
     pub fn response(&self, decision: &ApprovalDecision) -> Value {
         match &self.kind {
-            Kind::Review => json!({"decision": items::review_decision(decision)}),
+            Kind::Review { allow_session } => {
+                json!({"decision": items::review_decision(decision, *allow_session)})
+            }
             Kind::Permissions(requested) => items::permissions_response(requested, decision),
             Kind::Elicitation => items::elicitation_response(decision),
             Kind::UserInput => items::user_input_response(decision),
@@ -1406,7 +1408,8 @@ impl Translator {
             &request.command_actions,
         );
         let thread = request.thread_id.clone();
-        let session_patterns = if crate::is_safe_for_session_allow(&command) {
+        let allow_session = tiechui_module_permissions::is_safe_for_session_allow(&command);
+        let session_patterns = if allow_session {
             vec![command.clone()]
         } else {
             Vec::new()
@@ -1421,7 +1424,8 @@ impl Translator {
             session_patterns,
             request.reason,
         );
-        self.ask(id, &thread, Kind::Review, permission).await
+        self.ask(id, &thread, Kind::Review { allow_session }, permission)
+            .await
     }
 
     async fn file_approval(&mut self, id: Value, params: Value) -> bool {
@@ -1441,7 +1445,15 @@ impl Translator {
             paths,
             request.reason,
         );
-        self.ask(id, &thread, Kind::Review, permission).await
+        self.ask(
+            id,
+            &thread,
+            Kind::Review {
+                allow_session: true,
+            },
+            permission,
+        )
+        .await
     }
 
     async fn permissions_approval(&mut self, id: Value, params: Value) -> bool {
@@ -1780,4 +1792,118 @@ fn other_dones(kind: &str, item: &Value) -> Option<(String, Vec<ToolDone>)> {
         is_error: failed,
     };
     Some((other.id, vec![done]))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsafe_command_approval_clears_session_patterns_and_downgrades_allow_session() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", "exit", "0"]);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "true"]);
+            cmd
+        };
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let shared = Arc::new(Shared::default());
+        *shared.thread.lock().unwrap() = Some("thr-root".into());
+        let (out_tx, mut out_rx) = mpsc::channel(32);
+        let mut translator = Translator::new(
+            Arc::clone(&shared),
+            Arc::new(Rpc::new(stdin, "codex", false)),
+            out_tx,
+            StderrTail::default(),
+        );
+        let allow_session = ApprovalDecision::AllowSession {
+            both_directions: false,
+        };
+
+        for (idx, cmd) in [
+            "sudo -u root sh -c 'id'",
+            "env -u X bash -c 'id'",
+            "bash -ec 'id'",
+            "python3.12 -c 'import os'",
+            "node -p '1+1'",
+            "'sh' -c 'id'",
+            "sh < x.sh",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let req = json!({
+                "id": idx + 1,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "thr-root",
+                    "turnId": "turn-1",
+                    "itemId": format!("cmd-{idx}"),
+                    "command": cmd,
+                    "commandActions": []
+                }
+            });
+            assert!(translator.frame(req.to_string().as_bytes()).await);
+            let Some(BackendEvent::Approval {
+                id,
+                request:
+                    ApprovalRequest::Permission {
+                        session_patterns, ..
+                    },
+            }) = out_rx.try_recv().ok()
+            else {
+                panic!("expected approval event for {cmd}");
+            };
+            assert!(
+                session_patterns.is_empty(),
+                "expected empty session_patterns for {cmd}"
+            );
+            let pending = shared.take_approval(&id).expect("pending approval");
+            assert_eq!(
+                pending.response(&allow_session),
+                json!({"decision": "accept"}),
+                "AllowSession must downgrade to accept for {cmd}"
+            );
+        }
+
+        let safe_req = json!({
+            "id": 99,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": "thr-root",
+                "turnId": "turn-1",
+                "itemId": "cmd-safe",
+                "command": "git status",
+                "commandActions": []
+            }
+        });
+        assert!(translator.frame(safe_req.to_string().as_bytes()).await);
+        let Some(BackendEvent::Approval {
+            id,
+            request:
+                ApprovalRequest::Permission {
+                    session_patterns, ..
+                },
+        }) = out_rx.try_recv().ok()
+        else {
+            panic!("expected safe approval event");
+        };
+        assert_eq!(session_patterns, vec!["git status"]);
+        let pending = shared.take_approval(&id).expect("pending approval");
+        assert_eq!(
+            pending.response(&allow_session),
+            json!({"decision": "acceptForSession"})
+        );
+    }
 }
