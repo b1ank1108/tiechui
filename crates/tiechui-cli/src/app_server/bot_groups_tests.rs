@@ -5266,3 +5266,382 @@ async fn bot_groups_retry_failed_ask_reopens_and_delivers_result() {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn bot_groups_interrupted_peer_request_without_stop_still_delivers_sibling_result() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_INTERRUPTED_SIBLING_HOME",
+        "app_server::bot_groups_tests::bot_groups_interrupted_peer_request_without_stop_still_delivers_sibling_result",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "甲",
+                vec![
+                    sse_tool_calls(&[
+                        (
+                            "call-ask-b",
+                            "room_post",
+                            json!({ "intent": "ask", "to": "乙", "text": "核对配置" }),
+                        ),
+                        (
+                            "call-ask-c",
+                            "room_post",
+                            json!({ "intent": "ask", "to": "丙", "text": "核对日志" }),
+                        ),
+                    ]),
+                    sse_chat("已同时向乙和丙提问。"),
+                    sse_chat("已汇总丙的结论与乙的中断状态。"),
+                ],
+            ),
+            (
+                "乙",
+                vec![sse_tool_calls(&[(
+                    "call-b-wait",
+                    "bash",
+                    json!({ "command": "printf 'check\\n' > check.txt" }),
+                )])],
+            ),
+            ("丙", vec![sse_chat("丙日志正常")]),
+        ]),
+    )
+    .await;
+
+    let bot_a: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "甲", "model": "fixture/m1", "permission_mode": "yolo" }),
+        )
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "乙", "model": "fixture/m1", "permission_mode": "rules" }),
+        )
+        .await;
+    let bot_c: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "丙", "model": "fixture/m1", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "中断不阻塞同伴投递群",
+                "resident_seat_ids": [bot_a.id, bot_b.id, bot_c.id],
+                "reply_mode": { "kind": "seat", "seat_id": bot_a.id }
+            }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "请排查" }]
+            }),
+        )
+        .await;
+
+    let wm_b = wait_waiting_member(&mut client, &group.id, &bot_b.id).await;
+    let snap_b: Snapshot = client
+        .call_ok("session/open", json!({ "path": wm_b.session_path }))
+        .await;
+    let turn_id = snap_b
+        .events
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.event {
+            tiechui_protocol::EventKind::TurnStarted { turn } => Some(turn.id.clone()),
+            _ => None,
+        })
+        .expect("expected active turn_id for bot_b");
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": snap_b.thread_id,
+                "op": Op::Interrupt { turn_id }
+            }),
+        )
+        .await;
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let req_b = after
+        .messages
+        .iter()
+        .find(|m| {
+            m.intent == Some(tiechui_protocol::app::BotGroupIntent::Ask)
+                && m.to.as_deref() == Some(bot_b.id.as_str())
+        })
+        .expect("expected ask to bot_b");
+    assert!(req_b.request_stop.is_none());
+    assert_eq!(req_b.turns[0].status, BotGroupTurnStatus::Interrupted);
+    let view_b = req_b.request_view.as_ref().expect("view_b");
+    assert_eq!(view_b.status, BotGroupRequestStatus::Blocked);
+    assert_eq!(view_b.result.as_deref(), Some("回合已中断"));
+
+    let req_c = after
+        .messages
+        .iter()
+        .find(|m| {
+            m.intent == Some(tiechui_protocol::app::BotGroupIntent::Ask)
+                && m.to.as_deref() == Some(bot_c.id.as_str())
+        })
+        .expect("expected ask to bot_c");
+    assert_eq!(
+        req_c.request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Answered
+    );
+
+    assert!(
+        after.messages.iter().any(|m| {
+            matches!(
+                &m.notice,
+                Some(BotGroupNotice::PeerResults { seat_id, request_ids, .. })
+                    if seat_id == &bot_a.id
+                        && request_ids.contains(&req_b.id)
+                        && request_ids.contains(&req_c.id)
+            ) && m.text.contains("丙日志正常")
+                && m.text.contains("回合已中断")
+                && m.turns.iter().any(|t| {
+                    t.seat_id == bot_a.id
+                        && t.status == BotGroupTurnStatus::Completed
+                        && t.reply.as_deref() == Some("已汇总丙的结论与乙的中断状态。")
+                })
+        }),
+        "expected PeerResults delivery after sibling interruption: {:?}",
+        after.messages
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_retry_turn_clears_stopped_through_seq_for_peer_result_delivery() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_RETRY_STOP_DELIVER_HOME",
+        "app_server::bot_groups_tests::bot_groups_retry_turn_clears_stopped_through_seq_for_peer_result_delivery",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "甲",
+                vec![
+                    sse_tool_calls(&[(
+                        "call-a-wait",
+                        "bash",
+                        json!({ "command": "printf 'v\\n' > ver.txt" }),
+                    )]),
+                    sse_tool_calls(&[(
+                        "call-ask-b",
+                        "room_post",
+                        json!({ "intent": "ask", "to": "乙", "text": "确认版本号" }),
+                    )]),
+                    sse_chat("已向乙提问。"),
+                    sse_chat("收到重试结果：v2.3.4。"),
+                ],
+            ),
+            ("乙", vec![sse_chat("版本号是 v2.3.4")]),
+        ]),
+    )
+    .await;
+
+    let bot_a: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "甲", "model": "fixture/m1", "permission_mode": "rules" }),
+        )
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({ "name": "乙", "model": "fixture/m1", "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "停止后重试投递群",
+                "resident_seat_ids": [bot_a.id, bot_b.id],
+                "reply_mode": { "kind": "seat", "seat_id": bot_a.id }
+            }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "查一下版本" }]
+            }),
+        )
+        .await;
+
+    let _ = wait_waiting_member(&mut client, &group.id, &bot_a.id).await;
+    let stopped_group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/stop",
+            json!({ "group_id": group.id, "seat_id": bot_a.id }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    assert!(
+        stopped_group
+            .members
+            .iter()
+            .find(|m| m.seat_id == bot_a.id)
+            .unwrap()
+            .stopped_through_seq
+            >= 1
+    );
+
+    let after_stop: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let interrupted_turn = &after_stop.messages[0].turns[0];
+    assert_eq!(interrupted_turn.status, BotGroupTurnStatus::Interrupted);
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot_a.id, "permission_mode": "yolo" }),
+        )
+        .await;
+
+    let retried: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id,
+                "operation_id": interrupted_turn.operation_id
+            }),
+        )
+        .await;
+    assert_eq!(
+        retried
+            .group
+            .members
+            .iter()
+            .find(|m| m.seat_id == bot_a.id)
+            .unwrap()
+            .stopped_through_seq,
+        0
+    );
+
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let after_retry: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    let ask_msg = after_retry
+        .messages
+        .iter()
+        .find(|m| m.intent == Some(tiechui_protocol::app::BotGroupIntent::Ask))
+        .expect("expected ask message from retried initiator");
+    assert_eq!(
+        ask_msg.request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Answered
+    );
+    assert!(
+        after_retry.messages.iter().any(|m| {
+            matches!(
+                &m.notice,
+                Some(BotGroupNotice::PeerResults { seat_id, request_ids, .. })
+                    if seat_id == &bot_a.id && request_ids == std::slice::from_ref(&ask_msg.id)
+            ) && m.text.contains("版本号是 v2.3.4")
+                && m.turns.iter().any(|t| {
+                    t.seat_id == bot_a.id
+                        && t.status == BotGroupTurnStatus::Completed
+                        && t.reply.as_deref() == Some("收到重试结果：v2.3.4。")
+                })
+        }),
+        "expected PeerResults delivery after retrying stopped initiator: {:?}",
+        after_retry.messages
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_preview_audience_does_not_block_on_group_mutex() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_PREVIEW_LOCKFREE_HOME",
+        "app_server::bot_groups_tests::bot_groups_preview_audience_does_not_block_on_group_mutex",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+
+    let server = super::Server::new(home.clone());
+    let mut client = TestClient::new(server.clone());
+
+    let bot_a: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "开发" }))
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "测试" }))
+        .await;
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "预览无锁群",
+                "resident_seat_ids": [bot_a.id, bot_b.id],
+                "reply_mode": { "kind": "seat", "seat_id": bot_a.id }
+            }),
+        )
+        .await;
+
+    let initial: Value = client
+        .call_ok(
+            "bots/groups/preview_audience",
+            json!({ "group_id": group.id, "text": "@测试" }),
+        )
+        .await;
+    assert_eq!(initial["wake"], json!([bot_b.id]));
+
+    let _: BotRecord = client
+        .call_ok("bots/update", json!({ "bot_id": bot_b.id, "paused": true }))
+        .await;
+
+    let group_mutex = server.bot_groups.group_mutex(&group.id);
+    let _held_guard = group_mutex.lock().await;
+    let while_locked: Value = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_ok(
+            "bots/groups/preview_audience",
+            json!({ "group_id": group.id, "text": "@测试" }),
+        ),
+    )
+    .await
+    .expect("preview_audience must not block on group_mutex");
+    assert_eq!(while_locked["targets"], json!([bot_b.id]));
+    assert_eq!(while_locked["paused"], json!([bot_b.id]));
+    assert_eq!(while_locked["wake"], json!([]));
+
+    drop(_held_guard);
+    client.close().await;
+}

@@ -1144,39 +1144,7 @@ impl BuiltinMcpHub {
             .server
             .upgrade()
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let action = match name {
-            "bot_session_list" => BotSessionAction::List,
-            "bot_session_read" => BotSessionAction::Read {
-                session_id: req_str(arguments, "session_id")?,
-                limit: arguments["limit"].as_u64().map(|n| n as usize),
-            },
-            "bot_session_send" => BotSessionAction::Send {
-                session_id: req_str(arguments, "session_id")?,
-                message: req_str(arguments, "message")?,
-            },
-            "bot_session_stop" => BotSessionAction::Stop {
-                session_id: req_str(arguments, "session_id")?,
-            },
-            "bot_worktree_list" => BotSessionAction::WorktreeList(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            "bot_worktree_start" => BotSessionAction::WorktreeStart(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            "bot_worktree_send" => BotSessionAction::WorktreeSend(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            "bot_worktree_stop" => BotSessionAction::WorktreeStop(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            other => {
-                let (kind, ..) = group_cli::specs()
-                    .into_iter()
-                    .find(|(_, name, ..)| *name == other)
-                    .ok_or_else(|| format!("Unknown bot tool '{other}'"))?;
-                group_cli::tool_action(kind, arguments).map_err(|e| e.to_string())?
-            }
-        };
+        let action = parse_bot_tool_action(name, arguments)?;
         let read_history = matches!(
             action,
             BotSessionAction::Group(crate::bot::GroupAction::Read(_))
@@ -2879,6 +2847,62 @@ fn parse_opt_json<T: serde::de::DeserializeOwned>(
             .map(Some)
             .map_err(|e| e.to_string()),
     }
+}
+
+fn parse_json_arg<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, String> {
+    serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())
+}
+
+fn parse_bot_session_action(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<BotSessionAction>, String> {
+    Ok(Some(match name {
+        "bot_session_list" => BotSessionAction::List,
+        "bot_session_read" => BotSessionAction::Read {
+            session_id: req_str(arguments, "session_id")?,
+            limit: arguments["limit"].as_u64().map(|n| n as usize),
+        },
+        "bot_session_send" => BotSessionAction::Send {
+            session_id: req_str(arguments, "session_id")?,
+            message: req_str(arguments, "message")?,
+        },
+        "bot_session_stop" => BotSessionAction::Stop {
+            session_id: req_str(arguments, "session_id")?,
+        },
+        _ => return Ok(None),
+    }))
+}
+
+fn parse_bot_worktree_action(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<BotSessionAction>, String> {
+    Ok(Some(match name {
+        "bot_worktree_list" => BotSessionAction::WorktreeList(parse_json_arg(arguments)?),
+        "bot_worktree_start" => BotSessionAction::WorktreeStart(parse_json_arg(arguments)?),
+        "bot_worktree_send" => BotSessionAction::WorktreeSend(parse_json_arg(arguments)?),
+        "bot_worktree_stop" => BotSessionAction::WorktreeStop(parse_json_arg(arguments)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn parse_bot_group_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
+    let (kind, ..) = group_cli::specs()
+        .into_iter()
+        .find(|(_, spec_name, ..)| *spec_name == name)
+        .ok_or_else(|| format!("Unknown bot tool '{name}'"))?;
+    group_cli::tool_action(kind, arguments).map_err(|e| e.to_string())
+}
+
+fn parse_bot_tool_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
+    if let Some(action) = parse_bot_session_action(name, arguments)? {
+        return Ok(action);
+    }
+    if let Some(action) = parse_bot_worktree_action(name, arguments)? {
+        return Ok(action);
+    }
+    parse_bot_group_action(name, arguments)
 }
 
 fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
