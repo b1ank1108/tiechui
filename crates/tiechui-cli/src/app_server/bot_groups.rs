@@ -274,6 +274,75 @@ pub(super) struct BotGroupEngine {
 }
 
 #[cfg(feature = "workspace")]
+pub(super) struct SeatSessions {
+    engine: Arc<BotGroupEngine>,
+    pending: Mutex<Vec<(ThreadId, PathBuf)>>,
+}
+
+#[cfg(feature = "workspace")]
+impl SeatSessions {
+    async fn open<T>(server: &Server, open: impl AsyncFnOnce(Arc<Self>) -> T) -> T {
+        let sessions = Arc::new(Self {
+            engine: server.bot_groups.clone(),
+            pending: Mutex::default(),
+        });
+        let result = open(sessions.clone()).await;
+        let uncommitted: Vec<_> = lock(&sessions.pending)
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in uncommitted {
+            server.force_close(&id).await;
+        }
+        result
+    }
+
+    pub(super) fn create(
+        &self,
+        create: impl FnOnce() -> Result<SessionStore, tiechui_session::SessionError>,
+    ) -> Result<SessionStore, tiechui_session::SessionError> {
+        // SessionStore creates the file before returning its generated ID.
+        let mut opening = lock(&self.engine.opening_sessions);
+        let store = create()?;
+        let id = ThreadId(store.header().id.clone());
+        opening.insert(id.clone());
+        lock(&self.pending).push((id, store.path().to_owned()));
+        Ok(store)
+    }
+
+    fn release_reservations(&self) {
+        let sessions = std::mem::take(&mut *lock(&self.pending));
+        if sessions.is_empty() {
+            return;
+        }
+        let mut opening = lock(&self.engine.opening_sessions);
+        for (id, _) in sessions {
+            opening.remove(&id);
+        }
+    }
+}
+
+#[cfg(feature = "workspace")]
+impl Drop for SeatSessions {
+    fn drop(&mut self) {
+        for (_, path) in lock(&self.pending).iter() {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "chui: failed to discard seat session {}: {err}",
+                    path.display()
+                );
+            }
+            if let Err(err) = tiechui_session::save_meta(path, &Default::default()) {
+                eprintln!("chui: failed to discard seat metadata: {err}");
+            }
+        }
+        self.release_reservations();
+    }
+}
+
+#[cfg(feature = "workspace")]
 impl BotGroupEngine {
     pub(super) fn new(server: Weak<Server>) -> Arc<Self> {
         Arc::new(Self {
@@ -310,17 +379,6 @@ impl BotGroupEngine {
     fn mint_id(&self, prefix: &str) -> String {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}-{}-{seq}", tiechui_session::now_ms())
-    }
-
-    pub(super) fn create_seat_session(
-        &self,
-        create: impl FnOnce() -> Result<SessionStore, tiechui_session::SessionError>,
-    ) -> Result<SessionStore, tiechui_session::SessionError> {
-        // SessionStore creates the file before returning its generated ID.
-        let mut opening = lock(&self.opening_sessions);
-        let store = create()?;
-        opening.insert(ThreadId(store.header().id.clone()));
-        Ok(store)
     }
 
     pub(super) fn group_session_ids(&self, home: &Path) -> HashSet<ThreadId> {

@@ -574,7 +574,7 @@ pub(super) fn create_bot_member_session(
     home: &Path,
     seat: &super::bot_groups::SeatProfile,
     title: &str,
-    opening: Option<&super::bot_groups::BotGroupEngine>,
+    opening: Option<&super::bot_groups::SeatSessions>,
     cancel: &CancellationToken,
 ) -> Result<(ThreadId, String), String> {
     let create = || {
@@ -587,7 +587,7 @@ pub(super) fn create_bot_member_session(
         )
     };
     let mut store = match opening {
-        Some(engine) => engine.create_seat_session(create),
+        Some(sessions) => sessions.create(create),
         None => create(),
     }
     .map_err(|e| e.to_string())?;

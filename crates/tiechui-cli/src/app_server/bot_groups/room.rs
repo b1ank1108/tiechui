@@ -81,7 +81,7 @@ struct Changes {
     snapshots: Vec<BotGroupMessage>,
     jobs: Vec<QueuedTurnJob>,
     interrupt: Vec<ThreadId>,
-    opened_sessions: Vec<ThreadId>,
+    opened_sessions: Option<Arc<SeatSessions>>,
     release: Option<(String, ThreadId)>,
 }
 
@@ -181,11 +181,8 @@ async fn edit_room_snapshots<T: Send + 'static>(
                 bump_revision || changes.release.is_some() || !changes.snapshots.is_empty()
             },
         )?;
-        if !changes.opened_sessions.is_empty() {
-            let mut opening = lock(&srv.bot_groups.opening_sessions);
-            for id in &changes.opened_sessions {
-                opening.remove(id);
-            }
+        if let Some(sessions) = &changes.opened_sessions {
+            sessions.release_reservations();
         }
         Ok((updated, out, changes, all))
     })
@@ -1229,41 +1226,45 @@ pub(super) async fn finish_turn(
         .lock_owned()
         .await;
     let active = lock(&server.bot_groups.active).remove(&job.session_id);
-    let deferred = match active {
-        Some(active)
-            if !active.deferred.is_empty()
-                && turn.status != TurnStatus::Interrupted
-                && !is_job_stopped_now(server, job).await =>
-        {
-            seats::fork_seats(server, live, active.deferred).await
-        }
-        _ => Ok(Vec::new()),
-    };
-    let job = job.clone();
-    if let Err(err) = edit_room_snapshots(
-        server,
-        job.group_id.clone(),
-        job.thread_id.clone(),
-        guard,
-        deferred.as_ref().is_ok_and(|seats| !seats.is_empty()),
-        move |room| {
-            match deferred {
-                Ok(opened) if !opened.is_empty() => {
-                    room.open_seats(Some(&job), opened)?;
-                }
-                Err(err) => {
-                    let row = room.row(Some(job.root_seq), format!("分叉失败：{}", err.message))?;
-                    room.append(row);
-                }
-                _ => {}
+    SeatSessions::open(server, async |sessions| {
+        let deferred = match active {
+            Some(active)
+                if !active.deferred.is_empty()
+                    && turn.status != TurnStatus::Interrupted
+                    && !is_job_stopped_now(server, job).await =>
+            {
+                seats::fork_seats(server, live, &sessions, active.deferred).await
             }
-            room.finish(&job, turn, snapshot_seq)
-        },
-    )
-    .await
-    {
-        eprintln!("chui: failed to finish group turn: {}", err.message);
-    }
+            _ => Ok(Vec::new()),
+        };
+        let job = job.clone();
+        if let Err(err) = edit_room_snapshots(
+            server,
+            job.group_id.clone(),
+            job.thread_id.clone(),
+            guard,
+            deferred.as_ref().is_ok_and(|seats| !seats.is_empty()),
+            move |room| {
+                match deferred {
+                    Ok(opened) if !opened.is_empty() => {
+                        room.open_seats(Some(&job), opened, sessions)?;
+                    }
+                    Err(err) => {
+                        let row =
+                            room.row(Some(job.root_seq), format!("分叉失败：{}", err.message))?;
+                        room.append(row);
+                    }
+                    _ => {}
+                }
+                room.finish(&job, turn, snapshot_seq)
+            },
+        )
+        .await
+        {
+            eprintln!("chui: failed to finish group turn: {}", err.message);
+        }
+    })
+    .await;
 }
 
 pub(super) async fn end_job(

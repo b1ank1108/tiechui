@@ -243,7 +243,7 @@ enum ForkTarget {
         item_id: String,
     },
     #[cfg(feature = "workspace")]
-    Seat,
+    Seat(Arc<bot_groups::SeatSessions>),
 }
 
 struct RuntimeReload {
@@ -3934,18 +3934,16 @@ impl Server {
         let item = match &target {
             ForkTarget::Client { item_id, .. } => Some(item_id.clone()),
             #[cfg(feature = "workspace")]
-            ForkTarget::Seat => None,
+            ForkTarget::Seat(_) => None,
         };
         let (store, end, origin) = self.fork_source(live, item).await?;
         let home = self.home.clone();
-        #[cfg(feature = "workspace")]
-        let groups = self.bot_groups.clone();
         let (forked, inherited, holder) = blocking(move |cancel| {
             let copy = || store.fork(&end, cancel);
             let (fork, holder) = match target {
                 ForkTarget::Client { client_id, .. } => (copy(), AttachHolder::Open(client_id)),
                 #[cfg(feature = "workspace")]
-                ForkTarget::Seat => (groups.create_seat_session(copy), AttachHolder::Reload(None)),
+                ForkTarget::Seat(sessions) => (sessions.create(copy), AttachHolder::Reload(None)),
             };
             let fork = fork.map_err(|e| e.to_string())?;
             let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);

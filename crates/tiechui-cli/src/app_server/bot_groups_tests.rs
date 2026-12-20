@@ -1269,6 +1269,86 @@ fn room_files(group: &BotGroupRecord) -> std::collections::BTreeMap<std::path::P
         .collect()
 }
 
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_open_failure_leaves_nothing() {
+    use tiechui_runtime::fake::{LOG_ENV, SCRIPT_ENV};
+
+    let Some(home) = super::tests::isolated_home_child_with(
+        "TC_SEAT_OPEN_FAILURE_HOME",
+        "app_server::bot_groups_tests::seat_open_failure_leaves_nothing",
+        |cmd, home| {
+            // The first fake start appends its log to the script, so the second cannot parse it.
+            let script = home.join("one-shot.json");
+            std::fs::write(&script, "{}\n").unwrap();
+            cmd.env(SCRIPT_ENV, &script).env(LOG_ENV, &script);
+        },
+    ) else {
+        return;
+    };
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("源席位答复"), sse_chat("重试完成")])
+            .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    send_group_turn(&mut client, &group.id, None, "@开发 第一次评审").await;
+    set_group_model(&mut client, &group, &dev.id, "fake", "fake-small").await;
+    let sessions = tiechui_session::session_dir(&home, &dev.path).unwrap();
+    let session_files = || {
+        std::fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = session_files();
+    let room = room_files(&group);
+    let server = client.server_clone();
+    let ids = server.bot_groups.group_session_ids(&home);
+    let err = client
+        .call(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":group.id,"kind":"batch","from_seat_id":dev.id,"briefs":["甲","乙"]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("one-shot.json"),
+        "{err}"
+    );
+    let log = std::fs::read_to_string(home.join("one-shot.json")).unwrap();
+    assert_eq!(log.matches("start resume=").count(), 1, "{log}");
+    for cwd in [&dev.path, &home.join("bot-groups")] {
+        let listed: Vec<SessionSummary> = client
+            .call_ok("session/list", json!({"cwd":cwd,"archived":true}))
+            .await;
+        assert!(listed.is_empty(), "{listed:?}");
+    }
+    assert_eq!(room_files(&group), room);
+    assert_eq!(session_files(), before, "failed batch left session files");
+    assert_eq!(server.bot_groups.group_session_ids(&home), ids);
+    assert!(
+        super::lock(&server.sessions)
+            .keys()
+            .all(|id| ids.contains(id)),
+        "failed batch left a live session"
+    );
+
+    set_group_model(&mut client, &group, &dev.id, "chui", "fixture/m1").await;
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"重试"}),
+        )
+        .await;
+    assert_eq!(
+        opened.group.members[2].derived.as_ref().unwrap().name,
+        "开发-1"
+    );
+    wait_group_settled(&mut client, &group.id, None).await;
+    client.close().await;
+}
+
 #[tokio::test]
 async fn seat_open_rejects() {
     let Some(home) = isolated_home_child(
