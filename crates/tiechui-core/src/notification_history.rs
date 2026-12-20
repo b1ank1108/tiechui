@@ -16,7 +16,7 @@ pub(super) struct TurnUsage {
 pub(super) fn replay(turns: &mut Vec<Turn>, usage: &mut Vec<TurnUsage>, entry: &Entry) -> bool {
     match &entry.kind {
         EntryKind::CustomMessage { details, .. } => {
-            let Some(turn) = notification_turn(entry, details) else {
+            let Some(turn) = build_notification_turn(entry, details) else {
                 return false;
             };
             turns.push(turn);
@@ -72,10 +72,6 @@ pub fn build_notification_turn(entry: &Entry, details: &serde_json::Value) -> Op
         TurnStatus::Completed
     };
     Some(new_turn(entry, status, vec![notice.into_item()]))
-}
-
-fn notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn> {
-    build_notification_turn(entry, details)
 }
 
 fn settle(
