@@ -157,6 +157,7 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
         id: "bg-1".into(),
         name: "Alpha Team".into(),
         slug: "alpha-team".into(),
+        model_overrides: Default::default(),
         members: vec![
             BotGroupMember {
                 bot_id: "b1".into(),
@@ -246,6 +247,7 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
             completed_at: None,
             frozen_turn: None,
             mention_spans: Vec::new(),
+            handoff: None,
         }],
         mention_spans: Vec::new(),
     };

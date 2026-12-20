@@ -66,8 +66,8 @@ use tiechui_model::Role;
 use tiechui_protocol::app::*;
 use tiechui_protocol::rpc::{self, Id, JsonRpcMessage};
 use tiechui_protocol::{
-    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeOptions,
-    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId, TurnId,
+    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeHandoff,
+    RuntimeOptions, RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId, TurnId,
 };
 use tiechui_runtime::{
     Open as ExternalOpen, Registry, SessionConfig, SessionHistory, SessionOrigin, starts_turn,
@@ -222,15 +222,25 @@ pub(super) struct HolderLease {
     started_here: bool,
 }
 
-struct OpenWaiter {
-    client_id: u64,
-    ready: oneshot::Sender<Result<HolderLease, rpc::Error>>,
+enum OpenWaiter {
+    Client {
+        client_id: u64,
+        ready: oneshot::Sender<Result<HolderLease, rpc::Error>>,
+    },
+    #[cfg(feature = "workspace")]
+    Group(oneshot::Sender<Result<Arc<Live>, rpc::Error>>),
 }
 
 #[derive(Clone, Copy)]
 enum AttachHolder {
     Open(u64),
     Reload(Option<u64>),
+}
+
+struct RuntimeReload {
+    epoch: SessionEpoch,
+    projection: Arc<Mutex<Projection>>,
+    initiator: Option<u64>,
 }
 
 struct DetachedSessions {
@@ -2150,8 +2160,8 @@ impl Server {
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         match runtime {
-            Some(runtime) => {
-                self.start_external(
+            Some(runtime) => self
+                .start_external(
                     runtime,
                     ExternalOpen::New {
                         cwd,
@@ -2163,7 +2173,7 @@ impl Server {
                     holder,
                 )
                 .await
-            }
+                .map(|(thread, live, _)| (thread, live)),
             None => {
                 validate_option_capabilities(
                     tiechui_protocol::DEFAULT_RUNTIME,
@@ -2232,19 +2242,19 @@ impl Server {
         path: PathBuf,
         bot: &BotRecord,
         shutdown: &CancellationToken,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
         if let Some((_, existing)) = self.by_path(&path) {
             wait_live_not_busy(&existing, shutdown).await;
             if shutdown.is_cancelled() {
                 return Err(internal("server shutting down"));
             }
         }
-        let stored_mode = stored_permission_mode_opt(&path).await;
+        let stored = stored_group_session(&path, &bot.runtime).await?;
         let reload_mode = resolve_group_session_mode_override(
             &self.home,
             &bot.path,
             bot.permission_mode.as_deref(),
-            stored_mode.as_deref(),
+            stored.mode.as_deref(),
         )
         .await;
         let (default_model, default_thinking) = if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME
@@ -2253,69 +2263,185 @@ impl Server {
         } else {
             (None, None)
         };
-        let desired_model = bot
-            .model
-            .as_deref()
-            .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
-            .or(default_model);
-        let desired_thinking = bot.thinking.or(default_thinking);
-        let (thread, live) = match self.by_path(&path) {
-            Some((thread, live)) => {
-                if !lock(&live.projection).busy()
-                    && let Some(next_mode) = reload_mode
-                {
-                    let reloaded = self.reload_with_mode(&thread, Some(next_mode)).await?;
-                    (thread, reloaded)
-                } else {
-                    (thread, live)
-                }
-            }
-            None => {
-                if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME {
-                    sync_unopened_bot_session_model(&path, desired_model.as_deref()).await?;
-                }
-                let options = Options {
-                    mode: reload_mode.or_else(|| bot.permission_mode.clone()),
-                    ..Default::default()
-                };
-                self.start(
-                    options,
-                    Open::Path(path),
-                    SessionEpoch(0),
-                    None,
-                    AttachHolder::Reload(None),
-                )
-                .await?
-            }
+        let config = SessionConfigParams {
+            model: bot
+                .model
+                .as_deref()
+                .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
+                .or(default_model),
+            thinking: bot.thinking.or(default_thinking),
+            runtime_options: bot.runtime_options.clone(),
+            mode: reload_mode,
         };
-        if !lock(&live.projection).busy() {
-            let (cur_model, cur_thinking, cur_thinking_levels) =
-                current_session_model_thinking(&live);
-            let model_override = desired_model.filter(|m| cur_model.as_deref() != Some(m.as_str()));
-            let thinking_override = desired_thinking.filter(|&target| {
-                model_override.is_some()
-                    || cur_thinking
-                        != Some(tiechui_protocol::ThinkingLevel::clamp(
-                            target,
-                            &cur_thinking_levels,
-                        ))
-            });
-            let runtime_options = bot.runtime_options.clone().filter(|options| {
-                model_override.is_some()
-                    || lock(&live.projection)
-                        .runtime_options()
-                        .is_none_or(|current| current.with_patch(options) != *current)
-            });
-            self.apply_reopen_overrides(
-                &thread,
-                &live,
-                model_override,
-                thinking_override,
-                runtime_options,
+        let existing = self
+            .join_or_reserve_open(
+                &path,
+                || Ok(self.by_path(&path).map(|(_, live)| live)),
+                OpenWaiter::Group,
             )
             .await?;
+        let (thread, live, handoff) = if let Some(live) = existing {
+            self.reopen_group_session(live, &bot.runtime, &config)
+                .await?
+        } else {
+            let opened = self.start_group_session(&path, bot, stored, &config).await;
+            self.finish_open(&path, opened.as_ref().map(|(_, live, _)| live));
+            opened?
+        };
+        self.apply_group_overrides(&live, config).await?;
+        Ok((thread, live, handoff))
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn reopen_group_session(
+        self: &Arc<Self>,
+        live: Arc<Live>,
+        runtime: &str,
+        config: &SessionConfigParams,
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+        let thread = live.thread_id.clone();
+        let (mut live, handoff) = if live.runtime != runtime {
+            let (_, handoff) = self
+                .switch_runtime(None, &thread, runtime.to_owned(), config.model.clone())
+                .await?;
+            (self.live(&thread)?, handoff)
+        } else {
+            (live, None)
+        };
+        if !lock(&live.projection).busy()
+            && let Some(next_mode) = &config.mode
+        {
+            live = self
+                .reload_with_mode(&thread, Some(next_mode.clone()))
+                .await?;
         }
-        Ok((thread, live))
+        Ok((thread, live, handoff))
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn start_group_session(
+        self: &Arc<Self>,
+        path: &Path,
+        bot: &BotRecord,
+        stored: StoredGroupSession,
+        config: &SessionConfigParams,
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+        if stored.runtime != bot.runtime {
+            let _guard = self.reloading.lock().await;
+            self.require_handoff(&stored.runtime)?;
+            self.require_handoff(&bot.runtime)?;
+            self.check_runtime_available(&bot.runtime).await?;
+            let origin = SessionOrigin::Switch {
+                from_runtime: stored.runtime,
+                from_thread_id: stored.external_id,
+            };
+            let switch = SessionConfigParams {
+                model: config.model.clone(),
+                mode: config.mode.clone(),
+                ..Default::default()
+            };
+            let switched = self
+                .start_switched_runtime(path, &bot.runtime, switch, origin, None)
+                .await?;
+            self.notify("sessions/changed", Value::Null);
+            return Ok(switched);
+        }
+        if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME {
+            sync_unopened_bot_session_model(path, config.model.as_deref()).await?;
+        }
+        let options = Options {
+            mode: config.mode.clone().or_else(|| bot.permission_mode.clone()),
+            ..Default::default()
+        };
+        let (thread, live) = self
+            .start(
+                options,
+                Open::Path(path.to_path_buf()),
+                SessionEpoch(0),
+                None,
+                AttachHolder::Reload(None),
+            )
+            .await?;
+        Ok((thread, live, None))
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn apply_group_overrides(
+        &self,
+        live: &Arc<Live>,
+        config: SessionConfigParams,
+    ) -> Result<(), rpc::Error> {
+        if lock(&live.projection).busy() {
+            return Ok(());
+        }
+        let (cur_model, cur_thinking, cur_thinking_levels) = current_session_model_thinking(live);
+        let model_override = config
+            .model
+            .filter(|m| cur_model.as_deref() != Some(m.as_str()));
+        let thinking_override = config.thinking.filter(|&target| {
+            model_override.is_some()
+                || cur_thinking
+                    != Some(tiechui_protocol::ThinkingLevel::clamp(
+                        target,
+                        &cur_thinking_levels,
+                    ))
+        });
+        let runtime_options = config.runtime_options.filter(|options| {
+            model_override.is_some()
+                || lock(&live.projection)
+                    .runtime_options()
+                    .is_none_or(|current| current.with_patch(options) != *current)
+        });
+        self.apply_reopen_overrides(
+            &live.thread_id,
+            live,
+            model_override,
+            thinking_override,
+            runtime_options,
+        )
+        .await
+    }
+
+    async fn join_or_reserve_open<T>(
+        &self,
+        path: &Path,
+        existing: impl FnOnce() -> Result<Option<T>, rpc::Error>,
+        waiter: impl FnOnce(oneshot::Sender<Result<T, rpc::Error>>) -> OpenWaiter,
+    ) -> Result<Option<T>, rpc::Error> {
+        let receiver = {
+            let mut opening = lock(&self.opening);
+            if let Some(waiters) = opening.get_mut(path) {
+                let (ready, receiver) = oneshot::channel();
+                waiters.push(waiter(ready));
+                receiver
+            } else {
+                let live = existing()?;
+                if live.is_none() {
+                    opening.insert(path.to_owned(), Vec::new());
+                }
+                return Ok(live);
+            }
+        };
+        receiver.await.map_err(internal)?.map(Some)
+    }
+
+    fn finish_open(&self, path: &Path, opened: Result<&Arc<Live>, &rpc::Error>) {
+        let waiters = lock(&self.opening).remove(path).unwrap_or_default();
+        for waiter in waiters {
+            match waiter {
+                OpenWaiter::Client { client_id, ready } => {
+                    let lease = opened.map_err(Clone::clone).and_then(|live| {
+                        self.acquire_existing_by_path(&live.path, client_id)?
+                            .ok_or_else(|| internal("session ended"))
+                    });
+                    let _ = ready.send(lease);
+                }
+                #[cfg(feature = "workspace")]
+                OpenWaiter::Group(ready) => {
+                    let _ = ready.send(opened.cloned().map_err(Clone::clone));
+                }
+            }
+        }
     }
 
     async fn acquire_open_lease(
@@ -2324,23 +2450,16 @@ impl Server {
         path: PathBuf,
         mode: Option<String>,
     ) -> Result<HolderLease, rpc::Error> {
-        let waiting = {
-            let mut opening = lock(&self.opening);
-            if let Some(waiters) = opening.get_mut(&path) {
-                let (ready, receiver) = oneshot::channel();
-                waiters.push(OpenWaiter { client_id, ready });
-                Some(receiver)
-            } else if let Some(lease) = self.acquire_existing_by_path(&path, client_id)? {
-                return Ok(lease);
-            } else {
-                opening.insert(path.clone(), Vec::new());
-                None
-            }
-        };
-        if let Some(receiver) = waiting {
-            return receiver.await.map_err(internal)?;
+        if let Some(lease) = self
+            .join_or_reserve_open(
+                &path,
+                || self.acquire_existing_by_path(&path, client_id),
+                |ready| OpenWaiter::Client { client_id, ready },
+            )
+            .await?
+        {
+            return Ok(lease);
         }
-
         let started = self
             .start(
                 Options {
@@ -2353,16 +2472,7 @@ impl Server {
                 AttachHolder::Reload(Some(client_id)),
             )
             .await;
-        let waiters = lock(&self.opening).remove(&path).unwrap_or_default();
-        for waiter in waiters {
-            let lease = match &started {
-                Ok((_, live)) => self
-                    .acquire_existing_by_path(&live.path, waiter.client_id)
-                    .and_then(|lease| lease.ok_or_else(|| internal("session ended"))),
-                Err(error) => Err(error.clone()),
-            };
-            let _ = waiter.ready.send(lease);
-        }
+        self.finish_open(&path, started.as_ref().map(|(_, live)| live));
         let (thread, live) = started?;
         Ok(HolderLease {
             thread,
@@ -2484,7 +2594,8 @@ impl Server {
                     projection,
                     holder,
                 )
-                .await;
+                .await
+                .map(|(thread, live, _)| (thread, live));
         }
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
@@ -2607,7 +2718,7 @@ impl Server {
         epoch: SessionEpoch,
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
         let _opening_guard = match &open {
             ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
                 Some(self.retention_coordinator.begin_open(path.clone()))
@@ -2672,8 +2783,10 @@ impl Server {
             mcp_hot: None,
             subagents: None,
         };
-        self.attach(session, shutdown, epoch, projection, holder)
-            .await
+        let (thread, live) = self
+            .attach(session, shutdown, epoch, projection, holder)
+            .await?;
+        Ok((thread, live, opened.initial_handoff))
     }
 
     fn register_attached_session(
@@ -3006,7 +3119,10 @@ impl Server {
                 .await;
         }
         if let Op::SwitchRuntime { runtime, model } = op {
-            return self.switch_runtime(client_id, thread, runtime, model).await;
+            return self
+                .switch_runtime(Some(client_id), thread, runtime, model)
+                .await
+                .map(|(result, _)| result);
         }
         if let Op::Branch { ref entry_id } = op {
             let live = self.live(thread)?;
@@ -3019,24 +3135,17 @@ impl Server {
 
     async fn switch_runtime(
         self: &Arc<Self>,
-        client_id: u64,
+        initiator: Option<u64>,
         thread: &ThreadId,
         target: String,
         model: Option<String>,
-    ) -> Result<SubmitResult, rpc::Error> {
+    ) -> Result<(SubmitResult, Option<RuntimeHandoff>), rpc::Error> {
         let target = if target.trim().is_empty() {
             tiechui_protocol::DEFAULT_RUNTIME.to_owned()
         } else {
             target.trim().to_owned()
         };
-        let target_caps = self
-            .runtimes
-            .capabilities(&target)
-            .ok_or_else(|| invalid(format!("unknown runtime {target}")))?;
-        if !target_caps.handoff {
-            return Err(unsupported(&target, "switch_runtime"));
-        }
-
+        self.require_handoff(&target)?;
         let guard = self.reloading.lock().await;
         let live = self.live(thread)?;
         if !live.capabilities.handoff {
@@ -3059,16 +3168,41 @@ impl Server {
                             model: parsed.model.0,
                         },
                     )
-                    .await;
+                    .await
+                    .map(|result| (result, None));
             }
             let id = self.next_submission_id();
-            return Ok(SubmitResult { submission_id: id });
+            return Ok((SubmitResult { submission_id: id }, None));
         }
 
+        self.check_runtime_available(&target).await?;
+        let origin = SessionOrigin::Switch {
+            from_runtime: live.runtime.clone(),
+            from_thread_id: live.external_id.clone(),
+        };
+        let handoff = self
+            .replace_runtime(initiator, &live, &target, model, origin, guard)
+            .await?;
+        let submission_id = self.next_submission_id();
+        Ok((SubmitResult { submission_id }, handoff))
+    }
+
+    fn require_handoff(&self, runtime: &str) -> Result<(), rpc::Error> {
+        let caps = self
+            .runtimes
+            .capabilities(runtime)
+            .ok_or_else(|| invalid(format!("unknown runtime {runtime}")))?;
+        if !caps.handoff {
+            return Err(unsupported(runtime, "switch_runtime"));
+        }
+        Ok(())
+    }
+
+    async fn check_runtime_available(&self, target: &str) -> Result<(), rpc::Error> {
         if target != tiechui_protocol::DEFAULT_RUNTIME {
             let driver = self
                 .runtimes
-                .driver(&target)
+                .driver(target)
                 .ok_or_else(|| invalid(format!("unknown runtime {target}")))?
                 .clone();
             let probe = driver.probe(self.runtimes.launch()).await;
@@ -3081,41 +3215,42 @@ impl Server {
             }
         }
 
-        let origin = SessionOrigin::Switch {
-            from_runtime: live.runtime.clone(),
-            from_thread_id: live.external_id.clone(),
-        };
-        self.replace_runtime(client_id, &live, &target, model, origin, guard)
-            .await?;
-        Ok(SubmitResult {
-            submission_id: self.next_submission_id(),
-        })
+        Ok(())
     }
 
     async fn replace_runtime(
         self: &Arc<Self>,
-        client_id: u64,
+        initiator: Option<u64>,
         live: &Live,
         target: &str,
         model: Option<String>,
         origin: SessionOrigin,
         guard: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<(), rpc::Error> {
+    ) -> Result<Option<RuntimeHandoff>, rpc::Error> {
         live.wait_for_end_snapshots().await;
         let thread = &live.thread_id;
         let path = live.path.clone();
         let projection = live.projection.clone();
         let epoch = SessionEpoch(lock(&projection).epoch().0 + 1);
-        let carried = live.clients_for_reload(Some(client_id))?;
+        let carried = live.clients_for_reload(initiator)?;
         let _switch_guard = self.retention_coordinator.begin_open(path.clone());
         self.force_close(thread).await;
 
+        let reload = RuntimeReload {
+            epoch,
+            projection: projection.clone(),
+            initiator,
+        };
+        let config = SessionConfigParams {
+            model,
+            ..Default::default()
+        };
         let started = self
-            .start_switched_runtime(live, target, model, origin, epoch, client_id)
+            .start_switched_runtime(&path, target, config, origin, Some(reload))
             .await;
 
-        let reloaded = match started {
-            Ok(reloaded) => reloaded,
+        let (_, reloaded, handoff) = match started {
+            Ok(started) => started,
             Err(error) => {
                 // Best-effort restore of the previous runtime so the session stays open.
                 let restore_epoch = SessionEpoch(epoch.0 + 1);
@@ -3125,12 +3260,11 @@ impl Server {
                         Open::Path(path.clone()),
                         restore_epoch,
                         Some(projection),
-                        AttachHolder::Reload(Some(client_id)),
+                        AttachHolder::Reload(initiator),
                     )
                     .await
                 {
-                    let _ =
-                        self.merge_reloaded_clients(thread, &restored, carried, Some(client_id));
+                    let _ = self.merge_reloaded_clients(thread, &restored, carried, initiator);
                 }
                 return Err(error);
             }
@@ -3138,7 +3272,7 @@ impl Server {
 
         drop(_switch_guard);
         let (should_close, needs_block_sync) =
-            self.merge_reloaded_clients(thread, &reloaded, carried, Some(client_id));
+            self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
         drop(guard);
         if should_close {
             shutdown_live(reloaded).await;
@@ -3157,30 +3291,32 @@ impl Server {
             },
         );
         self.notify("sessions/changed", Value::Null);
-        Ok(())
+        Ok(handoff)
     }
 
     async fn start_switched_runtime(
         self: &Arc<Self>,
-        live: &Live,
+        path: &Path,
         target: &str,
-        model: Option<String>,
+        config: SessionConfigParams,
         origin: SessionOrigin,
-        epoch: SessionEpoch,
-        client_id: u64,
-    ) -> Result<Arc<Live>, rpc::Error> {
-        let holder = AttachHolder::Reload(Some(client_id));
-        let from_runtime = &live.runtime;
-        let path = &live.path;
-        let projection = live.projection.clone();
-        if target == tiechui_protocol::DEFAULT_RUNTIME {
+        reload: Option<RuntimeReload>,
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+        let (epoch, projection, initiator) = match reload {
+            Some(r) => (r.epoch, Some(r.projection), r.initiator),
+            None => (SessionEpoch(0), None, None),
+        };
+        let holder = AttachHolder::Reload(initiator);
+        if target == tiechui_protocol::DEFAULT_RUNTIME
+            && let SessionOrigin::Switch {
+                from_runtime,
+                from_thread_id,
+            } = origin
+        {
             let path_buf = path.to_path_buf();
-            let from_rt = from_runtime.to_owned();
-            blocking(move |cancel| {
+            let from_rt = from_runtime.clone();
+            let handoff = blocking(move |cancel| {
                 let mut store = SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
-                let from_thread_id = (from_rt != tiechui_protocol::DEFAULT_RUNTIME)
-                    .then(|| tiechui_runtime::external_id_for(&store, &from_rt))
-                    .flatten();
                 let handoff = tiechui_runtime::handoff::build_handoff(
                     &store,
                     &from_rt,
@@ -3189,29 +3325,20 @@ impl Server {
                     None,
                     true,
                 );
-                store
-                    .append(
-                        tiechui_session::runtime_switch_entry(
-                            &from_rt,
-                            tiechui_protocol::DEFAULT_RUNTIME,
-                        ),
-                        cancel,
-                    )
-                    .map_err(|e| e.to_string())?;
-                if let Some(handoff) = handoff {
-                    store
-                        .append(tiechui_runtime::handoff_entry(&handoff), cancel)
-                        .map_err(|e| e.to_string())?;
-                }
-                tiechui_session::update_meta(&path_buf, |meta| {
-                    meta.runtime = Some(tiechui_protocol::DEFAULT_RUNTIME.into());
-                })
+                persist_runtime_switch(
+                    &mut store,
+                    &from_rt,
+                    tiechui_protocol::DEFAULT_RUNTIME,
+                    handoff.as_ref(),
+                    cancel,
+                )
                 .map_err(|e| e.to_string())?;
-                Ok(())
+                Ok(handoff)
             })
             .await?;
             let options = Options {
-                model,
+                model: config.model,
+                mode: config.mode,
                 ..Default::default()
             };
             match self
@@ -3219,56 +3346,43 @@ impl Server {
                     options,
                     Open::Path(path.to_path_buf()),
                     epoch,
-                    Some(projection),
+                    projection,
                     holder,
                 )
                 .await
             {
-                Ok((_, live)) => Ok(live),
+                Ok((thread, live)) => Ok((thread, live, handoff)),
                 Err(error) => {
                     let path_buf = path.to_path_buf();
-                    let from_rt = from_runtime.to_owned();
                     let _ = blocking(move |cancel| {
                         let mut store =
                             SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
-                        store
-                            .append(
-                                tiechui_session::runtime_switch_entry(
-                                    tiechui_protocol::DEFAULT_RUNTIME,
-                                    &from_rt,
-                                ),
-                                cancel,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        tiechui_session::update_meta(&path_buf, |meta| {
-                            meta.runtime = Some(from_rt);
-                        })
-                        .map_err(|e| e.to_string())?;
-                        Ok(())
+                        persist_runtime_switch(
+                            &mut store,
+                            tiechui_protocol::DEFAULT_RUNTIME,
+                            &from_runtime,
+                            None,
+                            cancel,
+                        )
+                        .map_err(|e| e.to_string())
                     })
                     .await;
                     Err(error)
                 }
             }
         } else {
-            let params = SessionConfigParams {
-                model,
-                ..Default::default()
-            };
-            let (_, live) = self
-                .start_external(
-                    target,
-                    ExternalOpen::From {
-                        path: path.clone(),
-                        origin,
-                    },
-                    params,
-                    epoch,
-                    Some(projection),
-                    holder,
-                )
-                .await?;
-            Ok(live)
+            self.start_external(
+                target,
+                ExternalOpen::From {
+                    path: path.to_path_buf(),
+                    origin,
+                },
+                config,
+                epoch,
+                projection,
+                holder,
+            )
+            .await
         }
     }
 
@@ -3835,8 +3949,8 @@ impl Server {
         let external = origin.is_some();
         let mut started = match (inherited, origin) {
             (Err(error), _) => Err(internal(error)),
-            (Ok(()), Some(origin)) => {
-                self.start_external(
+            (Ok(()), Some(origin)) => self
+                .start_external(
                     runtime,
                     ExternalOpen::From {
                         path: forked.clone(),
@@ -3848,7 +3962,7 @@ impl Server {
                     holder,
                 )
                 .await
-            }
+                .map(|(thread, live, _)| (thread, live)),
             (Ok(()), None) => {
                 self.start(
                     Options::default(),
@@ -3907,7 +4021,7 @@ impl Server {
                 .await
                 .map_err(internal)?
             {
-                self.replace_runtime(client_id, live, &live.runtime, None, origin, guard)
+                self.replace_runtime(Some(client_id), live, &live.runtime, None, origin, guard)
                     .await?;
             } else {
                 let watermark = live.state.watermark();
@@ -4364,6 +4478,20 @@ fn check_switch_safety(live: &Live, target: SwitchTarget) -> Result<(), &'static
     Ok(())
 }
 
+fn persist_runtime_switch(
+    store: &mut SessionStore,
+    from: &str,
+    to: &str,
+    handoff: Option<&RuntimeHandoff>,
+    cancel: &CancellationToken,
+) -> Result<(), tiechui_session::SessionError> {
+    store.append(tiechui_session::runtime_switch_entry(from, to), cancel)?;
+    if let Some(handoff) = handoff {
+        store.append(tiechui_runtime::handoff_entry(handoff), cancel)?;
+    }
+    tiechui_session::update_meta(store.path(), |meta| meta.runtime = Some(to.to_owned()))
+}
+
 async fn stored_external_runtime(path: &Path) -> Result<Option<String>, rpc::Error> {
     let path = path.to_owned();
     let runtime = blocking(move |cancel| {
@@ -4376,15 +4504,30 @@ async fn stored_external_runtime(path: &Path) -> Result<Option<String>, rpc::Err
 }
 
 #[cfg(feature = "workspace")]
-async fn stored_permission_mode_opt(path: &Path) -> Option<String> {
+struct StoredGroupSession {
+    runtime: String,
+    external_id: Option<String>,
+    mode: Option<String>,
+}
+
+#[cfg(feature = "workspace")]
+async fn stored_group_session(path: &Path, target: &str) -> Result<StoredGroupSession, rpc::Error> {
     let path = path.to_owned();
+    let target = target.to_owned();
     blocking(move |cancel| {
         let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-        Ok(tiechui_session::stored_permission_mode(&store).map(str::to_owned))
+        let runtime = tiechui_session::stored_runtime(&store)
+            .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.to_owned());
+        let external_id = (runtime != target && runtime != tiechui_protocol::DEFAULT_RUNTIME)
+            .then(|| tiechui_runtime::external_id_for(&store, &runtime))
+            .flatten();
+        Ok(StoredGroupSession {
+            runtime,
+            external_id,
+            mode: tiechui_session::stored_permission_mode(&store).map(str::to_owned),
+        })
     })
     .await
-    .ok()
-    .flatten()
 }
 
 #[cfg(feature = "workspace")]
@@ -5128,6 +5271,14 @@ pub(super) mod tests {
         marker: &str,
         test_name: &str,
     ) -> Option<PathBuf> {
+        isolated_home_child_with(marker, test_name, |_, _| {})
+    }
+
+    pub(in crate::app_server) fn isolated_home_child_with(
+        marker: &str,
+        test_name: &str,
+        configure: impl FnOnce(&mut std::process::Command, &Path),
+    ) -> Option<PathBuf> {
         if let Some(home) = std::env::var_os(marker) {
             return Some(PathBuf::from(home));
         }
@@ -5141,6 +5292,7 @@ pub(super) mod tests {
             ("TIECHUI_HOME", home.as_os_str()),
             ("HOME", dir.path().as_os_str()),
         ]);
+        configure(&mut cmd, &home);
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
