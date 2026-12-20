@@ -160,9 +160,63 @@ struct ImageMetaCacheEntry {
     height: Option<u32>,
 }
 
+pub(super) struct DeferredPayloadBatch {
+    tool_outputs: Vec<(ItemId, Value, bool)>,
+    images: Vec<(ItemId, u32, String)>,
+}
+
+impl DeferredPayloadBatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.tool_outputs.is_empty() && self.images.is_empty()
+    }
+
+    pub(super) fn compute(self) -> ComputedDeferredPayloads {
+        let mut deferred_tool_outputs = Vec::new();
+        for (call_id, output, is_error) in self.tool_outputs {
+            let serialized_len = serde_json::to_vec(&output).map_or(0, |bytes| bytes.len());
+            if serialized_len > DEFER_OUTPUT_THRESHOLD_BYTES {
+                let preview = build_deferred_tool_output_preview(&output, is_error, serialized_len);
+                deferred_tool_outputs.push((
+                    call_id,
+                    Some(DeferredToolCacheEntry {
+                        preview,
+                        total_bytes: serialized_len as u64,
+                    }),
+                ));
+            } else {
+                deferred_tool_outputs.push((call_id, None));
+            }
+        }
+        let image_meta = self
+            .images
+            .into_iter()
+            .map(|(item_id, image_idx, data)| {
+                let (byte_len, width, height) = tiechui_tools::image::inspect_base64_image(&data);
+                (
+                    (item_id, image_idx),
+                    ImageMetaCacheEntry {
+                        byte_len,
+                        width,
+                        height,
+                    },
+                )
+            })
+            .collect();
+        ComputedDeferredPayloads {
+            deferred_tool_outputs,
+            image_meta,
+        }
+    }
+}
+
+pub(super) struct ComputedDeferredPayloads {
+    deferred_tool_outputs: Vec<(ItemId, Option<DeferredToolCacheEntry>)>,
+    image_meta: Vec<((ItemId, u32), ImageMetaCacheEntry)>,
+}
+
 #[derive(Default)]
 struct PayloadCache {
-    deferred_tool_outputs: HashMap<ItemId, DeferredToolCacheEntry>,
+    deferred_tool_outputs: HashMap<ItemId, Option<DeferredToolCacheEntry>>,
     image_meta: HashMap<(ItemId, u32), ImageMetaCacheEntry>,
 }
 
@@ -419,6 +473,36 @@ impl Projection {
         self.core.runtime_options()
     }
 
+    pub(super) fn collect_uncached_deferred_payloads(
+        &self,
+        opts: SnapshotOptions,
+    ) -> DeferredPayloadBatch {
+        let mut batch = DeferredPayloadBatch {
+            tool_outputs: Vec::new(),
+            images: Vec::new(),
+        };
+        if !opts.defer_outputs && !opts.defer_images {
+            return batch;
+        }
+        self.core.visit_items(&mut |item| {
+            visit_item(item, &mut |known| {
+                collect_uncached_known_item(known, opts, &self.payload_cache, &mut batch);
+            });
+        });
+        batch
+    }
+
+    pub(super) fn install_deferred_payloads(&mut self, computed: ComputedDeferredPayloads) {
+        for (call_id, entry) in computed.deferred_tool_outputs {
+            self.payload_cache
+                .deferred_tool_outputs
+                .insert(call_id, entry);
+        }
+        for (key, meta) in computed.image_meta {
+            self.payload_cache.image_meta.insert(key, meta);
+        }
+    }
+
     pub fn snapshot_with_options(&mut self, opts: SnapshotOptions) -> Vec<Event> {
         let mut events = self.snapshot();
         if !opts.defer_outputs && !opts.defer_images {
@@ -575,6 +659,51 @@ fn defer_item_payload(item: &mut Item, opts: SnapshotOptions, cache: &mut Payloa
     }
 }
 
+fn collect_uncached_user_images(
+    id: &ItemId,
+    content: &[InputContent],
+    cache: &PayloadCache,
+    batch: &mut DeferredPayloadBatch,
+) {
+    let mut image_idx = 0_u32;
+    for part in content {
+        if let InputContent::Image { data, .. } = part {
+            if !cache.image_meta.contains_key(&(id.clone(), image_idx)) {
+                batch.images.push((id.clone(), image_idx, data.clone()));
+            }
+            image_idx += 1;
+        }
+    }
+}
+
+fn collect_uncached_known_item(
+    item: &KnownItem,
+    opts: SnapshotOptions,
+    cache: &PayloadCache,
+    batch: &mut DeferredPayloadBatch,
+) {
+    match item {
+        KnownItem::ToolResult {
+            call_id,
+            output,
+            is_error,
+            deferred,
+            ..
+        } if opts.defer_outputs
+            && !*deferred
+            && !cache.deferred_tool_outputs.contains_key(call_id) =>
+        {
+            batch
+                .tool_outputs
+                .push((call_id.clone(), output.clone(), *is_error));
+        }
+        KnownItem::UserMessage { id, content, .. } if opts.defer_images => {
+            collect_uncached_user_images(id, content, cache, batch);
+        }
+        _ => {}
+    }
+}
+
 fn defer_tool_result(
     call_id: &ItemId,
     output: &mut Value,
@@ -583,10 +712,12 @@ fn defer_tool_result(
     total_bytes: &mut Option<u64>,
     cache: &mut PayloadCache,
 ) {
-    if let Some(cached) = cache.deferred_tool_outputs.get(call_id) {
-        *output = cached.preview.clone();
-        *deferred = true;
-        *total_bytes = Some(cached.total_bytes);
+    if let Some(entry) = cache.deferred_tool_outputs.get(call_id) {
+        if let Some(cached) = entry {
+            *output = cached.preview.clone();
+            *deferred = true;
+            *total_bytes = Some(cached.total_bytes);
+        }
         return;
     }
     let serialized_len = serde_json::to_vec(&*output).map_or(0, |bytes| bytes.len());
@@ -595,14 +726,16 @@ fn defer_tool_result(
         let total = serialized_len as u64;
         cache.deferred_tool_outputs.insert(
             call_id.clone(),
-            DeferredToolCacheEntry {
+            Some(DeferredToolCacheEntry {
                 preview: preview.clone(),
                 total_bytes: total,
-            },
+            }),
         );
         *output = preview;
         *deferred = true;
         *total_bytes = Some(total);
+    } else {
+        cache.deferred_tool_outputs.insert(call_id.clone(), None);
     }
 }
 
@@ -1712,11 +1845,29 @@ mod tests {
         assert!(p.read_image(&ItemId("u-img".into()), 1).is_none());
         assert!(p.read_tool_output(&ItemId("missing".into())).is_none());
 
-        // Second deferred snapshot reuses cached previews & image dimensions cleanly.
-        let deferred_again = p.snapshot_with_options(SnapshotOptions {
+        // Pre-warming deferred payloads off-lock produces the exact same deferred snapshot
+        // and empties subsequent uncached batches.
+        let mut prewarmed = Projection::default();
+        prewarmed.apply(&full_events[0]);
+        let batch = prewarmed.collect_uncached_deferred_payloads(SnapshotOptions {
             defer_outputs: true,
             defer_images: true,
         });
-        assert_eq!(deferred_events, deferred_again);
+        assert!(!batch.is_empty());
+        let computed = batch.compute();
+        prewarmed.install_deferred_payloads(computed);
+        assert!(
+            prewarmed
+                .collect_uncached_deferred_payloads(SnapshotOptions {
+                    defer_outputs: true,
+                    defer_images: true,
+                })
+                .is_empty()
+        );
+        let prewarmed_events = prewarmed.snapshot_with_options(SnapshotOptions {
+            defer_outputs: true,
+            defer_images: true,
+        });
+        assert_eq!(deferred_events, prewarmed_events);
     }
 }

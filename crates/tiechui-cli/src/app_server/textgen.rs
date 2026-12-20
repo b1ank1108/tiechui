@@ -28,10 +28,9 @@ const REQUEST_CANCELLED_CODE: i64 = -32800;
 
 #[derive(Default)]
 pub(super) struct CancelRegistry {
+    in_flight: HashMap<(u64, String), usize>,
     by_rpc: HashMap<(u64, String), CancellationToken>,
     by_request_id: HashMap<String, (u64, CancellationToken)>,
-    #[cfg(feature = "workspace")]
-    finished_rpc: VecDeque<(u64, String)>,
     pre_cancelled_rpc: VecDeque<(u64, String)>,
     #[cfg(feature = "workspace")]
     pre_cancelled: VecDeque<String>,
@@ -54,7 +53,6 @@ fn push_bounded<T: PartialEq>(queue: &mut VecDeque<T>, item: T) {
     }
 }
 
-#[cfg(feature = "workspace")]
 fn take_queued<T: PartialEq>(queue: &mut VecDeque<T>, item: &T) -> bool {
     match queue.iter().position(|queued| queued == item) {
         Some(pos) => {
@@ -66,6 +64,23 @@ fn take_queued<T: PartialEq>(queue: &mut VecDeque<T>, item: &T) -> bool {
 }
 
 impl CancelRegistry {
+    pub(super) fn begin_rpc(&mut self, client_id: u64, rpc_id: &Id) {
+        let key = (client_id, rpc_key(rpc_id));
+        *self.in_flight.entry(key).or_insert(0) += 1;
+    }
+
+    pub(super) fn end_rpc(&mut self, client_id: u64, rpc_id: &Id) {
+        let key = (client_id, rpc_key(rpc_id));
+        if let Some(count) = self.in_flight.get_mut(&key) {
+            if *count > 1 {
+                *count -= 1;
+                return;
+            }
+            self.in_flight.remove(&key);
+        }
+        take_queued(&mut self.pre_cancelled_rpc, &key);
+    }
+
     #[cfg(feature = "workspace")]
     pub(super) fn register(
         &mut self,
@@ -76,7 +91,6 @@ impl CancelRegistry {
     ) -> CancellationToken {
         let token = parent.child_token();
         let key = (client_id, rpc_key(rpc_id));
-        take_queued(&mut self.finished_rpc, &key);
         let pre_rpc = take_queued(&mut self.pre_cancelled_rpc, &key);
         let pre_req =
             request_id.is_some_and(|id| take_queued(&mut self.pre_cancelled, &id.to_owned()));
@@ -95,9 +109,8 @@ impl CancelRegistry {
     #[cfg(feature = "workspace")]
     pub(super) fn finish(&mut self, client_id: u64, rpc_id: &Id, request_id: Option<&str>) {
         let key = (client_id, rpc_key(rpc_id));
-        if self.by_rpc.remove(&key).is_some() {
-            push_bounded(&mut self.finished_rpc, key);
-        }
+        self.by_rpc.remove(&key);
+        take_queued(&mut self.pre_cancelled_rpc, &key);
         if let Some(req_id) = request_id {
             self.by_request_id.remove(req_id);
         }
@@ -118,16 +131,13 @@ impl CancelRegistry {
             token.cancel();
             return;
         }
-        #[cfg(feature = "workspace")]
-        if take_queued(&mut self.finished_rpc, &key) {
-            return;
+        if self.in_flight.contains_key(&key) {
+            push_bounded(&mut self.pre_cancelled_rpc, key);
         }
-        push_bounded(&mut self.pre_cancelled_rpc, key);
     }
 
     pub(super) fn remove_client(&mut self, client_id: u64) {
-        #[cfg(feature = "workspace")]
-        self.finished_rpc.retain(|(owner, _)| *owner != client_id);
+        self.in_flight.retain(|(owner, _), _| *owner != client_id);
         self.pre_cancelled_rpc
             .retain(|(owner, _)| *owner != client_id);
         self.by_rpc.retain(|(owner, _), token| {
@@ -460,23 +470,45 @@ mod tests {
         let root = CancellationToken::new();
         let rpc_id = Id::Number(42);
 
+        // 1. Cancellable RPC runs and finishes, then receives late duplicate $/cancelRequest.
+        reg.begin_rpc(1, &rpc_id);
         let first = reg.register(1, &rpc_id, Some("req-1"), &root);
         assert!(!first.is_cancelled());
         reg.finish(1, &rpc_id, Some("req-1"));
+        reg.end_rpc(1, &rpc_id);
 
-        // Late $/cancelRequest for the already-finished rpc_id must be ignored.
+        reg.cancel_rpc(1, &rpc_id);
         reg.cancel_rpc(1, &rpc_id);
 
+        reg.begin_rpc(1, &rpc_id);
         let second = reg.register(1, &rpc_id, Some("req-2"), &root);
         assert!(
             !second.is_cancelled(),
-            "reused rpc_id must not be pre-cancelled by a stale late cancel"
+            "reused rpc_id must not be pre-cancelled by stale late cancels"
         );
+        reg.finish(1, &rpc_id, Some("req-2"));
+        reg.end_rpc(1, &rpc_id);
 
-        // A genuine early cancel before registration still cancels the upcoming rpc_id.
+        // 2. Non-cancellable RPC completes (never calls register), then gets a late cancel.
+        let non_cancel_id = Id::Number(77);
+        reg.begin_rpc(1, &non_cancel_id);
+        reg.end_rpc(1, &non_cancel_id);
+        reg.cancel_rpc(1, &non_cancel_id);
+
+        reg.begin_rpc(1, &non_cancel_id);
+        let reused = reg.register(1, &non_cancel_id, None, &root);
+        assert!(!reused.is_cancelled());
+        reg.finish(1, &non_cancel_id, None);
+        reg.end_rpc(1, &non_cancel_id);
+
+        // 3. Genuine early cancel arriving while request is in-flight (between begin_rpc and register)
+        //    still cancels the in-flight request.
         let early_id = Id::Number(99);
+        reg.begin_rpc(1, &early_id);
         reg.cancel_rpc(1, &early_id);
         let early = reg.register(1, &early_id, None, &root);
         assert!(early.is_cancelled());
+        reg.finish(1, &early_id, None);
+        reg.end_rpc(1, &early_id);
     }
 }

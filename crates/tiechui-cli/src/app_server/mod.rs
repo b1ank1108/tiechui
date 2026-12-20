@@ -257,6 +257,18 @@ struct DetachedSessions {
     to_sync: Vec<(ThreadId, Arc<Live>)>,
 }
 
+struct RpcInFlightGuard {
+    server: Arc<Server>,
+    client_id: u64,
+    rpc_id: Id,
+}
+
+impl Drop for RpcInFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.server.cancels).end_rpc(self.client_id, &self.rpc_id);
+    }
+}
+
 struct Live {
     thread_id: ThreadId,
     visuals: Option<tiechui_session::SessionVisuals>,
@@ -1439,11 +1451,17 @@ impl Server {
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         let inbound_seq = out.next_inbound_seq();
+        lock(&self.cancels).begin_rpc(client_id, &request.id);
         let server = self.clone();
         let out = out.clone();
         let params = request.params.map_or(Value::Null, |params| json!(params));
         tokio::spawn(async move {
             let _permit = permit;
+            let cancel_guard = RpcInFlightGuard {
+                server: server.clone(),
+                client_id,
+                rpc_id: request.id.clone(),
+            };
             server
                 .dispatch(
                     client_id,
@@ -1454,6 +1472,7 @@ impl Server {
                     params,
                 )
                 .await;
+            drop(cancel_guard);
             server.touch();
         });
     }
@@ -1485,7 +1504,8 @@ impl Server {
                 defer_images: parsed.defer_images,
             };
             let opened = self.open_session_snapshot(client_id, parsed).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, resume, options);
+            self.respond_opened_snapshot(client_id, out, id, opened, resume, options)
+                .await;
             return;
         }
         if matches!(
@@ -1493,7 +1513,8 @@ impl Server {
             "session/fork" | "session/reload" | "session/snapshot"
         ) {
             let (opened, options) = self.open_snapshot(client_id, method, params).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, None, options);
+            self.respond_opened_snapshot(client_id, out, id, opened, None, options)
+                .await;
             return;
         }
         #[cfg(feature = "workspace")]
@@ -1528,7 +1549,7 @@ impl Server {
         }
     }
 
-    fn respond_opened_snapshot(
+    async fn respond_opened_snapshot(
         self: &Arc<Self>,
         client_id: u64,
         out: &ClientOut,
@@ -1539,11 +1560,25 @@ impl Server {
     ) {
         match opened {
             Ok((live, changed)) => {
+                self.prewarm_deferred_payloads(&live, options).await;
                 if self.snapshot(client_id, out, id, &live, resume, options) && changed {
                     self.notify("sessions/changed", Value::Null);
                 }
             }
             Err(error) => self.respond(client_id, out, id, Err(error)),
+        }
+    }
+
+    async fn prewarm_deferred_payloads(&self, live: &Live, options: projection::SnapshotOptions) {
+        if !options.defer_outputs && !options.defer_images {
+            return;
+        }
+        let batch = lock(&live.projection).collect_uncached_deferred_payloads(options);
+        if batch.is_empty() {
+            return;
+        }
+        if let Ok(computed) = tokio::task::spawn_blocking(move || batch.compute()).await {
+            lock(&live.projection).install_deferred_payloads(computed);
         }
     }
 
