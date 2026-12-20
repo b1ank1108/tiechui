@@ -2048,8 +2048,14 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn summary(id: &str, cwd: &str, first: &str, modified_ago: u64, created_ago: u64) -> Summary {
-    let now = now_ms();
+fn summary_at(
+    now: u64,
+    id: &str,
+    cwd: &str,
+    first: &str,
+    modified_ago: u64,
+    created_ago: u64,
+) -> Summary {
     Summary {
         path: format!("/sessions/{id}.jsonl").into(),
         id: id.into(),
@@ -2061,6 +2067,10 @@ fn summary(id: &str, cwd: &str, first: &str, modified_ago: u64, created_ago: u64
         runtime: None,
         worktree: false,
     }
+}
+
+fn summary(id: &str, cwd: &str, first: &str, modified_ago: u64, created_ago: u64) -> Summary {
+    summary_at(now_ms(), id, cwd, first, modified_ago, created_ago)
 }
 
 /// The picker's screen, each row without trailing blanks.
@@ -2076,11 +2086,15 @@ fn reads(app: &mut App) -> (u64, Vec<Read>) {
     (batch.generation, batch.reads)
 }
 
-fn sessions() -> Vec<Summary> {
+fn sessions_at(now: u64) -> Vec<Summary> {
     vec![
-        summary("a1", "/work/app", "fix the login form", 5, 3 * 1440),
-        summary("b2", "/work/app", "write release notes", 120, 2),
+        summary_at(now, "a1", "/work/app", "fix the login form", 5, 3 * 1440),
+        summary_at(now, "b2", "/work/app", "write release notes", 120, 2),
     ]
+}
+
+fn sessions() -> Vec<Summary> {
+    sessions_at(now_ms())
 }
 
 #[test]
@@ -2453,14 +2467,28 @@ fn resume_layouts() {
         (88, 16, false),
         (40, 9, false),
     ] {
-        let mut listed = sessions();
-        listed.push(summary(
+        let now = now_ms();
+        let mut listed = sessions_at(now);
+        listed.push(summary_at(
+            now,
             "c3",
             "/work/app",
             "resume 界面还要美化一下，现在有点乱，标题很长的时候要按显示宽度截断",
             300,
             400,
         ));
+        let all_listed: Vec<Summary> = listed
+            .iter()
+            .cloned()
+            .chain([summary_at(
+                now,
+                "d4",
+                "/elsewhere/site",
+                "tune the build",
+                1,
+                1,
+            )])
+            .collect();
         let mut app = app_with(
             width,
             Options {
@@ -2476,7 +2504,7 @@ fn resume_layouts() {
             generation,
             Loaded::List {
                 all: false,
-                sessions: Ok(listed.clone()),
+                sessions: Ok(listed),
             },
         );
         app.loaded(
@@ -2503,11 +2531,7 @@ fn resume_layouts() {
                 generation,
                 Loaded::List {
                     all: true,
-                    sessions: Ok(listed
-                        .iter()
-                        .cloned()
-                        .chain([summary("d4", "/elsewhere/site", "tune the build", 1, 1)])
-                        .collect()),
+                    sessions: Ok(all_listed),
                 },
             );
         }

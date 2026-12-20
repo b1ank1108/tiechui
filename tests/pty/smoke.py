@@ -414,9 +414,8 @@ class Session:
 class Fixture:
     def __init__(self, name, replies, background="dark"):
         self.background = background
-        temp = ROOT / ".local/pty"
-        temp.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix=name + "-", dir=temp))
+        temp_base = Path("/tmp").resolve() if Path("/tmp").is_dir() else Path(tempfile.gettempdir()).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix="tc-pty-", dir=temp_base))
         self.home, self.cwd = self.root / "home", self.root / "work"
         self.home.mkdir()
         self.cwd.mkdir()
@@ -1954,6 +1953,12 @@ def rewind(f):
     s.exit()
 
 
+def wait_requests(s, f, count, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while len(f.mock.requests) < count and time.monotonic() < deadline:
+        s.pump(0.05)
+
+
 def compaction(f):
     f.config.write_text(f.config.read_text() + '\n[compaction]\nreserve_tokens=1000\nkeep_recent_tokens=40\n')
     s = f.start()
@@ -1962,6 +1967,7 @@ def compaction(f):
     following = "FOLLOWING_REQUEST " * 30
     s.command(old, "FIRST_COMPACTION_TURN")
     s.command(recent, "Auto-compacting")
+    wait_requests(s, f, 3)
     s.check(len(f.mock.requests) == 3, "Threshold did not issue exactly one summary request")
     summary = f.mock.requests[2]
     s.check(not summary.get("tools"), "Summary request included tools")
@@ -1974,6 +1980,8 @@ def compaction(f):
             "Next request lost the summary or kept messages")
     s.check("ANCIENT_HISTORY" not in request, "Next request retained compacted messages")
     s.command("/compact preserve file paths exactly", "Compacting context")
+    wait_requests(s, f, 5)
+    s.check(len(f.mock.requests) == 5, "Manual compaction did not issue summary request")
     manual = f.mock.requests[4]
     s.check("Additional focus: preserve file paths exactly" in json.dumps(manual),
             "Manual compaction omitted custom instructions")
@@ -2728,7 +2736,9 @@ def main():
     for name in args.cases:
         if name not in CASES:
             parser.error("Unknown case: " + name)
-    for name in args.cases or CASES:
+    failures = []
+    selected = args.cases or list(CASES)
+    for name in selected:
         case, replies = CASES[name]
         fixture = Fixture(name, replies(), args.background)
         failed = True
@@ -2740,14 +2750,21 @@ def main():
             failed = False
             print("PASS", name, flush=True)
         except Exception as error:
+            failures.append((name, str(error)))
             print("FAIL", name, str(error), flush=True)
             if fixture.sessions and "--- screen ---" not in str(error):
                 print("--- screen ---\n" + fixture.sessions[-1].screen.text(), flush=True)
             if isinstance(error, subprocess.CalledProcessError):
                 print("Child stderr:", error.stderr.decode("utf-8", "replace"), flush=True)
-            return 1
         finally:
             fixture.close(failed)
+    if failures:
+        print(
+            "SUMMARY: %d/%d failed: %s"
+            % (len(failures), len(selected), ", ".join(name for name, _ in failures)),
+            flush=True,
+        )
+        return 1
     return 0
 
 
