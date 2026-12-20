@@ -1241,6 +1241,42 @@ async fn seat_model() {
     client.close().await;
 }
 
+#[tokio::test]
+async fn seat_model_concurrent_open() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_MODEL_CONCURRENT_HOME",
+        "app_server::bot_groups_tests::seat_model_concurrent_open",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![("开发", vec![sse_chat("检查完成")])]),
+    )
+    .await;
+    let (group, bot, _) = audience_group(&mut client).await;
+    set_group_model(&mut client, &group, &bot, "chui", "fixture/m2").await;
+    let member = &group.members[0];
+    let mut viewer = TestClient::new(client.server_clone());
+    let (snapshot, read) = tokio::join!(
+        biased;
+        viewer.call_ok::<Snapshot>("session/open", json!({ "path": member.session_path })),
+        send_group_turn(&mut client, &group.id, None, "@开发 检查"),
+    );
+    let turn = &read.messages[0].turns[0];
+    assert_eq!(snapshot.thread_id, member.session_id);
+    assert_eq!(turn.session_id, snapshot.thread_id);
+    assert_eq!(
+        turn.status,
+        BotGroupTurnStatus::Completed,
+        "{:?}",
+        turn.error
+    );
+    assert_eq!(requested_models(&mock).await, ["m2"]);
+    viewer.disconnect();
+    client.close().await;
+}
+
 #[cfg(feature = "fake-runtime")]
 async fn assert_followup_without_handoff(client: &mut TestClient, group: &BotGroupRecord) {
     let read = send_group_turn(client, &group.id, None, "@开发 @测试 各自确认").await;
