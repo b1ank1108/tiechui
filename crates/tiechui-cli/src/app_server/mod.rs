@@ -1058,18 +1058,29 @@ impl Server {
         let usage = Arc::new(crate::usage::UsageService::new(
             crate::usage::UsageScanPaths::from_home(home.clone()),
         ));
-        Self::with_limits_and_usage(home, client_limits, usage)
+        let runtimes = Arc::new(Registry::builtin(tiechui_runtime::Launch::from_env()));
+        Self::with_limits_and_usage(home, client_limits, usage, runtimes)
     }
 
     #[cfg(test)]
     fn with_usage(home: PathBuf, usage: Arc<crate::usage::UsageService>) -> Arc<Self> {
-        Self::with_limits_and_usage(home, ClientLimits::default(), usage)
+        let runtimes = Arc::new(Registry::builtin(tiechui_runtime::Launch::from_env()));
+        Self::with_limits_and_usage(home, ClientLimits::default(), usage, runtimes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_runtimes(home: PathBuf, runtimes: Arc<Registry>) -> Arc<Self> {
+        let usage = Arc::new(crate::usage::UsageService::new(
+            crate::usage::UsageScanPaths::from_home(home.clone()),
+        ));
+        Self::with_limits_and_usage(home, ClientLimits::default(), usage, runtimes)
     }
 
     fn with_limits_and_usage(
         home: PathBuf,
         client_limits: ClientLimits,
         usage: Arc<crate::usage::UsageService>,
+        runtimes: Arc<Registry>,
     ) -> Arc<Self> {
         let rt = tokio::runtime::Handle::try_current().ok();
         let clients = Arc::new(Mutex::new(HashMap::<u64, ClientOut>::new()));
@@ -1107,7 +1118,7 @@ impl Server {
             Self {
                 boot_id: random_boot_id(),
                 next_session_instance: AtomicU64::new(1),
-                runtimes: Arc::new(Registry::builtin(tiechui_runtime::Launch::from_env())),
+                runtimes: runtimes.clone(),
                 home,
                 usage,
                 rt,
@@ -2921,7 +2932,7 @@ impl Server {
             live.revoke_bot_credential();
             return Err(internal("the session ended before it started"));
         }
-        self.builtin_mcp.hydrate_session(&thread);
+        self.builtin_mcp.hydrate_session(&thread).await;
         Ok((thread, live))
     }
 
