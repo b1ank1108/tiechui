@@ -35,7 +35,8 @@ pub(crate) struct BotSessionCredential {
     pub endpoint: String,
     pub token: String,
     pub session_id: String,
-    pub bot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +155,7 @@ pub(crate) trait BotCredentialHandle: Send + Sync {
 
 pub(crate) struct BotSessionBinding {
     pub file_path: PathBuf,
+    pub is_bot: bool,
     pub lease: Arc<dyn BotCredentialHandle>,
 }
 
@@ -604,6 +606,7 @@ fn format_stop_value(value: &Value) -> String {
 pub(crate) enum ToolKind {
     RoomRead,
     RoomPost,
+    RoomSeat,
     List,
     Read,
     Send,
@@ -671,7 +674,9 @@ fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, T
         return worktree_action;
     }
     match kind {
-        ToolKind::RoomRead | ToolKind::RoomPost => group_cli::tool_action(kind, args),
+        ToolKind::RoomRead | ToolKind::RoomPost | ToolKind::RoomSeat => {
+            group_cli::tool_action(kind, args)
+        }
         ToolKind::List => Ok(BotSessionAction::List),
         ToolKind::Read => {
             let limit = args
@@ -899,10 +904,12 @@ pub(crate) fn register_native_bot_tools(
     registry: &mut Registry,
     host: Arc<dyn BotSessionHost>,
     session_file: &Path,
+    is_bot: bool,
 ) -> Result<(), ToolError> {
     for (kind, name, description, input_schema) in tool_specs()
         .into_iter()
         .chain(worktree_cli::worktree_tool_specs())
+        .filter(|_| is_bot)
         .chain(group_cli::specs())
     {
         registry.register_tool(Arc::new(BotSessionTool {
@@ -915,7 +922,9 @@ pub(crate) fn register_native_bot_tools(
             },
         }))?;
     }
-    registry.register_lifecycle_interceptor(Arc::new(BotContextHotSyncHook { host }));
+    if is_bot {
+        registry.register_lifecycle_interceptor(Arc::new(BotContextHotSyncHook { host }));
+    }
     register_bash_env(registry, session_file);
     Ok(())
 }

@@ -1,12 +1,15 @@
 use super::*;
-use crate::bot::{GroupAction, group_cli::RoomPost};
+use crate::bot::{
+    GroupAction,
+    group_cli::{RoomPost, RoomSeat},
+};
 use serde_json::json;
 use tiechui_protocol::TaskGroupOrigin;
 use tiechui_protocol::app::{
     BotGroupBudgetState as BudgetState, BotGroupContinueParams, BotGroupContinueResult,
-    BotGroupIntent as Intent, BotGroupNotice as Notice, BotGroupRequestStatus as Status,
-    BotGroupRequestStop as RequestStop, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
-    BotGroupWorktreeEvent,
+    BotGroupIntent as Intent, BotGroupNotice as Notice, BotGroupOpenSeatKind,
+    BotGroupOpenSeatParams, BotGroupRequestStatus as Status, BotGroupRequestStop as RequestStop,
+    BotGroupRetryTurnParams, BotGroupRetryTurnResult, BotGroupWorktreeEvent,
 };
 mod seats;
 pub(in crate::app_server) use seats::open_seat;
@@ -102,6 +105,11 @@ struct RoomEdit<'a> {
     profiles: SeatProfiles,
     rows: Vec<BotGroupMessage>,
     changes: Changes,
+}
+
+enum ActionResult {
+    Reply(Value),
+    OpenSeat(BotGroupOpenSeatParams),
 }
 
 async fn edit_room_snapshots<T: Send + 'static>(
@@ -808,7 +816,11 @@ impl RoomEdit<'_> {
         Ok(())
     }
 
-    fn group_action(&mut self, job: &QueuedTurnJob, action: GroupAction) -> BotResult<Value> {
+    fn group_action(
+        &mut self,
+        job: &QueuedTurnJob,
+        action: GroupAction,
+    ) -> BotResult<ActionResult> {
         self.require_active_member(job)?;
         if is_job_stopped_in_room(&self.server.bot_groups, &self.members, job)
             && !matches!(
@@ -824,9 +836,39 @@ impl RoomEdit<'_> {
         match action {
             GroupAction::Read(query) => {
                 let history = tiechui_workspace::read_group_history(&self.rows, query)?;
-                Ok(json!({"history":history}))
+                Ok(ActionResult::Reply(json!({"history":history})))
             }
-            GroupAction::Post(post) => self.post(job, post),
+            GroupAction::Post(post) => self.post(job, post).map(ActionResult::Reply),
+            GroupAction::Seat(seat) => {
+                let kind = match seat {
+                    RoomSeat::Fork { from, brief } => BotGroupOpenSeatKind::Fork {
+                        from_seat_id: self.resolve_seat(&from)?,
+                        brief,
+                    },
+                    RoomSeat::Batch { from, briefs } => BotGroupOpenSeatKind::Batch {
+                        from_seat_id: self.resolve_seat(&from)?,
+                        briefs,
+                    },
+                    RoomSeat::Cold {
+                        name,
+                        brief,
+                        runtime,
+                        model,
+                        permission_mode,
+                    } => BotGroupOpenSeatKind::Cold {
+                        name,
+                        brief,
+                        runtime,
+                        model,
+                        permission_mode,
+                    },
+                };
+                Ok(ActionResult::OpenSeat(BotGroupOpenSeatParams {
+                    group_id: job.group_id.clone(),
+                    thread_id: job.thread_id.clone(),
+                    kind,
+                }))
+            }
         }
     }
 
@@ -903,6 +945,21 @@ impl RoomEdit<'_> {
         reported.ok_or_else(|| BotError::invalid("只能回报交给你的请求，请用 refs 引用提问或交办"))
     }
 
+    fn resolve_seat(&self, selector: &str) -> BotResult<String> {
+        let selector = selector.trim();
+        self.members
+            .iter()
+            .find(|m| {
+                m.seat_id == selector
+                    || self
+                        .profiles
+                        .get(&m.seat_id)
+                        .is_some_and(|s| s.name == selector)
+            })
+            .map(|m| m.seat_id.clone())
+            .ok_or_else(|| BotError::invalid("对方不在本房间"))
+    }
+
     fn post_request(
         &mut self,
         seat_id: &str,
@@ -910,15 +967,7 @@ impl RoomEdit<'_> {
         root: u64,
         mut row: BotGroupMessage,
     ) -> BotResult<()> {
-        let to = to.trim();
-        let target = self
-            .members
-            .iter()
-            .find(|m| {
-                m.seat_id == to || self.profiles.get(&m.seat_id).is_some_and(|s| s.name == to)
-            })
-            .map(|m| m.seat_id.clone())
-            .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
+        let target = self.resolve_seat(to)?;
         if target == seat_id {
             return Err(BotError::invalid("不能向自己提问或交办"));
         }
@@ -995,7 +1044,7 @@ pub(in crate::app_server) async fn group_action(
 ) -> Result<Value, String> {
     let sid = ThreadId(caller.to_owned());
     let job = server.bot_groups.active_job(&sid).ok_or(NOT_IN_TURN)?;
-    edit_room(
+    let (_, result) = edit_room(
         server,
         job.group_id.clone(),
         job.thread_id.clone(),
@@ -1003,8 +1052,16 @@ pub(in crate::app_server) async fn group_action(
         move |room| room.group_action(&job, action),
     )
     .await
-    .map(|(_, out)| out)
-    .map_err(|e| e.message)
+    .map_err(|e| e.message)?;
+    match result {
+        ActionResult::Reply(value) => Ok(value),
+        ActionResult::OpenSeat(params) => {
+            let opened = open_seat(server, params, Some(&sid))
+                .await
+                .map_err(|e| e.message)?;
+            Ok(json!({"seat_ids":opened["seat_ids"]}))
+        }
+    }
 }
 
 impl RoomEdit<'_> {

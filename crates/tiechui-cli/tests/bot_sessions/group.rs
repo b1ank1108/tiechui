@@ -73,6 +73,13 @@ struct Room {
 
 impl Room {
     async fn new(respond: impl wiremock::Respond + 'static) -> Self {
+        Self::with_opener_script(respond, None).await
+    }
+
+    async fn with_opener_script(
+        respond: impl wiremock::Respond + 'static,
+        script: Option<Value>,
+    ) -> Self {
         let temp = TempDir::new().unwrap();
         let home = temp.path().join("profile");
         let mock = MockServer::start().await;
@@ -81,12 +88,21 @@ impl Room {
             .mount(&mock)
             .await;
         write_providers_and_config(&home, &mock.uri(), &mock.uri());
-        let mut client = spawn_app_server(temp.path(), &home, temp.path());
+        let mut cmd = app_server_command(temp.path(), &home, temp.path());
+        if let Some(script) = &script {
+            let file = temp.path().join("runtime.json");
+            std::fs::write(&file, script.to_string()).unwrap();
+            cmd.env("CHUI_FAKE_RUNTIME_SCRIPT", file);
+        }
+        let mut client = Client::spawn(cmd);
         let mut ids = Vec::new();
         for name in ["产品", "开发", "测试"] {
-            let bot = client
-                .ok("bots/create", json!({"name":name,"permission_mode":"yolo"}))
-                .await;
+            let mut params = json!({"name":name,"permission_mode":"yolo"});
+            if script.is_some() && ids.is_empty() {
+                params["runtime"] = json!("fake");
+                params["model"] = json!("fake-small");
+            }
+            let bot = client.ok("bots/create", params).await;
             ids.push(bot["id"].clone());
         }
         let group = client
@@ -179,6 +195,149 @@ fn results(rows: &[Value]) -> Vec<&Value> {
     rows.iter()
         .filter(|m| m["notice"]["kind"] == "peer_results")
         .collect()
+}
+
+#[tokio::test]
+async fn seat_native_batch_forks_the_caller_and_wakes_each_seat() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if tool {
+            return sse(sse_chat("已分派"));
+        }
+        if trigger_seq(&prompt) == 1 {
+            return sse(sse_tool_calls(&[(
+                "batch",
+                "room_seat",
+                json!({"from":"产品","briefs":["检查登录","检查注册","检查退出"]}),
+            )]));
+        }
+        sse(sse_chat("核对完毕"))
+    })
+    .await;
+    let root = room.send("分头核对").await;
+    let rows = room.settled().await;
+    let handoffs = requests(&rows);
+    assert_eq!(handoffs.len(), 3, "{rows:#?}");
+    for (row, (name, brief)) in handoffs.into_iter().zip([
+        ("产品-1", "检查登录"),
+        ("产品-2", "检查注册"),
+        ("产品-3", "检查退出"),
+    ]) {
+        assert_eq!(row["author"]["seat_id"], room.members[0]["seat_id"]);
+        assert_eq!(row["root_message_id"], root["id"]);
+        assert_eq!(row["intent"], "handoff");
+        assert_eq!(row["text"], brief);
+        assert_eq!(row["turns"].as_array().unwrap().len(), 1);
+        let turn = &row["turns"][0];
+        assert_eq!(turn["seat_id"], row["to"]);
+        assert_eq!(turn["seat_name"], name);
+        assert_eq!(turn["reply"], "核对完毕");
+    }
+    assert_eq!(results(&rows).len(), 1);
+    let denied = room
+        .cli(
+            0,
+            &["seat", "--from", "产品", "--brief", "甲", "--brief", "乙"],
+        )
+        .await
+        .unwrap_err();
+    assert!(denied.contains("只能在群聊成员的回合中使用"), "{denied}");
+    assert!(room.client.finish().await.success());
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_cli_cold_starts_in_its_own_directory_without_bot_context() {
+    let command = format!(
+        r#""{}" bot group seat --name 验收 --brief 核对清单 --runtime chui --model alpha/m1 --permission-mode yolo"#,
+        env!("CARGO_BIN_EXE_chui")
+    );
+    let script = json!({"turns":[
+        {"steps":[{"op":"command","command":command,"exec":true},{"op":"text","text":"已交办"}]},
+        {"steps":[{"op":"text","text":"已汇总"}]}
+    ]});
+    let mut room = Room::with_opener_script(sse(sse_chat("验收通过")), Some(script)).await;
+    let bots = room.client.ok("bots/list", json!({})).await;
+    for bot in bots.as_array().unwrap() {
+        let path = Path::new(bot["path"].as_str().unwrap());
+        std::fs::write(path.join("SOUL.md"), "RESIDENT_SOUL_MARKER").unwrap();
+        std::fs::write(path.join("MEMORY.md"), "RESIDENT_MEMORY_MARKER").unwrap();
+    }
+    let root = room.send("请安排验收").await;
+    let rows = room.settled().await;
+    let handoffs = requests(&rows);
+    assert_eq!(handoffs.len(), 1, "{rows:#?}");
+    let row = handoffs[0];
+    assert_eq!(row["author"]["seat_id"], room.members[0]["seat_id"]);
+    assert_eq!(row["root_message_id"], root["id"]);
+    assert_eq!(row["intent"], "handoff");
+    assert_eq!(row["text"], "核对清单");
+    let turn = &row["turns"][0];
+    assert_eq!(turn["seat_name"], "验收");
+    assert_eq!(turn["seat_id"], row["to"]);
+    assert_eq!(turn["reply"], "验收通过");
+    let read = room
+        .client
+        .ok("bots/groups/read", room.params.clone())
+        .await;
+    let cwd = room
+        .home
+        .join("bot-groups")
+        .join(read["group"]["slug"].as_str().unwrap())
+        .join("seats")
+        .join(turn["seat_id"].as_str().unwrap());
+    let session = Path::new(turn["session_path"].as_str().unwrap());
+    assert!(cwd.is_dir());
+    assert_eq!(tiechui_session::read_header(session).unwrap().cwd, cwd);
+    let calls = room.mock.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 1);
+    let body = std::str::from_utf8(&calls[0].body).unwrap();
+    assert!(body.contains("以成员「验收」"));
+    assert!(!body.contains("RESIDENT_SOUL_MARKER"));
+    assert!(!body.contains("RESIDENT_MEMORY_MARKER"));
+    assert!(room.client.finish().await.success());
+}
+
+#[tokio::test]
+async fn seat_cold_member_can_fork_itself_without_bot_tools() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if !tool && trigger_seq(&prompt) == 1 {
+            return sse(sse_tool_calls(&[(
+                "fork",
+                "room_seat",
+                json!({"from":"临时","brief":"复核"}),
+            )]));
+        }
+        sse(sse_chat("已完成"))
+    })
+    .await;
+    let opened = room
+        .client
+        .ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":room.params["group_id"],"kind":"cold","name":"临时","brief":"核查"
+            }),
+        )
+        .await;
+    let rows = room.settled().await;
+    let handoffs = requests(&rows);
+    assert_eq!(handoffs.len(), 2, "{rows:#?}");
+    assert_eq!(handoffs[1]["author"]["seat_id"], opened["seat_ids"][0]);
+    assert_eq!(handoffs[1]["turns"][0]["seat_name"], "临时-1");
+    assert_eq!(handoffs[1]["turns"][0]["reply"], "已完成");
+    for request in room.mock.received_requests().await.unwrap() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["function"]["name"] == "room_seat"));
+        assert!(
+            tools
+                .iter()
+                .all(|t| !t["function"]["name"].as_str().unwrap().starts_with("bot_"))
+        );
+    }
+    assert!(room.client.finish().await.success());
 }
 
 #[tokio::test]

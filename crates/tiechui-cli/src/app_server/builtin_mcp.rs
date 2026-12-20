@@ -334,8 +334,17 @@ impl BuiltinMcpHub {
         let token = generate_secret_token(lease_id)?;
         #[cfg(feature = "workspace")]
         let is_bot = tiechui_workspace::bot_for_cwd(&self.home, cwd).is_some();
+        #[cfg(feature = "workspace")]
+        let unlocked_tools = if super::bot_sessions::is_seat_directory(&self.home, cwd)? {
+            group_cli::specs()
+                .into_iter()
+                .map(|(_, name, ..)| name.to_owned())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         #[cfg(not(feature = "workspace"))]
-        let is_bot = false;
+        let (is_bot, unlocked_tools) = (false, HashSet::new());
         let tid = ThreadId(thread_id.to_owned());
         lock(&self.leases).insert(
             tid.clone(),
@@ -346,7 +355,7 @@ impl BuiltinMcpHub {
                 cwd: cwd.to_path_buf(),
                 runtime: runtime.to_owned(),
                 is_bot,
-                unlocked_tools: HashSet::new(),
+                unlocked_tools,
                 write_visual: visuals
                     .filter(|_| runtime == "codex")
                     .map(|v| Arc::new(WriteVisual::new(v.clone()))),
