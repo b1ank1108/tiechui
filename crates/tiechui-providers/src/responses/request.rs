@@ -32,17 +32,7 @@ pub(crate) fn encode(
     model: &ModelConfig,
     compat: &CompletionsCompat,
 ) -> Result<Value, ProviderError> {
-    let max_output = request.max_output.unwrap_or(model.max_output);
-    if max_output == 0 || max_output > model.max_output {
-        return Err(invalid(
-            "max_output must be positive and within the configured model limit",
-        ));
-    }
-    let max_output = crate::estimate::clamp(request, model.context_window, max_output);
-    if request.reasoning.is_some() && !model.reasoning {
-        return Err(invalid("reasoning requires a reasoning model"));
-    }
-    let mapped = crate::thinking::mapped(model, request.reasoning)?;
+    let (max_output, mapped) = crate::transport::resolve_request_budget(request, model)?;
     let mut input = Vec::new();
     let mut systems = Vec::new();
     let mut pending = BTreeSet::new();
@@ -59,14 +49,7 @@ pub(crate) fn encode(
         }
         match message.role {
             Role::System => {
-                let mut parts = Vec::new();
-                for block in &message.content {
-                    match block {
-                        Content::Text { text, opaque: None } => parts.push(text.as_str()),
-                        _ => return Err(invalid("system messages must contain text only")),
-                    }
-                }
-                let text = parts.join("\n");
+                let text = crate::transport::system_message_text(&message.content)?;
                 if !text.is_empty() {
                     systems.push(text);
                 }

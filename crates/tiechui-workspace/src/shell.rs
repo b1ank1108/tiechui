@@ -603,7 +603,6 @@ fn expand_tilde_shell(raw: &str, lookup: &impl Fn(&str) -> Option<OsString>) -> 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

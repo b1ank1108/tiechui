@@ -457,7 +457,6 @@ pub(super) fn convert<T: DeserializeOwned>(from: impl Serialize) -> T {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

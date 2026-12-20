@@ -6,7 +6,9 @@ use futures::{StreamExt, stream::BoxStream};
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
 use serde_json::Value;
 use tiechui_config::{ModelConfig, ProviderConfig};
-use tiechui_model::{ModelCapabilities, ModelId, ReasoningLevel, StreamEvent};
+use tiechui_model::{
+    Content, ModelCapabilities, ModelId, ModelRequest, ReasoningLevel, StreamEvent,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{classify, retry_after};
@@ -137,6 +139,13 @@ impl Transport {
         }
     }
 
+    pub fn sse_post(&self) -> RequestBuilder {
+        self.client
+            .post(self.endpoint.clone())
+            .header("authorization", self.key.clone())
+            .header("accept", "text/event-stream")
+    }
+
     pub fn capabilities(&self, id: &ModelId) -> ModelCapabilities {
         match self.models.get(&id.0) {
             Some(model) => ModelCapabilities {
@@ -153,6 +162,59 @@ impl Transport {
             },
         }
     }
+}
+
+pub(crate) fn resolve_request_budget<'a>(
+    request: &ModelRequest,
+    model: &'a ModelConfig,
+) -> Result<(u64, Option<&'a str>), ProviderError> {
+    let max_output = request.max_output.unwrap_or(model.max_output);
+    if max_output == 0 || max_output > model.max_output {
+        return Err(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            "max_output must be positive and within the configured model limit",
+        ));
+    }
+    let max_output = crate::estimate::clamp(request, model.context_window, max_output);
+    if request.reasoning.is_some() && !model.reasoning {
+        return Err(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            "reasoning requires a reasoning model",
+        ));
+    }
+    let mapped = crate::thinking::mapped(model, request.reasoning)?;
+    Ok((max_output, mapped))
+}
+
+pub(crate) fn system_message_text(content: &[Content]) -> Result<String, ProviderError> {
+    let mut parts = Vec::new();
+    for block in content {
+        match block {
+            Content::Text { text, opaque: None } => parts.push(text.as_str()),
+            _ => {
+                return Err(ProviderError::new(
+                    ErrorKind::InvalidRequest,
+                    "system messages must contain text only",
+                ));
+            }
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
+pub(crate) fn parse_tool_call_arguments(raw: &str) -> Result<Value, ProviderError> {
+    let arguments: Value = if raw.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(raw)
+            .map_err(|_| ProviderError::stream("invalid completed tool-call JSON"))?
+    };
+    if !arguments.is_object() {
+        return Err(ProviderError::stream(
+            "tool-call arguments must be an object",
+        ));
+    }
+    Ok(arguments)
 }
 
 pub(crate) fn parse_error_body(bytes: &[u8]) -> Value {

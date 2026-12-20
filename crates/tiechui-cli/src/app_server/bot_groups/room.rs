@@ -1333,17 +1333,19 @@ impl RoomEdit<'_> {
         let finished = self.classify_turn_finish(job, &turn);
         let Some(turn_index) = apply_finished_turn_to_message(
             &mut self.rows[i],
-            &job.operation_id,
-            job.turn_snapshot_seq,
-            turn,
-            finished.status,
-            &finished.reply,
-            finished
-                .handoffs
-                .iter()
-                .map(|h| h.seat_id.clone())
-                .collect(),
-            self.group.event_seq + 1,
+            FinishedTurnPatch {
+                operation_id: &job.operation_id,
+                turn_snapshot_seq: job.turn_snapshot_seq,
+                finished_turn: turn,
+                final_status: finished.status,
+                reply_text: &finished.reply,
+                handed_off: finished
+                    .handoffs
+                    .iter()
+                    .map(|h| h.seat_id.clone())
+                    .collect(),
+                completed_seq: self.group.event_seq + 1,
+            },
         ) else {
             return Ok(());
         };

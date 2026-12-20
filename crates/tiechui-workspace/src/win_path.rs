@@ -374,7 +374,6 @@ fn consume_backslashes_and_quote(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

@@ -585,7 +585,6 @@ fn apply_question_field(out: &mut Map<String, Value>, field: &FormQuestionField,
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

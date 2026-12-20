@@ -159,10 +159,6 @@ impl ClearedCommand {
         self
     }
 
-    pub fn as_command(&self) -> &std::process::Command {
-        &self.inner
-    }
-
     pub fn as_command_mut(&mut self) -> &mut std::process::Command {
         &mut self.inner
     }

@@ -251,16 +251,18 @@ async fn run_staged(
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
     let bot_lease = guard.take_bot_lease();
     finalize_session(
-        env,
-        registry,
-        session,
-        prompts,
-        mcp_hot,
-        subagents,
-        input.epoch,
-        input.interactive,
-        input.cancel,
-        bot_lease,
+        FinalizeSessionInput {
+            env,
+            registry,
+            session,
+            prompts,
+            mcp_hot,
+            subagents,
+            epoch: input.epoch,
+            interactive: input.interactive,
+            cancel: input.cancel,
+            bot_lease,
+        },
         warnings,
     )
 }
@@ -1210,10 +1212,9 @@ fn last_recorded_context_files(store: &SessionStore) -> Result<Option<serde_json
         }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_session(
+struct FinalizeSessionInput {
     env: EnvironmentStage,
-    mut registry: Registry,
+    registry: Registry,
     session: SessionStage,
     prompts: Option<PromptsModule>,
     mcp_hot: Option<McpHotReload>,
@@ -1222,8 +1223,24 @@ fn finalize_session(
     interactive: bool,
     cancel: CancellationToken,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
+}
+
+fn finalize_session(
+    input: FinalizeSessionInput,
     warnings: &mut Vec<String>,
 ) -> Result<Prepared, Failure> {
+    let FinalizeSessionInput {
+        env,
+        mut registry,
+        session,
+        prompts,
+        mcp_hot,
+        subagents,
+        epoch,
+        interactive,
+        cancel,
+        bot_lease,
+    } = input;
     let providers = build_provider_map(&session.model, session.provider, &env.loaded, warnings);
     register_status_command(&env.paths, &env.loaded, warnings, &mut registry);
     if let Some(prompts) = prompts {
@@ -1464,9 +1481,9 @@ fn reasoning(level: tiechui_config::ThinkingLevel) -> Option<ReasoningLevel> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1809,9 +1826,9 @@ time.sleep(60)
     }
 }
 
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 pub(crate) mod resume_tests {
-    #![allow(clippy::unwrap_used)]
 
     use std::fs;
 

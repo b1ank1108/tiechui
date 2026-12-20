@@ -36,9 +36,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::bot_sessions::{constant_time_eq, generate_secret_token};
 use super::{Server, lock};
 use crate::bot::{BotSessionAction, BotSessionHost as _, group_cli};
+use crate::loopback::{constant_time_eq, generate_secret_token};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
 

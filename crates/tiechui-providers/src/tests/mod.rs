@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 mod conformance;
 mod errors;
 mod gemini;

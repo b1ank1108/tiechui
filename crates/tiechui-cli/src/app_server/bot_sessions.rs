@@ -3,9 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use serde_json::Value;
 use tiechui_model::{Content, Role};
@@ -15,21 +14,22 @@ use tiechui_protocol::{
     Item, KnownItem, Op, SteeringMode, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, SessionStore, Summary};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use super::{Live, Server, lock};
 use crate::bot::{
-    BOT_CREDENTIAL_VERSION, BotCredentialHandle, BotLoopbackRequest, BotLoopbackResponse,
-    BotSessionAction, BotSessionBinding, BotSessionCredential, BotSessionHost, BotSessionListItem,
+    BOT_CREDENTIAL_VERSION, BotCredentialHandle, BotLoopbackRequest, BotSessionAction,
+    BotSessionBinding, BotSessionCredential, BotSessionHost, BotSessionListItem,
     BotSessionListResult, BotSessionReadResult, BotSessionSendResult, BotSessionStepView,
     BotSessionStopResult, BotSessionTurnView,
 };
+use crate::loopback::{
+    self, LOOPBACK_IO_TIMEOUT, LeaseGuard, LeaseOwner, LoopbackServer, constant_time_eq,
+    generate_secret_token, read_request_line, remove_file_quietly, write_credential_atomic,
+    write_loopback_response,
+};
 
-const MAX_LOOPBACK_FRAME: u64 = 1 << 20;
-const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_READ_LIMIT: usize = 10;
 const MAX_READ_LIMIT: usize = 50;
 const MAX_PERSISTED_LIST: usize = 50;
@@ -71,32 +71,20 @@ struct ActiveCredential {
     file_path: PathBuf,
 }
 
-struct Lease {
-    hub: Weak<BotSessionHub>,
-    thread_id: ThreadId,
-    lease_id: u64,
-    file_path: PathBuf,
-    revoked: AtomicBool,
-}
-
-impl BotCredentialHandle for Lease {
-    fn revoke(&self) {
-        if self.revoked.swap(true, Ordering::AcqRel) {
-            return;
+impl LeaseOwner for BotSessionHub {
+    fn release_lease(&self, thread_id: &ThreadId, lease_id: u64) -> bool {
+        let (removed, should_delete) =
+            loopback::release_active_lease(&self.active, thread_id, lease_id, |c| c.lease_id);
+        if removed {
+            self.unregister_session_context(thread_id);
         }
-        let should_delete = match self.hub.upgrade() {
-            Some(hub) => hub.release_lease(&self.thread_id, self.lease_id),
-            None => true,
-        };
-        if should_delete {
-            remove_file_quietly(&self.file_path);
-        }
+        should_delete
     }
 }
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.revoke();
+impl BotCredentialHandle for LeaseGuard<BotSessionHub> {
+    fn revoke(&self) {
+        LeaseGuard::revoke(self);
     }
 }
 
@@ -104,8 +92,7 @@ pub(super) struct BotSessionHub {
     home: PathBuf,
     server: Weak<Server>,
     self_weak: Weak<Self>,
-    endpoint: Mutex<Option<SocketAddr>>,
-    listener_task: Mutex<Option<JoinHandle<()>>>,
+    loopback: LoopbackServer,
     active: Mutex<HashMap<ThreadId, ActiveCredential>>,
     next_lease: AtomicU64,
     hot_sync: Mutex<BotHotSyncState>,
@@ -119,8 +106,7 @@ impl BotSessionHub {
             home,
             server,
             self_weak: self_weak.clone(),
-            endpoint: Mutex::new(None),
-            listener_task: Mutex::new(None),
+            loopback: LoopbackServer::default(),
             active: Mutex::default(),
             next_lease: AtomicU64::new(1),
             hot_sync: Mutex::default(),
@@ -130,10 +116,7 @@ impl BotSessionHub {
     }
 
     pub(super) fn shutdown(&self) {
-        if let Some(task) = lock(&self.listener_task).take() {
-            task.abort();
-        }
-        *lock(&self.endpoint) = None;
+        self.loopback.shutdown();
         let drained: Vec<ActiveCredential> =
             lock(&self.active).drain().map(|(_, cred)| cred).collect();
         for cred in drained {
@@ -142,20 +125,6 @@ impl BotSessionHub {
         lock(&self.hot_sync).session_revs.clear();
         #[cfg(feature = "workspace")]
         lock(&self.memory_turns).clear();
-    }
-
-    fn release_lease(&self, thread_id: &ThreadId, lease_id: u64) -> bool {
-        let mut active = lock(&self.active);
-        if active
-            .get(thread_id)
-            .is_some_and(|c| c.lease_id == lease_id)
-        {
-            active.remove(thread_id);
-            drop(active);
-            self.unregister_session_context(thread_id);
-            return true;
-        }
-        !active.contains_key(thread_id)
     }
 
     pub(super) fn mark_context_dirty(&self, bot_id: &str, change: BotContextChange) {
@@ -329,27 +298,8 @@ impl BotSessionHub {
     }
 
     fn ensure_endpoint(&self) -> Result<SocketAddr, String> {
-        let mut guard = lock(&self.endpoint);
-        if let Some(addr) = *guard {
-            return Ok(addr);
-        }
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|e| format!("missing tokio runtime for bot endpoint: {e}"))?;
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .map_err(|e| format!("bind bot loopback listener: {e}"))?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("configure bot loopback listener: {e}"))?;
-        let addr = std_listener
-            .local_addr()
-            .map_err(|e| format!("bot loopback local_addr: {e}"))?;
-        let _enter = handle.enter();
-        let listener = TcpListener::from_std(std_listener)
-            .map_err(|e| format!("adopt bot loopback listener: {e}"))?;
-        let task = handle.spawn(accept_loop(self.self_weak.clone(), listener));
-        *lock(&self.listener_task) = Some(task);
-        *guard = Some(addr);
-        Ok(addr)
+        self.loopback
+            .ensure_endpoint(self.self_weak.clone(), "bot", serve_connection)
     }
 
     fn authenticate(&self, candidate: &str) -> Result<String, String> {
@@ -439,7 +389,7 @@ impl BotSessionHost for BotSessionHub {
             bot_id,
         };
         let run_dir = self.home.join("run");
-        let file_path = write_credential_atomic(&run_dir, session_id, &cred)?;
+        let file_path = write_credential_atomic(&run_dir, "bot-session", session_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
         let allow_worktree = self.allow_worktree_for_session(cred.bot_id.is_some(), &thread_id);
         if let Some(bot_id) = &cred.bot_id {
@@ -455,13 +405,12 @@ impl BotSessionHost for BotSessionHub {
                 file_path: file_path.clone(),
             },
         );
-        let lease = Arc::new(Lease {
-            hub: self.self_weak.clone(),
+        let lease = Arc::new(LeaseGuard::new(
+            self.self_weak.clone(),
             thread_id,
             lease_id,
-            file_path: file_path.clone(),
-            revoked: AtomicBool::new(false),
-        });
+            file_path.clone(),
+        ));
         Ok(Some(BotSessionBinding {
             file_path,
             is_bot: cred.bot_id.is_some(),
@@ -624,38 +573,9 @@ fn reject_self_target(caller_id: &str, raw_target: &str) -> Result<String, Strin
     Ok(target)
 }
 
-async fn accept_loop(hub: Weak<BotSessionHub>, listener: TcpListener) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            continue;
-        };
-        let Some(strong) = hub.upgrade() else {
-            break;
-        };
-        tokio::spawn(serve_connection(strong, stream));
-    }
-}
-
 async fn serve_connection(hub: Arc<BotSessionHub>, mut stream: TcpStream) {
-    let response = match handle_connection(&hub, &mut stream).await {
-        Ok(result) => BotLoopbackResponse {
-            ok: true,
-            result: Some(result),
-            error: None,
-        },
-        Err(error) => BotLoopbackResponse {
-            ok: false,
-            result: None,
-            error: Some(error),
-        },
-    };
-    if let Ok(mut line) = serde_json::to_string(&response) {
-        line.push('\n');
-        let _ = stream.write_all(line.as_bytes()).await;
-        let _ = stream.flush().await;
-    }
-    let _ = stream.shutdown().await;
+    let outcome = handle_connection(&hub, &mut stream).await;
+    write_loopback_response(&mut stream, outcome).await;
 }
 
 async fn handle_connection(hub: &BotSessionHub, stream: &mut TcpStream) -> Result<Value, String> {
@@ -666,117 +586,6 @@ async fn handle_connection(hub: &BotSessionHub, stream: &mut TcpStream) -> Resul
         serde_json::from_str(&line).map_err(|e| format!("invalid bot request: {e}"))?;
     let caller_id = hub.authenticate(&req.token)?;
     hub.execute(&caller_id, req.action).await
-}
-
-pub(super) async fn read_request_line(
-    stream: &mut TcpStream,
-    label: &str,
-) -> Result<String, String> {
-    let mut reader = BufReader::new(stream).take(MAX_LOOPBACK_FRAME + 1);
-    let mut buf = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Err(format!("empty {label} loopback request"));
-    }
-    if buf.len() as u64 > MAX_LOOPBACK_FRAME {
-        return Err(format!("{label} loopback request exceeds 1 MiB"));
-    }
-    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {label} request: {e}"))
-}
-
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-pub(super) fn generate_secret_token(seed: u64) -> Result<String, String> {
-    let bytes = random_32_bytes(seed)?;
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    Ok(out)
-}
-
-#[cfg(unix)]
-fn random_32_bytes(_seed: u64) -> Result<[u8; 32], String> {
-    use std::io::Read;
-    let mut file = fs::File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
-    let mut buf = [0_u8; 32];
-    file.read_exact(&mut buf)
-        .map_err(|e| format!("/dev/urandom: {e}"))?;
-    Ok(buf)
-}
-
-#[cfg(not(unix))]
-fn random_32_bytes(seed: u64) -> Result<[u8; 32], String> {
-    use sha2::{Digest, Sha256};
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = Sha256::new();
-    hasher.update(seed.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    for idx in 0..4_u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(idx ^ tiechui_session::now_ms());
-        hasher.update(h.finish().to_le_bytes());
-    }
-    Ok(hasher.finalize().into())
-}
-
-pub(super) fn validate_session_filename_id(session_id: &str) -> Result<(), String> {
-    let bad = session_id.is_empty()
-        || session_id == "."
-        || session_id == ".."
-        || session_id.contains('/')
-        || session_id.contains('\\')
-        || session_id.contains('\0');
-    if bad {
-        return Err(format!("invalid session_id {session_id:?}"));
-    }
-    Ok(())
-}
-
-fn write_credential_atomic(
-    run_dir: &Path,
-    session_id: &str,
-    cred: &BotSessionCredential,
-) -> Result<PathBuf, String> {
-    validate_session_filename_id(session_id)?;
-    tiechui_config::private::create_dir_all(run_dir)
-        .map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    let target = run_dir.join(format!("bot-session-{session_id}.json"));
-    reject_if_symlink(&target)?;
-    let mut bytes = serde_json::to_vec(cred).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    tiechui_config::private::write_atomic(&target, &bytes)
-        .map_err(|err| format!("{}: {err}", target.display()))?;
-    Ok(target)
-}
-
-pub(super) fn reject_if_symlink(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(format!("refusing to overwrite symlink {}", path.display()))
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("{}: {err}", path.display())),
-    }
-}
-
-pub(super) fn remove_file_quietly(path: &Path) {
-    let _ = fs::remove_file(path);
 }
 
 #[cfg(feature = "workspace")]
@@ -1664,7 +1473,6 @@ async fn exec_stop(server: &Server, target_id: &str) -> Result<Value, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;

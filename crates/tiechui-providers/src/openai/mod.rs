@@ -76,13 +76,7 @@ impl ModelProvider for Openai {
         let model = self.transport.model(&request.model)?;
         let compat = self.compat.with(model.compat.as_ref());
         let body = request::encode(&request, model, &compat)?;
-        let outgoing = self
-            .transport
-            .client
-            .post(self.transport.endpoint.clone())
-            .header("authorization", self.transport.key.clone())
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let outgoing = self.transport.sse_post().json(&body);
         let (response, delay) = transport::send(outgoing, &cancel).await?;
         Ok(transport::stream(
             response,

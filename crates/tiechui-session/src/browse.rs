@@ -67,7 +67,7 @@ pub enum Part {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+pub struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -81,7 +81,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -101,6 +101,10 @@ impl FileStamp {
                 modified: meta.modified().ok(),
             }
         }
+    }
+
+    pub fn of_path(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
     }
 }
 
@@ -1015,7 +1019,6 @@ fn contents(parts: &[Content]) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use tiechui_model::Message;

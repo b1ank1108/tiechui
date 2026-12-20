@@ -11,7 +11,6 @@ async-trait.workspace = true
 base64.workspace = true
 ignore.workspace = true
 globset.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true

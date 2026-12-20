@@ -420,7 +420,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn read_bounded_line_caps_length_recovers_from_invalid_utf8_and_handles_eof() {
         let mut input = Vec::new();
         input.extend_from_slice(&[b'a'; 64]);
@@ -458,7 +457,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn login_prompt_and_manual_paste_handle_tty_echo_failure_and_non_tty_honestly() {
         let mut stderr = Vec::new();
         let mut spawned = false;

@@ -1,5 +1,3 @@
-use std::io::Write;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +11,9 @@ use tiechui_plugin_api::{
     ToolContext, ToolError, ToolInterceptor, ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
+
+use crate::loopback;
 
 #[path = "bot_group_cli.rs"]
 pub(crate) mod group_cli;
@@ -24,9 +22,6 @@ mod worktree_cli;
 pub(crate) use group_cli::GroupAction;
 
 pub(crate) const BOT_CREDENTIAL_VERSION: u32 = 1;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 const INTERCEPTOR_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,15 +66,6 @@ pub(crate) enum BotSessionAction {
 pub(crate) struct BotLoopbackRequest {
     pub token: String,
     pub action: BotSessionAction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct BotLoopbackResponse {
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,7 +253,7 @@ pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
     let cred = load_credential_from_env()?;
     let result = call_loopback(&cred, &action).await?;
     let rendered = render_cli_output(&action, &result, json_out)?;
-    write_stdout_line(&rendered)
+    loopback::write_stdout_line(&rendered)
 }
 
 fn required_arg(args: &ArgMatches, name: &str) -> Result<String, String> {
@@ -315,58 +301,18 @@ fn parse_memory_cli_action(
 }
 
 fn load_credential_from_env() -> Result<BotSessionCredential, String> {
-    let raw = std::env::var(tiechui_runtime::BOT_SESSION_FILE_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| {
-            format!(
-                "{} is not set; `chui bot session` is only available inside an active Bot session",
-                tiechui_runtime::BOT_SESSION_FILE_ENV
-            )
-        })?;
-    let path = Path::new(&raw);
-    verify_credential_file(path)?;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let cred: BotSessionCredential = serde_json::from_str(&text)
-        .map_err(|e| format!("{}: invalid bot session credential: {e}", path.display()))?;
-    validate_credential(cred)
-}
-
-fn verify_credential_file(path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "{}: expected a regular credential file",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(format!(
-                "{}: insecure credential permissions (expected 0600)",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_credential(cred: BotSessionCredential) -> Result<BotSessionCredential, String> {
-    if cred.version != BOT_CREDENTIAL_VERSION || cred.token.trim().is_empty() {
-        return Err("invalid or unsupported bot session credential".into());
-    }
-    let addr: SocketAddr = cred
-        .endpoint
-        .parse()
-        .map_err(|e| format!("invalid bot loopback endpoint {}: {e}", cred.endpoint))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!(
-            "refusing non-loopback bot endpoint {}",
-            cred.endpoint
-        ));
-    }
+    let cred: BotSessionCredential = loopback::load_credential_file(
+        tiechui_runtime::BOT_SESSION_FILE_ENV,
+        "`chui bot session` is only available inside an active Bot session",
+        "bot",
+    )?;
+    loopback::validate_credential_common(
+        cred.version,
+        BOT_CREDENTIAL_VERSION,
+        &cred.token,
+        &cred.endpoint,
+        "bot",
+    )?;
     Ok(cred)
 }
 
@@ -374,59 +320,11 @@ async fn call_loopback(
     cred: &BotSessionCredential,
     action: &BotSessionAction,
 ) -> Result<Value, String> {
-    let addr: SocketAddr = cred
-        .endpoint
-        .parse()
-        .map_err(|e| format!("invalid endpoint: {e}"))?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "timed out connecting to chui app-server bot endpoint".to_owned())?
-        .map_err(|e| format!("failed to connect to chui app-server bot endpoint: {e}"))?;
-    exchange_loopback(stream, cred, action).await
-}
-
-async fn exchange_loopback(
-    stream: TcpStream,
-    cred: &BotSessionCredential,
-    action: &BotSessionAction,
-) -> Result<Value, String> {
     let req = BotLoopbackRequest {
         token: cred.token.clone(),
         action: action.clone(),
     };
-    let mut payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    payload.push('\n');
-    tokio::time::timeout(REQUEST_TIMEOUT, async move {
-        let (read_half, mut write_half) = stream.into_split();
-        write_half
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        write_half.flush().await.map_err(|e| e.to_string())?;
-        read_loopback_reply(read_half).await
-    })
-    .await
-    .map_err(|_| "bot session request timed out".to_owned())?
-}
-
-async fn read_loopback_reply(read_half: tokio::net::tcp::OwnedReadHalf) -> Result<Value, String> {
-    let mut reader = BufReader::new(read_half).take(MAX_RESPONSE_BYTES);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Err("chui app-server closed bot connection without replying".into());
-    }
-    let resp: BotLoopbackResponse =
-        serde_json::from_str(&line).map_err(|e| format!("invalid bot response: {e}"))?;
-    if !resp.ok {
-        return Err(resp
-            .error
-            .unwrap_or_else(|| "bot session request rejected".into()));
-    }
-    Ok(resp.result.unwrap_or(Value::Null))
+    loopback::call_loopback(&cred.endpoint, &req, "bot", "bot session").await
 }
 
 fn render_cli_output(
@@ -439,11 +337,6 @@ fn render_cli_output(
     } else {
         Ok(format_action_value(action, value))
     }
-}
-
-fn write_stdout_line(text: &str) -> Result<(), String> {
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{text}").map_err(|e| e.to_string())
 }
 
 pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> String {

@@ -546,13 +546,6 @@ impl Composer {
         self.complete(range, fragment);
     }
 
-    pub fn replace_image(&mut self, range: Range<usize>, mime_type: String, data: String) {
-        self.checkpoint(Edit::Other);
-        let mut fragment = Fragment::element("[Image]".into(), Payload::Image { mime_type, data });
-        fragment.text.push(' ');
-        self.complete(range, fragment);
-    }
-
     pub fn complete_path(&mut self, range: Range<usize>, text: &str) {
         self.checkpoint(Edit::Other);
         self.complete(range, Fragment::text(text));

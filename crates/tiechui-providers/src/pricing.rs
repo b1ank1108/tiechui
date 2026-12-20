@@ -810,7 +810,6 @@ fn in_range(digits: &str, len: usize, min: u32, max: u32) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

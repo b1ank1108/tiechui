@@ -357,7 +357,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn jobs_terminate_on_owner_exit_until_explicitly_disarmed() {
         use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
 
@@ -407,7 +406,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn shell_resolution_prefers_override_then_path_then_git_layout() {
         use std::ffi::OsStr;
         use std::path::Path;

@@ -16,7 +16,7 @@ pub(super) struct TurnUsage {
 pub(super) fn replay(turns: &mut Vec<Turn>, usage: &mut Vec<TurnUsage>, entry: &Entry) -> bool {
     match &entry.kind {
         EntryKind::CustomMessage { details, .. } => {
-            let Some(turn) = notification_turn(entry, details) else {
+            let Some(turn) = build_notification_turn(entry, details) else {
                 return false;
             };
             turns.push(turn);
@@ -57,7 +57,7 @@ fn replay_custom(
     true
 }
 
-fn notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn> {
+pub fn build_notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn> {
     let items = details
         .get("notifications")
         .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())

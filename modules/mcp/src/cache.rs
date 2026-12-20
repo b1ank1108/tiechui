@@ -290,7 +290,6 @@ pub(crate) fn save_entry_guarded_with_limit(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

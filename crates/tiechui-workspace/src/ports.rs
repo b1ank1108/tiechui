@@ -1514,7 +1514,6 @@ fn terminate_process(pid: u32) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

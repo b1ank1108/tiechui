@@ -911,7 +911,6 @@ fn check(cancel: &CancellationToken) -> Result<(), ToolError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

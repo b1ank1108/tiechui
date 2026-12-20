@@ -625,17 +625,6 @@ impl ProjectTaskStore {
         Ok((canonical, tasks))
     }
 
-    pub fn list_project(
-        &self,
-        raw_project_path: &str,
-    ) -> ProjectTaskResult<(String, Vec<ProjectTask>)> {
-        let canonical = self.normalize_project_path(raw_project_path)?;
-        let (_, tasks) = self.list_scope(&TaskScope::Project {
-            project_path: canonical.clone(),
-        })?;
-        Ok((canonical, tasks))
-    }
-
     pub fn get(&self, params: &ProjectTaskGetParams) -> ProjectTaskResult<ProjectTask> {
         self.ensure_migrated();
         let canonical =
@@ -1893,7 +1882,6 @@ fn write_tasks_file(path: &Path, disk: &ProjectTasksDiskFile) -> ProjectTaskResu
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::BTreeMap;
     use std::process::Command;

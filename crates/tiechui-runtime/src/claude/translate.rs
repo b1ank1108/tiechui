@@ -926,7 +926,6 @@ fn failure_text(incoming: &Incoming, subtype: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::task::Poll;
 

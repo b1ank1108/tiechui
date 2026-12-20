@@ -100,7 +100,6 @@ fn map_image_error(err: ImageError) -> rpc::Error {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use base64::{Engine, engine::general_purpose::STANDARD};
     use tiechui_protocol::InputDelivery;

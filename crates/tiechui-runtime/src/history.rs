@@ -20,9 +20,8 @@ use serde_json::{Value, json};
 use tiechui_core::queue::{UserItemIds, replay_users};
 use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
-    BackgroundNotification, DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item,
-    ItemId, KnownItem, NotificationItem, RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnId,
-    TurnStatus,
+    DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item, ItemId, KnownItem,
+    RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnId, TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, Header, SessionStore};
 use tokio_util::sync::CancellationToken;
@@ -672,27 +671,9 @@ impl TurnBuilder {
     }
 
     fn push_notification(&mut self, entry: &Entry, details: &Value) {
-        let Some(items) = details
-            .get("notifications")
-            .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())
-            .filter(|items| !items.is_empty())
-        else {
+        let Some(turn) = tiechui_core::build_notification_turn(entry, details) else {
             return;
         };
-        let mut turn = new_turn(
-            &entry.id,
-            entry.timestamp,
-            vec![
-                BackgroundNotification {
-                    id: ItemId(entry.id.clone()),
-                    notifications: items,
-                }
-                .into_item(),
-            ],
-        );
-        if details["record_turn_end"] == true {
-            turn.status = TurnStatus::Interrupted;
-        }
         self.turns.push(BuiltTurn {
             turn,
             fallback_model: self.active_model.clone(),
@@ -973,7 +954,6 @@ pub(crate) fn sample_user(text: &str, delivery: tiechui_protocol::InputDelivery)
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use serde_json::json;
     use tiechui_protocol::InputDelivery;
@@ -1624,7 +1604,7 @@ mod tests {
         assert_eq!(restored[1].status, TurnStatus::Completed);
         assert_eq!(restored[1].model.as_deref(), Some("mock-model"));
         assert!(
-            BackgroundNotification::from_item(&restored[1].items[0]).is_some(),
+            tiechui_protocol::BackgroundNotification::from_item(&restored[1].items[0]).is_some(),
             "wakeup turn should start with BackgroundNotification"
         );
         assert!(

@@ -257,17 +257,19 @@ impl ToolRefresher {
                     {
                         spawn_save_stdio_cache(
                             Arc::clone(&inner),
-                            self.server.clone(),
-                            ServerLease {
-                                generation: self.generation,
-                                cancel: self.server_cancel.clone(),
+                            StdioCacheWrite {
+                                server_name: self.server.clone(),
+                                lease: ServerLease {
+                                    generation: self.generation,
+                                    cancel: self.server_cancel.clone(),
+                                },
+                                expected_revision: tools_revision,
+                                write_seq,
+                                definition: self.definition.clone(),
+                                cwd: self.cwd.clone(),
+                                tools,
+                                resources,
                             },
-                            tools_revision,
-                            write_seq,
-                            self.definition.clone(),
-                            self.cwd.clone(),
-                            tools,
-                            resources,
                         );
                     }
                 }
@@ -552,36 +554,7 @@ fn cache_snapshot_is_current(
             })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn save_stdio_cache_guarded(
-    inner: Arc<Inner>,
-    server_name: String,
-    lease: ServerLease,
-    expected_revision: u64,
-    write_seq: u64,
-    definition: &McpServerDefinition,
-    cwd: &std::path::Path,
-    tools: &[rmcp::model::Tool],
-    resources: bool,
-) {
-    if let Some(home) = &inner.home
-        && crate::cache::is_stdio(&definition.config)
-    {
-        let home = home.clone();
-        let fp = crate::cache::fingerprint(definition, cwd, &inner.network);
-        let tools = tools.to_vec();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::cache::save_entry_guarded(&home, &fp, &tools, resources, write_seq, || {
-                cache_snapshot_is_current(&inner, &server_name, &lease, expected_revision)
-            });
-        })
-        .await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_save_stdio_cache(
-    inner: Arc<Inner>,
+struct StdioCacheWrite {
     server_name: String,
     lease: ServerLease,
     expected_revision: u64,
@@ -590,23 +563,41 @@ fn spawn_save_stdio_cache(
     cwd: PathBuf,
     tools: Vec<rmcp::model::Tool>,
     resources: bool,
-) {
-    if inner.home.is_none() || !crate::cache::is_stdio(&definition.config) {
+}
+
+async fn save_stdio_cache_guarded(inner: Arc<Inner>, write: StdioCacheWrite) {
+    if let Some(home) = &inner.home
+        && crate::cache::is_stdio(&write.definition.config)
+    {
+        let home = home.clone();
+        let fp = crate::cache::fingerprint(&write.definition, &write.cwd, &inner.network);
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cache::save_entry_guarded(
+                &home,
+                &fp,
+                &write.tools,
+                write.resources,
+                write.write_seq,
+                || {
+                    cache_snapshot_is_current(
+                        &inner,
+                        &write.server_name,
+                        &write.lease,
+                        write.expected_revision,
+                    )
+                },
+            );
+        })
+        .await;
+    }
+}
+
+fn spawn_save_stdio_cache(inner: Arc<Inner>, write: StdioCacheWrite) {
+    if inner.home.is_none() || !crate::cache::is_stdio(&write.definition.config) {
         return;
     }
     tokio::spawn(async move {
-        save_stdio_cache_guarded(
-            inner,
-            server_name,
-            lease,
-            expected_revision,
-            write_seq,
-            &definition,
-            &cwd,
-            &tools,
-            resources,
-        )
-        .await;
+        save_stdio_cache_guarded(inner, write).await;
     });
 }
 
@@ -735,14 +726,16 @@ pub(super) async fn run_server(
             if cache_snapshot_is_current(&inner, &name, &lease, 0) {
                 save_stdio_cache_guarded(
                     Arc::clone(&inner),
-                    name.clone(),
-                    lease.clone(),
-                    0,
-                    initial_seq,
-                    &definition,
-                    &cwd,
-                    &tools,
-                    resources,
+                    StdioCacheWrite {
+                        server_name: name.clone(),
+                        lease: lease.clone(),
+                        expected_revision: 0,
+                        write_seq: initial_seq,
+                        definition: definition.clone(),
+                        cwd: cwd.clone(),
+                        tools: tools.clone(),
+                        resources,
+                    },
                 )
                 .await;
             }

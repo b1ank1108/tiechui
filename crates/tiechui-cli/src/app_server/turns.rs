@@ -7,7 +7,6 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -21,7 +20,7 @@ use tiechui_protocol::BranchEntry;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::ThreadId;
 use tiechui_protocol::app::*;
-use tiechui_session::{Entry, EntryKind, SessionStore};
+use tiechui_session::{Entry, EntryKind, FileStamp, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 use super::{starts_turn, user_entry};
@@ -99,48 +98,6 @@ pub(super) fn inherit_fork_rewind(
     )
     .map(|_| ())
     .map_err(|e| e.0)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-}
-
-impl FileStamp {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-                ctime: meta.ctime(),
-                ctime_nsec: meta.ctime_nsec(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            }
-        }
-    }
-
-    fn of_path(path: &Path) -> Option<Self> {
-        fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
-    }
 }
 
 struct IndexedTurn {
@@ -1576,7 +1533,6 @@ fn remove_file(top: &Path, path: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;

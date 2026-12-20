@@ -32,7 +32,6 @@ const MAX_SLUG_BASE_LEN: usize = 48;
 pub enum BotErrorKind {
     InvalidInput,
     Conflict,
-    VersionConflict,
     Internal,
 }
 
@@ -53,13 +52,6 @@ impl BotError {
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             kind: BotErrorKind::Conflict,
-            message: message.into(),
-        }
-    }
-
-    pub fn version_conflict(message: impl Into<String>) -> Self {
-        Self {
-            kind: BotErrorKind::VersionConflict,
             message: message.into(),
         }
     }

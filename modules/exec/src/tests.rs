@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use super::*;
 use std::time::Duration;
 use tiechui_plugin_api::{

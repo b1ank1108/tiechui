@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use serde_json::Value;
 use tiechui_protocol::ThreadId;
@@ -15,22 +14,19 @@ use tiechui_protocol::project_tasks::{
 use tiechui_protocol::project_tasks::{
     ProjectTaskPriority, ProjectTaskStatus, ProjectTaskStepInput,
 };
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::net::TcpStream;
 
-use super::bot_sessions::{
-    constant_time_eq, generate_secret_token, read_request_line, reject_if_symlink,
-    remove_file_quietly, validate_session_filename_id,
-};
 use super::{Server, lock};
+use crate::loopback::{
+    self, LOOPBACK_IO_TIMEOUT, LeaseGuard, LeaseOwner, LoopbackServer, constant_time_eq,
+    generate_secret_token, read_request_line, remove_file_quietly, write_credential_atomic,
+    write_loopback_response,
+};
 use crate::task_cli::{
     TASK_CREDENTIAL_VERSION, TaskAgentAction, TaskAgentScopeHint, TaskCaller, TaskCredentialHandle,
-    TaskLoopbackRequest, TaskLoopbackResponse, TaskSessionBinding, TaskSessionCredential,
-    TaskSessionHost, parse_priority_str, parse_scope_hint_str, parse_status_str,
+    TaskLoopbackRequest, TaskSessionBinding, TaskSessionCredential, TaskSessionHost,
+    parse_priority_str, parse_scope_hint_str, parse_status_str,
 };
-
-const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct ActiveTaskCredential {
@@ -42,32 +38,15 @@ struct ActiveTaskCredential {
     file_path: PathBuf,
 }
 
-struct TaskLease {
-    hub: Weak<TaskSessionHub>,
-    thread_id: ThreadId,
-    lease_id: u64,
-    file_path: PathBuf,
-    revoked: AtomicBool,
-}
-
-impl TaskCredentialHandle for TaskLease {
-    fn revoke(&self) {
-        if self.revoked.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let should_delete = match self.hub.upgrade() {
-            Some(hub) => hub.release_lease(&self.thread_id, self.lease_id),
-            None => true,
-        };
-        if should_delete {
-            remove_file_quietly(&self.file_path);
-        }
+impl LeaseOwner for TaskSessionHub {
+    fn release_lease(&self, thread_id: &ThreadId, lease_id: u64) -> bool {
+        loopback::release_active_lease(&self.active, thread_id, lease_id, |c| c.lease_id).1
     }
 }
 
-impl Drop for TaskLease {
-    fn drop(&mut self) {
-        self.revoke();
+impl TaskCredentialHandle for LeaseGuard<TaskSessionHub> {
+    fn revoke(&self) {
+        LeaseGuard::revoke(self);
     }
 }
 
@@ -75,8 +54,7 @@ pub(super) struct TaskSessionHub {
     home: PathBuf,
     server: Weak<Server>,
     self_weak: Weak<Self>,
-    endpoint: Mutex<Option<SocketAddr>>,
-    listener_task: Mutex<Option<JoinHandle<()>>>,
+    loopback: LoopbackServer,
     active: Mutex<HashMap<ThreadId, ActiveTaskCredential>>,
     next_lease: AtomicU64,
 }
@@ -87,18 +65,14 @@ impl TaskSessionHub {
             home,
             server,
             self_weak: self_weak.clone(),
-            endpoint: Mutex::new(None),
-            listener_task: Mutex::new(None),
+            loopback: LoopbackServer::default(),
             active: Mutex::default(),
             next_lease: AtomicU64::new(1),
         })
     }
 
     pub(super) fn shutdown(&self) {
-        if let Some(task) = lock(&self.listener_task).take() {
-            task.abort();
-        }
-        *lock(&self.endpoint) = None;
+        self.loopback.shutdown();
         let drained: Vec<ActiveTaskCredential> =
             lock(&self.active).drain().map(|(_, cred)| cred).collect();
         for cred in drained {
@@ -106,40 +80,9 @@ impl TaskSessionHub {
         }
     }
 
-    fn release_lease(&self, thread_id: &ThreadId, lease_id: u64) -> bool {
-        let mut active = lock(&self.active);
-        if active
-            .get(thread_id)
-            .is_some_and(|c| c.lease_id == lease_id)
-        {
-            active.remove(thread_id);
-            return true;
-        }
-        !active.contains_key(thread_id)
-    }
-
     fn ensure_endpoint(&self) -> Result<SocketAddr, String> {
-        let mut guard = lock(&self.endpoint);
-        if let Some(addr) = *guard {
-            return Ok(addr);
-        }
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|e| format!("missing tokio runtime for task endpoint: {e}"))?;
-        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .map_err(|e| format!("bind task loopback listener: {e}"))?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("configure task loopback listener: {e}"))?;
-        let addr = std_listener
-            .local_addr()
-            .map_err(|e| format!("task loopback local_addr: {e}"))?;
-        let _enter = handle.enter();
-        let listener = TcpListener::from_std(std_listener)
-            .map_err(|e| format!("adopt task loopback listener: {e}"))?;
-        let task = handle.spawn(accept_loop(self.self_weak.clone(), listener));
-        *lock(&self.listener_task) = Some(task);
-        *guard = Some(addr);
-        Ok(addr)
+        self.loopback
+            .ensure_endpoint(self.self_weak.clone(), "task", serve_connection)
     }
 
     fn authenticate(&self, candidate: &str) -> Result<TaskCaller, String> {
@@ -183,7 +126,7 @@ impl TaskSessionHost for TaskSessionHub {
             runtime: runtime.to_owned(),
         };
         let run_dir = self.home.join("run");
-        let file_path = write_task_credential_atomic(&run_dir, session_id, &cred)?;
+        let file_path = write_credential_atomic(&run_dir, "task-session", session_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
         lock(&self.active).insert(
             thread_id.clone(),
@@ -196,13 +139,12 @@ impl TaskSessionHost for TaskSessionHub {
                 file_path: file_path.clone(),
             },
         );
-        let lease = Arc::new(TaskLease {
-            hub: self.self_weak.clone(),
+        let lease = Arc::new(LeaseGuard::new(
+            self.self_weak.clone(),
             thread_id,
             lease_id,
-            file_path: file_path.clone(),
-            revoked: AtomicBool::new(false),
-        });
+            file_path.clone(),
+        ));
         Ok(TaskSessionBinding {
             file_path,
             chui_exe: super::bots::resolve_chui_exe(),
@@ -220,55 +162,9 @@ impl TaskSessionHost for TaskSessionHub {
     }
 }
 
-fn write_task_credential_atomic(
-    run_dir: &Path,
-    session_id: &str,
-    cred: &TaskSessionCredential,
-) -> Result<PathBuf, String> {
-    validate_session_filename_id(session_id)?;
-    tiechui_config::private::create_dir_all(run_dir)
-        .map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    let target = run_dir.join(format!("task-session-{session_id}.json"));
-    reject_if_symlink(&target)?;
-    let mut bytes = serde_json::to_vec(cred).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    tiechui_config::private::write_atomic(&target, &bytes)
-        .map_err(|err| format!("{}: {err}", target.display()))?;
-    Ok(target)
-}
-
-async fn accept_loop(hub: Weak<TaskSessionHub>, listener: TcpListener) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            continue;
-        };
-        let Some(strong) = hub.upgrade() else {
-            break;
-        };
-        tokio::spawn(serve_connection(strong, stream));
-    }
-}
-
 async fn serve_connection(hub: Arc<TaskSessionHub>, mut stream: TcpStream) {
-    let response = match handle_connection(&hub, &mut stream).await {
-        Ok(result) => TaskLoopbackResponse {
-            ok: true,
-            result: Some(result),
-            error: None,
-        },
-        Err(error) => TaskLoopbackResponse {
-            ok: false,
-            result: None,
-            error: Some(error),
-        },
-    };
-    if let Ok(mut line) = serde_json::to_string(&response) {
-        line.push('\n');
-        let _ = stream.write_all(line.as_bytes()).await;
-        let _ = stream.flush().await;
-    }
-    let _ = stream.shutdown().await;
+    let outcome = handle_connection(&hub, &mut stream).await;
+    write_loopback_response(&mut stream, outcome).await;
 }
 
 async fn handle_connection(hub: &TaskSessionHub, stream: &mut TcpStream) -> Result<Value, String> {

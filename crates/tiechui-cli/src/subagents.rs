@@ -1,4 +1,7 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use tiechui_core::{
+    ChildProgress, deliver_child_event, drain_child_steers, next_child_steer, send_child_input,
+};
 use tiechui_module_permissions::PermissionsModule;
 use tiechui_module_subagents::{ExternalChildRequest, ExternalRuntimes};
 use tiechui_plugin_api::{protocol::*, *};
@@ -197,89 +200,11 @@ fn auto_decline_decision(request: &ApprovalRequest) -> ApprovalDecision {
     }
 }
 
-struct ExternalChildProgress {
-    thread_id: ThreadId,
-    submitted_users: usize,
-    seen_users: usize,
-    started_turn: bool,
-    active_turn: bool,
-    terminal: bool,
-    failed_or_interrupted: bool,
-    diagnostic: Option<String>,
-}
-
-impl ExternalChildProgress {
-    fn new(thread_id: ThreadId) -> Self {
-        Self {
-            thread_id,
-            submitted_users: 0,
-            seen_users: 0,
-            started_turn: false,
-            active_turn: false,
-            terminal: false,
-            failed_or_interrupted: false,
-            diagnostic: None,
-        }
-    }
-
-    fn is_settled(&self) -> bool {
-        self.terminal
-            && !self.active_turn
-            && (self.failed_or_interrupted || self.seen_users >= self.submitted_users)
-    }
-}
-
-async fn send_external_input(
-    submissions: &mpsc::Sender<Box<Submission>>,
-    progress: &mut ExternalChildProgress,
-    text: String,
-    delivery: InputDelivery,
-    shutdown: &CancellationToken,
-) {
-    let id = SubmissionId(format!("ext-child-input-{}", progress.submitted_users));
-    let sent = submissions
-        .send(Box::new(Submission {
-            id,
-            thread_id: progress.thread_id.clone(),
-            epoch: SessionEpoch(0),
-            op: Op::UserInput {
-                content: vec![InputContent::Text { text }],
-                delivery,
-                client_id: None,
-            },
-        }))
-        .await;
-    if sent.is_ok() {
-        progress.submitted_users += 1;
-    } else {
-        shutdown.cancel();
-    }
-}
-
-async fn drain_external_steers(
-    steer: &mut Option<mpsc::UnboundedReceiver<String>>,
-    submissions: &mpsc::Sender<Box<Submission>>,
-    progress: &mut ExternalChildProgress,
-    shutdown: &CancellationToken,
-) {
-    while let Some(text) = steer.as_mut().and_then(|rx| rx.try_recv().ok()) {
-        send_external_input(submissions, progress, text, InputDelivery::Steer, shutdown).await;
-    }
-}
-
-async fn next_external_steer(steer: &mut Option<mpsc::UnboundedReceiver<String>>) -> String {
-    if let Some(rx) = steer.as_mut()
-        && let Some(text) = rx.recv().await
-    {
-        return text;
-    }
-    *steer = None;
-    std::future::pending().await
-}
+const EXT_CHILD_INPUT_PREFIX: &str = "ext-child-input";
 
 fn should_forward_external_event(
     event: &EventKind,
-    progress: &ExternalChildProgress,
+    progress: &ChildProgress,
     cancelled: bool,
 ) -> bool {
     match event {
@@ -291,20 +216,6 @@ fn should_forward_external_event(
         | EventKind::SessionUpdated { .. }
         | EventKind::TurnCompleted { .. } => true,
         _ => false,
-    }
-}
-
-fn deliver_external_event(
-    events: &Arc<dyn Fn(Event) + Send + Sync>,
-    event: Event,
-    shutdown: &CancellationToken,
-    diagnostic: &mut Option<String>,
-) {
-    if diagnostic.is_none()
-        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| events(event))).is_err()
-    {
-        *diagnostic = Some("Child event consumer panicked".into());
-        shutdown.cancel();
     }
 }
 
@@ -456,7 +367,7 @@ impl ExternalRuntimes for ExternalChildren {
         };
         let thread_id = ThreadId(opened.id);
         let mut handle = opened.handle;
-        let mut progress = ExternalChildProgress::new(thread_id.clone());
+        let mut progress = ChildProgress::new(thread_id.clone());
         let mut pending_approvals: HashMap<ApprovalId, CancellationToken> = HashMap::new();
         let mut steer = request.steer.take();
         let prompt = if !request.resumed && !request.system.trim().is_empty() {
@@ -475,10 +386,11 @@ impl ExternalRuntimes for ExternalChildren {
                     cancel_pending_approvals(&mut pending_approvals);
                     session_shutdown.cancel();
                 }
-                text = next_external_steer(&mut steer), if !cancelled && initial_prompt.is_none() => {
-                    send_external_input(
+                text = next_child_steer(&mut steer), if !cancelled && initial_prompt.is_none() => {
+                    send_child_input(
                         &handle.submissions,
                         &mut progress,
+                        EXT_CHILD_INPUT_PREFIX,
                         text,
                         InputDelivery::Steer,
                         &session_shutdown,
@@ -491,9 +403,10 @@ impl ExternalRuntimes for ExternalChildren {
                             match &event.event {
                                 EventKind::ThreadStarted { .. } => {
                                     if let Some(prompt) = initial_prompt.take() {
-                                        send_external_input(
+                                        send_child_input(
                                             &handle.submissions,
                                             &mut progress,
+                                            EXT_CHILD_INPUT_PREFIX,
                                             prompt,
                                             InputDelivery::FollowUp,
                                             &session_shutdown,
@@ -542,10 +455,11 @@ impl ExternalRuntimes for ExternalChildren {
                                     progress.failed_or_interrupted |=
                                         turn.status != TurnStatus::Completed;
                                     if !cancelled {
-                                        drain_external_steers(
+                                        drain_child_steers(
                                             &mut steer,
                                             &handle.submissions,
                                             &mut progress,
+                                            EXT_CHILD_INPUT_PREFIX,
                                             &session_shutdown,
                                         )
                                         .await;
@@ -553,10 +467,11 @@ impl ExternalRuntimes for ExternalChildren {
                                             && let Some(rx) = steer.as_mut()
                                         {
                                             rx.close();
-                                            drain_external_steers(
+                                            drain_child_steers(
                                                 &mut steer,
                                                 &handle.submissions,
                                                 &mut progress,
+                                                EXT_CHILD_INPUT_PREFIX,
                                                 &session_shutdown,
                                             )
                                             .await;
@@ -569,7 +484,7 @@ impl ExternalRuntimes for ExternalChildren {
                                 _ => {}
                             }
                             if should_forward_external_event(&event.event, &progress, cancelled) {
-                                deliver_external_event(
+                                deliver_child_event(
                                     &events,
                                     event,
                                     &session_shutdown,
@@ -597,7 +512,7 @@ impl ExternalRuntimes for ExternalChildren {
                 progress.failed_or_interrupted |= turn.status != TurnStatus::Completed;
             }
             if should_forward_external_event(&event.event, &progress, cancelled) {
-                deliver_external_event(&events, event, &session_shutdown, &mut progress.diagnostic);
+                deliver_child_event(&events, event, &session_shutdown, &mut progress.diagnostic);
             }
         }
         if cancelled {

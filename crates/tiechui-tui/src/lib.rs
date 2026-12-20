@@ -49,7 +49,8 @@ pub mod tools;
 mod transcript;
 pub mod wrap;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod windows_tests;
 
 use std::collections::VecDeque;
@@ -513,13 +514,15 @@ async fn session(
                     };
                     if !handle_terminal_input(
                         input,
-                        &mut app,
-                        &mut replies,
-                        can_query_colors,
-                        &mut last_color_query,
-                        &pasted,
-                        &clipboard_cancel,
-                        &mut ui,
+                        TerminalInputContext {
+                            app: &mut app,
+                            replies: &mut replies,
+                            can_query_colors,
+                            last_color_query: &mut last_color_query,
+                            pasted: &pasted,
+                            clipboard_cancel: &clipboard_cancel,
+                            ui: &mut ui,
+                        },
                     )? {
                         break 'session;
                     }
@@ -760,17 +763,29 @@ fn handle_key_event(
     dispatch_filtered_keys(keys, app, pasted, clipboard_cancel, ui)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TerminalInputContext<'a, 'ui> {
+    app: &'a mut App,
+    replies: &'a mut terminal::ReplyFilter,
+    can_query_colors: bool,
+    last_color_query: &'a mut Option<Instant>,
+    pasted: &'a mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    clipboard_cancel: &'a tokio_util::sync::CancellationToken,
+    ui: &'a mut TermUi<'ui>,
+}
+
 fn handle_terminal_input(
     input: TerminalInput,
-    app: &mut App,
-    replies: &mut terminal::ReplyFilter,
-    can_query_colors: bool,
-    last_color_query: &mut Option<Instant>,
-    pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
-    clipboard_cancel: &tokio_util::sync::CancellationToken,
-    ui: &mut TermUi<'_>,
+    ctx: TerminalInputContext<'_, '_>,
 ) -> io::Result<bool> {
+    let TerminalInputContext {
+        app,
+        replies,
+        can_query_colors,
+        last_color_query,
+        pasted,
+        clipboard_cancel,
+        ui,
+    } = ctx;
     match input {
         TerminalInput::Wheel { event, count } => dispatch_wheel(app, event, count),
         TerminalInput::Event(TermEvent::Key(key)) => {
