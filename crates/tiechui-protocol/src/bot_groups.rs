@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{LiveState, is_valid_bot_slug, validate_bot_name_str};
-use crate::{InputContent, SubmissionId, ThinkingLevel, ThreadId, Turn, TurnId};
+use crate::{InputContent, RuntimeHandoff, SubmissionId, ThinkingLevel, ThreadId, Turn, TurnId};
 
 pub const BOT_GROUP_MIN_RESIDENT_SEATS: usize = 2;
 pub const BOT_GROUP_MAX_SEATS: usize = 16;
@@ -153,6 +153,14 @@ pub struct BotGroupThread {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupModelOverride {
+    pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupRecord {
     pub id: String,
     pub name: String,
@@ -162,6 +170,8 @@ pub struct BotGroupRecord {
     pub members: Vec<BotGroupMember>,
     #[serde(default)]
     pub released_seats: Vec<BotGroupReleasedSeat>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, BotGroupModelOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_session_ids: Vec<ThreadId>,
     #[serde(default)]
@@ -242,6 +252,8 @@ pub struct BotGroupDiskRecord {
     pub members: Vec<BotGroupMember>,
     #[serde(default)]
     pub released_seats: Vec<BotGroupReleasedSeat>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, BotGroupModelOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_session_ids: Vec<ThreadId>,
     #[serde(default)]
@@ -268,6 +280,7 @@ impl BotGroupDiskRecord {
             slug: record.slug.clone(),
             members: record.members.clone(),
             released_seats: record.released_seats.clone(),
+            model_overrides: record.model_overrides.clone(),
             former_session_ids: record.former_session_ids.clone(),
             threads: record
                 .threads
@@ -293,6 +306,7 @@ impl BotGroupDiskRecord {
             path,
             members: self.members,
             released_seats: self.released_seats,
+            model_overrides: self.model_overrides,
             former_session_ids: self.former_session_ids,
             threads: self
                 .threads
@@ -494,6 +508,9 @@ pub struct BotGroupTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub queue_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub handoff: Option<RuntimeHandoff>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -698,6 +715,17 @@ pub struct BotGroupUpdateParams {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupSetModelParams {
+    pub group_id: String,
+    pub seat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupCreateThreadParams {
     pub group_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -890,6 +918,10 @@ pub struct BotGroupRetryTurnParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -974,6 +1006,7 @@ mod tests {
             path: PathBuf::from("/tmp/bot-groups/core-arch"),
             members: vec![sample_member("b-1", "s-1"), sample_member("b-2", "s-2")],
             released_seats: Vec::new(),
+            model_overrides: BTreeMap::new(),
             former_session_ids: vec![],
             threads: vec![BotGroupThread {
                 id: "gt-1".into(),
@@ -1132,6 +1165,7 @@ mod tests {
                 completed_at: Some(250),
                 frozen_turn: None,
                 mention_spans: vec![],
+                handoff: None,
             }],
             mention_spans: vec![],
         };
@@ -1162,6 +1196,8 @@ mod tests {
             group_id: rec.id.clone(),
             thread_id: Some("gt-1".into()),
             operation_id: "op-1".into(),
+            runtime: Some("fake".into()),
+            model: Some("fake-small".into()),
         };
         let encoded_params = serde_json::to_string(&retry_params).unwrap();
         let decoded_params: BotGroupRetryTurnParams =

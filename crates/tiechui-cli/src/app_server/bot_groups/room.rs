@@ -340,6 +340,7 @@ impl RoomEdit<'_> {
         let (held, paused) = root.map_or((false, false), |seq| self.budget(seq));
         let mut turn = build_queued_turn(
             &self.server.bot_groups,
+            self.group,
             member,
             seat,
             self.group.event_seq + 1,
@@ -403,7 +404,11 @@ impl RoomEdit<'_> {
         Ok(count)
     }
 
-    fn retry_turn(&mut self, operation_id: &str) -> BotResult<()> {
+    fn retry_turn(
+        &mut self,
+        operation_id: &str,
+        selection: Option<BotGroupModelOverride>,
+    ) -> BotResult<()> {
         let Some((row_index, turn_index)) = self.rows.iter().enumerate().find_map(|(ri, row)| {
             row.turns
                 .iter()
@@ -436,6 +441,14 @@ impl RoomEdit<'_> {
         if seat.paused {
             return Err(BotError::invalid("该 Bot 已暂停，请先恢复后再重试"));
         }
+        if let Some(selection) = selection {
+            self.group
+                .model_overrides
+                .insert(seat_id.clone(), selection);
+        }
+        let seat = seat
+            .clone()
+            .with_model_override(self.group.model_overrides.get(&seat_id));
 
         let next_event_seq = self.group.event_seq.saturating_add(1);
         let retry_stop_gen =
@@ -445,14 +458,12 @@ impl RoomEdit<'_> {
         let row = &mut self.rows[row_index];
         {
             let turn = &mut row.turns[turn_index];
-            turn.seat_name = seat.name.clone();
-            turn.avatar = seat.avatar.clone();
-            turn.runtime = seat.runtime.clone();
-            turn.model = seat.model.clone();
-            turn.session_id = member.session_id.clone();
-            turn.session_path = member.session_path.clone();
+            set_turn_seat(turn, seat);
+            turn.session_id = member.session_id;
+            turn.session_path = member.session_path;
             turn.session_turn_id = None;
             turn.submission_id = None;
+            turn.handoff = None;
             turn.reply = None;
             turn.error = None;
             turn.handed_off.clear();
@@ -485,17 +496,22 @@ pub(super) async fn continue_root(server: &Arc<Server>, params: Value) -> Reply 
 pub(super) async fn retry_turn(server: &Arc<Server>, params: Value) -> Reply {
     super::super::bots::require_bots_enabled(server)?;
     let p: BotGroupRetryTurnParams = parse(params)?;
+    let selection = validated_model_override(server, p.runtime, p.model)?;
     let op_id = p.operation_id.clone();
     let guard = server
         .bot_groups
         .group_mutex(&p.group_id)
         .lock_owned()
         .await;
-    let (group, (), emitted) =
-        edit_room_snapshots(server, p.group_id, p.thread_id, guard, false, move |room| {
-            room.retry_turn(&p.operation_id)
-        })
-        .await?;
+    let (group, (), emitted) = edit_room_snapshots(
+        server,
+        p.group_id,
+        p.thread_id,
+        guard,
+        selection.is_some(),
+        move |room| room.retry_turn(&p.operation_id, selection),
+    )
+    .await?;
     let message = emitted
         .into_iter()
         .find(|m| m.turns.iter().any(|t| t.operation_id == op_id))
@@ -1248,6 +1264,7 @@ pub(super) async fn end_job(
     job: &QueuedTurnJob,
     status: BotGroupTurnStatus,
     error: Option<String>,
+    attempted_seat: Option<SeatProfile>,
 ) {
     let job = job.clone();
     let _ = edit_room(
@@ -1270,6 +1287,9 @@ pub(super) async fn end_job(
                 return Ok(());
             }
             if turn.completed_at.is_none() {
+                if let Some(seat) = attempted_seat {
+                    set_turn_seat(turn, seat);
+                }
                 turn.status = status;
                 turn.error = error;
                 turn.completed_at = Some(tiechui_session::now_ms());

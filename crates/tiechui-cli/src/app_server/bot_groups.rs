@@ -16,11 +16,12 @@ use tiechui_protocol::app::{
     BotGroupCreateParams, BotGroupCreateThreadParams, BotGroupCreateThreadResult,
     BotGroupDeleteParams, BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind,
     BotGroupHandoffSource, BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMemberLive,
-    BotGroupMentionSpan, BotGroupMessage, BotGroupPreviewAudienceParams, BotGroupReadParams,
-    BotGroupReadResult, BotGroupRecord, BotGroupReleasedSeat, BotGroupRenameThreadParams,
-    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
-    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
-    LiveState, validate_bot_group_name_str, validate_max_running_seats,
+    BotGroupMentionSpan, BotGroupMessage, BotGroupModelOverride, BotGroupPreviewAudienceParams,
+    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupReleasedSeat,
+    BotGroupRenameThreadParams, BotGroupSendParams, BotGroupSendResult, BotGroupSetModelParams,
+    BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus, BotGroupUpdateParams,
+    BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState, validate_bot_group_name_str,
+    validate_max_running_seats,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -93,6 +94,18 @@ impl From<&BotRecord> for SeatProfile {
 
 #[cfg(feature = "workspace")]
 impl SeatProfile {
+    fn with_model_override(mut self, selection: Option<&BotGroupModelOverride>) -> Self {
+        if let Some(selection) = selection {
+            if selection.runtime != self.runtime {
+                self.thinking = None;
+                self.runtime_options = None;
+            }
+            self.runtime.clone_from(&selection.runtime);
+            self.model.clone_from(&selection.model);
+        }
+        self
+    }
+
     fn resolve(member: &BotGroupMember, bots: &[BotRecord]) -> Option<Self> {
         if let Some(seat) = &member.derived {
             return Some(Self {
@@ -143,6 +156,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "bots/groups/read"
             | "bots/groups/preview_audience"
             | "bots/groups/update"
+            | "bots/groups/set_model"
             | "bots/groups/create_thread"
             | "bots/groups/delete_thread"
             | "bots/groups/rename_thread"
@@ -165,6 +179,7 @@ async fn dispatch_group_crud(server: &Arc<Server>, method: &str, params: Value) 
         "bots/groups/read" => Some(read(server, params).await),
         "bots/groups/preview_audience" => Some(preview_audience(server, params).await),
         "bots/groups/update" => Some(update(server, params).await),
+        "bots/groups/set_model" => Some(set_model(server, params).await),
         "bots/groups/delete" => Some(delete_group(server, params).await),
         _ => None,
     }
@@ -723,26 +738,16 @@ fn validate_requested_member_ids(
 }
 
 #[cfg(feature = "workspace")]
-fn create_room_members_for_bots(
-    home: &Path,
-    bots: &[BotRecord],
-    room_title: &str,
-    cancel: &CancellationToken,
-) -> BotResult<Vec<BotGroupMember>> {
-    bots.iter()
-        .map(|bot| create_resident(home, bot, room_title, cancel))
-        .collect()
-}
-
-#[cfg(feature = "workspace")]
 fn create_resident(
     home: &Path,
     bot: &BotRecord,
+    selection: Option<&BotGroupModelOverride>,
     title: &str,
     cancel: &CancellationToken,
 ) -> BotResult<BotGroupMember> {
+    let seat = SeatProfile::from(bot).with_model_override(selection);
     let (session_id, session_path) =
-        super::bots::create_bot_member_session(home, &SeatProfile::from(bot), title, cancel)
+        super::bots::create_bot_member_session(home, &seat, title, cancel)
             .map_err(BotError::internal)?;
     Ok(BotGroupMember {
         derived: None,
@@ -766,7 +771,10 @@ async fn create(server: &Arc<Server>, params: Value) -> Reply {
         let selected = validate_requested_member_ids(&params.resident_seat_ids, &all_bots)?;
         let cancel = CancellationToken::new();
         let title = format!("群聊：{clean_name}");
-        let members = create_room_members_for_bots(&home, &selected, &title, &cancel)?;
+        let members = selected
+            .iter()
+            .map(|bot| create_resident(&home, bot, None, &title, &cancel))
+            .collect::<BotResult<_>>()?;
         let group = groups.create(
             &clean_name,
             members,
@@ -896,7 +904,7 @@ fn reconcile_room_members(
         if let Some(existing) = old_by_bot.remove(&bot.id) {
             rebuilt.push(existing);
         } else {
-            rebuilt.push(create_resident(home, bot, room_title, cancel)?);
+            rebuilt.push(create_resident(home, bot, None, room_title, cancel)?);
         }
     }
     rebuilt.extend(derived);
@@ -1073,6 +1081,55 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     for (tid, msg) in diff.upserted_messages {
         emit_message_upserted(server, tid.as_deref(), updated.clone(), msg, &all_bots);
     }
+    publish_group_update(server, updated).await
+}
+
+#[cfg(feature = "workspace")]
+fn validated_model_override(
+    server: &Server,
+    runtime: Option<String>,
+    model: Option<String>,
+) -> Result<Option<BotGroupModelOverride>, rpc::Error> {
+    let Some(runtime) = runtime else {
+        return if model.is_some() {
+            Err(invalid("指定模型时必须提供 Runtime"))
+        } else {
+            Ok(None)
+        };
+    };
+    super::bots::validate_session_defaults(server, &runtime, model.as_deref(), None, None)?;
+    Ok(Some(BotGroupModelOverride { runtime, model }))
+}
+
+#[cfg(feature = "workspace")]
+async fn set_model(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
+    let p: BotGroupSetModelParams = parse(params)?;
+    let selection = validated_model_override(server, p.runtime, p.model)?;
+    let mutex = server.bot_groups.group_mutex(&p.group_id);
+    let _guard = mutex.lock().await;
+    let (mut updated, bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, ()) = groups.mutate(&p.group_id, None, true, |group, _| {
+            if !resident_ids(group).any(|id| id == &p.seat_id) {
+                return Err(BotError::invalid("该 Bot 不在当前群聊中"));
+            }
+            if let Some(selection) = selection {
+                group.model_overrides.insert(p.seat_id, selection);
+            } else {
+                group.model_overrides.remove(&p.seat_id);
+            }
+            Ok(())
+        })?;
+        Ok((updated, all_bots))
+    })
+    .await?;
+    enrich_group_live_state(server, &mut updated, &bots);
+    publish_group_update(server, updated).await
+}
+
+#[cfg(feature = "workspace")]
+async fn publish_group_update(server: &Arc<Server>, updated: BotGroupRecord) -> Reply {
     emit_group_event(
         server,
         &updated.id,
@@ -1151,7 +1208,13 @@ async fn create_thread(server: &Arc<Server>, params: Value) -> Reply {
                 group.name,
                 clean_title.as_deref().unwrap_or("子话题")
             );
-            let members = create_room_members_for_bots(&home, &selected, &room_title, &cancel)?;
+            let members = selected
+                .iter()
+                .map(|bot| {
+                    let selection = group.model_overrides.get(&bot.id);
+                    create_resident(&home, bot, selection, &room_title, &cancel)
+                })
+                .collect::<BotResult<_>>()?;
             let now = tiechui_session::now_ms();
             let thread = BotGroupThread {
                 id: thread_id,
@@ -1378,19 +1441,31 @@ fn room_membership_mut<'a>(
 }
 
 #[cfg(feature = "workspace")]
+fn set_turn_seat(turn: &mut BotGroupTurn, seat: SeatProfile) {
+    turn.seat_name = seat.name;
+    turn.avatar = seat.avatar;
+    turn.runtime = seat.runtime;
+    turn.model = seat.model;
+}
+
+#[cfg(feature = "workspace")]
 fn build_queued_turn(
     engine: &BotGroupEngine,
+    group: &BotGroupRecord,
     member: &BotGroupMember,
     seat: &SeatProfile,
     snapshot_seq: u64,
 ) -> BotGroupTurn {
+    let seat = seat
+        .clone()
+        .with_model_override(group.model_overrides.get(&member.seat_id));
     BotGroupTurn {
         operation_id: engine.mint_id("op"),
         seat_id: member.seat_id.clone(),
-        seat_name: seat.name.clone(),
-        avatar: seat.avatar.clone(),
-        runtime: seat.runtime.clone(),
-        model: seat.model.clone(),
+        seat_name: seat.name,
+        avatar: seat.avatar,
+        runtime: seat.runtime,
+        model: seat.model,
         session_id: member.session_id.clone(),
         session_path: member.session_path.clone(),
         session_turn_id: None,
@@ -1409,6 +1484,7 @@ fn build_queued_turn(
         completed_at: None,
         frozen_turn: None,
         mention_spans: Vec::new(),
+        handoff: None,
     }
 }
 
@@ -1507,7 +1583,7 @@ fn prepare_send_in_group(
             .get(target_seat_id.as_str())
             .filter(|seat| !seat.paused)
             .ok_or_else(|| BotError::invalid("群聊成员不存在或已暂停"))?;
-        let turn = build_queued_turn(engine, member, seat, msg_event_seq);
+        let turn = build_queued_turn(engine, group, member, seat, msg_event_seq);
         turns.push(turn);
     }
 
@@ -1754,9 +1830,7 @@ async fn run_member_job(server: Arc<Server>, job: QueuedTurnJob) {
 #[cfg(feature = "workspace")]
 struct PreparedTurnExecution {
     seat: SeatProfile,
-    active_session_id: ThreadId,
     session_path: PathBuf,
-    rotated_old_session: Option<ThreadId>,
     snapshot_seq: u64,
     content: Vec<InputContent>,
 }
@@ -1765,16 +1839,6 @@ struct PreparedTurnExecution {
 enum PreflightOutcome {
     Ready(Box<PreparedTurnExecution>),
     Aborted(Option<(BotGroupTurnStatus, Option<String>)>),
-}
-
-#[cfg(feature = "workspace")]
-fn stored_session_runtime_name(path: &Path) -> Option<String> {
-    let cancel = CancellationToken::new();
-    let store = SessionStore::open_read_only(path, &cancel).ok()?;
-    Some(
-        tiechui_session::stored_runtime(&store)
-            .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into()),
-    )
 }
 
 #[cfg(feature = "workspace")]
@@ -1787,83 +1851,6 @@ fn room_session_title(group: &BotGroupRecord, thread_id: Option<&str>) -> String
         ),
         None => format!("群聊：{}", group.name),
     }
-}
-
-#[cfg(feature = "workspace")]
-fn rotate_member_session_if_runtime_changed(
-    home: &Path,
-    groups: &BotGroupRegistry,
-    job: &QueuedTurnJob,
-    member: &BotGroupMember,
-    seat: &SeatProfile,
-) -> BotResult<(BotGroupMember, Option<ThreadId>)> {
-    if stored_session_runtime_name(Path::new(&member.session_path)).as_deref()
-        == Some(seat.runtime.as_str())
-    {
-        return Ok((member.clone(), None));
-    }
-    let cancel = CancellationToken::new();
-    let (_, out) = groups.mutate(&job.group_id, None, false, |group, _| {
-        let group_path = group.path.clone();
-        let room_title = room_session_title(group, job.thread_id.as_deref());
-        let room = room_membership_mut(group, job.thread_id.as_deref())?;
-        let Some(slot) = room
-            .members
-            .iter_mut()
-            .find(|m| m.seat_id == job.seat_id && m.session_id == member.session_id)
-        else {
-            return Ok((member.clone(), None));
-        };
-        let (new_sid, new_spath) =
-            super::bots::create_bot_member_session(home, seat, &room_title, &cancel)
-                .map_err(BotError::internal)?;
-        let old_sid = slot.session_id.clone();
-        if !room.former.contains(&old_sid) {
-            room.former.push(old_sid.clone());
-        }
-        slot.session_id = new_sid.clone();
-        slot.session_path = new_spath.clone();
-        let updated_member = slot.clone();
-        sync_rotated_turn_session_on_disk(
-            &group_path,
-            job,
-            seat,
-            &new_sid,
-            &new_spath,
-            &mut group.event_seq,
-        )?;
-        Ok((updated_member, Some(old_sid)))
-    })?;
-    Ok(out)
-}
-
-#[cfg(feature = "workspace")]
-fn sync_rotated_turn_session_on_disk(
-    group_path: &Path,
-    job: &QueuedTurnJob,
-    seat: &SeatProfile,
-    new_sid: &ThreadId,
-    new_spath: &str,
-    event_seq: &mut u64,
-) -> BotResult<()> {
-    let mut msgs = read_group_room_messages(group_path, job.thread_id.as_deref(), |_| {
-        BotGroupRequestContext::Turn
-    })?;
-    let Some(msg) = msgs.iter_mut().find(|m| m.id == job.message_id) else {
-        return Ok(());
-    };
-    let Some(turn) = msg.turns.iter_mut().find(|t| {
-        t.operation_id == job.operation_id && t.snapshot_event_seq == job.turn_snapshot_seq
-    }) else {
-        return Ok(());
-    };
-    turn.session_id = new_sid.clone();
-    turn.session_path = new_spath.to_owned();
-    turn.runtime = seat.runtime.clone();
-    turn.model = seat.model.clone();
-    *event_seq = event_seq.saturating_add(1);
-    msg.event_seq = *event_seq;
-    append_group_message_snapshot(group_path, job.thread_id.as_deref(), msg)
 }
 
 #[cfg(feature = "workspace")]
@@ -1905,7 +1892,6 @@ fn build_turn_prompt_content(
 
 #[cfg(feature = "workspace")]
 fn preflight_turn_job(
-    home: &Path,
     engine: &BotGroupEngine,
     groups: &BotGroupRegistry,
     bots: &tiechui_workspace::BotRegistry,
@@ -1918,7 +1904,7 @@ fn preflight_turn_job(
     let room_msgs = read_group_room_messages(&group_now.path, job.thread_id.as_deref(), |_| {
         BotGroupRequestContext::Turn
     })?;
-    let Some(trigger_msg) = room_msgs.iter().find(|m| m.id == job.message_id).cloned() else {
+    let Some(trigger_msg) = room_msgs.iter().find(|m| m.id == job.message_id) else {
         return Ok(PreflightOutcome::Aborted(None));
     };
     if !trigger_msg.turns.iter().any(|t| {
@@ -1929,34 +1915,25 @@ fn preflight_turn_job(
     let Ok(members) = room_members_slice(&group_now, job.thread_id.as_deref()) else {
         return Ok(PreflightOutcome::Aborted(None));
     };
-    let active_member = job.member_in(members).cloned();
+    let active_member = job.member_in(members);
     let Some(member) = active_member.filter(|m| !is_member_stopped_for_job(engine, m, job)) else {
         return Ok(PreflightOutcome::Aborted(Some((
             BotGroupTurnStatus::Interrupted,
             None,
         ))));
     };
-    let Some(seat) = SeatProfile::resolve(&member, &all_bots).filter(|s| !s.paused) else {
+    let Some(seat) = SeatProfile::resolve(member, &all_bots).filter(|s| !s.paused) else {
         return Ok(PreflightOutcome::Aborted(Some((
             BotGroupTurnStatus::Failed,
             Some("Bot 已被移除或暂停".into()),
         ))));
     };
-    let (effective_member, rotated_old_session) =
-        rotate_member_session_if_runtime_changed(home, groups, job, &member, &seat)?;
-    let content = build_turn_prompt_content(
-        &group_now,
-        &room_msgs,
-        &trigger_msg,
-        &seat,
-        &effective_member,
-        job,
-    );
+    let seat = seat.with_model_override(group_now.model_overrides.get(&member.seat_id));
+    let content =
+        build_turn_prompt_content(&group_now, &room_msgs, trigger_msg, &seat, member, job);
     Ok(PreflightOutcome::Ready(Box::new(PreparedTurnExecution {
         seat,
-        active_session_id: effective_member.session_id,
-        session_path: PathBuf::from(effective_member.session_path),
-        rotated_old_session,
+        session_path: PathBuf::from(&member.session_path),
         snapshot_seq: group_now.event_seq,
         content,
     })))
@@ -1971,45 +1948,35 @@ async fn execute_queued_turn(
     let preflight = {
         let group_mutex = engine.group_mutex(&job.group_id);
         let _guard = group_mutex.lock().await;
-        let home = server.home.clone();
         let engine_clone = engine.clone();
         let job_clone = job.clone();
         run_group_op(server, move |groups, bots| {
-            preflight_turn_job(&home, &engine_clone, groups, bots, &job_clone)
+            preflight_turn_job(&engine_clone, groups, bots, &job_clone)
         })
         .await
     };
     let prepared = match preflight {
         Ok(PreflightOutcome::Ready(p)) => *p,
         Ok(PreflightOutcome::Aborted(Some((status, error)))) => {
-            room::end_job(server, job, status, error).await;
+            room::end_job(server, job, status, error, None).await;
             return;
         }
         _ => return,
     };
-    if let Some(old_sid) = &prepared.rotated_old_session {
-        server.force_close(old_sid).await;
-    }
 
-    let mut active_job = job.clone();
-    active_job.session_id = prepared.active_session_id.clone();
-
-    let (thread_id, live) = match server
-        .open_bot_group_session(
-            prepared.session_path.clone(),
-            &prepared.seat,
-            &engine.shutdown,
-        )
+    let (thread_id, live, handoff) = match server
+        .open_bot_group_session(prepared.session_path, &prepared.seat, &engine.shutdown)
         .await
     {
-        Ok(pair) => pair,
+        Ok(opened) => opened,
         Err(err) => {
             if !engine.shutdown.is_cancelled() {
                 room::end_job(
                     server,
-                    &active_job,
+                    job,
                     BotGroupTurnStatus::Failed,
                     Some(err.message),
+                    Some(prepared.seat),
                 )
                 .await;
             }
@@ -2022,7 +1989,7 @@ async fn execute_queued_turn(
         return;
     }
     let guard = engine.group_mutex(&job.group_id).lock_owned().await;
-    let member = match job_member_now(server, &active_job).await {
+    let member = match job_member_now(server, job).await {
         Ok(Some(member)) => member,
         missing => {
             server.force_close(&thread_id).await;
@@ -2030,24 +1997,25 @@ async fn execute_queued_turn(
             if let Err(err) = missing {
                 room::end_job(
                     server,
-                    &active_job,
+                    job,
                     BotGroupTurnStatus::Failed,
                     Some(err.message),
+                    Some(prepared.seat),
                 )
                 .await;
             }
             return;
         }
     };
-    if is_member_stopped_for_job(engine, &member, &active_job) {
+    if is_member_stopped_for_job(engine, &member, job) {
         drop(guard);
-        room::end_job(server, &active_job, BotGroupTurnStatus::Interrupted, None).await;
+        room::end_job(server, job, BotGroupTurnStatus::Interrupted, None, None).await;
         return;
     }
     if let Some(queue) = lock(&engine.queues).get_mut(&job.group_id)
         && queue.workers.len() > queue.limit
     {
-        queue.pending.push_front(active_job);
+        queue.pending.push_front(job.clone());
         return;
     }
 
@@ -2063,7 +2031,7 @@ async fn execute_queued_turn(
         delivery: InputDelivery::FollowUp,
         client_id: None,
     };
-    lock(&engine.active).insert(thread_id.clone(), room::ActiveTurn::new(active_job.clone()));
+    lock(&engine.active).insert(thread_id.clone(), room::ActiveTurn::new(job.clone()));
     let submitted = server.send_submission(&thread_id, &live, op, false).await;
     drop(guard);
     let submission_id = match submitted {
@@ -2072,41 +2040,38 @@ async fn execute_queued_turn(
             lock(&engine.active).remove(&thread_id);
             room::end_job(
                 server,
-                &active_job,
+                job,
                 BotGroupTurnStatus::Failed,
                 Some(err.message),
+                Some(prepared.seat),
             )
             .await;
             return;
         }
     };
-    room::update_in_progress(server, &active_job, move |turn| {
+    room::update_in_progress(server, job, move |turn| {
         turn.status = BotGroupTurnStatus::Running;
         turn.submission_id = Some(submission_id);
-        turn.session_id = prepared.active_session_id;
-        turn.session_path = prepared.session_path.display().to_string();
-        turn.seat_name = prepared.seat.name;
-        turn.avatar = prepared.seat.avatar;
-        turn.runtime = prepared.seat.runtime;
-        turn.model = prepared.seat.model;
+        turn.handoff = handoff;
+        set_turn_seat(turn, prepared.seat);
     })
     .await;
     engine.update_queue(&job.group_id, |queue| queue.starting = None);
     let obs_ctx = TurnObserverCtx {
         server,
         engine,
-        job: &active_job,
+        job,
         session_id: &thread_id,
         live: &live,
         before_turn_ids: &before_turn_ids,
     };
     let finished = observe_member_turn_to_completion(&obs_ctx).await;
     if let Some(turn) = finished {
-        room::finish_turn(server, &active_job, &live, turn, prepared.snapshot_seq).await;
+        room::finish_turn(server, job, &live, turn, prepared.snapshot_seq).await;
     } else {
         lock(&engine.active).remove(&thread_id);
         if !engine.shutdown.is_cancelled() {
-            room::end_job(server, &active_job, BotGroupTurnStatus::Interrupted, None).await;
+            room::end_job(server, job, BotGroupTurnStatus::Interrupted, None, None).await;
         }
     }
 }
@@ -2369,48 +2334,4 @@ fn is_job_stopped_in_room(
 ) -> bool {
     job.member_in(members)
         .is_none_or(|m| is_member_stopped_for_job(engine, m, job))
-}
-
-#[cfg(all(test, feature = "workspace"))]
-pub(super) fn rotate_member_session_for_test(
-    home: &Path,
-    group_id: &str,
-    seat_id: &str,
-    old_session_id: &ThreadId,
-) -> (BotGroupMember, Option<ThreadId>) {
-    let groups = BotGroupRegistry::new(home.to_path_buf());
-    let bots = tiechui_workspace::BotRegistry::new(home.to_path_buf());
-    let group = groups.get(group_id).expect("group exists");
-    let member = group
-        .members
-        .iter()
-        .find(|m| m.seat_id == seat_id && &m.session_id == old_session_id)
-        .cloned()
-        .expect("member exists");
-    let bot = bots
-        .list()
-        .expect("bots list")
-        .into_iter()
-        .find(|b| b.id == seat_id)
-        .expect("bot exists");
-    let dummy_job = QueuedTurnJob {
-        group_id: group_id.to_owned(),
-        thread_id: None,
-        message_id: String::new(),
-        operation_id: String::new(),
-        turn_snapshot_seq: 0,
-        seat_id: seat_id.to_owned(),
-        session_id: old_session_id.clone(),
-        root_seq: 0,
-        request_id: None,
-        retry_stop_gen: None,
-    };
-    rotate_member_session_if_runtime_changed(
-        home,
-        &groups,
-        &dummy_job,
-        &member,
-        &SeatProfile::from(&bot),
-    )
-    .expect("rotate succeeds")
 }
