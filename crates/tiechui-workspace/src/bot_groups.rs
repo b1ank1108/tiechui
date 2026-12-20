@@ -386,11 +386,9 @@ pub fn append_group_message_snapshot(
     let mut line = if message.mention_spans.is_empty()
         && message.ref_spans.is_empty()
         && message.request_view.is_none()
-        && message
-            .turns
-            .iter()
-            .all(|t| t.mention_spans.is_empty() && t.ref_spans.is_empty())
-    {
+        && message.turns.iter().all(|t| {
+            t.mention_spans.is_empty() && t.ref_spans.is_empty() && t.queue_reason.is_none()
+        }) {
         serde_json::to_vec(message)?
     } else {
         let mut clean = message.clone();
@@ -1416,6 +1414,7 @@ fn clear_computed_fields(message: &mut BotGroupMessage) {
     for turn in &mut message.turns {
         turn.mention_spans.clear();
         turn.ref_spans.clear();
+        turn.queue_reason = None;
     }
 }
 

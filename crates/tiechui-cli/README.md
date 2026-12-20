@@ -43,6 +43,10 @@ chui bot group seat --name 验收 --brief "核对清单"
 开席方的运行配置，可用 `--runtime`、`--model`、`--permission-mode` 指定。每个新席位
 收到一条 `handoff`，交办完成或主动回报受阻后自动释放，用户可选择留下。
 
+同一群聊的主房间和子话题默认合计可同时运行 4 个回合。等待审批的回合占用名额，
+等待继续的回合不占。用 `bots/groups/update` 把 `max_running_seats` 改为 1–16，
+新上限从下一个启动的回合生效。名额用满后，空闲席位的回合按入队顺序启动。
+
 ## GitHub
 
 `chui app-server` 在执行主机上调用 `PATH` 中的 `gh`。`git/pr` 返回当前分支

@@ -344,6 +344,401 @@ async fn audience_group(client: &mut TestClient) -> (BotGroupRecord, BotRecord, 
     (group, dev, qa)
 }
 
+#[cfg(feature = "fake-runtime")]
+struct SeatGroup {
+    client: TestClient,
+    group: BotGroupRecord,
+    log: std::path::PathBuf,
+}
+
+#[cfg(feature = "fake-runtime")]
+impl SeatGroup {
+    async fn new(test: &str, turns: Value) -> Option<Self> {
+        let home = super::tests::isolated_home_child_with(
+            "TC_SEAT_CONCURRENCY_HOME",
+            &format!("app_server::bot_groups_tests::{test}"),
+            |dir, cmd| {
+                let script = dir.join("runtime.json");
+                std::fs::write(&script, json!({"turns":turns}).to_string()).unwrap();
+                cmd.env(tiechui_runtime::fake::SCRIPT_ENV, script)
+                    .env(tiechui_runtime::fake::LOG_ENV, dir.join("runtime.log"));
+            },
+        )?;
+        let log = home.parent().unwrap().join("runtime.log");
+        let mut client = TestClient::new(super::Server::new(home));
+        let mut ids = Vec::new();
+        for name in ["甲", "乙", "丙", "丁", "戊", "己"] {
+            let bot: BotRecord = client
+                .call_ok(
+                    "bots/create",
+                    json!({"name":name,"runtime":"fake","model":"fake-small"}),
+                )
+                .await;
+            ids.push(bot.id);
+        }
+        let group = client
+            .call_ok(
+                "bots/groups/create",
+                json!({"name":"并行核查","resident_seat_ids":ids}),
+            )
+            .await;
+        Some(Self { client, group, log })
+    }
+
+    async fn sleeping(test: &str) -> Option<Self> {
+        Self::new(
+            test,
+            json!([{"steps":[{"op":"sleep","ms":1200},{"op":"text","text":"已核查"}]}]),
+        )
+        .await
+    }
+
+    async fn approvals(test: &str) -> Option<Self> {
+        Self::new(
+            test,
+            json!([{"steps":[{"op":"approval","tool":"bash","values":["echo REVIEW"]}]}]),
+        )
+        .await
+    }
+
+    async fn set_limit(&mut self, limit: usize) -> BotGroupRecord {
+        self.client
+            .call_ok(
+                "bots/groups/update",
+                json!({
+                    "group_id":self.group.id, "max_running_seats":limit
+                }),
+            )
+            .await
+    }
+
+    async fn send(&mut self, thread: Option<&str>, text: &str) -> BotGroupSendResult {
+        self.client.call_ok("bots/groups/send", json!({
+            "group_id":self.group.id, "thread_id":thread, "content":[{"kind":"text","text":text}]
+        })).await
+    }
+
+    async fn read(&mut self, thread: Option<&str>) -> BotGroupReadResult {
+        self.client
+            .call_ok(
+                "bots/groups/read",
+                json!({"group_id":self.group.id,"thread_id":thread}),
+            )
+            .await
+    }
+
+    async fn waiting(&mut self, member: usize) -> tiechui_protocol::app::BotGroupWaitingMember {
+        wait_waiting_member(
+            &mut self.client,
+            &self.group.id,
+            &self.group.members[member].seat_id,
+        )
+        .await
+    }
+
+    fn starts(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("start_turn "))
+            .map(|line| {
+                line.split_once("以成员「")
+                    .unwrap()
+                    .1
+                    .split_once('」')
+                    .unwrap()
+                    .0
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    async fn check_wave(&mut self, limit: usize) {
+        let sent = self.send(None, "@all 请核查").await;
+        assert_eq!(sent.message.turns.len(), 6);
+        let mut peak = 0;
+        let mut live_peak = 0;
+        let mut starts = Vec::new();
+        loop {
+            let event = self
+                .client
+                .wait_matching("seat wave", |msg| {
+                    let event = &msg["params"]["event"];
+                    (event["message"]["id"] == sent.message.id).then(|| event.clone())
+                })
+                .await;
+            let turns = event["message"]["turns"].as_array().unwrap();
+            let running = turns.iter().filter(|t| t["status"] == "running").count();
+            let live = event["group"]["member_live"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["status"] == "running")
+                .count();
+            peak = peak.max(running);
+            live_peak = live_peak.max(live);
+            for turn in turns {
+                if turn["status"] == "running" && !starts.contains(&turn["seat_id"]) {
+                    starts.push(turn["seat_id"].clone());
+                }
+                if turn["status"] == "queued" && running == limit {
+                    assert_eq!(turn["queue_reason"], "并发已满");
+                } else if turn["status"] != "queued" {
+                    assert!(turn["queue_reason"].is_null());
+                }
+            }
+            if turns.iter().all(|t| t["status"] == "completed") {
+                break;
+            }
+        }
+        assert_eq!(peak, limit);
+        assert_eq!(live_peak, limit);
+        assert_eq!(
+            starts,
+            sent.message
+                .turns
+                .iter()
+                .map(|t| json!(t.seat_id))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(self.starts(), ["甲", "乙", "丙", "丁", "戊", "己"]);
+    }
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_concurrency_fifo() {
+    let Some(mut room) = SeatGroup::sleeping("seat_concurrency_fifo").await else {
+        return;
+    };
+    room.check_wave(4).await;
+    room.client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_concurrency_snapshot_keeps_queued_status_without_live_reason() {
+    let Some(mut room) =
+        SeatGroup::approvals("seat_concurrency_snapshot_keeps_queued_status_without_live_reason")
+            .await
+    else {
+        return;
+    };
+    room.set_limit(1).await;
+    room.send(None, "@甲 审批").await;
+    let first = room.waiting(0).await;
+    let queued = room.send(None, "@乙 核对").await.message;
+    assert_eq!(queued.turns[0].queue_reason.as_deref(), Some("并发已满"));
+    let dir = tempfile::tempdir().unwrap();
+    tiechui_workspace::append_group_message_snapshot(dir.path(), None, &queued).unwrap();
+    let bytes = std::fs::read(dir.path().join("messages.jsonl")).unwrap();
+    let stored: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(stored["turns"][0]["status"], "queued");
+    assert!(stored["turns"][0].get("queue_reason").is_none());
+    decline_review(&mut room.client, &first.session_path).await;
+    let second = room.waiting(1).await;
+    let read = room.read(None).await;
+    assert!(read.messages[1].turns[0].queue_reason.is_none());
+    decline_review(&mut room.client, &second.session_path).await;
+    wait_group_settled(&mut room.client, &room.group.id, None).await;
+    room.client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_concurrency_update_validates_and_applies_to_new_turns() {
+    let Some(mut room) =
+        SeatGroup::sleeping("seat_concurrency_update_validates_and_applies_to_new_turns").await
+    else {
+        return;
+    };
+    let before = room_files(&room.group);
+    for limit in [0, 17] {
+        let error = room
+            .client
+            .call(
+                "bots/groups/update",
+                json!({
+                    "group_id":room.group.id,"max_running_seats":limit
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_running_seats")
+        );
+        assert_eq!(room_files(&room.group), before);
+    }
+    let updated: BotGroupRecord = room
+        .client
+        .call_ok(
+            "bots/groups/update",
+            json!({
+                "group_id":room.group.id,"revision":room.group.revision,"max_running_seats":2
+            }),
+        )
+        .await;
+    assert_eq!(updated.max_running_seats, 2);
+    assert_eq!(room.read(None).await.group.max_running_seats, 2);
+    room.check_wave(2).await;
+    room.client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_concurrency_waiting_and_threads_share_the_queue() {
+    let Some(mut room) =
+        SeatGroup::approvals("seat_concurrency_waiting_and_threads_share_the_queue").await
+    else {
+        return;
+    };
+    let created: BotGroupCreateThreadResult = room
+        .client
+        .call_ok(
+            "bots/groups/create_thread",
+            json!({"group_id":room.group.id,"title":"子话题"}),
+        )
+        .await;
+    let sub = Some(created.thread.id.as_str());
+    room.set_limit(1).await;
+    room.send(None, "@甲 等审批").await;
+    let first = room.waiting(0).await;
+    for (thread, text) in [(sub, "@乙 @丙 按顺序核对"), (None, "@丁 最后核对")] {
+        let sent = room.send(thread, text).await;
+        assert!(
+            sent.message
+                .turns
+                .iter()
+                .all(|turn| turn.status == BotGroupTurnStatus::Queued
+                    && turn.queue_reason.as_deref() == Some("并发已满"))
+        );
+    }
+    room.set_limit(2).await;
+    let second = room.waiting(1).await;
+    assert_eq!(second.thread_id.as_deref(), sub);
+    assert_eq!(room.set_limit(1).await.waiting_members.len(), 2);
+    decline_review(&mut room.client, &first.session_path).await;
+    room.client
+        .wait_matching("first approval resolved", |msg| {
+            let turn = &msg["params"]["event"]["message"]["turns"][0];
+            (turn["seat_id"] == first.seat_id && turn["status"] == "completed").then_some(())
+        })
+        .await;
+    let read = room.read(sub).await;
+    let turns = &read.messages[0].turns;
+    assert_eq!(turns[0].status, BotGroupTurnStatus::Waiting);
+    assert_eq!(turns[1].status, BotGroupTurnStatus::Queued);
+    assert_eq!(turns[1].queue_reason.as_deref(), Some("并发已满"));
+    decline_review(&mut room.client, &second.session_path).await;
+    let third = room.waiting(2).await;
+    assert_eq!(
+        room.read(None).await.messages[1].turns[0]
+            .queue_reason
+            .as_deref(),
+        Some("并发已满")
+    );
+    decline_review(&mut room.client, &third.session_path).await;
+    let last = room.waiting(3).await;
+    assert!(last.thread_id.is_none());
+    decline_review(&mut room.client, &last.session_path).await;
+    wait_group_settled(&mut room.client, &room.group.id, None).await;
+    assert_eq!(room.starts(), ["甲", "乙", "丙", "丁"]);
+    room.client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_concurrency_held_turn_does_not_take_a_slot() {
+    let mut turns = vec![json!({"steps":[{"op":"text","text":"@甲 @乙 接力"}]}); 9];
+    turns.push(json!({"steps":[{"op":"text","text":"新任务完成"}]}));
+    let Some(mut room) = SeatGroup::new(
+        "seat_concurrency_held_turn_does_not_take_a_slot",
+        json!(turns),
+    )
+    .await
+    else {
+        return;
+    };
+    room.set_limit(1).await;
+    let first = room.send(None, "@甲 开始接力").await;
+    wait_group_settled(&mut room.client, &room.group.id, None).await;
+    let second = room.send(None, "@甲 新任务").await;
+    wait_group_settled(&mut room.client, &room.group.id, None).await;
+    let read = room.read(None).await;
+    let held: Vec<_> = read
+        .messages
+        .iter()
+        .filter(|m| m.root_message_id.as_ref() == Some(&first.message.id))
+        .flat_map(|m| &m.turns)
+        .filter(|t| t.status == BotGroupTurnStatus::Held)
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert!(held[0].queue_reason.is_none());
+    let next = read
+        .messages
+        .iter()
+        .find(|m| m.id == second.message.id)
+        .unwrap();
+    assert_eq!(next.turns[0].reply.as_deref(), Some("新任务完成"));
+    room.client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_concurrency_stop_drops_queued_turns_and_retry_joins_the_tail() {
+    let Some(mut room) =
+        SeatGroup::approvals("seat_concurrency_stop_drops_queued_turns_and_retry_joins_the_tail")
+            .await
+    else {
+        return;
+    };
+    room.set_limit(1).await;
+    let sent = room.send(None, "@甲 @乙 @丙 请核查").await;
+    let first = room.waiting(0).await;
+    let _: BotGroupRecord = room
+        .client
+        .call_ok(
+            "bots/groups/stop",
+            json!({
+                "group_id":room.group.id,"seat_id":sent.message.turns[1].seat_id
+            }),
+        )
+        .await;
+    let read = room.read(None).await;
+    let stopped = &read.messages[0].turns[1];
+    assert_eq!(stopped.status, BotGroupTurnStatus::Interrupted);
+    assert!(stopped.queue_reason.is_none());
+    let retry: BotGroupRetryTurnResult = room
+        .client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id":room.group.id,"operation_id":stopped.operation_id
+            }),
+        )
+        .await;
+    assert_eq!(retry.turn.queue_reason.as_deref(), Some("并发已满"));
+    decline_review(&mut room.client, &first.session_path).await;
+    let third = room.waiting(2).await;
+    decline_review(&mut room.client, &third.session_path).await;
+    room.waiting(1).await;
+    room.send(None, "@丁 排队").await;
+    let _: BotGroupRecord = room
+        .client
+        .call_ok("bots/groups/stop", json!({"group_id":room.group.id}))
+        .await;
+    wait_group_settled(&mut room.client, &room.group.id, None).await;
+    let read = room.read(None).await;
+    let canceled = &read.messages[1].turns[0];
+    assert_eq!(canceled.status, BotGroupTurnStatus::Interrupted);
+    assert!(canceled.queue_reason.is_none() && canceled.submission_id.is_none());
+    assert_eq!(room.starts(), ["甲", "丙", "乙"]);
+    room.client.close().await;
+}
+
 #[tokio::test]
 async fn seat_fork() {
     let Some(home) = isolated_home_child(

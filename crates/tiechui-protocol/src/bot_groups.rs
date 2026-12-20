@@ -15,6 +15,15 @@ pub fn default_max_running_seats() -> usize {
     4
 }
 
+pub fn validate_max_running_seats(limit: usize) -> Result<(), String> {
+    if !(1..=BOT_GROUP_MAX_SEATS).contains(&limit) {
+        return Err(format!(
+            "max_running_seats must be between 1 and {BOT_GROUP_MAX_SEATS}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn is_valid_bot_group_slug(slug: &str) -> bool {
     is_valid_bot_slug(slug)
 }
@@ -310,11 +319,7 @@ impl BotGroupDiskRecord {
         if self.revision == 0 {
             return Err("bot group revision must be positive".into());
         }
-        if !(1..=BOT_GROUP_MAX_SEATS).contains(&self.max_running_seats) {
-            return Err(format!(
-                "max_running_seats must be between 1 and {BOT_GROUP_MAX_SEATS}"
-            ));
-        }
+        validate_max_running_seats(self.max_running_seats)?;
         if self.members.iter().filter(|m| m.derived.is_none()).count()
             < BOT_GROUP_MIN_RESIDENT_SEATS
         {
@@ -486,6 +491,9 @@ pub struct BotGroupTurn {
     pub refs: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ref_spans: Vec<BotGroupRefSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub queue_reason: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -679,6 +687,9 @@ pub struct BotGroupUpdateParams {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_seat_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub max_running_seats: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_mode: Option<BotGroupReplyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1108,6 +1119,7 @@ mod tests {
                 session_turn_id: Some(TurnId("t-1".into())),
                 submission_id: Some(SubmissionId("sub-1".into())),
                 status: BotGroupTurnStatus::Silent,
+                queue_reason: None,
                 seq: None,
                 refs: vec![],
                 ref_spans: vec![],

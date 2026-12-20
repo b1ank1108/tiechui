@@ -47,6 +47,15 @@ pub(super) fn request_context(
 }
 
 impl QueuedTurnJob {
+    pub(super) fn member_in<'a>(
+        &self,
+        members: &'a [BotGroupMember],
+    ) -> Option<&'a BotGroupMember> {
+        members
+            .iter()
+            .find(|m| m.seat_id == self.seat_id && m.session_id == self.session_id)
+    }
+
     pub(super) fn from_turn(row: &BotGroupMessage, turn: &BotGroupTurn) -> Self {
         let request_id = match &row.notice {
             Some(Notice::Worktree { request_id, .. }) => request_id.clone(),
@@ -178,8 +187,10 @@ async fn edit_room_snapshots<T: Send + 'static>(
     if !group_changed && changes.snapshots.is_empty() {
         return Ok((updated, out, Vec::new()));
     }
-    if let Some((_, session_id)) = &changes.release {
-        lock(&server.bot_groups.workers).remove(session_id);
+    if !changes.jobs.is_empty() || !changes.interrupt.is_empty() {
+        server
+            .bot_groups
+            .schedule(&updated, changes.jobs, &changes.interrupt);
     }
     interrupt_live_sessions(server, changes.interrupt).await;
     if let Some((seat_id, session_id)) = changes.release {
@@ -189,9 +200,6 @@ async fn edit_room_snapshots<T: Send + 'static>(
             thread_id.clone(),
             seat_id,
         ));
-    }
-    for job in changes.jobs {
-        server.bot_groups.enqueue_job(job);
     }
     enrich_group_live_state(server, &mut updated, &bots);
     let mut emitted = Vec::with_capacity(changes.snapshots.len());
@@ -795,11 +803,7 @@ impl RoomEdit<'_> {
     }
 
     fn require_active_member(&self, job: &QueuedTurnJob) -> BotResult<()> {
-        if self
-            .members
-            .iter()
-            .find(|m| m.session_id == job.session_id)
-            .is_none_or(|m| m.seat_id != job.seat_id)
+        if job.member_in(&self.members).is_none()
             || lock(&self.server.bot_groups.active)
                 .get(&job.session_id)
                 .is_none_or(|active| {

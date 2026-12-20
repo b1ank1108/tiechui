@@ -405,6 +405,7 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
             session_turn_id: None,
             submission_id: None,
             status: BotGroupTurnStatus::Completed,
+            queue_reason: None,
             seq: Some(2),
             refs: vec![1],
             ref_spans: vec![],

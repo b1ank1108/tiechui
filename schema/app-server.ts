@@ -214,11 +214,11 @@ export type BotGroupTurn = { operation_id: string, seat_id: string, seat_name: s
 /**
  * Computed on read/event for `reply` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, seq?: number | null, refs?: Array<number>, ref_spans?: Array<BotGroupRefSpan>, };
+mention_spans?: Array<BotGroupMentionSpan>, seq?: number | null, refs?: Array<number>, ref_spans?: Array<BotGroupRefSpan>, queue_reason?: string, };
 
 export type BotGroupTurnStatus = "queued" | "held" | "running" | "waiting" | "completed" | "silent" | "interrupted" | "failed";
 
-export type BotGroupUpdateParams = { group_id: string, revision?: number | null, name?: string | null, resident_seat_ids?: Array<string> | null, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
+export type BotGroupUpdateParams = { group_id: string, revision?: number | null, name?: string | null, resident_seat_ids?: Array<string> | null, max_running_seats?: number, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
 
 export type BotGroupWaitingMember = { thread_id?: string | null, seat_id: string, seat_name: string, avatar?: string | null, session_id: ThreadId, session_path: string, };
 

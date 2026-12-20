@@ -1,5 +1,5 @@
 #[cfg(feature = "workspace")]
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "workspace")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use tiechui_protocol::app::{
     BotGroupReadResult, BotGroupRecord, BotGroupReleasedSeat, BotGroupRenameThreadParams,
     BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
     BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
-    LiveState, validate_bot_group_name_str,
+    LiveState, validate_bot_group_name_str, validate_max_running_seats,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -40,8 +40,6 @@ use tiechui_workspace::{
     read_group_room_page, resolve_group_refs, resolve_reply_handoffs, resolve_updated_reply_mode,
     resolve_user_audience,
 };
-#[cfg(feature = "workspace")]
-use tokio::sync::mpsc;
 #[cfg(feature = "workspace")]
 use tokio::task::JoinHandle;
 #[cfg(feature = "workspace")]
@@ -215,9 +213,34 @@ struct QueuedTurnJob {
 }
 
 #[cfg(feature = "workspace")]
-struct WorkerSlot {
-    tx: mpsc::UnboundedSender<QueuedTurnJob>,
-    handle: JoinHandle<()>,
+#[derive(Default)]
+struct GroupQueue {
+    limit: usize,
+    pending: VecDeque<QueuedTurnJob>,
+    workers: HashMap<ThreadId, JoinHandle<()>>,
+    // Finish submitting one turn before opening the next so a warm session cannot overtake a cold one.
+    starting: Option<ThreadId>,
+}
+
+#[cfg(feature = "workspace")]
+impl GroupQueue {
+    fn next_job(&mut self) -> Option<QueuedTurnJob> {
+        if self.starting.is_some() || self.workers.len() >= self.limit {
+            return None;
+        }
+        let index = self
+            .pending
+            .iter()
+            .position(|job| !self.workers.contains_key(&job.session_id))?;
+        self.pending.remove(index)
+    }
+
+    fn finish(&mut self, session_id: &ThreadId) {
+        self.workers.remove(session_id);
+        if self.starting.as_ref() == Some(session_id) {
+            self.starting = None;
+        }
+    }
 }
 
 #[cfg(feature = "workspace")]
@@ -227,8 +250,7 @@ type StopGenKey = (String, Option<String>, String);
 pub(super) struct BotGroupEngine {
     server: Weak<Server>,
     group_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    workers: Mutex<HashMap<ThreadId, WorkerSlot>>,
-    inflight_sessions: Mutex<HashMap<ThreadId, usize>>,
+    queues: Mutex<HashMap<String, GroupQueue>>,
     active: Mutex<HashMap<ThreadId, room::ActiveTurn>>,
     stop_generations: Mutex<HashMap<StopGenKey, u64>>,
     next_id: AtomicU64,
@@ -241,8 +263,7 @@ impl BotGroupEngine {
         Arc::new(Self {
             server,
             group_locks: Mutex::default(),
-            workers: Mutex::default(),
-            inflight_sessions: Mutex::default(),
+            queues: Mutex::default(),
             active: Mutex::default(),
             stop_generations: Mutex::default(),
             next_id: AtomicU64::new(1),
@@ -252,9 +273,9 @@ impl BotGroupEngine {
 
     pub(super) async fn shutdown(&self) {
         self.shutdown.cancel();
-        let handles: Vec<JoinHandle<()>> = lock(&self.workers)
+        let handles: Vec<JoinHandle<()>> = lock(&self.queues)
             .drain()
-            .map(|(_, slot)| slot.handle)
+            .flat_map(|(_, queue)| queue.workers.into_values())
             .collect();
         for handle in handles {
             handle.abort();
@@ -274,54 +295,73 @@ impl BotGroupEngine {
         format!("{prefix}-{}-{seq}", tiechui_session::now_ms())
     }
 
-    fn enqueue_job(self: &Arc<Self>, job: QueuedTurnJob) {
+    fn schedule(&self, group: &BotGroupRecord, jobs: Vec<QueuedTurnJob>, interrupted: &[ThreadId]) {
+        self.update_queue(&group.id, |queue| {
+            queue.limit = group.max_running_seats;
+            if !interrupted.is_empty() {
+                queue
+                    .pending
+                    .retain(|j| !interrupted.contains(&j.session_id));
+            }
+            queue.pending.extend(jobs);
+        });
+    }
+
+    fn update_queue(&self, group_id: &str, edit: impl FnOnce(&mut GroupQueue)) {
+        let mut queues = lock(&self.queues);
         if self.shutdown.is_cancelled() {
             return;
         }
-        *lock(&self.inflight_sessions)
-            .entry(job.session_id.clone())
-            .or_insert(0) += 1;
-        let mut workers = lock(&self.workers);
-        if let Some(slot) = workers.get(&job.session_id)
-            && !slot.handle.is_finished()
-            && slot.tx.send(job.clone()).is_ok()
-        {
+        let queue = queues.entry(group_id.to_owned()).or_default();
+        edit(queue);
+        if queue.pending.is_empty() && queue.workers.is_empty() {
+            queues.remove(group_id);
             return;
         }
-        let Some(server) = self.server.upgrade() else {
-            self.dec_inflight(&job.session_id);
-            return;
-        };
-        let Some(rt) = server.runtime_handle() else {
-            self.dec_inflight(&job.session_id);
-            return;
-        };
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(job.clone());
-        let engine = self.clone();
-        let session_id = job.session_id.clone();
-        let handle = rt.spawn(async move {
-            run_member_worker(engine, session_id, rx).await;
-        });
-        workers.insert(job.session_id, WorkerSlot { tx, handle });
-    }
-
-    fn dec_inflight(&self, session_id: &ThreadId) {
-        let mut guard = lock(&self.inflight_sessions);
-        if let Some(count) = guard.get_mut(session_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                guard.remove(session_id);
-            }
+        if let Some(server) = self.server.upgrade()
+            && let Some(runtime) = server.runtime_handle()
+            && let Some(job) = queue.next_job()
+        {
+            let sid = job.session_id.clone();
+            queue.starting = Some(sid.clone());
+            let task = runtime.spawn(run_member_job(server, job));
+            queue.workers.insert(sid, task);
         }
     }
 
     fn has_inflight(&self, session_id: &ThreadId) -> bool {
-        lock(&self.inflight_sessions)
-            .get(session_id)
-            .copied()
-            .unwrap_or(0)
-            > 0
+        lock(&self.queues).values().any(|queue| {
+            queue.workers.contains_key(session_id)
+                || queue
+                    .pending
+                    .iter()
+                    .any(|job| &job.session_id == session_id)
+        })
+    }
+
+    fn mark_queued(&self, group_id: &str, messages: &mut [BotGroupMessage]) {
+        let queues = lock(&self.queues);
+        let Some(queue) = queues.get(group_id) else {
+            return;
+        };
+        let mut seats: HashSet<_> = queue.workers.keys().collect();
+        let limited: HashSet<_> = queue
+            .pending
+            .iter()
+            .filter_map(|job| {
+                if seats.len() < queue.limit {
+                    seats.insert(&job.session_id);
+                    None
+                } else {
+                    Some(&job.operation_id)
+                }
+            })
+            .collect();
+        for turn in messages.iter_mut().flat_map(|m| &mut m.turns) {
+            if turn.status == BotGroupTurnStatus::Queued && limited.contains(&turn.operation_id) {
+                turn.queue_reason = Some("并发已满".into());
+            }
+        }
     }
 
     fn stop_generation(&self, group_id: &str, thread_id: Option<&str>, seat_id: &str) -> u64 {
@@ -385,10 +425,11 @@ async fn run_group_op<T: Send + 'static>(
 #[cfg(feature = "workspace")]
 fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[BotRecord]) {
     let sessions = lock(&server.sessions);
+    let active = lock(&server.bot_groups.active);
     let mut waiting = Vec::new();
     let mut member_live = Vec::new();
     let main_status = compute_room_live_state(
-        server,
+        &active,
         &sessions,
         bots,
         None,
@@ -399,7 +440,7 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
     let mut overall = main_status;
     for thread in &mut group.threads {
         let t_status = compute_room_live_state(
-            server,
+            &active,
             &sessions,
             bots,
             Some(thread.id.as_str()),
@@ -417,7 +458,7 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
 
 #[cfg(feature = "workspace")]
 fn compute_room_live_state(
-    server: &Server,
+    active: &HashMap<ThreadId, room::ActiveTurn>,
     sessions: &HashMap<ThreadId, Arc<Live>>,
     bots: &[BotRecord],
     thread_id: Option<&str>,
@@ -447,7 +488,7 @@ fn compute_room_live_state(
                 Some(LiveState::Waiting)
             }
             Some(LiveState::Running) => Some(LiveState::Running),
-            _ if server.bot_groups.has_inflight(&member.session_id) => Some(LiveState::Running),
+            _ if active.contains_key(&member.session_id) => Some(LiveState::Running),
             other => other,
         };
         if let Some(status) = effective {
@@ -617,6 +658,9 @@ fn emit_message_upserted(
     all_bots: &[BotRecord],
 ) -> BotGroupMessage {
     compute_group_ref_spans(&mut message);
+    server
+        .bot_groups
+        .mark_queued(&group.id, std::slice::from_mut(&mut message));
     enrich_message_mentions(&group, thread_id, all_bots, &mut message);
     let group_id = group.id.clone();
     emit_group_event(
@@ -765,6 +809,7 @@ async fn read(server: &Arc<Server>, params: Value) -> Reply {
     })
     .await?;
     enrich_group_live_state(server, &mut group, &bots);
+    server.bot_groups.mark_queued(&group.id, &mut messages);
     for msg in &mut messages {
         enrich_message_mentions(&group, params.thread_id.as_deref(), &bots, msg);
     }
@@ -872,6 +917,10 @@ fn apply_group_metadata_fields(
     }
     if let Some(order) = params.sidebar_order {
         group.sidebar_order = order;
+    }
+    if let Some(limit) = params.max_running_seats {
+        validate_max_running_seats(limit).map_err(BotError::invalid)?;
+        group.max_running_seats = limit;
     }
     Ok(())
 }
@@ -1014,6 +1063,9 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
         Ok((res, all_bots))
     })
     .await?;
+    server
+        .bot_groups
+        .schedule(&updated, Vec::new(), &diff.closed_sessions);
     for session_id in diff.closed_sessions {
         server.force_close(&session_id).await;
     }
@@ -1064,11 +1116,8 @@ pub(super) async fn on_bot_deleting(server: &Arc<Server>, bot_id: &str) -> Resul
             .collect();
         let req = serde_json::to_value(BotGroupUpdateParams {
             group_id: group.id,
-            revision: None,
-            name: None,
             resident_seat_ids: Some(remaining),
-            reply_mode: None,
-            sidebar_order: None,
+            ..Default::default()
         })
         .map_err(internal)?;
         let _ = update(server, req).await?;
@@ -1163,6 +1212,9 @@ async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
         Ok(((updated, removed), all_bots))
     })
     .await?;
+    server
+        .bot_groups
+        .schedule(&updated, Vec::new(), &closed_sessions);
     for session_id in closed_sessions {
         server.force_close(&session_id).await;
     }
@@ -1344,6 +1396,7 @@ fn build_queued_turn(
         session_turn_id: None,
         submission_id: None,
         status: BotGroupTurnStatus::Queued,
+        queue_reason: None,
         seq: None,
         refs: Vec::new(),
         ref_spans: Vec::new(),
@@ -1572,6 +1625,9 @@ async fn enqueue_root_message(
         GroupSend::Rejected(err) => return Err(err),
         GroupSend::Replay(mut message) => {
             enrich_group_live_state(server, &mut updated, &all_bots);
+            server
+                .bot_groups
+                .mark_queued(&updated.id, std::slice::from_mut(&mut message));
             compute_group_ref_spans(&mut message);
             enrich_message_mentions(&updated, thread_id.as_deref(), &all_bots, &mut message);
             return Ok(BotGroupSendResult {
@@ -1581,9 +1637,7 @@ async fn enqueue_root_message(
         }
         GroupSend::Appended(message, jobs) => (message, jobs),
     };
-    for job in jobs {
-        server.bot_groups.enqueue_job(job);
-    }
+    server.bot_groups.schedule(&updated, jobs, &[]);
     enrich_group_live_state(server, &mut updated, &all_bots);
     let message = emit_message_upserted(
         server,
@@ -1670,6 +1724,9 @@ async fn delete_group(server: &Arc<Server>, params: Value) -> Reply {
 
     let del_id = params.group_id.clone();
     let deleted = run_group_op(server, move |groups, _| groups.delete(&del_id)).await?;
+    server
+        .bot_groups
+        .update_queue(&params.group_id, |queue| queue.pending.clear());
     lock(&server.bot_groups.group_locks).remove(&params.group_id);
     server
         .bot_groups
@@ -1687,24 +1744,11 @@ async fn delete_group(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
-async fn run_member_worker(
-    engine: Arc<BotGroupEngine>,
-    session_id: ThreadId,
-    mut rx: mpsc::UnboundedReceiver<QueuedTurnJob>,
-) {
-    while let Some(job) = rx.recv().await {
-        if engine.shutdown.is_cancelled() {
-            engine.dec_inflight(&session_id);
-            break;
-        }
-        if let Some(server) = engine.server.upgrade() {
-            execute_queued_turn(&server, &engine, &job).await;
-        }
-        engine.dec_inflight(&session_id);
-        if let Some(server) = engine.server.upgrade() {
-            let _ = broadcast_groups_changed(&server).await;
-        }
-    }
+async fn run_member_job(server: Arc<Server>, job: QueuedTurnJob) {
+    let engine = &server.bot_groups;
+    execute_queued_turn(&server, engine, &job).await;
+    engine.update_queue(&job.group_id, |queue| queue.finish(&job.session_id));
+    let _ = broadcast_groups_changed(&server).await;
 }
 
 #[cfg(feature = "workspace")]
@@ -1885,10 +1929,7 @@ fn preflight_turn_job(
     let Ok(members) = room_members_slice(&group_now, job.thread_id.as_deref()) else {
         return Ok(PreflightOutcome::Aborted(None));
     };
-    let active_member = members
-        .iter()
-        .find(|m| m.seat_id == job.seat_id && m.session_id == job.session_id)
-        .cloned();
+    let active_member = job.member_in(members).cloned();
     let Some(member) = active_member.filter(|m| !is_member_stopped_for_job(engine, m, job)) else {
         return Ok(PreflightOutcome::Aborted(Some((
             BotGroupTurnStatus::Interrupted,
@@ -1976,16 +2017,37 @@ async fn execute_queued_turn(
         }
     };
 
-    if !lock(&engine.workers).contains_key(&job.session_id) {
-        server.force_close(&thread_id).await;
-        return;
-    }
-    wait_until_session_not_busy(&live, &engine.shutdown).await;
+    super::wait_live_not_busy(&live, &engine.shutdown).await;
     if engine.shutdown.is_cancelled() {
         return;
     }
-    if is_job_stopped_now(server, &active_job).await {
+    let guard = engine.group_mutex(&job.group_id).lock_owned().await;
+    let member = match job_member_now(server, &active_job).await {
+        Ok(Some(member)) => member,
+        missing => {
+            server.force_close(&thread_id).await;
+            drop(guard);
+            if let Err(err) = missing {
+                room::end_job(
+                    server,
+                    &active_job,
+                    BotGroupTurnStatus::Failed,
+                    Some(err.message),
+                )
+                .await;
+            }
+            return;
+        }
+    };
+    if is_member_stopped_for_job(engine, &member, &active_job) {
+        drop(guard);
         room::end_job(server, &active_job, BotGroupTurnStatus::Interrupted, None).await;
+        return;
+    }
+    if let Some(queue) = lock(&engine.queues).get_mut(&job.group_id)
+        && queue.workers.len() > queue.limit
+    {
+        queue.pending.push_front(active_job);
         return;
     }
 
@@ -2002,7 +2064,9 @@ async fn execute_queued_turn(
         client_id: None,
     };
     lock(&engine.active).insert(thread_id.clone(), room::ActiveTurn::new(active_job.clone()));
-    let submission_id = match server.send_submission(&thread_id, &live, op, false).await {
+    let submitted = server.send_submission(&thread_id, &live, op, false).await;
+    drop(guard);
+    let submission_id = match submitted {
         Ok(sub_id) => sub_id,
         Err(err) => {
             lock(&engine.active).remove(&thread_id);
@@ -2027,6 +2091,7 @@ async fn execute_queued_turn(
         turn.model = prepared.seat.model;
     })
     .await;
+    engine.update_queue(&job.group_id, |queue| queue.starting = None);
     let obs_ctx = TurnObserverCtx {
         server,
         engine,
@@ -2047,34 +2112,25 @@ async fn execute_queued_turn(
 }
 
 #[cfg(feature = "workspace")]
-async fn wait_until_session_not_busy(live: &Live, shutdown: &CancellationToken) {
-    loop {
-        let notified = live.applied.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !lock(&live.projection).busy() || live.shutdown.is_cancelled() {
-            break;
-        }
-        tokio::select! {
-            () = &mut notified => {}
-            () = shutdown.cancelled() => break,
-        }
-    }
+async fn job_member_now(
+    server: &Server,
+    job: &QueuedTurnJob,
+) -> Result<Option<BotGroupMember>, rpc::Error> {
+    let job = job.clone();
+    run_group_op(server, move |groups, _| {
+        let group = groups.get(&job.group_id)?;
+        let members = room_members_slice(&group, job.thread_id.as_deref())?;
+        Ok(job.member_in(members).cloned())
+    })
+    .await
 }
 
 #[cfg(feature = "workspace")]
 async fn is_job_stopped_now(server: &Server, job: &QueuedTurnJob) -> bool {
-    let job = job.clone();
-    let engine = server.bot_groups.clone();
-    run_group_op(server, move |groups, _| {
-        let Ok(group) = groups.get(&job.group_id) else {
-            return Ok(true);
-        };
-        let members = room_members_slice(&group, job.thread_id.as_deref())?;
-        Ok(is_job_stopped_in_room(&engine, members, &job))
-    })
-    .await
-    .unwrap_or(true)
+    match job_member_now(server, job).await {
+        Ok(Some(member)) => is_member_stopped_for_job(&server.bot_groups, &member, job),
+        _ => true,
+    }
 }
 
 #[cfg(feature = "workspace")]
@@ -2311,9 +2367,7 @@ fn is_job_stopped_in_room(
     members: &[BotGroupMember],
     job: &QueuedTurnJob,
 ) -> bool {
-    members
-        .iter()
-        .find(|m| m.seat_id == job.seat_id && m.session_id == job.session_id)
+    job.member_in(members)
         .is_none_or(|m| is_member_stopped_for_job(engine, m, job))
 }
 
