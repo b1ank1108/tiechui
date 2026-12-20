@@ -598,7 +598,9 @@ async fn runtimes_list_checks_agy_version_gate_and_leaves_conversations_untouche
     assert_eq!(agy_ok["capabilities"]["commands"], true);
     assert_eq!(agy_ok["capabilities"]["model"], true);
     assert_eq!(agy_ok["capabilities"]["thinking"], false);
-    assert_eq!(agy_ok["capabilities"]["branch"], false);
+    for op in ["branch", "fork", "rewind"] {
+        assert_eq!(agy_ok["capabilities"][op], true, "{op}");
+    }
     let _ = ok_client.finish().await;
 
     let entries: Vec<_> = std::fs::read_dir(&conv_dir).unwrap().collect();

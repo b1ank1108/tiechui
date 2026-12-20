@@ -614,6 +614,14 @@ impl Translator {
         let Some(message) = incoming.message else {
             return true;
         };
+        if !incoming.is_replay
+            && !self
+                .out
+                .emit_after_flush(BackendEvent::NativeTurnId(incoming.uuid))
+                .await
+        {
+            return false;
+        }
         for block in message.blocks() {
             if block.kind == "tool_use"
                 && !self
@@ -748,11 +756,19 @@ impl Translator {
                 .await;
         }
         let (status, error) = turn_end(failed, aborted, message);
-        if status == TurnStatus::Completed
-            && matches!(turn, ActiveTurn::Reset | ActiveTurn::IdleCompaction)
-            && !self.reset_cache(IdleCompactionSkip::ContextReset).await
-        {
-            return false;
+        if status == TurnStatus::Completed {
+            if !matches!(turn, ActiveTurn::IdleCompaction | ActiveTurn::Compacted) {
+                self.shared
+                    .resume_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
+            if matches!(turn, ActiveTurn::Reset | ActiveTurn::IdleCompaction)
+                && !self.reset_cache(IdleCompactionSkip::ContextReset).await
+            {
+                return false;
+            }
         }
         if status == TurnStatus::Failed {
             self.stop_after_error_grace();
@@ -919,7 +935,7 @@ mod tests {
     use super::*;
 
     fn translator(out: mpsc::Sender<BackendEvent>) -> (Translator, Arc<Shared>) {
-        let (shared, _supervisor, _answered) = Shared::new("init".into());
+        let (shared, _supervisor, _answered) = Shared::new("init".into(), Arc::default());
         shared.try_finish_handshake(Handshake::Ready);
         let (writer, _) = Writer::spawn(tokio::io::sink(), shared.clone(), out.clone());
         let translator = Translator::new(

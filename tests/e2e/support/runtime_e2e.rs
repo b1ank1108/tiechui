@@ -385,6 +385,14 @@ pub fn recorded_efforts(path: &str) -> Vec<Value> {
         .collect()
 }
 
+pub fn recorded_native_turns(path: &str) -> Vec<Value> {
+    entries(path, "custom")
+        .into_iter()
+        .filter(|entry| entry["custom_kind"] == "runtime.turn_end")
+        .map(|entry| entry["data"]["native_turn"].clone())
+        .collect()
+}
+
 pub async fn until_turn_started(client: &mut Client) -> tiechui_protocol::TurnId {
     let mut events = client
         .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))

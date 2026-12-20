@@ -38,6 +38,30 @@ pub struct ThreadParams<'a> {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadForkParams<'a> {
+    pub thread_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<&'a str>,
+    pub exclude_turns: bool,
+    pub config: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ThreadUnsubscribeResponse {
+    Unsubscribed,
+    NotLoaded,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRevertParams<'a> {
+    pub thread_id: &'a str,
+    pub before_turn_id: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TurnStartParams<'a> {
     pub thread_id: &'a str,
     pub input: Vec<Value>,
@@ -72,7 +96,7 @@ pub fn user_input(content: &[InputContent]) -> Vec<Value> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResponse {
-    pub thread: ThreadId,
+    pub thread: Thread,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -81,8 +105,19 @@ pub struct ThreadResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ThreadId {
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
     pub id: String,
+    #[serde(default)]
+    pub history_mode: HistoryMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryMode {
+    #[default]
+    Legacy,
+    Paginated,
 }
 
 #[derive(Debug, Deserialize)]

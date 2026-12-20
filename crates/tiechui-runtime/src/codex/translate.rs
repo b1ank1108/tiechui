@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, ItemId, KnownItem, PlanSource, RuntimeOptions, TurnStatus,
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{debug, goal, items};
@@ -76,10 +76,22 @@ impl Pending {
     }
 }
 
+struct AgentTurn {
+    id: String,
+    interrupting: bool,
+}
+
+pub(super) struct ClosingFork {
+    pub thread: String,
+    pub closed: oneshot::Sender<()>,
+}
+
 pub struct Shared {
     pub(super) goal: goal::Pending,
     pub thread: Mutex<Option<String>>,
+    closing_fork: Mutex<Option<ClosingFork>>,
     pub turn: watch::Sender<TurnState>,
+    agent_turns: Mutex<HashMap<String, AgentTurn>>,
     pub approvals: Mutex<HashMap<String, Pending>>,
     pub first_frame: Notify,
     isolated: AtomicBool,
@@ -97,7 +109,9 @@ impl Default for Shared {
         Self {
             goal: goal::Pending::default(),
             thread: Mutex::new(None),
+            closing_fork: Mutex::default(),
             turn: watch::channel(TurnState::default()).0,
+            agent_turns: Mutex::default(),
             approvals: Mutex::default(),
             first_frame: Notify::new(),
             isolated: AtomicBool::new(false),
@@ -113,6 +127,40 @@ impl Default for Shared {
 }
 
 impl Shared {
+    pub(super) fn closing_fork(&self) -> std::sync::MutexGuard<'_, Option<ClosingFork>> {
+        self.closing_fork.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn agent_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgentTurn>> {
+        self.agent_turns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn matches_agent_turn(&self, thread: &str, turn: Option<&str>) -> bool {
+        self.agent_turns()
+            .get(thread)
+            .zip(turn)
+            .is_none_or(|(active, given)| active.id == given)
+    }
+
+    pub(super) fn has_agent_turns(&self) -> bool {
+        !self.agent_turns().is_empty()
+    }
+
+    pub(super) fn begin_agent_interrupt(&self) -> Option<(String, String)> {
+        let mut turns = self.agent_turns();
+        let (thread, turn) = turns.iter_mut().find(|(_, turn)| !turn.interrupting)?;
+        turn.interrupting = true;
+        Some((thread.clone(), turn.id.clone()))
+    }
+
+    pub(super) fn cancel_agent_interrupt(&self, thread: &str, id: &str) {
+        if let Some(turn) = self.agent_turns().get_mut(thread)
+            && turn.id == id
+        {
+            turn.interrupting = false;
+        }
+    }
+
     pub fn root(&self) -> Option<String> {
         self.thread
             .lock()
@@ -429,6 +477,7 @@ impl Translator {
             }
         }
         self.shared.goal.close();
+        self.shared.closing_fork().take();
         self.rpc.close();
     }
 
@@ -609,9 +658,10 @@ impl Translator {
         let active = if root {
             self.shared.turn.borrow().active.as_ref() == Some(&note.turn_id)
         } else {
-            self.agents
-                .get(&note.thread_id)
-                .is_some_and(|agent| agent.accepts_plan(&note.turn_id))
+            self.agents.get(&note.thread_id).is_some_and(Agent::running)
+                && self
+                    .shared
+                    .matches_agent_turn(&note.thread_id, Some(&note.turn_id))
         };
         if !active {
             return true;
@@ -713,7 +763,7 @@ impl Translator {
             if state.awaiting_turn_started {
                 accepted = Some(state.generation);
             }
-            state.active = Some(id);
+            state.active = Some(id.clone());
             state.awaiting_turn_started = false;
             state.started_gen = state.generation;
             true
@@ -732,6 +782,10 @@ impl Translator {
         self.sleep = None;
         self.waiting = None;
         self.report_activity().await
+            && self
+                .out
+                .send_now(BackendEvent::NativeTurnId(Some(id)))
+                .await
     }
 
     async fn report_activity(&mut self) -> bool {
@@ -890,6 +944,14 @@ impl Translator {
         let Some(note) = Self::parse::<ThreadClosedNotification>(params, "thread/closed") else {
             return true;
         };
+        if let Some(fork) = self
+            .shared
+            .closing_fork()
+            .take_if(|fork| fork.thread == note.thread_id)
+        {
+            let _ = fork.closed.send(());
+            return true;
+        }
         if self.is_root(&note.thread_id) {
             return true;
         }

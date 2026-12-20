@@ -10,6 +10,7 @@ pub struct Incoming {
     #[serde(rename = "type")]
     pub kind: String,
     pub subtype: Option<String>,
+    pub uuid: Option<String>,
     /// Set on every frame a sub-agent produced: the call that spawned the sub-agent.
     pub parent_tool_use_id: Option<String>,
     /// The sub-agent that produced the frame; the `task_*` frames call it `task_id`.
