@@ -411,6 +411,7 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
             completed_at: None,
             frozen_turn: None,
             mention_spans: Vec::new(),
+            handoff: None,
         }],
         mention_spans: Vec::new(),
     };

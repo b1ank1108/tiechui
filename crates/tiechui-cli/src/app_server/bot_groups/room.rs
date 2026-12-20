@@ -384,6 +384,7 @@ impl RoomEdit<'_> {
             turn.session_path = member.session_path;
             turn.session_turn_id = None;
             turn.submission_id = None;
+            turn.handoff = None;
             turn.reply = None;
             turn.error = None;
             turn.handed_off.clear();

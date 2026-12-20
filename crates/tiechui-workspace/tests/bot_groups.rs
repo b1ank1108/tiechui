@@ -194,6 +194,7 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
             completed_at: None,
             frozen_turn: None,
             mention_spans: vec![],
+            handoff: None,
         }],
         mention_spans: vec![],
     };
@@ -541,6 +542,7 @@ fn quoted_history_escapes_delimiters_and_limits_unread_excerpts() {
             completed_at: None,
             frozen_turn: None,
             mention_spans: vec![],
+            handoff: None,
         }],
         mention_spans: vec![],
     };
@@ -713,6 +715,7 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
             completed_at: None,
             frozen_turn: None,
             mention_spans: vec![],
+            handoff: None,
         }],
         mention_spans: vec![],
     };

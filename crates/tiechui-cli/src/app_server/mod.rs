@@ -66,8 +66,8 @@ use tiechui_model::Role;
 use tiechui_protocol::app::*;
 use tiechui_protocol::rpc::{self, Id, JsonRpcMessage};
 use tiechui_protocol::{
-    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeOptions,
-    RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId, TurnId,
+    Event, EventKind, Op, RUNTIME_UNSUPPORTED_CODE, RuntimeCapabilities, RuntimeHandoff,
+    RuntimeOptions, RuntimeUnsupported, SessionEpoch, Submission, SubmissionId, ThreadId, TurnId,
 };
 use tiechui_runtime::{
     Open as ExternalOpen, Registry, SessionConfig, SessionHistory, SessionOrigin, starts_turn,
@@ -2156,8 +2156,8 @@ impl Server {
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         match runtime {
-            Some(runtime) => {
-                self.start_external(
+            Some(runtime) => self
+                .start_external(
                     runtime,
                     ExternalOpen::New {
                         cwd,
@@ -2169,7 +2169,7 @@ impl Server {
                     holder,
                 )
                 .await
-            }
+                .map(|(thread, live, _)| (thread, live)),
             None => {
                 validate_option_capabilities(
                     tiechui_protocol::DEFAULT_RUNTIME,
@@ -2238,7 +2238,7 @@ impl Server {
         path: PathBuf,
         bot: &BotRecord,
         shutdown: &CancellationToken,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
         if let Some((_, existing)) = self.by_path(&path) {
             wait_live_not_busy(&existing, shutdown).await;
             if shutdown.is_cancelled() {
@@ -2265,23 +2265,24 @@ impl Server {
             .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
             .or(default_model);
         let desired_thinking = bot.thinking.or(default_thinking);
-        let (thread, live) = match self.by_path(&path) {
+        let (thread, live, handoff) = match self.by_path(&path) {
             Some((thread, live)) => {
-                let live = if live.runtime != bot.runtime {
-                    self.switch_runtime(None, &thread, bot.runtime.clone(), desired_model.clone())
+                let (live, handoff) = if live.runtime != bot.runtime {
+                    let (_, handoff) = self
+                        .switch_runtime(None, &thread, bot.runtime.clone(), desired_model.clone())
                         .await?;
-                    self.live(&thread)?
+                    (self.live(&thread)?, handoff)
+                } else {
+                    (live, None)
+                };
+                let live = if !lock(&live.projection).busy()
+                    && let Some(next_mode) = reload_mode
+                {
+                    self.reload_with_mode(&thread, Some(next_mode)).await?
                 } else {
                     live
                 };
-                if !lock(&live.projection).busy()
-                    && let Some(next_mode) = reload_mode
-                {
-                    let reloaded = self.reload_with_mode(&thread, Some(next_mode)).await?;
-                    (thread, reloaded)
-                } else {
-                    (thread, live)
-                }
+                (thread, live, handoff)
             }
             None if stored.runtime != bot.runtime => {
                 let _guard = self.reloading.lock().await;
@@ -2297,11 +2298,11 @@ impl Server {
                     mode: reload_mode,
                     ..Default::default()
                 };
-                let live = self
+                let switched = self
                     .start_switched_runtime(&path, &bot.runtime, config, origin, None)
                     .await?;
                 self.notify("sessions/changed", Value::Null);
-                (live.thread_id.clone(), live)
+                switched
             }
             None => {
                 if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME {
@@ -2311,14 +2312,16 @@ impl Server {
                     mode: reload_mode.or_else(|| bot.permission_mode.clone()),
                     ..Default::default()
                 };
-                self.start(
-                    options,
-                    Open::Path(path),
-                    SessionEpoch(0),
-                    None,
-                    AttachHolder::Reload(None),
-                )
-                .await?
+                let (thread, live) = self
+                    .start(
+                        options,
+                        Open::Path(path),
+                        SessionEpoch(0),
+                        None,
+                        AttachHolder::Reload(None),
+                    )
+                    .await?;
+                (thread, live, None)
             }
         };
         if !lock(&live.projection).busy() {
@@ -2348,7 +2351,7 @@ impl Server {
             )
             .await?;
         }
-        Ok((thread, live))
+        Ok((thread, live, handoff))
     }
 
     async fn acquire_open_lease(
@@ -2517,7 +2520,8 @@ impl Server {
                     projection,
                     holder,
                 )
-                .await;
+                .await
+                .map(|(thread, live, _)| (thread, live));
         }
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
@@ -2640,7 +2644,7 @@ impl Server {
         epoch: SessionEpoch,
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
         let _opening_guard = match &open {
             ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
                 Some(self.retention_coordinator.begin_open(path.clone()))
@@ -2705,8 +2709,10 @@ impl Server {
             mcp_hot: None,
             subagents: None,
         };
-        self.attach(session, shutdown, epoch, projection, holder)
-            .await
+        let (thread, live) = self
+            .attach(session, shutdown, epoch, projection, holder)
+            .await?;
+        Ok((thread, live, opened.initial_handoff))
     }
 
     fn register_attached_session(
@@ -3041,7 +3047,8 @@ impl Server {
         if let Op::SwitchRuntime { runtime, model } = op {
             return self
                 .switch_runtime(Some(client_id), thread, runtime, model)
-                .await;
+                .await
+                .map(|(result, _)| result);
         }
         if let Op::Branch { ref entry_id } = op {
             let live = self.live(thread)?;
@@ -3058,7 +3065,7 @@ impl Server {
         thread: &ThreadId,
         target: String,
         model: Option<String>,
-    ) -> Result<SubmitResult, rpc::Error> {
+    ) -> Result<(SubmitResult, Option<RuntimeHandoff>), rpc::Error> {
         let target = if target.trim().is_empty() {
             tiechui_protocol::DEFAULT_RUNTIME.to_owned()
         } else {
@@ -3087,10 +3094,11 @@ impl Server {
                             model: parsed.model.0,
                         },
                     )
-                    .await;
+                    .await
+                    .map(|result| (result, None));
             }
             let id = self.next_submission_id();
-            return Ok(SubmitResult { submission_id: id });
+            return Ok((SubmitResult { submission_id: id }, None));
         }
 
         self.check_runtime_available(&target).await?;
@@ -3098,11 +3106,11 @@ impl Server {
             from_runtime: live.runtime.clone(),
             from_thread_id: live.external_id.clone(),
         };
-        self.replace_runtime(initiator, &live, &target, model, origin, guard)
+        let handoff = self
+            .replace_runtime(initiator, &live, &target, model, origin, guard)
             .await?;
-        Ok(SubmitResult {
-            submission_id: self.next_submission_id(),
-        })
+        let submission_id = self.next_submission_id();
+        Ok((SubmitResult { submission_id }, handoff))
     }
 
     fn require_handoff(&self, runtime: &str) -> Result<(), rpc::Error> {
@@ -3144,7 +3152,7 @@ impl Server {
         model: Option<String>,
         origin: SessionOrigin,
         guard: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<(), rpc::Error> {
+    ) -> Result<Option<RuntimeHandoff>, rpc::Error> {
         live.wait_for_end_snapshots().await;
         let thread = &live.thread_id;
         let path = live.path.clone();
@@ -3167,8 +3175,8 @@ impl Server {
             .start_switched_runtime(&path, target, config, origin, Some(reload))
             .await;
 
-        let reloaded = match started {
-            Ok(reloaded) => reloaded,
+        let (_, reloaded, handoff) = match started {
+            Ok(started) => started,
             Err(error) => {
                 // Best-effort restore of the previous runtime so the session stays open.
                 let restore_epoch = SessionEpoch(epoch.0 + 1);
@@ -3209,7 +3217,7 @@ impl Server {
             },
         );
         self.notify("sessions/changed", Value::Null);
-        Ok(())
+        Ok(handoff)
     }
 
     async fn start_switched_runtime(
@@ -3219,7 +3227,7 @@ impl Server {
         config: SessionConfigParams,
         origin: SessionOrigin,
         reload: Option<RuntimeReload>,
-    ) -> Result<Arc<Live>, rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
         let (epoch, projection, initiator) = match reload {
             Some(r) => (r.epoch, Some(r.projection), r.initiator),
             None => (SessionEpoch(0), None, None),
@@ -3233,7 +3241,7 @@ impl Server {
         {
             let path_buf = path.to_path_buf();
             let from_rt = from_runtime.clone();
-            blocking(move |cancel| {
+            let handoff = blocking(move |cancel| {
                 let mut store = SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
                 let handoff = tiechui_runtime::handoff::build_handoff(
                     &store,
@@ -3252,16 +3260,16 @@ impl Server {
                         cancel,
                     )
                     .map_err(|e| e.to_string())?;
-                if let Some(handoff) = handoff {
+                if let Some(handoff) = &handoff {
                     store
-                        .append(tiechui_runtime::handoff_entry(&handoff), cancel)
+                        .append(tiechui_runtime::handoff_entry(handoff), cancel)
                         .map_err(|e| e.to_string())?;
                 }
                 tiechui_session::update_meta(&path_buf, |meta| {
                     meta.runtime = Some(tiechui_protocol::DEFAULT_RUNTIME.into());
                 })
                 .map_err(|e| e.to_string())?;
-                Ok(())
+                Ok(handoff)
             })
             .await?;
             let options = Options {
@@ -3279,7 +3287,7 @@ impl Server {
                 )
                 .await
             {
-                Ok((_, live)) => Ok(live),
+                Ok((thread, live)) => Ok((thread, live, handoff)),
                 Err(error) => {
                     let path_buf = path.to_path_buf();
                     let from_rt = from_runtime;
@@ -3306,20 +3314,18 @@ impl Server {
                 }
             }
         } else {
-            let (_, live) = self
-                .start_external(
-                    target,
-                    ExternalOpen::From {
-                        path: path.to_path_buf(),
-                        origin,
-                    },
-                    config,
-                    epoch,
-                    projection,
-                    holder,
-                )
-                .await?;
-            Ok(live)
+            self.start_external(
+                target,
+                ExternalOpen::From {
+                    path: path.to_path_buf(),
+                    origin,
+                },
+                config,
+                epoch,
+                projection,
+                holder,
+            )
+            .await
         }
     }
 
@@ -3886,8 +3892,8 @@ impl Server {
         let external = origin.is_some();
         let mut started = match (inherited, origin) {
             (Err(error), _) => Err(internal(error)),
-            (Ok(()), Some(origin)) => {
-                self.start_external(
+            (Ok(()), Some(origin)) => self
+                .start_external(
                     runtime,
                     ExternalOpen::From {
                         path: forked.clone(),
@@ -3899,7 +3905,7 @@ impl Server {
                     holder,
                 )
                 .await
-            }
+                .map(|(thread, live, _)| (thread, live)),
             (Ok(()), None) => {
                 self.start(
                     Options::default(),

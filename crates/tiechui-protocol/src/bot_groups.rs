@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{LiveState, is_valid_bot_slug, validate_bot_name_str};
-use crate::{InputContent, SubmissionId, ThreadId, Turn, TurnId};
+use crate::{InputContent, RuntimeHandoff, SubmissionId, ThreadId, Turn, TurnId};
 
 pub const BOT_GROUP_MIN_MEMBERS: usize = 2;
 pub const BOT_GROUP_MAX_MEMBERS: usize = 16;
@@ -420,6 +420,9 @@ pub struct BotGroupTurn {
     pub refs: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ref_spans: Vec<BotGroupRefSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub handoff: Option<RuntimeHandoff>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -1012,6 +1015,7 @@ mod tests {
                 completed_at: Some(250),
                 frozen_turn: None,
                 mention_spans: vec![],
+                handoff: None,
             }],
             mention_spans: vec![],
         };

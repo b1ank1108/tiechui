@@ -1242,17 +1242,41 @@ async fn seat_model() {
 }
 
 #[cfg(feature = "fake-runtime")]
+async fn assert_followup_without_handoff(client: &mut TestClient, group: &BotGroupRecord) {
+    let read = send_group_turn(client, &group.id, None, "@开发 @测试 各自确认").await;
+    let turns = &read.messages.last().unwrap().turns;
+    assert_eq!(turns.len(), group.members.len());
+    for member in &group.members {
+        let turn = turns.iter().find(|t| t.bot_id == member.bot_id).unwrap();
+        assert_eq!(
+            turn.status,
+            BotGroupTurnStatus::Completed,
+            "{:?}",
+            turn.error
+        );
+        assert!(turn.handoff.is_none(), "{}", turn.bot_name);
+    }
+}
+
+#[cfg(feature = "fake-runtime")]
 #[tokio::test]
 async fn seat_model_switch_runtime() {
     let Some(home) = fake_group_home(
         "app_server::bot_groups_tests::seat_model_switch_runtime",
-        Some(json!({"turns": [{"steps": [{"op": "text", "text": "接手完成"}]}]})),
+        Some(json!({"turns": [
+            {"steps": [{"op": "text", "text": "接手完成"}]},
+            {"steps": [{"op": "text", "text": "开发确认"}]}
+        ]})),
     ) else {
         return;
     };
     let (mock, mut client) = setup_mock_server_and_client(
         &home,
-        vec![sse_chat("原生回复标记"), sse_chat("原生已恢复")],
+        vec![
+            sse_chat("原生回复标记"),
+            sse_chat("测试确认"),
+            sse_chat("原生已恢复"),
+        ],
     )
     .await;
     let (group, bot, _) = audience_group(&mut client).await;
@@ -1266,6 +1290,7 @@ async fn seat_model_switch_runtime() {
     let sid = &group.members[0].session_id;
     assert_eq!(&read.group.members[0].session_id, sid);
     assert_eq!(read.group.former_session_ids, group.former_session_ids);
+    assert!(read.messages[0].turns[0].handoff.is_none());
     let turn = &read.messages[1].turns[0];
     assert_eq!(&turn.session_id, sid);
     assert_eq!(
@@ -1289,6 +1314,7 @@ async fn seat_model_switch_runtime() {
     assert_eq!(handoff.to_runtime, "fake");
     assert!(handoff.text.contains("原生问题标记"));
     assert!(handoff.text.contains("原生回复标记"));
+    assert_eq!(turn.handoff.as_ref(), Some(&handoff));
     let log = std::fs::read_to_string(home.join("fake.log")).unwrap();
     assert!(
         log.lines()
@@ -1302,6 +1328,7 @@ async fn seat_model_switch_runtime() {
     let text: String = serde_json::from_str(input).unwrap();
     assert!(text.contains(&handoff.text), "{text}");
     assert!(text.contains("切换后请接手"));
+    assert_followup_without_handoff(&mut client, &group).await;
     let _: BotGroupRecord = client
         .call_ok(
             "bots/groups/set_model",
@@ -1309,9 +1336,13 @@ async fn seat_model_switch_runtime() {
         )
         .await;
     let restored = send_group_turn(&mut client, &group.id, None, "回到默认模型").await;
-    let turn = &restored.messages[2].turns[0];
+    let turn = &restored.messages[3].turns[0];
     assert_eq!(&turn.session_id, sid);
     assert_eq!(turn.runtime, "chui");
+    let handoff = turn.handoff.as_ref().expect("handoff back to chui");
+    assert_eq!(handoff.from_runtime, "fake");
+    assert_eq!(handoff.to_runtime, "chui");
+    assert!(handoff.text.contains("接手完成"));
     assert_eq!(
         turn.reply.as_deref(),
         Some("原生已恢复"),
@@ -1319,7 +1350,7 @@ async fn seat_model_switch_runtime() {
         turn.error
     );
     assert!(
-        request_messages_text(&mock.received_requests().await.unwrap()[1]).contains("接手完成")
+        request_messages_text(&mock.received_requests().await.unwrap()[2]).contains("接手完成")
     );
     client.close().await;
 }
@@ -1329,12 +1360,16 @@ async fn seat_model_switch_runtime() {
 async fn seat_model_bot_default_runtime() {
     let Some(home) = fake_group_home(
         "app_server::bot_groups_tests::seat_model_bot_default_runtime",
-        Some(json!({"turns": [{"steps": [{"op": "text", "text": "已接手"}]}]})),
+        Some(json!({"turns": [
+            {"steps": [{"op": "text", "text": "已接手"}]},
+            {"steps": [{"op": "text", "text": "开发确认"}]}
+        ]})),
     ) else {
         return;
     };
     let (_mock, mut client) =
-        setup_mock_server_and_client(&home, vec![sse_chat("保留原生回复")]).await;
+        setup_mock_server_and_client(&home, vec![sse_chat("保留原生回复"), sse_chat("测试确认")])
+            .await;
     let (group, bot, _) = audience_group(&mut client).await;
     send_group_turn(&mut client, &group.id, None, "原生提问").await;
     let updated: BotRecord = client
@@ -1353,15 +1388,25 @@ async fn seat_model_bot_default_runtime() {
         group.members[0].session_id
     );
     assert_eq!(read.group.former_session_ids, group.former_session_ids);
+    assert!(read.messages[0].turns[0].handoff.is_none());
     let turn = &read.messages[1].turns[0];
     assert_eq!(turn.runtime, "fake");
     assert_eq!(turn.reply.as_deref(), Some("已接手"));
+    let handoff = turn
+        .handoff
+        .as_ref()
+        .expect("handoff after default runtime change");
+    assert_eq!(handoff.from_runtime, "chui");
+    assert_eq!(handoff.to_runtime, "fake");
+    assert!(handoff.text.contains("原生提问"));
+    assert!(handoff.text.contains("保留原生回复"));
     let log = std::fs::read_to_string(home.join("fake.log")).unwrap();
     assert!(
         log.lines()
             .any(|line| line.starts_with("start_turn ") && line.contains("保留原生回复")),
         "{log}"
     );
+    assert_followup_without_handoff(&mut client, &group).await;
     client.close().await;
 }
 
@@ -1489,13 +1534,37 @@ async fn retry_turn_with_model_reuses_operation_and_keeps_selection() {
     ) else {
         return;
     };
-    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![]).await;
+    let (_mock, mut client) =
+        setup_retry_mock_client(&home, ModelAndBotResponder::new(vec![])).await;
     let (group, bot, _) = audience_group(&mut client).await;
-    set_group_model(&mut client, &group, &bot, "fake", "fake-model").await;
+    set_group_model(&mut client, &group, &bot, "chui", "fixture/bad").await;
     let read = send_group_turn(&mut client, &group.id, None, "检查清单").await;
+    let original = &read.messages[0].turns[0];
+    assert_eq!(original.status, BotGroupTurnStatus::Failed);
+    let _: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id": group.id, "operation_id": original.operation_id,
+                "runtime": "fake", "model": "fake-model"
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
     let failed = &read.messages[0].turns[0];
+    assert_eq!(failed.operation_id, original.operation_id);
     assert_eq!(failed.status, BotGroupTurnStatus::Failed);
     assert_eq!(failed.model.as_deref(), Some("fake-model"));
+    let handoff = failed
+        .handoff
+        .as_ref()
+        .expect("handoff on cross-runtime retry");
+    assert_eq!(handoff.from_runtime, "chui");
+    assert_eq!(handoff.to_runtime, "fake");
+    assert!(handoff.text.contains("检查清单"));
     let retry: BotGroupRetryTurnResult = client
         .call_ok(
             "bots/groups/retry_turn",
@@ -1507,6 +1576,7 @@ async fn retry_turn_with_model_reuses_operation_and_keeps_selection() {
         .await;
     assert_eq!(retry.turn.operation_id, failed.operation_id);
     assert_eq!(retry.turn.status, BotGroupTurnStatus::Queued);
+    assert!(retry.turn.handoff.is_none());
     assert_eq!(retry.turn.runtime, "fake");
     assert_eq!(retry.turn.model.as_deref(), Some("fake-small"));
     assert_eq!(
@@ -1519,6 +1589,7 @@ async fn retry_turn_with_model_reuses_operation_and_keeps_selection() {
     let completed = &read.messages[0].turns[0];
     assert_eq!(completed.operation_id, failed.operation_id);
     assert_eq!(completed.status, BotGroupTurnStatus::Completed);
+    assert!(completed.handoff.is_none());
     assert_eq!(completed.reply.as_deref(), Some("重试完成"));
     let next = &read.messages[1].turns[0];
     assert_eq!(next.model.as_deref(), Some("fake-small"));

@@ -204,7 +204,7 @@ export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: str
 /**
  * Computed on read/event for `reply` (never persisted to disk).
  */
-mention_spans?: Array<BotGroupMentionSpan>, seq?: number | null, refs?: Array<number>, ref_spans?: Array<BotGroupRefSpan>, };
+mention_spans?: Array<BotGroupMentionSpan>, seq?: number | null, refs?: Array<number>, ref_spans?: Array<BotGroupRefSpan>, handoff?: RuntimeHandoff, };
 
 export type BotGroupTurnStatus = "queued" | "held" | "running" | "waiting" | "completed" | "silent" | "interrupted" | "failed";
 

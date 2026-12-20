@@ -1288,6 +1288,7 @@ fn build_queued_turn(
         completed_at: None,
         frozen_turn: None,
         mention_spans: Vec::new(),
+        handoff: None,
     }
 }
 
@@ -1778,11 +1779,11 @@ async fn execute_queued_turn(
         _ => return,
     };
 
-    let (thread_id, live) = match server
+    let (thread_id, live, handoff) = match server
         .open_bot_group_session(prepared.session_path, &prepared.bot, &engine.shutdown)
         .await
     {
-        Ok(pair) => pair,
+        Ok(opened) => opened,
         Err(err) => {
             if !engine.shutdown.is_cancelled() {
                 room::end_job(
@@ -1838,6 +1839,7 @@ async fn execute_queued_turn(
     room::update_in_progress(server, job, move |turn| {
         turn.status = BotGroupTurnStatus::Running;
         turn.submission_id = Some(submission_id);
+        turn.handoff = handoff;
         set_turn_bot(turn, prepared.bot);
     })
     .await;

@@ -259,6 +259,7 @@ impl SnapshotWaiter {
 pub struct Opened {
     pub handle: SessionHandle,
     pub history: SessionHistory,
+    pub initial_handoff: Option<RuntimeHandoff>,
     pub visuals: Option<tiechui_session::SessionVisuals>,
     /// The local session id.
     pub id: String,
@@ -509,7 +510,7 @@ pub async fn open_session(
             Some(&started.external_id),
             resumed,
         );
-        (handoff.clone(), handoff)
+        (handoff, None)
     } else {
         let pending = crate::handoff::pending_handoff_for(&store, runtime, &started.external_id);
         (None, pending)
@@ -539,7 +540,7 @@ pub async fn open_session(
         model_ref,
         persist_initial_model,
         initial_switch,
-        initial_handoff,
+        initial_handoff: initial_handoff.clone(),
         pending_handoff,
         in_flight_handoff: None,
         replay_on_start,
@@ -574,6 +575,7 @@ pub async fn open_session(
     let task = tokio::spawn(session.run(ops, shutdown));
     Ok(Opened {
         history,
+        initial_handoff,
         visuals,
         handle: SessionHandle {
             submissions,
@@ -1305,6 +1307,7 @@ impl Session {
         }
         if let Some(handoff) = self.initial_handoff.take() {
             self.append(history::handoff_entry(&handoff)).await?;
+            self.pending_handoff = Some(handoff);
         }
         if std::mem::take(&mut self.persist_initial_model) {
             self.append(EntryKind::ModelChange {
