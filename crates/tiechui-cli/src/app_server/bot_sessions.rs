@@ -488,7 +488,7 @@ async fn dispatch_action(
         }
         #[cfg(feature = "workspace")]
         BotSessionAction::Group(action) => {
-            super::bot_groups::peer_action(server, caller_id, caller_bot, action).await
+            super::bot_groups::group_action(server, caller_id, caller_bot, action).await
         }
         other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
     }

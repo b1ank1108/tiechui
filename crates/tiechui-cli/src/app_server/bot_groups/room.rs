@@ -1,11 +1,11 @@
 use super::*;
-use crate::bot::{GroupAction, ReportStatus};
+use crate::bot::{GroupAction, group_cli::RoomPost};
 use serde_json::json;
 use tiechui_protocol::TaskGroupOrigin;
 use tiechui_protocol::app::{
     BotGroupBudgetState as BudgetState, BotGroupContinueParams, BotGroupContinueResult,
-    BotGroupNotice as Notice, BotGroupPeerRequest as Request, BotGroupPeerRequestKind as Kind,
-    BotGroupPeerRequestStatus as Status, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
+    BotGroupIntent as Intent, BotGroupNotice as Notice, BotGroupRequestStatus as Status,
+    BotGroupRequestStop as RequestStop, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
     BotGroupWorktreeEvent,
 };
 use tiechui_workspace::{BotSessionOrigin, bot_session_origin};
@@ -24,20 +24,28 @@ fn preview_result(text: &str) -> String {
     preview
 }
 
-fn has_active_worker(server: &Server, request: &Request) -> bool {
-    request.worktree_session_ids.iter().any(|sid| {
+pub(super) fn request_context(
+    server: &Server,
+    request: &BotGroupMessage,
+) -> BotGroupRequestContext {
+    let active = request.worktree_session_ids.iter().any(|sid| {
         server.live(sid).is_ok_and(|live| {
             let proj = lock(&live.projection);
             proj.busy() || proj.state() == LiveState::Waiting
         })
-    })
+    });
+    if active {
+        BotGroupRequestContext::ActiveWorktree
+    } else {
+        BotGroupRequestContext::Turn
+    }
 }
 
 impl QueuedTurnJob {
     pub(super) fn from_turn(row: &BotGroupMessage, turn: &BotGroupTurn) -> Self {
         let request_id = match &row.notice {
             Some(Notice::Worktree { request_id, .. }) => request_id.clone(),
-            _ => row.peer_request.as_ref().map(|r| r.id.clone()),
+            _ => (row.intent == Some(Intent::Handoff)).then(|| row.id.clone()),
         };
         Self {
             group_id: row.group_id.clone(),
@@ -47,7 +55,6 @@ impl QueuedTurnJob {
             turn_snapshot_seq: turn.snapshot_event_seq,
             bot_id: turn.bot_id.clone(),
             session_id: turn.session_id.clone(),
-            mention_offset: row.handoff_from.as_ref().and_then(|h| h.mention_offset),
             root_seq: row.root_seq.unwrap_or(row.seq),
             request_id,
             retry_stop_gen: None,
@@ -92,7 +99,9 @@ async fn edit_room_snapshots<T: Send + 'static>(
             |group, _| {
                 let thread = tid.as_deref();
                 let members = room_members_slice(group, thread)?.to_vec();
-                let rows = read_group_room_messages(&group.path, thread)?;
+                let rows = read_group_room_messages(&group.path, thread, |row| {
+                    request_context(&srv, row)
+                })?;
                 let mut room = RoomEdit {
                     server: &srv,
                     group,
@@ -113,6 +122,9 @@ async fn edit_room_snapshots<T: Send + 'static>(
         Ok((result, all))
     })
     .await?;
+    if !stop && changes.snapshots.is_empty() {
+        return Ok((updated, out, Vec::new()));
+    }
     interrupt_live_sessions(server, changes.interrupt).await;
     for job in changes.jobs {
         server.bot_groups.enqueue_job(job);
@@ -153,21 +165,30 @@ async fn edit_room<T: Send + 'static>(
     Ok((group, out))
 }
 
-enum Wake {
-    Relay {
-        source: BotGroupHandoffSource,
-        operation_id: String,
-    },
-    Request(Request),
-    Notice(Notice),
-}
-
 impl RoomEdit<'_> {
     fn save(&mut self, index: usize) {
-        self.group.event_seq += 1;
         let row = &mut self.rows[index];
+        if let Some(snapshot) = self.changes.snapshots.iter_mut().find(|s| s.id == row.id) {
+            *snapshot = row.clone();
+            return;
+        }
+        self.group.event_seq += 1;
         row.event_seq = self.group.event_seq;
         self.changes.snapshots.push(row.clone());
+    }
+
+    fn append(&mut self, row: BotGroupMessage) {
+        let index = self.rows.len();
+        self.rows.push(row);
+        self.save(index);
+    }
+
+    fn author(&self, id: &str, name: &str) -> BotGroupAuthor {
+        BotGroupAuthor::Bot {
+            bot_id: id.to_owned(),
+            bot_name: name.to_owned(),
+            avatar: self.bots.get(id).and_then(|b| b.avatar.clone()),
+        }
     }
 
     fn member(&self, bot_id: &str) -> Option<&BotGroupMember> {
@@ -180,15 +201,20 @@ impl RoomEdit<'_> {
             && self.bots.get(bot_id).is_some_and(|b| !b.paused)
     }
 
-    fn row(&self, root: Option<u64>, text: String) -> BotGroupMessage {
-        BotGroupMessage {
+    fn row(&self, root: Option<u64>, text: String) -> BotResult<BotGroupMessage> {
+        Ok(BotGroupMessage {
             id: self.server.bot_groups.mint_id("gm"),
-            seq: self.rows.last().map_or(1, |m| m.seq + 1),
+            seq: next_group_seq(&self.rows)?,
             group_id: self.group.id.clone(),
             thread_id: self.thread.map(str::to_owned),
             author: BotGroupAuthor::System,
             content: vec![InputContent::Text { text: text.clone() }],
             text,
+            refs: vec![],
+            intent: None,
+            to: None,
+            ref_spans: vec![],
+            request_view: None,
             created_at: tiechui_session::now_ms(),
             root_seq: root,
             root_message_id: root
@@ -197,10 +223,11 @@ impl RoomEdit<'_> {
             event_seq: 0,
             turns: vec![],
             notice: None,
-            peer_request: None,
+            request_stop: None,
+            worktree_session_ids: vec![],
             handoff_from: None,
             mention_spans: vec![],
-        }
+        })
     }
 
     fn budget(&self, root: u64) -> (bool, bool) {
@@ -224,13 +251,7 @@ impl RoomEdit<'_> {
         (used >= limit, paused)
     }
 
-    fn wake(
-        &mut self,
-        target: &str,
-        root: Option<u64>,
-        text: String,
-        wake: Wake,
-    ) -> BotResult<usize> {
+    fn wake(&mut self, target: &str, mut row: BotGroupMessage) -> BotResult<()> {
         let member = self
             .member(target)
             .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
@@ -239,28 +260,7 @@ impl RoomEdit<'_> {
             .get(target)
             .filter(|b| !b.paused)
             .ok_or_else(|| BotError::invalid("群聊成员不存在或已暂停"))?;
-        let mut row = self.row(root, text);
-        let author = |id: &str, name: &str| BotGroupAuthor::Bot {
-            bot_id: id.to_owned(),
-            bot_name: name.to_owned(),
-            avatar: self.bots.get(id).and_then(|b| b.avatar.clone()),
-        };
-        match wake {
-            Wake::Relay {
-                source,
-                operation_id,
-            } => {
-                row.id = format!("handoff:{operation_id}:{target}");
-                row.author = author(&source.bot_id, &source.bot_name);
-                row.handoff_from = Some(source);
-            }
-            Wake::Request(r) => {
-                row.id = r.id.clone();
-                row.author = author(&r.from_bot_id, &r.from_bot_name);
-                row.peer_request = Some(r);
-            }
-            Wake::Notice(notice) => row.notice = Some(notice),
-        }
+        let root = row.root_seq;
         let (held, paused) = root.map_or((false, false), |seq| self.budget(seq));
         let mut turn = build_queued_turn(
             &self.server.bot_groups,
@@ -276,22 +276,19 @@ impl RoomEdit<'_> {
                 .push(QueuedTurnJob::from_turn(&row, &turn));
         }
         row.turns.push(turn);
-        let index = self.rows.len();
-        self.rows.push(row);
-        self.save(index);
+        self.append(row);
         if held && !paused {
             let mut pause = self.row(
                 root,
                 format!("这条消息的自动接力已达 {WAKE_LIMIT} 次，已暂停"),
-            );
+            )?;
             pause.notice = Some(Notice::BudgetPaused {
                 limit: WAKE_LIMIT,
                 state: BudgetState::Paused,
             });
-            self.rows.push(pause);
-            self.save(index + 1);
+            self.append(pause);
         }
-        Ok(index)
+        Ok(())
     }
 
     fn resume(&mut self, root_id: &str) -> BotResult<u32> {
@@ -391,24 +388,12 @@ impl RoomEdit<'_> {
             turn.status = BotGroupTurnStatus::Queued;
             turn.snapshot_event_seq = next_event_seq;
         }
-        if let Some(req) = &mut row.peer_request
-            && req.to_bot_id == bot_id
-            && matches!(
-                req.status,
-                Status::Blocked | Status::Canceled | Status::Unanswered
-            )
-        {
-            req.status = Status::Open;
-            req.result = None;
-            req.late = false;
-            req.delivered_in = None;
-            req.updated_at = tiechui_session::now_ms();
-        }
+        row.request_stop = None;
         let mut job = QueuedTurnJob::from_turn(row, &row.turns[turn_index]);
         job.retry_stop_gen = Some(retry_stop_gen);
         self.changes.jobs.push(job);
         self.save(row_index);
-        Ok(())
+        self.reconcile_requests(None)
     }
 }
 
@@ -448,15 +433,6 @@ pub(super) async fn retry_turn(server: &Arc<Server>, params: Value) -> Reply {
     })
 }
 
-enum RequestUpdate {
-    Report(ReportStatus, String),
-    Finish(BotGroupTurnStatus, Option<String>),
-    Stop { whole_room: bool },
-    Link(ThreadId),
-    Delivered(String),
-    Late(String),
-}
-
 pub(in crate::app_server) async fn link_worktree(
     server: &Arc<Server>,
     caller: &str,
@@ -475,11 +451,13 @@ pub(in crate::app_server) async fn link_worktree(
     edit_room(server, job.group_id, job.thread_id, false, move |room| {
         if let Some(i) = room.rows.iter().position(|m| {
             m.id == id
-                && m.peer_request
+                && m.intent == Some(Intent::Handoff)
+                && m.request_view
                     .as_ref()
-                    .is_some_and(|r| r.kind == Kind::Handoff && r.status == Status::Open)
+                    .is_some_and(|r| r.status == Status::Open)
         }) {
-            room.change_request(i, RequestUpdate::Link(worker))?;
+            room.rows[i].worktree_session_ids.push(worker);
+            room.save(i);
         }
         Ok(())
     })
@@ -512,31 +490,34 @@ pub(in crate::app_server) async fn worktree_wake(
             if room.member(&target).is_none() {
                 return Ok(false);
             }
-            let linked = room.rows.iter().enumerate().find_map(|(i, m)| {
-                let r = m.peer_request.as_ref()?;
-                (r.to_bot_id == target
-                    && matches!(r.status, Status::Open | Status::Canceled)
-                    && r.worktree_session_ids.contains(&wake.worker))
-                .then(|| (i, r.status, m.root_seq, r.id.clone()))
+            let linked = room.rows.iter().position(|m| {
+                m.to.as_deref() == Some(&target) && m.worktree_session_ids.contains(&wake.worker)
             });
-            let (root, request_id) = match linked {
-                Some((i, Status::Canceled, _, _)) => {
-                    if let Some(summary) = wake.summary {
-                        room.change_request(i, RequestUpdate::Late(summary))?;
-                    }
-                    return Ok(true);
-                }
-                Some((_, _, root, id)) => (root, Some(id)),
-                None => (None, None),
-            };
-            if !room.available(&target, root.unwrap_or(u64::MAX))
-                || !super::super::bots::bots_enabled_for_home(&room.server.home)
+            if let Some(i) = linked
+                && wake.summary.is_some()
+            {
+                room.rows[i]
+                    .worktree_session_ids
+                    .retain(|sid| sid != &wake.worker);
+                room.save(i);
+            }
+            let request = linked.map(|i| &room.rows[i]);
+            let root = request.and_then(|m| m.root_seq);
+            let request_id = request.map(|m| m.id.clone());
+            let refs = request.iter().map(|m| m.seq).collect();
+            let stopped = request.is_some_and(|m| m.request_stop.is_some());
+            if !stopped
+                && (!room.available(&target, root.unwrap_or(u64::MAX))
+                    || !super::super::bots::bots_enabled_for_home(&room.server.home))
             {
                 return Ok(true);
             }
+            let Some(bot) = room.bots.get(target.as_str()) else {
+                return Ok(false);
+            };
             let notice = Notice::Worktree {
                 bot_id: target.clone(),
-                bot_name: room.bots[target.as_str()].name.clone(),
+                bot_name: bot.name.clone(),
                 worker_session_id: wake.worker,
                 branch: wake.branch,
                 status: wake.status.into(),
@@ -547,7 +528,27 @@ pub(in crate::app_server) async fn worktree_wake(
                     BotGroupWorktreeEvent::Waiting
                 },
             };
-            room.wake(&target, root, wake.text, Wake::Notice(notice))?;
+            if stopped {
+                if let Some(summary) = wake.summary {
+                    let mut row = room.row(root, summary)?;
+                    row.author = room.author(&target, &bot.name);
+                    row.intent = Some(if wake.status == "completed" {
+                        Intent::Done
+                    } else {
+                        Intent::Blocked
+                    });
+                    row.refs = refs;
+                    row.notice = Some(notice);
+                    room.append(row);
+                    room.reconcile_requests(None)?;
+                }
+                return Ok(true);
+            }
+            let mut row = room.row(root, wake.text)?;
+            row.refs = refs;
+            row.notice = Some(notice);
+            room.wake(&target, row)?;
+            room.reconcile_requests(None)?;
             Ok(true)
         },
     )
@@ -571,84 +572,45 @@ pub(in crate::app_server) async fn worktree_wake(
 }
 
 impl RoomEdit<'_> {
-    fn change_request(&mut self, index: usize, update: RequestUpdate) -> BotResult<Status> {
-        let root = self.rows[index].root_seq.unwrap_or(self.rows[index].seq);
-        let request = self.rows[index]
-            .peer_request
-            .as_mut()
-            .ok_or_else(|| BotError::invalid("请求不存在"))?;
-        let before = request.status;
-        let answered = if request.kind == Kind::Ask {
-            Status::Answered
-        } else {
-            Status::Done
-        };
-        match update {
-            RequestUpdate::Link(worker) => request.worktree_session_ids.push(worker),
-            RequestUpdate::Delivered(row) => request.delivered_in = Some(row),
-            RequestUpdate::Late(result) => {
-                request.result = Some(result);
-                request.late = true;
-            }
-            RequestUpdate::Report(status, result) => {
-                match before {
-                    Status::Canceled => request.late = true,
-                    Status::Open => {
-                        request.status = match status {
-                            ReportStatus::Blocked => Status::Blocked,
-                            ReportStatus::Done => answered,
-                        }
-                    }
-                    _ => return Err(BotError::invalid("请求已结束")),
-                }
-                request.result = Some(result);
-            }
-            RequestUpdate::Stop { whole_room } => {
-                if whole_room {
-                    request.status = Status::Canceled;
-                } else {
-                    request.status = Status::Blocked;
-                    request.result = Some("已被用户停止".into());
-                }
-            }
-            RequestUpdate::Finish(status, result) => {
-                if before == Status::Canceled {
-                    if result.is_none() {
-                        return Ok(before);
-                    }
-                    request.result = result;
-                    request.late = true;
-                } else if before != Status::Open {
-                    return Ok(before);
-                } else if status == BotGroupTurnStatus::Failed {
-                    request.status = Status::Blocked;
-                    request.result = result;
-                } else if !matches!(
-                    status,
-                    BotGroupTurnStatus::Silent | BotGroupTurnStatus::Completed
-                ) || (request.kind == Kind::Handoff
-                    && has_active_worker(self.server, request))
-                {
-                    return Ok(before);
-                } else if request.kind == Kind::Ask && status == BotGroupTurnStatus::Silent {
-                    request.status = Status::Unanswered;
-                } else {
-                    request.status = answered;
-                    request.result = Some(result.unwrap_or_else(|| "（无文本回复）".into()));
-                }
-            }
+    fn reconcile_requests(&mut self, finished: Option<&QueuedTurnJob>) -> BotResult<()> {
+        let previous: Vec<_> = self
+            .rows
+            .iter_mut()
+            .map(|m| m.request_view.take())
+            .collect();
+        let result_refs = tiechui_workspace::compute_group_request_views(&mut self.rows, |row| {
+            request_context(self.server, row)
+        });
+        let mut recipients = HashSet::new();
+        if let Some(job) = finished {
+            recipients.insert((job.root_seq, job.bot_id.clone()));
         }
-        request.updated_at = tiechui_session::now_ms();
-        let status = request.status;
-        let from = request.from_bot_id.clone();
-        self.save(index);
-        if before == Status::Open && !matches!(status, Status::Open | Status::Canceled) {
-            self.deliver_results(root, &from)?;
+        for (i, before) in previous.into_iter().enumerate() {
+            let row = &self.rows[i];
+            if row.request_view == before {
+                continue;
+            }
+            if let BotGroupAuthor::Bot { bot_id, .. } = &row.author
+                && row.request_view.as_ref().is_some_and(|view| {
+                    !view.late && !matches!(view.status, Status::Open | Status::Canceled)
+                })
+            {
+                recipients.insert((row.root_seq.unwrap_or(row.seq), bot_id.clone()));
+            }
+            self.save(i);
         }
-        Ok(status)
+        for (root, bot_id) in recipients {
+            self.deliver_results(root, &bot_id, &result_refs)?;
+        }
+        Ok(())
     }
 
-    fn deliver_results(&mut self, root: u64, from: &str) -> BotResult<()> {
+    fn deliver_results(
+        &mut self,
+        root: u64,
+        from: &str,
+        result_refs: &HashMap<u64, u64>,
+    ) -> BotResult<()> {
         if !self.available(from, root)
             || lock(&self.server.bot_groups.active).values().any(|j| {
                 j.group_id == self.group.id
@@ -659,11 +621,14 @@ impl RoomEdit<'_> {
         {
             return Ok(());
         }
+        let mut delivered = HashMap::new();
         let mut pending = Vec::new();
-        for (index, row) in self.rows.iter().enumerate() {
-            if row.root_seq.unwrap_or(row.seq) != root {
-                continue;
-            }
+        for row in self
+            .rows
+            .iter()
+            .rev()
+            .filter(|m| m.root_seq.unwrap_or(m.seq) == root)
+        {
             if row.turns.iter().any(|t| {
                 t.bot_id == from
                     && matches!(
@@ -673,142 +638,216 @@ impl RoomEdit<'_> {
             }) {
                 return Ok(());
             }
-            if let Some(r) = &row.peer_request
-                && r.from_bot_id == from
-                && r.delivered_in.is_none()
-                && r.status != Status::Canceled
+            if let Some(Notice::PeerResults {
+                bot_id,
+                request_ids,
+                ..
+            }) = &row.notice
+                && bot_id == from
             {
-                if r.status == Status::Open {
-                    return Ok(());
+                for id in request_ids {
+                    delivered.entry(id).or_insert(
+                        row.turns
+                            .first()
+                            .map_or(row.event_seq, |t| t.snapshot_event_seq),
+                    );
                 }
-                pending.push((index, r));
             }
+            let Some(view) = &row.request_view else {
+                continue;
+            };
+            if !matches!(&row.author, BotGroupAuthor::Bot { bot_id, .. } if bot_id == from)
+                || view.status == Status::Canceled
+                || delivered.get(&row.id).is_some_and(|&event| {
+                    row.turns
+                        .first()
+                        .is_none_or(|turn| turn.snapshot_event_seq <= event)
+                })
+            {
+                continue;
+            }
+            if view.status == Status::Open {
+                return Ok(());
+            }
+            pending.push((row, view));
         }
         if pending.is_empty() {
             return Ok(());
         }
-        let root_text = self
-            .rows
-            .iter()
-            .find(|m| m.seq == root)
-            .map(|m| m.text.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("（仅包含图片附件）");
-        let mut text = format!("原始用户消息（#{root}）：\n{root_text}\n本轮请求的结果已到齐：");
-        let mut ids = Vec::new();
-        let mut indexes = Vec::new();
-        for (i, r) in pending {
-            let kind = match r.kind {
-                Kind::Ask => "提问",
-                Kind::Handoff => "交办",
+        let mut text = String::from("本轮请求的结果已到齐：");
+        let mut request_ids = Vec::new();
+        let mut refs = Vec::new();
+        for (request, view) in pending.into_iter().rev() {
+            let kind = if request.intent == Some(Intent::Ask) {
+                "提问"
+            } else {
+                "交办"
             };
-            let label = match r.status {
+            let label = match view.status {
                 Status::Answered => "已回答",
                 Status::Done => "已完成",
                 Status::Blocked => "受阻",
                 Status::Unanswered => "未作答",
                 Status::Canceled | Status::Open => unreachable!(),
             };
-            let result = preview_result(r.result.as_deref().unwrap_or("（无文本回复）"))
+            let result = preview_result(view.result.as_deref().unwrap_or("（无文本回复）"))
                 .replace(['\r', '\n'], " ");
-            text.push_str(&format!(
-                "\n- {kind} · {} · {label}：{result}",
-                r.to_bot_name
-            ));
-            ids.push(r.id.clone());
-            indexes.push(i);
+            let name = request
+                .turns
+                .first()
+                .map(|t| t.bot_name.as_str())
+                .or(request.to.as_deref())
+                .unwrap_or_default();
+            text.push_str(&format!("\n- {kind} · {name} · {label}：{result}"));
+            request_ids.push(request.id.clone());
+            let seq = result_refs[&request.seq];
+            if !refs.contains(&seq) {
+                refs.push(seq);
+            }
         }
-        text.push_str("\n请根据以上结果继续处理，并向用户汇总。");
-        let notice = Notice::PeerResults {
+        let mut row = self.row(Some(root), text)?;
+        row.refs = refs;
+        row.notice = Some(Notice::PeerResults {
             bot_id: from.to_owned(),
             bot_name: self.bots[from].name.clone(),
-            request_ids: ids,
-        };
-        let wake = self.wake(from, Some(root), text, Wake::Notice(notice))?;
-        for i in indexes {
-            self.change_request(i, RequestUpdate::Delivered(self.rows[wake].id.clone()))?;
-        }
-        Ok(())
+            request_ids,
+        });
+        self.wake(from, row)
     }
 
-    fn peer_action(&mut self, job: &QueuedTurnJob, action: GroupAction) -> BotResult<Value> {
+    fn group_action(&mut self, job: &QueuedTurnJob, action: GroupAction) -> BotResult<Value> {
         if self
             .member(&job.bot_id)
             .is_none_or(|m| m.session_id != job.session_id)
             || lock(&self.server.bot_groups.active)
                 .get(&job.session_id)
-                .is_none_or(|j| j.operation_id != job.operation_id)
+                .is_none_or(|j| {
+                    j.operation_id != job.operation_id
+                        || j.turn_snapshot_seq != job.turn_snapshot_seq
+                })
+            || self
+                .bots
+                .get(job.bot_id.as_str())
+                .is_none_or(|bot| bot.paused)
         {
             return Err(BotError::invalid(NOT_IN_TURN));
         }
-        let (id, status) = match action {
-            GroupAction::Request { kind, to, text } => {
-                if text.trim().is_empty() {
-                    return Err(BotError::invalid("问题或任务不能为空"));
-                }
-                if is_job_stopped_in_room(&self.server.bot_groups, &self.members, job)
-                    || self.bots.get(job.bot_id.as_str()).is_none_or(|b| b.paused)
-                {
-                    return Err(BotError::invalid(NOT_IN_TURN));
-                }
-                let to = to.trim();
-                let target = self
-                    .members
-                    .iter()
-                    .filter_map(|m| self.bots.get(m.bot_id.as_str()).copied())
-                    .find(|b| b.id == to || b.name == to)
-                    .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
-                if target.id == job.bot_id {
-                    return Err(BotError::invalid("不能向自己提问或交办"));
-                }
-                if !self.available(&target.id, job.root_seq) {
-                    return Err(BotError::invalid("群聊成员已暂停或已被停止"));
-                }
-                let id = self.server.bot_groups.mint_id("rq");
-                let request = Request {
-                    id: id.clone(),
-                    kind,
-                    from_bot_id: job.bot_id.clone(),
-                    from_bot_name: self.bots[job.bot_id.as_str()].name.clone(),
-                    to_bot_id: target.id.clone(),
-                    to_bot_name: target.name.clone(),
-                    status: Status::Open,
-                    result: None,
-                    late: false,
-                    worktree_session_ids: vec![],
-                    delivered_in: None,
-                    updated_at: tiechui_session::now_ms(),
-                };
-                self.wake(&target.id, Some(job.root_seq), text, Wake::Request(request))?;
-                (id, Status::Open)
+        if is_job_stopped_in_room(&self.server.bot_groups, &self.members, job)
+            && !matches!(
+                &action,
+                GroupAction::Post(RoomPost {
+                    intent: Some(Intent::Done | Intent::Blocked),
+                    ..
+                })
+            )
+        {
+            return Err(BotError::invalid(NOT_IN_TURN));
+        }
+        match action {
+            GroupAction::Read(query) => {
+                let history = tiechui_workspace::read_group_history(&self.rows, query)?;
+                Ok(json!({"history":history}))
             }
-            GroupAction::Report {
-                request_id,
-                status,
-                result,
-            } => {
-                if result.trim().is_empty() {
-                    return Err(BotError::invalid("回报结果不能为空"));
-                }
-                let i = self
-                    .rows
-                    .iter()
-                    .position(|m| {
-                        m.id == request_id
-                            && m.peer_request
-                                .as_ref()
-                                .is_some_and(|r| r.to_bot_id == job.bot_id)
-                    })
-                    .ok_or_else(|| BotError::invalid("只能回报交给你的请求"))?;
-                let status = self.change_request(i, RequestUpdate::Report(status, result))?;
-                (request_id, status)
+            GroupAction::Post(post) => self.post(job, post),
+        }
+    }
+
+    fn post(&mut self, job: &QueuedTurnJob, post: RoomPost) -> BotResult<Value> {
+        if post.text.trim().is_empty() {
+            return Err(BotError::invalid("消息正文不能为空"));
+        }
+        let is_request = matches!(post.intent, Some(Intent::Ask | Intent::Handoff));
+        if is_request != post.to.is_some() {
+            return Err(BotError::invalid("只有提问和交办需要指定目标成员 to"));
+        }
+        let mut refs = resolve_group_refs(&self.rows, &post.text, &post.refs);
+        let (root, reported) = self.post_origin(job, post.intent, &mut refs)?;
+        let mut row = self.row(Some(root), post.text)?;
+        row.author = self.author(&job.bot_id, &self.bots[job.bot_id.as_str()].name);
+        row.intent = post.intent;
+        row.refs = refs;
+        let index = self.rows.len();
+        if let Some(to) = post.to {
+            self.post_request(&job.bot_id, &to, root, row)?;
+        } else {
+            self.append(row);
+        }
+        self.reconcile_requests(None)?;
+        let posted = &self.rows[index];
+        let mut result = json!({"id": posted.id, "seq": posted.seq});
+        if let Some(view) = &self.rows[reported.unwrap_or(index)].request_view {
+            result["status"] = json!(view.status);
+        }
+        Ok(result)
+    }
+
+    fn post_origin(
+        &self,
+        job: &QueuedTurnJob,
+        intent: Option<Intent>,
+        refs: &mut Vec<u64>,
+    ) -> BotResult<(u64, Option<usize>)> {
+        if matches!(intent, Some(Intent::Done | Intent::Blocked)) {
+            let index = self.reported_request(&job.bot_id, refs)?;
+            let request = &self.rows[index];
+            return Ok((request.root_seq.unwrap_or(request.seq), Some(index)));
+        }
+        if let Some(trigger) = self.rows.iter().find(|m| m.id == job.message_id)
+            && !refs.contains(&trigger.seq)
+        {
+            refs.insert(0, trigger.seq);
+        }
+        Ok((job.root_seq, None))
+    }
+
+    fn reported_request(&self, bot_id: &str, refs: &[u64]) -> BotResult<usize> {
+        let mut reported = None;
+        for (i, row) in self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| refs.contains(&m.seq))
+        {
+            let Some(view) = &row.request_view else {
+                continue;
+            };
+            if row.to.as_deref() != Some(bot_id) {
+                return Err(BotError::invalid("只能回报交给你的请求"));
             }
-        };
-        Ok(json!({"request_id":id,"status":status}))
+            if view.status != Status::Open && row.request_stop.is_none() {
+                return Err(BotError::invalid("请求已结束"));
+            }
+            reported.get_or_insert(i);
+        }
+        reported.ok_or_else(|| BotError::invalid("只能回报交给你的请求，请用 refs 引用提问或交办"))
+    }
+
+    fn post_request(
+        &mut self,
+        bot_id: &str,
+        to: &str,
+        root: u64,
+        mut row: BotGroupMessage,
+    ) -> BotResult<()> {
+        let to = to.trim();
+        let target = self
+            .members
+            .iter()
+            .filter_map(|m| self.bots.get(m.bot_id.as_str()).copied())
+            .find(|b| b.id == to || b.name == to)
+            .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
+        if target.id == bot_id {
+            return Err(BotError::invalid("不能向自己提问或交办"));
+        }
+        if !self.available(&target.id, root) {
+            return Err(BotError::invalid("群聊成员已暂停或已被停止"));
+        }
+        row.to = Some(target.id.clone());
+        self.wake(&target.id, row)
     }
 
     fn stop(&mut self, filter: Option<&str>) -> BotResult<()> {
-        let cutoff = self.rows.last().map_or(0, |m| m.seq);
+        let cutoff = next_group_seq(&self.rows)? - 1;
         let (interrupt, stopped_bots) = advance_stopped_seq_for_members(
             room_members_mut(self.group, self.thread)?,
             filter,
@@ -824,7 +863,7 @@ impl RoomEdit<'_> {
             if m.root_seq.unwrap_or(m.seq) > cutoff {
                 continue;
             }
-            let mut touched = interrupt_queued_turns_in_message(m, filter);
+            let mut touched = interrupt_pending_turns(m, filter);
             if filter.is_none()
                 && let Some(Notice::BudgetPaused { state, .. }) = &mut m.notice
                 && *state == BudgetState::Paused
@@ -832,34 +871,27 @@ impl RoomEdit<'_> {
                 *state = BudgetState::Stopped;
                 touched = true;
             }
-            if m.peer_request.as_ref().is_some_and(|r| {
-                r.status == Status::Open && filter.is_none_or(|target| target == r.to_bot_id)
-            }) {
-                self.change_request(
-                    index,
-                    RequestUpdate::Stop {
-                        whole_room: filter.is_none(),
-                    },
-                )?;
-            } else if touched {
+            if m.request_view
+                .as_ref()
+                .is_some_and(|view| view.status == Status::Open)
+                && filter.is_none_or(|target| m.to.as_deref() == Some(target))
+            {
+                m.request_stop = Some(if filter.is_none() {
+                    RequestStop::Room {
+                        through_seq: cutoff,
+                    }
+                } else {
+                    RequestStop::Member {
+                        through_seq: cutoff,
+                    }
+                });
+                touched = true;
+            }
+            if touched {
                 self.save(index);
             }
         }
-        Ok(())
-    }
-
-    fn finish_request(
-        &mut self,
-        job: &QueuedTurnJob,
-        status: BotGroupTurnStatus,
-        result: Option<String>,
-    ) -> BotResult<()> {
-        if let Some(id) = &job.request_id
-            && let Some(i) = self.rows.iter().position(|m| &m.id == id)
-        {
-            self.change_request(i, RequestUpdate::Finish(status, result))?;
-        }
-        self.deliver_results(job.root_seq, &job.bot_id)
+        self.reconcile_requests(None)
     }
 }
 
@@ -872,7 +904,7 @@ pub(super) async fn stop(server: &Arc<Server>, params: Value) -> Reply {
     value(group)
 }
 
-pub(in crate::app_server) async fn peer_action(
+pub(in crate::app_server) async fn group_action(
     server: &Arc<Server>,
     caller: &str,
     bot: &BotRecord,
@@ -901,7 +933,7 @@ pub(in crate::app_server) async fn peer_action(
         origin.group_id,
         origin.thread_id,
         false,
-        move |room| room.peer_action(&job, action),
+        move |room| room.group_action(&job, action),
     )
     .await
     .map(|(_, out)| out)
@@ -909,6 +941,28 @@ pub(in crate::app_server) async fn peer_action(
 }
 
 impl RoomEdit<'_> {
+    fn record_late_result(
+        &mut self,
+        job: &QueuedTurnJob,
+        bot_name: &str,
+        intent: Intent,
+        text: String,
+    ) -> BotResult<()> {
+        let id = job.request_id.as_ref().unwrap_or(&job.message_id);
+        if let Some(request) = self
+            .rows
+            .iter()
+            .find(|m| &m.id == id && m.request_stop.is_some())
+        {
+            let mut row = self.row(Some(job.root_seq), text)?;
+            row.author = self.author(&job.bot_id, bot_name);
+            row.intent = Some(intent);
+            row.refs.push(request.seq);
+            self.append(row);
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, job: &QueuedTurnJob, turn: Turn, snapshot_seq: u64) -> BotResult<()> {
         let Some(i) = self.rows.iter().position(|m| m.id == job.message_id) else {
             return Ok(());
@@ -921,11 +975,11 @@ impl RoomEdit<'_> {
         } else {
             outcome
         };
-        let result = match outcome {
-            BotGroupTurnStatus::Completed => Some(reply.clone()),
-            BotGroupTurnStatus::Failed => turn.error.clone(),
-            _ => None,
-        };
+        let late_error = turn
+            .error
+            .as_ref()
+            .filter(|_| stopped && outcome == BotGroupTurnStatus::Failed)
+            .cloned();
         let handoffs = resolve_allowed_handoffs(
             status == BotGroupTurnStatus::Completed,
             &reply,
@@ -934,7 +988,7 @@ impl RoomEdit<'_> {
             &self.members,
             &self.bots,
         );
-        let Some(name) = apply_finished_turn_to_message(
+        let Some(turn_index) = apply_finished_turn_to_message(
             &mut self.rows[i],
             &job.operation_id,
             job.turn_snapshot_seq,
@@ -946,9 +1000,12 @@ impl RoomEdit<'_> {
         ) else {
             return Ok(());
         };
+        assign_group_turn_seq(&mut self.rows, i, turn_index)?;
         self.save(i);
         let row = &self.rows[i];
-        let show_latest = row.peer_request.is_none() && row.notice.is_none();
+        let name = row.turns[turn_index].bot_name.clone();
+        let source_seq = row.turns[turn_index].seq;
+        let show_latest = row.intent.is_none() && row.notice.is_none();
         sync_member_cursor_and_room_latest(
             self.group,
             job,
@@ -957,28 +1014,55 @@ impl RoomEdit<'_> {
             &name,
             show_latest.then_some(reply.as_str()),
         )?;
-        self.finish_request(job, outcome, result)?;
+        if stopped && outcome == BotGroupTurnStatus::Completed {
+            self.record_late_result(job, &name, Intent::Done, reply)?;
+        } else if let Some(text) = late_error {
+            self.record_late_result(job, &name, Intent::Blocked, text)?;
+        }
+        self.reconcile_requests(Some(job))?;
+        let Some(source_seq) = source_seq else {
+            return Ok(());
+        };
         for target in handoffs {
             let bot = self.bots[target.bot_id.as_str()];
-            let source = BotGroupHandoffSource {
+            let mut relay = self.row(Some(job.root_seq), format!("{name} 点名 {}", bot.name))?;
+            relay.id = format!("handoff:{}:{}", job.operation_id, bot.id);
+            relay.author = self.author(&job.bot_id, &name);
+            relay.refs.push(source_seq);
+            relay.handoff_from = Some(BotGroupHandoffSource {
                 bot_id: job.bot_id.clone(),
                 bot_name: name.clone(),
                 target_bot_id: bot.id.clone(),
                 target_bot_name: bot.name.clone(),
                 mention_offset: Some(target.mention_byte_offset),
-            };
-            self.wake(
-                &bot.id,
-                Some(job.root_seq),
-                format!("{name} 点名 {}", bot.name),
-                Wake::Relay {
-                    source,
-                    operation_id: job.operation_id.clone(),
-                },
-            )?;
+            });
+            self.wake(&bot.id, relay)?;
         }
         Ok(())
     }
+}
+
+pub(super) async fn update_in_progress(
+    server: &Arc<Server>,
+    job: &QueuedTurnJob,
+    update: impl FnOnce(&mut BotGroupTurn) + Send + 'static,
+) {
+    let job = job.clone();
+    let _ = edit_room(server, job.group_id, job.thread_id, false, move |room| {
+        let Some(i) = room.rows.iter().position(|m| m.id == job.message_id) else {
+            return Ok(());
+        };
+        if let Some(turn) = room.rows[i].turns.iter_mut().find(|t| {
+            t.operation_id == job.operation_id
+                && t.snapshot_event_seq == job.turn_snapshot_seq
+                && t.completed_at.is_none()
+        }) {
+            update(turn);
+            room.save(i);
+        }
+        Ok(())
+    })
+    .await;
 }
 
 pub(super) async fn finish_turn(
@@ -1027,13 +1111,16 @@ pub(super) async fn end_job(
             if turn.snapshot_event_seq != job.turn_snapshot_seq {
                 return Ok(());
             }
-            if turn.status != status || turn.completed_at.is_none() {
+            if turn.completed_at.is_none() {
                 turn.status = status;
-                turn.error = error.clone();
+                turn.error = error;
                 turn.completed_at = Some(tiechui_session::now_ms());
                 room.save(i);
+            } else if let Some(text) = error {
+                let name = turn.bot_name.clone();
+                room.record_late_result(&job, &name, Intent::Blocked, text)?;
             }
-            room.finish_request(&job, status, error)
+            room.reconcile_requests(Some(&job))
         },
     )
     .await;

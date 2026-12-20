@@ -18,10 +18,10 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 #[path = "bot_group_cli.rs"]
-mod group_cli;
+pub(crate) mod group_cli;
 #[path = "bot_worktree_cli.rs"]
 mod worktree_cli;
-pub(crate) use group_cli::{GroupAction, ReportStatus};
+pub(crate) use group_cli::GroupAction;
 
 pub(crate) const BOT_CREDENTIAL_VERSION: u32 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -455,6 +455,9 @@ pub(crate) fn format_action_value(action: &BotSessionAction, value: &Value) -> S
         BotSessionAction::WorktreeStop(_) => worktree_cli::format_worktree_stop(value),
         BotSessionAction::WorktreeApprove(_) => worktree_cli::format_worktree_approve(value),
         BotSessionAction::MemoryForget { .. } => format_memory_forget_value(value),
+        BotSessionAction::Group(GroupAction::Read(_)) => {
+            value["history"].as_str().unwrap_or_default().to_owned()
+        }
         BotSessionAction::Group(_) | BotSessionAction::TakeContextUpdate => value.to_string(),
     }
 }
@@ -598,10 +601,9 @@ fn format_stop_value(value: &Value) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum ToolKind {
-    GroupAsk,
-    GroupHandoff,
-    GroupReport,
+pub(crate) enum ToolKind {
+    RoomRead,
+    RoomPost,
     List,
     Read,
     Send,
@@ -629,7 +631,7 @@ impl Tool for BotSessionTool {
     fn read_only(&self) -> bool {
         matches!(
             self.kind,
-            ToolKind::List | ToolKind::Read | ToolKind::WorktreeList
+            ToolKind::List | ToolKind::Read | ToolKind::WorktreeList | ToolKind::RoomRead
         )
     }
 
@@ -669,9 +671,7 @@ fn parse_tool_action(kind: ToolKind, args: &Value) -> Result<BotSessionAction, T
         return worktree_action;
     }
     match kind {
-        ToolKind::GroupAsk | ToolKind::GroupHandoff | ToolKind::GroupReport => {
-            group_cli::tool_action(kind, args)
-        }
+        ToolKind::RoomRead | ToolKind::RoomPost => group_cli::tool_action(kind, args),
         ToolKind::List => Ok(BotSessionAction::List),
         ToolKind::Read => {
             let limit = args

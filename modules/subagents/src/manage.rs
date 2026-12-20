@@ -636,11 +636,7 @@ impl Service {
     }
 
     async fn emit_view(&self, session: &CommandSession, open: bool) -> Result<(), ToolError> {
-        let view = {
-            let mut state = self.lock_state()?;
-            state.emitted = Some(state.revision);
-            state.view(open)
-        };
+        let view = self.lock_state()?.take_view(open);
         session
             .host
             .apply(SessionEffect::Emit {

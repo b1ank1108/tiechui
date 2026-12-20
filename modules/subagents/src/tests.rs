@@ -1301,6 +1301,69 @@ fn setup_bound_module(
 }
 
 #[tokio::test]
+async fn stop_view_in_flight_does_not_hide_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let (registry, branch, ctx) =
+        setup_bound_module(root.path(), "parent", Arc::new(Runner::default()));
+    let ext = &registry.runtime_extensions()[0];
+    registry
+        .tools()
+        .get("subagent")
+        .unwrap()
+        .run(
+            ToolCall {
+                id: "launch".into(),
+                name: "subagent".into(),
+                arguments: json!({"task": "wait", "background": true}),
+                opaque: None,
+            },
+            ctx,
+        )
+        .await
+        .unwrap();
+
+    let host = Arc::new(ViewSink::default());
+    registry.commands()[0]
+        .input(
+            json!({"stop": "ag1"}),
+            CommandSession {
+                branch: branch.clone(),
+                host: host.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let stopping = host.0.lock().unwrap().pop().unwrap();
+    assert!(stopping.records[0].tasks[0].state.active());
+
+    registry.background_work()[0].quiesce().await;
+    let applied = ext
+        .event(
+            &RuntimeEvent::Extension {
+                name: SUBAGENTS_EVENT.into(),
+                data: json!(stopping),
+            },
+            &branch,
+        )
+        .unwrap();
+    assert!(
+        applied
+            .entries
+            .iter()
+            .any(|(kind, record)| kind == ENTRY && record["tasks"][0]["state"] == "Cancelled")
+    );
+    let tick = ext.event(&RuntimeEvent::Tick, &branch).unwrap();
+    assert!(
+        tick.events.iter().any(|(name, view)| {
+            name == SUBAGENTS_EVENT && view["records"][0]["tasks"][0]["state"] == "Cancelled"
+        }),
+        "ag1 settled before the stop view was delivered, but the next tick sent {:?}",
+        tick.events
+    );
+}
+
+#[tokio::test]
 async fn background_lifecycle_promotion_interrupt_isolation_notifications_and_tools() {
     let root = tempfile::tempdir().unwrap();
     let runner = Arc::new(Runner::default());

@@ -9,6 +9,31 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 `{"cwd":"/project","inline_visuals":true}` 可为新会话开启内嵌可视化，省略开关时默认关闭。
 用 `path` 重开时，服务端沿用会话创建时的选择，忽略请求中的 `inline_visuals`。
 
+## 群聊消息引用
+
+`bots/groups/send` 识别正文中指向当前房间已有消息或发言的 `#序号`。
+成员回合完成时为发言取号，自动引用触发消息。静默回合不取号。
+`bots/groups/read` 和 `bots/group_event` 返回正文中有效引用的位置。
+
+群聊成员只在自己的群内回合中使用 `room_post` 和 `room_read`。原生工具和
+内置 MCP 使用相同参数，外部 Runtime 也可凭当前会话凭据运行以下命令。
+
+```sh
+chui bot group post "补充说明" --refs 1,2
+chui bot group post "可以发布吗？" --intent ask --to 测试
+chui bot group post "检查登录流程" --intent handoff --to 开发
+chui bot group post "检查通过" --intent done --refs 3
+chui bot group post "缺少测试账号" --intent blocked --refs 4
+chui bot group read --seqs 1,3
+chui bot group read --ancestors-of 3
+chui bot group read --since 1
+```
+
+`post` 返回消息 ID 和房间序号 `seq`。提问和交办的 `to` 接受本房间其他未暂停
+成员的名字或 Bot ID。只有该成员可以引用请求序号回报。发起者回合结束且同一
+根用户消息下的本批结果到齐后，发起者收到一次汇总。读取范围只限当前房间
+或子话题，`seqs`、`ancestors_of`、`since` 三选一。`since` 不含起点，传 0 从头读。
+
 ## GitHub
 
 `chui app-server` 在执行主机上调用 `PATH` 中的 `gh`。`git/pr` 返回当前分支

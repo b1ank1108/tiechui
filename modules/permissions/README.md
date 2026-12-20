@@ -26,7 +26,7 @@ action = "deny"
 ```
 
 Omission allows read-only and session tools (`read`, `grep`, `find`, `ls`,
-`context`, `tool_search`, the goal, range-compaction, cron and shell task tools
+`room_read`, `context`, `tool_search`, the goal, range-compaction, cron and shell task tools
 and similar) and MCP metadata calls; everything else asks. Explicit `rules = []` replaces these
 defaults. Read-only shell commands (`cat`, `ls`, `grep`, `jq`, `diff`, …)
 without write redirects pass whenever the fallback would ask. Only deny accepts a reason.

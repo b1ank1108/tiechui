@@ -2249,6 +2249,18 @@ async fn default_rules_allow_every_subagent_tool_without_asking() {
 }
 
 #[tokio::test]
+async fn bot_groups_default_rules_allow_room_reads_and_ask_before_posting() {
+    let f = Fixture::new(None);
+    assert_eq!(
+        f.call("room_read", json!({"seqs":[1, 3]})).await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f.asks(), 0);
+    denied(f.call("room_post", json!({"text":"进度更新"})).await);
+    assert_eq!(f.asks(), 1);
+}
+
+#[tokio::test]
 async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval_unless_yolo() {
     let f = Fixture::new(None);
     assert_eq!(

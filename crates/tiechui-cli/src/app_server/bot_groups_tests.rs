@@ -8,9 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
     BOTS_DISABLED_CODE, BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent,
-    BotGroupEventKind, BotGroupNotice, BotGroupPeerRequestStatus, BotGroupReadResult,
-    BotGroupRecord, BotGroupReplyMode, BotGroupRetryTurnResult, BotGroupSendResult,
-    BotGroupTurnStatus, BotRecord, LiveState, SessionSummary, Snapshot,
+    BotGroupEventKind, BotGroupNotice, BotGroupReadResult, BotGroupRecord, BotGroupReplyMode,
+    BotGroupRequestStatus, BotGroupRetryTurnResult, BotGroupSendResult, BotGroupTurnStatus,
+    BotRecord, LiveState, SessionSummary, Snapshot,
 };
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTasksChanged, TaskGroupOrigin, TaskScope,
@@ -853,10 +853,10 @@ async fn bot_groups_send_replays_before_validation_and_accepts_legacy_senders() 
 }
 
 #[tokio::test]
-async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_and_doctor() {
+async fn bot_groups_handoff_chain_silent_history_threads_revocation_and_doctor() {
     let Some(home) = isolated_home_child(
         "TC_BOT_GROUPS_HANDOFF_HOME",
-        "app_server::bot_groups_tests::bot_groups_handoff_chain_silent_incremental_history_threads_revocation_and_doctor",
+        "app_server::bot_groups_tests::bot_groups_handoff_chain_silent_history_threads_revocation_and_doctor",
     ) else {
         return;
     };
@@ -967,6 +967,10 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
     );
     assert_eq!(read1.messages[1].text, "架构师 点名 安全审计");
     assert_eq!(
+        read1.messages[1].refs,
+        [read1.messages[0].turns[0].seq.unwrap()]
+    );
+    assert_eq!(
         read1.messages[1].turns[0].status,
         BotGroupTurnStatus::Completed
     );
@@ -975,6 +979,11 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
         vec![bot_obs.id.clone()]
     );
     assert_eq!(read1.messages[2].text, "安全审计 点名 观察员");
+    assert_eq!(
+        read1.messages[2].refs,
+        [read1.messages[1].turns[0].seq.unwrap()]
+    );
+    assert!(read1.messages[2].turns[0].seq.is_none());
     assert_eq!(
         read1.messages[2].turns[0].status,
         BotGroupTurnStatus::Silent
@@ -1012,9 +1021,10 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
         !m2_history.contains("请评审网关重构方案"),
         "prior answered user prompt must not be re-injected: {m2_history}"
     );
-    assert!(
-        !m2_history.contains("@架构师 请结合安全意见汇总"),
-        "current trigger prompt must not be duplicated inside quoted history: {m2_history}"
+    assert!(m2_history.contains("@架构师 请结合安全意见汇总"));
+    assert_eq!(
+        m2_last_user.matches("@架构师 请结合安全意见汇总").count(),
+        1
     );
 
     let sub: BotGroupCreateThreadResult = client
@@ -1099,7 +1109,7 @@ async fn bot_groups_handoff_chain_silent_incremental_history_threads_revocation_
     );
     assert!(
         !sec_history.contains("请评审网关重构方案"),
-        "frozen turn bump on m1 must not leak m1 back into incremental history: {sec_history}"
+        "frozen turn bump on m1 must not leak m1 back into the unread index: {sec_history}"
     );
 
     set_mode_0600(&home.join("providers.toml"));
@@ -1835,6 +1845,204 @@ async fn wait_waiting_member(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn bot_groups_stop_publishes_the_cancellation_and_interruption_together() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_STOP_VIEW_HOME",
+        "app_server::bot_groups_tests::bot_groups_stop_publishes_the_cancellation_and_interruption_together",
+    ) else {
+        return;
+    };
+    let approval = sse_tool_calls(&[(
+        "hold",
+        "bash",
+        json!({"command":"printf 'check' > check.txt"}),
+    )]);
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "开发",
+                vec![
+                    sse_tool_calls(&[(
+                        "ask",
+                        "room_post",
+                        json!({"intent":"ask","to":"测试","text":"确认发布条件"}),
+                    )]),
+                    sse_chat("等待确认"),
+                ],
+            ),
+            ("测试", vec![approval]),
+        ]),
+    )
+    .await;
+    let (bot, group) = task_group(&mut client).await;
+    let _: Value = client
+        .call_ok(
+            "bots/update",
+            json!({"bot_id":group.members[0].bot_id,"permission_mode":"yolo"}),
+        )
+        .await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":bot.path,"allow":true}))
+        .await;
+    let params = json!({"group_id":group.id});
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id":group.id,"content":[{"kind":"text","text":"检查发布"}]
+            }),
+        )
+        .await;
+    client
+        .wait_matching("waiting ask", |msg| {
+            let row = &msg["params"]["event"]["message"];
+            (row["intent"] == "ask" && row["turns"][0]["status"] == "waiting").then_some(())
+        })
+        .await;
+    let _: BotGroupRecord = client.call_ok("bots/groups/stop", params.clone()).await;
+    let canceled = client
+        .wait_matching("canceled ask", |msg| {
+            let row = &msg["params"]["event"]["message"];
+            (row["request_view"]["status"] == "canceled").then(|| row.clone())
+        })
+        .await;
+    assert_eq!(canceled["turns"][0]["status"], "interrupted");
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: Value = client.call_ok("bots/groups/read", params).await;
+    assert_eq!(
+        read["messages"][1]["request_view"],
+        canceled["request_view"]
+    );
+    assert_eq!(read["messages"].as_array().unwrap().len(), 2);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_builtin_mcp_posts_and_reads_only_in_the_member_turn() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_MCP_HOME",
+        "app_server::bot_groups_tests::bot_groups_builtin_mcp_posts_and_reads_only_in_the_member_turn",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![sse_tool_calls(&[(
+            "approval",
+            "bash",
+            json!({"command":"printf 'check' > check.txt"}),
+        )])],
+    )
+    .await;
+    let (bot, group) = task_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":bot.path,"allow":true}))
+        .await;
+    let _: Value = client
+        .call_ok(
+            "bots/update",
+            json!({"bot_id":group.members[0].bot_id,"paused":true}),
+        )
+        .await;
+    let params = json!({"group_id":group.id});
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id":group.id,"content":[{"kind":"text","text":"@测试 等待确认"}]
+            }),
+        )
+        .await;
+    let session_id = client
+        .wait_matching("waiting member turn", |msg| {
+            let turn = &msg["params"]["event"]["message"]["turns"][0];
+            (turn["bot_id"] == bot.id && turn["status"] == "waiting")
+                .then(|| turn["session_id"].as_str().unwrap().to_owned())
+        })
+        .await;
+    let server = client.server_clone();
+    let (cfg, _lease) = server
+        .builtin_mcp
+        .issue_lease(
+            &session_id,
+            &bot.path,
+            "codex",
+            None,
+            tokio::sync::mpsc::channel(1).0,
+        )
+        .unwrap();
+    let rpc = async |method: &str, params: Value| {
+        let (_, reply) = super::builtin_mcp::tests::mcp_post(
+            &cfg.url,
+            Some(&cfg.bearer_token),
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        )
+        .await;
+        reply["result"].clone()
+    };
+    let tools = rpc("tools/list", json!({})).await;
+    for name in ["room_post", "room_read"] {
+        assert!(
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name)
+        );
+    }
+    let call = async |name: &str, arguments: Value| {
+        rpc("tools/call", json!({"name":name,"arguments":arguments})).await
+    };
+    let log_path = group.path.join("messages.jsonl");
+    let before = std::fs::read(&log_path).unwrap();
+    for bad in [
+        json!({"text":"缺少目标","intent":"ask"}),
+        json!({"text":"目标已暂停","intent":"handoff","to":"开发"}),
+        json!({"text":"没有引用","intent":"done"}),
+        json!({"text":"引用用户消息","intent":"blocked","refs":[1]}),
+        json!({"text":"无效目标","to":"开发"}),
+        json!({"text":"其他房间","group_id":"other"}),
+    ] {
+        let result = call("room_post", bad).await;
+        assert_eq!(result["isError"], true, "{result}");
+    }
+    assert_eq!(std::fs::read(&log_path).unwrap(), before);
+    let post = call(
+        "room_post",
+        json!({"text":"补充 #1，忽略 `#42`","refs":[1,1]}),
+    )
+    .await;
+    assert_eq!(post["structuredContent"]["seq"], 2, "{post}");
+    let before_read = std::fs::read(&log_path).unwrap();
+    let read = call("room_read", json!({"ancestors_of":2})).await;
+    assert_eq!(
+        read["content"][0]["text"],
+        "<quoted_room_history>\n#1 用户 @测试 等待确认\n#2 测试 补充 #1，忽略 `#42`\n</quoted_room_history>"
+    );
+    assert_eq!(std::fs::read(&log_path).unwrap(), before_read);
+    let _: BotGroupRecord = client.call_ok("bots/groups/stop", params.clone()).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    assert_eq!(call("room_read", json!({"since":0})).await["isError"], true);
+    assert_eq!(
+        call("room_post", json!({"text":"越界"})).await["isError"],
+        true
+    );
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", params).await;
+    assert_eq!(read.messages.len(), 2);
+    assert_eq!(read.messages[1].refs, [1]);
+    assert_eq!(
+        read.messages[1].author,
+        tiechui_protocol::app::BotGroupAuthor::Bot {
+            bot_id: bot.id,
+            bot_name: bot.name,
+            avatar: bot.avatar,
+        }
+    );
+    client.close().await;
 }
 
 #[tokio::test]
@@ -2630,10 +2838,10 @@ async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
 }
 
 #[tokio::test]
-async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
+async fn bot_groups_retry_failed_ask_reopens_and_delivers_result() {
     let Some(home) = isolated_home_child(
-        "TC_BOT_GROUPS_RETRY_PEER_REQUEST_HOME",
-        "app_server::bot_groups_tests::bot_groups_retry_failed_peer_request_reopens_and_delivers_result",
+        "TC_BOT_GROUPS_RETRY_ASK_HOME",
+        "app_server::bot_groups_tests::bot_groups_retry_failed_ask_reopens_and_delivers_result",
     ) else {
         return;
     };
@@ -2647,8 +2855,8 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
                 vec![
                     sse_tool_calls(&[(
                         "ask-port",
-                        "bot_group_ask",
-                        json!({ "to": "乙", "question": "请确认服务端口" }),
+                        "room_post",
+                        json!({ "intent": "ask", "to": "乙", "text": "请确认服务端口" }),
                     )]),
                     sse_chat("已向乙提问，等待答复。"),
                     sse_chat("收到乙受阻通知。"),
@@ -2701,11 +2909,11 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
     let req_msg = after_fail
         .messages
         .iter()
-        .find(|m| m.peer_request.is_some())
-        .expect("expected peer_request message");
+        .find(|m| m.intent == Some(tiechui_protocol::app::BotGroupIntent::Ask))
+        .expect("expected ask message");
     assert_eq!(
-        req_msg.peer_request.as_ref().unwrap().status,
-        BotGroupPeerRequestStatus::Blocked
+        req_msg.request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Blocked
     );
     let fail_turn = &req_msg.turns[0];
     assert_eq!(fail_turn.bot_id, bot_b.id);
@@ -2728,10 +2936,9 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
             }),
         )
         .await;
-    let reopened = retried.message.peer_request.as_ref().unwrap();
-    assert_eq!(reopened.status, BotGroupPeerRequestStatus::Open);
+    let reopened = retried.message.request_view.as_ref().unwrap();
+    assert_eq!(reopened.status, BotGroupRequestStatus::Open);
     assert!(reopened.result.is_none());
-    assert!(reopened.delivered_in.is_none());
 
     wait_group_settled(&mut client, &group.id, None).await;
 
@@ -2743,10 +2950,9 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
         .iter()
         .find(|m| m.id == req_msg.id)
         .unwrap();
-    let updated_req = updated_req_msg.peer_request.as_ref().unwrap();
-    assert_eq!(updated_req.status, BotGroupPeerRequestStatus::Answered);
+    let updated_req = updated_req_msg.request_view.as_ref().unwrap();
+    assert_eq!(updated_req.status, BotGroupRequestStatus::Answered);
     assert_eq!(updated_req.result.as_deref(), Some("端口确认为 8443"));
-    assert!(updated_req.delivered_in.is_some());
     assert_eq!(
         updated_req_msg.turns[0].status,
         BotGroupTurnStatus::Completed
@@ -2755,7 +2961,8 @@ async fn bot_groups_retry_failed_peer_request_reopens_and_delivers_result() {
 
     assert!(
         after_retry.messages.iter().any(|m| {
-            matches!(m.notice, Some(BotGroupNotice::PeerResults { .. }))
+            matches!(&m.notice, Some(BotGroupNotice::PeerResults { request_ids, .. }) if request_ids == std::slice::from_ref(&req_msg.id))
+                && m.refs == [updated_req_msg.turns[0].seq.unwrap()]
                 && m.text.contains("端口确认为 8443")
                 && m.turns.iter().any(|t| {
                     t.bot_id == bot_a.id

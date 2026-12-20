@@ -210,11 +210,17 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
         author: BotGroupAuthor::User,
         content: Vec::new(),
         text: "hi".into(),
+        refs: vec![],
+        intent: None,
+        to: None,
+        ref_spans: vec![],
+        request_view: None,
         created_at: 1,
         root_message_id: None,
         root_seq: None,
         handoff_from: None,
-        peer_request: None,
+        request_stop: None,
+        worktree_session_ids: vec![],
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
@@ -228,6 +234,9 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
             session_turn_id: None,
             submission_id: None,
             status: BotGroupTurnStatus::Completed,
+            seq: Some(2),
+            refs: vec![1],
+            ref_spans: vec![],
             reply: Some("ok".into()),
             error: None,
             handed_off: Vec::new(),
@@ -243,7 +252,7 @@ fn relocate_bot_groups_rewrites_group_json_and_turn_logs_preserving_modes() {
     let msg_no_turns = BotGroupMessage {
         id: "m2".into(),
         turns: Vec::new(),
-        seq: 2,
+        seq: 3,
         event_seq: 3,
         ..msg_with_turn.clone()
     };

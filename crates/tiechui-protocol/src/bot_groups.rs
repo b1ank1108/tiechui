@@ -353,6 +353,16 @@ pub enum BotGroupMentionSpan {
     },
 }
 
+/// A resolved `#seq` with UTF-16 offsets, start inclusive and end exclusive.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupRefSpan {
+    pub start: usize,
+    pub end: usize,
+    pub seq: u64,
+}
+
+/// A member turn takes a room sequence number only when it posts a reply.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupTurn {
@@ -390,6 +400,12 @@ pub struct BotGroupTurn {
     /// Computed on read/event for `reply` (never persisted to disk).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mention_spans: Vec<BotGroupMentionSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_spans: Vec<BotGroupRefSpan>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -406,15 +422,33 @@ pub struct BotGroupHandoffSource {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum BotGroupPeerRequestKind {
+pub enum BotGroupIntent {
     Ask,
     Handoff,
+    Done,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BotGroupHistoryQuery {
+    Seqs { seqs: Vec<u64> },
+    AncestorsOf { ancestors_of: u64 },
+    Since { since: u64 },
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum BotGroupRequestStop {
+    Room { through_seq: u64 },
+    Member { through_seq: u64 },
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum BotGroupPeerRequestStatus {
+pub enum BotGroupRequestStatus {
     Open,
     Answered,
     Done,
@@ -425,23 +459,12 @@ pub enum BotGroupPeerRequestStatus {
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotGroupPeerRequest {
-    pub id: String,
-    pub kind: BotGroupPeerRequestKind,
-    pub from_bot_id: String,
-    pub from_bot_name: String,
-    pub to_bot_id: String,
-    pub to_bot_name: String,
-    pub status: BotGroupPeerRequestStatus,
+pub struct BotGroupRequestView {
+    pub status: BotGroupRequestStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub worktree_session_ids: Vec<ThreadId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivered_in: Option<String>,
-    pub updated_at: u64,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -486,6 +509,7 @@ pub enum BotGroupNotice {
     },
 }
 
+/// For ask and handoff messages, `to` is the target bot ID.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupMessage {
@@ -510,8 +534,20 @@ pub struct BotGroupMessage {
     /// Computed on read/event for `text` (never persisted to disk).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mention_spans: Vec<BotGroupMentionSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_request: Option<BotGroupPeerRequest>,
+    pub intent: Option<BotGroupIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_spans: Vec<BotGroupRefSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_view: Option<BotGroupRequestView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_stop: Option<BotGroupRequestStop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_session_ids: Vec<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<BotGroupNotice>,
 }
@@ -904,10 +940,16 @@ mod tests {
                 text: "审计员 点名 架构师".into(),
             }],
             text: "审计员 点名 架构师".into(),
+            refs: vec![1],
+            intent: None,
+            to: None,
+            ref_spans: vec![],
+            request_view: None,
             created_at: 200,
             root_message_id: Some("gm-0".into()),
             root_seq: Some(1),
-            peer_request: None,
+            request_stop: None,
+            worktree_session_ids: vec![],
             notice: None,
             handoff_from: Some(BotGroupHandoffSource {
                 mention_offset: None,
@@ -928,6 +970,9 @@ mod tests {
                 session_turn_id: Some(TurnId("t-1".into())),
                 submission_id: Some(SubmissionId("sub-1".into())),
                 status: BotGroupTurnStatus::Silent,
+                seq: None,
+                refs: vec![],
+                ref_spans: vec![],
                 reply: None,
                 error: None,
                 handed_off: vec![],

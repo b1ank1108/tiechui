@@ -92,25 +92,21 @@ impl Harness {
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
 
-        if install_codex {
-            let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-            let target = bin_dir.join(name);
-            std::fs::copy(env!("CARGO_BIN_EXE_fake-codex"), &target).unwrap();
-            let _ = std::process::Command::new(&target)
+        for (install, runtime) in [
+            (install_codex, runtime_e2e::CODEX),
+            (install_claude, runtime_e2e::CLAUDE),
+        ] {
+            if !install {
+                continue;
+            }
+            let target = bin_dir.join(runtime.bin_name);
+            std::fs::copy(runtime.fake_exe, &target).unwrap();
+            tokio::process::Command::new(target)
                 .arg("--version")
-                .output();
-        }
-        if install_claude {
-            let name = if cfg!(windows) {
-                "claude.exe"
-            } else {
-                "claude"
-            };
-            let target = bin_dir.join(name);
-            std::fs::copy(env!("CARGO_BIN_EXE_fake-claude"), &target).unwrap();
-            let _ = std::process::Command::new(&target)
-                .arg("--version")
-                .output();
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("failed to start fake runtime");
         }
 
         let server = MockServer::start().await;
@@ -390,13 +386,13 @@ async fn read_subagent(client: &mut Client, thread_id: &str, agent_id: &str) -> 
     serde_json::from_value(val).unwrap()
 }
 
-fn parse_subagents_view(events: &[tiechui_protocol::app::SessionEvent]) -> Option<SubagentsView> {
-    events.iter().rev().find_map(|ev| match &ev.event.event {
+fn subagents_view(event: &EventKind) -> Option<SubagentsView> {
+    match event {
         EventKind::Extension { name, data } if name == SUBAGENTS_EVENT => {
-            serde_json::from_value(data.clone()).ok()
+            Some(serde_json::from_value(data.clone()).expect("invalid SubagentsView"))
         }
         _ => None,
-    })
+    }
 }
 
 #[tokio::test]
@@ -943,6 +939,12 @@ async fn cross_runtime_subagent_codex_approval_allow_and_deny() {
 
 #[tokio::test]
 async fn cross_runtime_subagent_stop_reaps_process_and_send_resumes_after_restart() {
+    tokio::time::timeout(Duration::from_secs(30), stop_and_resume_after_restart())
+        .await
+        .expect("timed out after 30s stopping ag1 and resuming ag2 across app-server restart");
+}
+
+async fn stop_and_resume_after_restart() {
     let harness = Harness::new(
         vec![
             // Turn 1: launch hanging codex child ag1
@@ -1039,6 +1041,10 @@ async fn cross_runtime_subagent_stop_reaps_process_and_send_resumes_after_restar
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(hang_pid.exists(), "fake-codex should have started");
+    assert!(
+        hang_grandchild.exists(),
+        "grandchild did not start within 10s"
+    );
 
     // Stop ag1 via CommandInput (same op as UI Stop button).
     submit_op(
@@ -1051,23 +1057,17 @@ async fn cross_runtime_subagent_stop_reaps_process_and_send_resumes_after_restar
     )
     .await;
 
-    // Wait until SubagentsView marks ag1 Cancelled.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let evs = client
-            .until(|e| matches!(e, EventKind::Extension { name, .. } if name == SUBAGENTS_EVENT))
-            .await;
-        if let Some(view) = parse_subagents_view(&evs)
-            && view
-                .records
+    let cancelled = client.until(|event| {
+        subagents_view(event).is_some_and(|view| {
+            view.records
                 .iter()
                 .flat_map(|r| &r.tasks)
                 .any(|t| t.id == "ag1" && t.state == AgentState::Cancelled)
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "ag1 did not become Cancelled");
-    }
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(10), cancelled)
+        .await
+        .expect("ag1 did not become Cancelled within 10s of stop");
 
     #[cfg(unix)]
     {
@@ -1108,12 +1108,7 @@ async fn cross_runtime_subagent_stop_reaps_process_and_send_resumes_after_restar
         .events
         .iter()
         .rev()
-        .find_map(|ev| match &ev.event {
-            EventKind::Extension { name, data } if name == SUBAGENTS_EVENT => {
-                serde_json::from_value::<SubagentsView>(data.clone()).ok()
-            }
-            _ => None,
-        })
+        .find_map(|ev| subagents_view(&ev.event))
         .expect("SubagentsView restored after restart");
     let ag2 = view_reopened
         .records
