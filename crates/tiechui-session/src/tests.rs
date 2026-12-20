@@ -1719,6 +1719,10 @@ fn relocate_sessions_renames_short_and_long_hashed_dirs_and_preserves_body_bytes
     drop(long_store);
     drop(long_fork);
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves sessions directory to simulate home relocation"
+    )]
     fs::rename(old_home.join("sessions"), new_home.join("sessions")).unwrap();
     let canonical_new = fs::canonicalize(&new_home).unwrap();
     let rewriter = rewrite_prefix(&old_home, &new_home);

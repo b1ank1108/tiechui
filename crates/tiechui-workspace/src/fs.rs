@@ -298,5 +298,9 @@ pub fn rename(root: &Path, from: &str, to: &str) -> Result<()> {
     if to.symlink_metadata().is_ok() {
         return fail(format!("{} exists", to.display()));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "user-requested file or directory move"
+    )]
     Ok(std::fs::rename(from, to)?)
 }

@@ -135,7 +135,9 @@ async fn create(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskCreateParams = parse(params)?;
     require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.create(&params)).await?;
-    notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    if mutation.changed {
+        notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    }
     value(mutation.task)
 }
 
@@ -144,7 +146,9 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskUpdateParams = parse(params)?;
     require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.update(&params)).await?;
-    notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    if mutation.changed {
+        notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    }
     value(mutation.task)
 }
 
@@ -152,9 +156,11 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
 async fn reorder(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskReorderParams = parse(params)?;
     require_scope_writable(server, params.scope.as_ref())?;
-    let (scope, tasks) = run_tasks_op(server, move |store| store.reorder(&params)).await?;
-    notify_tasks_changed(server, scope, tasks.clone());
-    value(tasks)
+    let result = run_tasks_op(server, move |store| store.reorder(&params)).await?;
+    if result.changed {
+        notify_tasks_changed(server, result.scope, result.tasks.clone());
+    }
+    value(result.tasks)
 }
 
 #[cfg(feature = "workspace")]
@@ -171,7 +177,9 @@ async fn link_session(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskLinkSessionParams = parse(params)?;
     require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.link_session(&params)).await?;
-    notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    if mutation.changed {
+        notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    }
     value(mutation.task)
 }
 
@@ -180,6 +188,8 @@ async fn unlink_session(server: &Arc<Server>, params: Value) -> Reply {
     let params: ProjectTaskUnlinkSessionParams = parse(params)?;
     require_scope_writable(server, params.scope.as_ref())?;
     let mutation = run_tasks_op(server, move |store| store.unlink_session(&params)).await?;
-    notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    if mutation.changed {
+        notify_tasks_changed(server, mutation.scope, mutation.tasks);
+    }
     value(mutation.task)
 }

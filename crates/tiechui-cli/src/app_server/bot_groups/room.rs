@@ -1236,22 +1236,37 @@ pub(super) async fn update_in_progress(
     job: &QueuedTurnJob,
     update: impl FnOnce(&mut BotGroupTurn) + Send + 'static,
 ) {
+    let group_id = job.group_id.clone();
+    let thread_id = job.thread_id.clone();
     let job = job.clone();
-    let _ = edit_room(server, job.group_id, job.thread_id, false, move |room| {
-        let Some(i) = room.rows.iter().position(|m| m.id == job.message_id) else {
-            return Ok(());
-        };
-        if let Some(turn) = room.rows[i].turns.iter_mut().find(|t| {
-            t.operation_id == job.operation_id
-                && t.snapshot_event_seq == job.turn_snapshot_seq
-                && t.completed_at.is_none()
-        }) {
-            update(turn);
-            room.save(i);
-        }
-        Ok(())
-    })
-    .await;
+    if let Err(err) = edit_room(
+        server,
+        group_id.clone(),
+        thread_id.clone(),
+        false,
+        move |room| {
+            let Some(i) = room.rows.iter().position(|m| m.id == job.message_id) else {
+                return Ok(());
+            };
+            if let Some(turn) = room.rows[i].turns.iter_mut().find(|t| {
+                t.operation_id == job.operation_id
+                    && t.snapshot_event_seq == job.turn_snapshot_seq
+                    && t.completed_at.is_none()
+            }) {
+                update(turn);
+                room.save(i);
+            }
+            Ok(())
+        },
+    )
+    .await
+    {
+        eprintln!(
+            "chui: failed to update in-progress group turn ({group_id}/{}): {}",
+            thread_id.as_deref().unwrap_or("main"),
+            err.message
+        );
+    }
 }
 
 impl RoomEdit<'_> {
@@ -1326,11 +1341,13 @@ pub(super) async fn end_job(
     error: Option<String>,
     attempted_seat: Option<SeatProfile>,
 ) {
+    let group_id = job.group_id.clone();
+    let thread_id = job.thread_id.clone();
     let job = job.clone();
-    let _ = edit_room(
+    if let Err(err) = edit_room(
         server,
-        job.group_id.clone(),
-        job.thread_id.clone(),
+        group_id.clone(),
+        thread_id.clone(),
         false,
         move |room| {
             let Some(i) = room.rows.iter().position(|m| m.id == job.message_id) else {
@@ -1361,5 +1378,12 @@ pub(super) async fn end_job(
             room.reconcile_requests(Some(&job))
         },
     )
-    .await;
+    .await
+    {
+        eprintln!(
+            "chui: failed to end group turn ({group_id}/{}): {}",
+            thread_id.as_deref().unwrap_or("main"),
+            err.message
+        );
+    }
 }

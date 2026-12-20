@@ -729,6 +729,10 @@ fn backup_group_file(path: &Path, backup: &Path) -> BotResult<()> {
             backup.display()
         )));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "moving group file to backup path"
+    )]
     fs::rename(path, backup)?;
     Ok(())
 }
@@ -2195,33 +2199,7 @@ fn write_group_json(group_dir: &Path, disk: &BotGroupDiskRecord) -> BotResult<()
 
 fn write_atomic_private(target: &Path, bytes: &[u8]) -> Result<()> {
     ensure_not_symlink(target)?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| Error(format!("missing parent for {}", target.display())))?;
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        random_short_id(0)
-    ));
-    let _ = fs::remove_file(&tmp);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, target)?;
+    tiechui_config::private::write_atomic(target, bytes)?;
     Ok(())
 }
 

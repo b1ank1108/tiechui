@@ -736,42 +736,10 @@ pub(crate) fn ensure_not_symlink(path: &Path) -> Result<()> {
     }
 }
 
-fn open_temp_atomic(tmp: &Path, private_mode: bool) -> Result<fs::File> {
-    #[cfg(not(unix))]
-    let _ = private_mode;
-    let _ = fs::remove_file(tmp);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(tmp)?;
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
-}
-
 pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8], private_mode: bool) -> Result<()> {
     ensure_not_symlink(target)?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| Error(format!("missing parent for {}", target.display())))?;
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        random_short_id(0)
-    ));
-    let mut file = open_temp_atomic(&tmp, private_mode)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, target)?;
+    let mode = private_mode.then_some(0o600);
+    tiechui_config::private::write_atomic_with_mode(target, mode, bytes)?;
     Ok(())
 }
 

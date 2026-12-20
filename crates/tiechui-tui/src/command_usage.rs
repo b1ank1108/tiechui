@@ -1,15 +1,12 @@
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_HISTORY: usize = 50;
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const FILE_NAME: &str = "command-usage.json";
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn path_from_history(history: &Path) -> Option<PathBuf> {
     history.parent().map(|dir| dir.join(FILE_NAME))
@@ -30,14 +27,15 @@ impl CommandUsage {
         }
     }
 
-    pub fn record(&mut self, name: &str) {
+    pub fn record(&mut self, name: &str) -> Option<String> {
         if name.is_empty() {
-            return;
+            return None;
         }
         append_recent(&mut self.recent, name.to_owned());
-        if let Some(path) = &self.path {
-            let _ = write_atomically(path, &self.recent);
-        }
+        let path = self.path.as_ref()?;
+        write_atomically(path, &self.recent)
+            .err()
+            .map(|err| format!("Could not save command usage ({}): {err}", path.display()))
     }
 
     /// Recency-weighted MRU score across the last `MAX_HISTORY` commands.
@@ -93,42 +91,6 @@ fn read_recent(path: &Path) -> io::Result<VecDeque<String>> {
     parse_recent_file(File::open(path)?)
 }
 
-fn create_private_temp(parent: &Path) -> io::Result<(PathBuf, File)> {
-    let pid = std::process::id();
-    for _ in 0..16 {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".{FILE_NAME}.{pid}.{seq}.tmp"));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        match options.open(&temp) {
-            Ok(file) => return Ok((temp, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate temporary command-usage file",
-    ))
-}
-
-fn write_and_rename(mut file: File, bytes: &[u8], temp: &Path, path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.flush()?;
-    drop(file);
-    fs::rename(temp, path)
-}
-
 fn write_atomically(path: &Path, recent: &VecDeque<String>) -> io::Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(io::Error::other("refusing to overwrite symlink"));
@@ -138,12 +100,7 @@ fn write_atomically(path: &Path, recent: &VecDeque<String>) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("command-usage path has no parent"))?;
     tiechui_config::private::create_dir_all(parent)?;
     let bytes = serde_json::to_vec(recent)?;
-    let (temp, file) = create_private_temp(parent)?;
-    let result = write_and_rename(file, &bytes, &temp, path);
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    tiechui_config::private::write_atomic(path, &bytes)
 }
 
 #[cfg(test)]
@@ -223,7 +180,7 @@ mod tests {
 
         let mut usage = CommandUsage::load(path.clone());
         assert!(usage.entries().is_empty());
-        usage.record("status");
+        assert!(usage.record("status").is_none());
 
         let reloaded = CommandUsage::load(path);
         assert_eq!(
@@ -233,6 +190,22 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             vec!["status"]
+        );
+    }
+
+    #[test]
+    fn record_reports_persistence_error_instead_of_swallowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("state/command-usage.json");
+        fs::create_dir_all(&blocked).unwrap();
+
+        let mut usage = CommandUsage::load(blocked);
+        let warning = usage.record("model");
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Could not save command usage")),
+            "expected persistence warning, got {warning:?}"
         );
     }
 }

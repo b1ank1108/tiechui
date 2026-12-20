@@ -60,8 +60,9 @@ pub use git::{
     show_with_env, status_with_env,
 };
 pub use project_tasks::{
-    ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
-    ProjectTaskResult, ProjectTaskStore, validate_tasks_disk_file,
+    AllScopesListing, ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup,
+    ProjectTaskMutation, ProjectTaskReorderResult, ProjectTaskResult, ProjectTaskStore,
+    ScopeReadError, validate_tasks_disk_file,
 };
 pub use relocate::{
     FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
@@ -202,7 +203,7 @@ impl Workspace {
             .project_tasks
             .as_ref()
             .ok_or_else(|| ProjectTaskError::internal("workspace has no home directory"))?;
-        let _ = store.migrate_legacy_bot_items();
+        store.ensure_migrated();
         Ok(store)
     }
 

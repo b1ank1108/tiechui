@@ -3027,6 +3027,10 @@ fn output_archive_rejects_ancestor_symlinks_and_directory_swap() {
     assert_eq!(scanned.len(), 1);
 
     let moved_real = root.path().join("moved-subagents");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves directory to simulate TOCTOU symlink swap"
+    )]
     fs::rename(home.join("state/subagents"), &moved_real).unwrap();
     symlink(&outside, home.join("state/subagents")).unwrap();
 

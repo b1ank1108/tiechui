@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use super::bot_sessions::{
     constant_time_eq, generate_secret_token, read_request_line, reject_if_symlink,
-    remove_file_quietly, validate_session_filename_id, write_private_temp,
+    remove_file_quietly, validate_session_filename_id,
 };
 use super::{Server, lock};
 use crate::task_cli::{
@@ -184,7 +183,7 @@ impl TaskSessionHost for TaskSessionHub {
             runtime: runtime.to_owned(),
         };
         let run_dir = self.home.join("run");
-        let file_path = write_task_credential_atomic(&run_dir, session_id, lease_id, &cred)?;
+        let file_path = write_task_credential_atomic(&run_dir, session_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
         lock(&self.active).insert(
             thread_id.clone(),
@@ -224,7 +223,6 @@ impl TaskSessionHost for TaskSessionHub {
 fn write_task_credential_atomic(
     run_dir: &Path,
     session_id: &str,
-    lease_id: u64,
     cred: &TaskSessionCredential,
 ) -> Result<PathBuf, String> {
     validate_session_filename_id(session_id)?;
@@ -232,17 +230,10 @@ fn write_task_credential_atomic(
         .map_err(|e| format!("{}: {e}", run_dir.display()))?;
     let target = run_dir.join(format!("task-session-{session_id}.json"));
     reject_if_symlink(&target)?;
-    let tmp = run_dir.join(format!(
-        ".task-session-{session_id}.tmp.{}.{lease_id}",
-        std::process::id()
-    ));
     let mut bytes = serde_json::to_vec(cred).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    write_private_temp(&tmp, &bytes)?;
-    if let Err(err) = fs::rename(&tmp, &target) {
-        remove_file_quietly(&tmp);
-        return Err(format!("{}: {err}", target.display()));
-    }
+    tiechui_config::private::write_atomic(&target, &bytes)
+        .map_err(|err| format!("{}: {err}", target.display()))?;
     Ok(target)
 }
 
@@ -771,7 +762,8 @@ fn execute_action_sync(
                 })
                 .map_err(|e| e.message)?;
             let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            Ok((val, Some((mutation.scope, mutation.tasks))))
+            let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
+            Ok((val, broadcast))
         }
         TaskAgentAction::Update {
             scope,
@@ -803,7 +795,8 @@ fn execute_action_sync(
                 })
                 .map_err(|e| e.message)?;
             let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            Ok((val, Some((mutation.scope, mutation.tasks))))
+            let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
+            Ok((val, broadcast))
         }
     }
 }
