@@ -9,8 +9,9 @@ use super::bot_groups::WorktreeWake;
 use serde_json::Value;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::TaskGroupOrigin;
+use tiechui_protocol::app::BotRecord;
 #[cfg(feature = "workspace")]
-use tiechui_protocol::app::{BotRecord, SessionWorktree};
+use tiechui_protocol::app::SessionWorktree;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::workspace::WorktreeEntry;
 #[cfg(feature = "workspace")]
@@ -427,29 +428,41 @@ fn resolve_dispatch_defaults(
     caller_bot: &BotRecord,
     params: &BotWorktreeStartParams,
 ) -> Result<(String, super::SessionConfigParams), String> {
-    let runtime = params
+    let mut runtime = caller_bot.runtime.clone();
+    let mut model = caller_bot.model.clone();
+    let mut thinking = caller_bot.thinking;
+    let mut runtime_options = caller_bot.runtime_options.clone();
+    if let Some(next_runtime) = params
         .runtime
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&caller_bot.runtime)
-        .to_owned();
-    let defaults = (runtime == caller_bot.runtime).then_some(caller_bot);
-    let model = params
+    {
+        tiechui_workspace::BotRegistry::switch_runtime_defaults(
+            &mut runtime,
+            &mut model,
+            &mut thinking,
+            &mut runtime_options,
+            next_runtime,
+        );
+    }
+    if let Some(next_model) = params
         .model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| defaults.and_then(|bot| bot.model.clone()));
-    let thinking = params
-        .thinking
-        .or_else(|| defaults.and_then(|bot| bot.thinking));
-    let options = defaults.and_then(|bot| bot.runtime_options.as_ref());
-    let runtime_options = match (options, params.runtime_options.as_ref()) {
-        (Some(options), Some(patch)) => Some(options.with_patch(patch)),
-        (options, patch) => patch.or(options).cloned(),
-    };
+    {
+        model = Some(next_model.to_owned());
+    }
+    if let Some(next_thinking) = params.thinking {
+        thinking = Some(next_thinking);
+    }
+    if let Some(patch) = params.runtime_options.as_ref() {
+        runtime_options = Some(match runtime_options {
+            Some(existing) => existing.with_patch(patch),
+            None => patch.clone(),
+        });
+    }
     super::bots::validate_session_defaults(
         server,
         &runtime,

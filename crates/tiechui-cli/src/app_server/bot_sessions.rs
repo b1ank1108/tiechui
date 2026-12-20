@@ -1168,6 +1168,17 @@ pub(super) fn first_user_in_turns(turns: &[Turn]) -> Option<String> {
         })
 }
 
+#[cfg(feature = "workspace")]
+fn is_silent_bot_reply(text: &str) -> bool {
+    tiechui_workspace::is_silent_bot_reply(text)
+}
+
+#[cfg(not(feature = "workspace"))]
+fn is_silent_bot_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == "NO_REPLY" || trimmed == "[[SILENT]]"
+}
+
 fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
     let mut latest_user = None;
     let mut latest_assistant = None;
@@ -1179,7 +1190,7 @@ fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
         }
         if latest_assistant.is_none()
             && let Item::Known(KnownItem::AssistantMessage { text, .. }) = item
-            && !tiechui_workspace::is_silent_bot_reply(text)
+            && !is_silent_bot_reply(text)
         {
             latest_assistant = compact_preview(text);
         }
@@ -1218,7 +1229,7 @@ fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> 
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if skip_silent && tiechui_workspace::is_silent_bot_reply(&joined) {
+    if skip_silent && is_silent_bot_reply(&joined) {
         return None;
     }
     compact_preview(&joined)

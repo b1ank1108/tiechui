@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use pulldown_cmark::{Event as MdEvent, Options as MdOptions, Parser as MdParser, Tag};
 use regex::Regex;
@@ -21,18 +22,74 @@ use tiechui_protocol::app::{
 };
 use tiechui_protocol::{InputContent, TaskGroupOrigin, ThreadId, Turn};
 
-use crate::bots::{BotError, BotResult, list_bots};
+use crate::bots::{
+    BotError, BotResult, allocate_slug_with_fallback, ensure_not_symlink, list_bots,
+    remove_file_if_present, with_bot_file_lock, write_atomic_file,
+};
 use crate::ports::{clean_path, resolve_existing_prefix};
-use crate::worktree::{now_ms, random_short_id, remove_worktree_dir_safely, with_file_lock};
+use crate::worktree::{now_ms, random_short_id, remove_worktree_dir_safely};
 use crate::{Error, Result, fail, lock};
 
 const GROUPS_LOCK_FILENAME: &str = ".lock";
 const GROUP_JSON_FILENAME: &str = "group.json";
 const MAIN_LOG_FILENAME: &str = "messages.jsonl";
 const MEMBER_STOP_RESULT: &str = "已被用户停止";
-const MAX_SLUG_BASE_LEN: usize = 48;
+const INTERRUPTED_TURN_RESULT: &str = "回合已中断";
+const LOG_TAIL_LEN: usize = 64;
+const ROOM_LOG_CACHE_MAX_ENTRIES: usize = 256;
 
 static OPEN_GROUP_LOGS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+#[derive(Clone, PartialEq, Eq)]
+struct LogFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl LogFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (self, other);
+            true
+        }
+    }
+}
+
+struct CachedRoomLog {
+    stamp: LogFileStamp,
+    tail: Vec<u8>,
+    by_id: HashMap<String, BotGroupMessage>,
+}
+
+static ROOM_LOG_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedRoomLog>>> =
+    LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotGroupNamedMember {
@@ -59,6 +116,8 @@ pub struct MemberTurnPromptInput<'a> {
 pub struct BotGroupRegistry {
     home: PathBuf,
     known_dirs: Mutex<HashMap<String, PathBuf>>,
+    cached_list: Mutex<Option<Vec<BotGroupRecord>>>,
+    cached_by_id: Mutex<HashMap<String, BotGroupRecord>>,
 }
 
 impl BotGroupRegistry {
@@ -66,7 +125,17 @@ impl BotGroupRegistry {
         Self {
             home,
             known_dirs: Mutex::default(),
+            cached_list: Mutex::default(),
+            cached_by_id: Mutex::default(),
         }
+    }
+
+    pub fn append_room_snapshots(
+        group_dir: &Path,
+        thread_id: Option<&str>,
+        messages: &[BotGroupMessage],
+    ) -> BotResult<()> {
+        append_group_message_snapshots(group_dir, thread_id, messages)
     }
 
     fn remember(&self, records: &[BotGroupRecord]) {
@@ -76,13 +145,74 @@ impl BotGroupRegistry {
         }
     }
 
+    fn update_cached_record(&self, updated: &BotGroupRecord) {
+        lock(&self.cached_by_id).insert(updated.id.clone(), updated.clone());
+        let mut cache = lock(&self.cached_list);
+        if let Some(groups) = cache.as_mut() {
+            if let Some(slot) = groups.iter_mut().find(|g| g.id == updated.id) {
+                *slot = updated.clone();
+                groups.sort_by(|a, b| {
+                    a.sidebar_order
+                        .cmp(&b.sidebar_order)
+                        .then_with(|| a.created_at.cmp(&b.created_at))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            } else {
+                *cache = None;
+            }
+        }
+    }
+
+    fn invalidate_cache(&self) {
+        *lock(&self.cached_list) = None;
+    }
+
     pub fn list(&self) -> BotResult<Vec<BotGroupRecord>> {
         let listed = list_bot_groups(&self.home)?;
         self.remember(&listed);
+        {
+            let mut by_id = lock(&self.cached_by_id);
+            by_id.clear();
+            for item in &listed {
+                by_id.insert(item.id.clone(), item.clone());
+            }
+        }
+        *lock(&self.cached_list) = Some(listed.clone());
         Ok(listed)
     }
 
+    /// Returns a cached snapshot of groups without rescanning `<home>/bot-groups/`, populating
+    /// the cache on first access or after mutations.
+    pub fn list_cached(&self) -> BotResult<Vec<BotGroupRecord>> {
+        if let Some(cached) = lock(&self.cached_list).clone() {
+            return Ok(cached);
+        }
+        self.list()
+    }
+
+    fn try_get_known(&self, group_id: &str) -> BotResult<Option<BotGroupRecord>> {
+        let Some(dir) = lock(&self.known_dirs).get(group_id).cloned() else {
+            return Ok(None);
+        };
+        let Ok(slug) = verify_direct_group_child(&groups_root(&self.home)?, &dir) else {
+            return Ok(None);
+        };
+        let Ok(disk) = read_validated_group_json(&dir.join(GROUP_JSON_FILENAME), &slug) else {
+            return Ok(None);
+        };
+        if disk.id != group_id {
+            return Ok(None);
+        }
+        open_group_logs(&dir)?;
+        let record = disk.into_record(dir);
+        self.update_cached_record(&record);
+        Ok(Some(record))
+    }
+
     pub fn get(&self, group_id: &str) -> BotResult<BotGroupRecord> {
+        if let Some(record) = self.try_get_known(group_id)? {
+            return Ok(record);
+        }
         let group = self
             .list()?
             .into_iter()
@@ -90,6 +220,15 @@ impl BotGroupRegistry {
             .ok_or_else(|| BotError::invalid(format!("bot group {group_id} does not exist")))?;
         open_group_logs(&group.path)?;
         Ok(group)
+    }
+
+    /// Returns a cached snapshot of `group_id` when available without touching disk or taking
+    /// file locks. Intended for latency-sensitive read-only previews.
+    pub fn get_cached(&self, group_id: &str) -> BotResult<BotGroupRecord> {
+        if let Some(cached) = lock(&self.cached_by_id).get(group_id).cloned() {
+            return Ok(cached);
+        }
+        self.get(group_id)
     }
 
     pub fn all_group_session_ids(&self) -> BotResult<HashSet<ThreadId>> {
@@ -154,6 +293,8 @@ impl BotGroupRegistry {
             Ok(record)
         })?;
         self.remember(std::slice::from_ref(&created));
+        lock(&self.cached_by_id).insert(created.id.clone(), created.clone());
+        self.invalidate_cache();
         Ok(created)
     }
 
@@ -187,6 +328,39 @@ impl BotGroupRegistry {
             Ok((group, out))
         })?;
         self.remember(std::slice::from_ref(&updated));
+        self.update_cached_record(&updated);
+        Ok((updated, out))
+    }
+
+    /// Mutates a single group without rescanning every other group directory under
+    /// `<home>/bot-groups/` (uses the cached directory path when valid, falling back to a full
+    /// scan on miss).
+    pub fn mutate_single_when<T>(
+        &self,
+        group_id: &str,
+        expected_revision: Option<u64>,
+        bump_revision: bool,
+        edit: impl FnOnce(&mut BotGroupRecord) -> BotResult<T>,
+        should_persist: impl FnOnce(&T) -> bool,
+    ) -> BotResult<(BotGroupRecord, T)> {
+        let root = existing_groups_root(&self.home, group_id)?;
+        let known_dir = lock(&self.known_dirs).get(group_id).cloned();
+        let (updated, out) = with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
+            let mut group = load_mutable_group_direct(
+                &root,
+                known_dir.as_deref(),
+                group_id,
+                expected_revision,
+            )?;
+            upgrade_group_logs_locked(&group.path)?;
+            let out = edit(&mut group)?;
+            if should_persist(&out) {
+                persist_mutated_group(&mut group, bump_revision)?;
+            }
+            Ok((group, out))
+        })?;
+        self.remember(std::slice::from_ref(&updated));
+        self.update_cached_record(&updated);
         Ok((updated, out))
     }
 
@@ -198,7 +372,10 @@ impl BotGroupRegistry {
             Ok(dir)
         })?;
         lock(&self.known_dirs).remove(group_id);
+        lock(&self.cached_by_id).remove(group_id);
+        self.invalidate_cache();
         lock(&OPEN_GROUP_LOGS).remove(&target);
+        lock(&ROOM_LOG_CACHE).retain(|path, _| !path.starts_with(&target));
         Ok(BotGroupDeleteResult {
             group_id: group_id.to_owned(),
             path: target,
@@ -207,11 +384,47 @@ impl BotGroupRegistry {
 
     pub fn remove_thread_log(&self, group_dir: &Path, thread_id: &str) -> BotResult<()> {
         let root = existing_groups_root(&self.home, "thread")?;
+        let log_path = group_dir.join(room_log_filename(Some(thread_id))?);
         with_group_file_lock(&root.join(GROUPS_LOCK_FILENAME), || {
-            let log_path = group_dir.join(room_log_filename(Some(thread_id))?);
             remove_file_if_present(&log_path).map_err(BotError::from)
-        })
+        })?;
+        lock(&ROOM_LOG_CACHE).remove(&log_path);
+        Ok(())
     }
+}
+
+fn load_mutable_group_direct(
+    root: &Path,
+    known_dir: Option<&Path>,
+    group_id: &str,
+    expected_revision: Option<u64>,
+) -> BotResult<BotGroupRecord> {
+    if let Some(dir) = known_dir
+        && let Ok(slug) = verify_direct_group_child(root, dir)
+        && let Ok(disk) = read_validated_group_json(&dir.join(GROUP_JSON_FILENAME), &slug)
+        && disk.id == group_id
+    {
+        let group = disk.into_record(dir.to_path_buf());
+        check_expected_revision(&group, expected_revision)?;
+        return Ok(group);
+    }
+    let existing = read_group_entries(root, upgrade_group_logs_locked)?;
+    find_mutable_group_checked(&existing, group_id, expected_revision)
+}
+
+fn check_expected_revision(
+    group: &BotGroupRecord,
+    expected_revision: Option<u64>,
+) -> BotResult<()> {
+    if let Some(rev) = expected_revision
+        && group.revision != rev
+    {
+        return Err(BotError::invalid(format!(
+            "bot group revision conflict: expected {rev}, current {}",
+            group.revision
+        )));
+    }
+    Ok(())
 }
 
 fn find_mutable_group_checked(
@@ -224,14 +437,7 @@ fn find_mutable_group_checked(
         .find(|item| item.id == group_id)
         .cloned()
         .ok_or_else(|| BotError::invalid(format!("bot group {group_id} does not exist")))?;
-    if let Some(rev) = expected_revision
-        && group.revision != rev
-    {
-        return Err(BotError::invalid(format!(
-            "bot group revision conflict: expected {rev}, current {}",
-            group.revision
-        )));
-    }
+    check_expected_revision(&group, expected_revision)?;
     Ok(group)
 }
 
@@ -371,9 +577,20 @@ pub fn append_group_message_snapshot(
     thread_id: Option<&str>,
     message: &BotGroupMessage,
 ) -> BotResult<()> {
-    let filename = room_log_filename(thread_id)?;
-    let path = group_dir.join(filename);
-    ensure_not_symlink(&path)?;
+    append_group_message_snapshots(group_dir, thread_id, std::slice::from_ref(message))
+}
+
+fn encode_room_snapshot_batch(messages: &[BotGroupMessage]) -> BotResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    for message in messages {
+        let line = encode_group_message_snapshot(message)?;
+        buffer.extend_from_slice(&line);
+        buffer.push(b'\n');
+    }
+    Ok(buffer)
+}
+
+fn open_room_log_append(path: &Path) -> BotResult<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -381,17 +598,77 @@ pub fn append_group_message_snapshot(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path)?;
+    let file = options.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let mut line = encode_group_message_snapshot(message)?;
-    line.push(b'\n');
-    file.write_all(&line)?;
+    Ok(file)
+}
+
+/// Appends one or more room snapshots in a single write and a single `sync_data`, updating the
+/// incremental room log cache when already populated.
+pub fn append_group_message_snapshots(
+    group_dir: &Path,
+    thread_id: Option<&str>,
+    messages: &[BotGroupMessage],
+) -> BotResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let path = group_dir.join(room_log_filename(thread_id)?);
+    ensure_not_symlink(&path)?;
+    let buffer = encode_room_snapshot_batch(messages)?;
+    let mut file = open_room_log_append(&path)?;
+    file.write_all(&buffer)?;
     file.sync_data()?;
+    if let Ok(meta) = file.metadata() {
+        update_room_log_cache_after_append(
+            &path,
+            LogFileStamp::from_metadata(&meta),
+            &buffer,
+            messages,
+        );
+    } else {
+        lock(&ROOM_LOG_CACHE).remove(&path);
+    }
     Ok(())
+}
+
+fn append_tail(prev_tail: &[u8], appended: &[u8]) -> Vec<u8> {
+    if appended.len() >= LOG_TAIL_LEN {
+        return appended[appended.len() - LOG_TAIL_LEN..].to_vec();
+    }
+    let keep = (LOG_TAIL_LEN - appended.len()).min(prev_tail.len());
+    let mut tail = Vec::with_capacity(keep + appended.len());
+    tail.extend_from_slice(&prev_tail[prev_tail.len() - keep..]);
+    tail.extend_from_slice(appended);
+    tail
+}
+
+fn update_room_log_cache_after_append(
+    path: &Path,
+    new_stamp: LogFileStamp,
+    appended_bytes: &[u8],
+    messages: &[BotGroupMessage],
+) {
+    let mut cache = lock(&ROOM_LOG_CACHE);
+    let Some(entry) = cache.get_mut(path) else {
+        return;
+    };
+    let expected_len = entry.stamp.len.saturating_add(appended_bytes.len() as u64);
+    if !entry.stamp.same_file(&new_stamp) || new_stamp.len != expected_len {
+        cache.remove(path);
+        return;
+    }
+    for message in messages {
+        let mut clean = message.clone();
+        clear_computed_fields(&mut clean);
+        entry.by_id.insert(clean.id.clone(), clean);
+    }
+    entry.tail = append_tail(&entry.tail, appended_bytes);
+    entry.stamp = new_stamp;
 }
 
 fn encode_group_message_snapshot(message: &BotGroupMessage) -> serde_json::Result<Vec<u8>> {
@@ -687,6 +964,7 @@ fn upgrade_request_log(path: &Path, source: &Path, backup: &Path) -> BotResult<(
         backup_group_file(path, backup)?;
     }
     write_atomic_private(path, &bytes)?;
+    lock(&ROOM_LOG_CACHE).remove(path);
     Ok(())
 }
 
@@ -718,6 +996,7 @@ fn upgrade_room_seats(path: &Path, source: &Path) -> BotResult<()> {
         backup_group_file(path, &path.with_extension("jsonl.pre-seats.bak"))?;
     }
     write_atomic_private(path, &bytes)?;
+    lock(&ROOM_LOG_CACHE).remove(path);
     Ok(())
 }
 
@@ -979,22 +1258,11 @@ fn encode_upgraded_room_log(
     Ok(bytes)
 }
 
-pub fn read_group_room_messages(
-    group_dir: &Path,
-    thread_id: Option<&str>,
-    context: impl Fn(&BotGroupMessage) -> BotGroupRequestContext,
-) -> BotResult<Vec<BotGroupMessage>> {
-    let filename = room_log_filename(thread_id)?;
-    open_group_logs(group_dir)?;
-    let path = group_dir.join(filename);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-    ensure_regular_file(&path)?;
-    let reader = BufReader::new(file);
-    let mut by_id: HashMap<String, BotGroupMessage> = HashMap::new();
+fn parse_room_log_lines(
+    reader: impl BufRead,
+    path: &Path,
+    by_id: &mut HashMap<String, BotGroupMessage>,
+) -> BotResult<()> {
     for line_res in reader.lines() {
         let line = line_res?;
         if line.trim().is_empty() {
@@ -1005,6 +1273,113 @@ pub fn read_group_room_messages(
         clear_computed_fields(&mut parsed);
         by_id.insert(parsed.id.clone(), parsed);
     }
+    Ok(())
+}
+
+fn read_log_tail(file: &mut File, len: u64) -> BotResult<Vec<u8>> {
+    let take = (len as usize).min(LOG_TAIL_LEN);
+    if take == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(len - take as u64))?;
+    let mut buf = vec![0_u8; take];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn verify_log_prefix(file: &mut File, entry: &CachedRoomLog) -> BotResult<bool> {
+    if entry.stamp.len == 0 {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(true);
+    }
+    let start = entry.stamp.len - entry.tail.len() as u64;
+    file.seek(SeekFrom::Start(start))?;
+    let mut probe = vec![0_u8; entry.tail.len()];
+    file.read_exact(&mut probe)?;
+    Ok(probe == entry.tail)
+}
+
+fn try_refresh_cached_room_log(
+    file: &mut File,
+    path: &Path,
+    stamp: &LogFileStamp,
+    entry: &mut CachedRoomLog,
+) -> BotResult<Option<HashMap<String, BotGroupMessage>>> {
+    if !entry.stamp.same_file(stamp) {
+        return Ok(None);
+    }
+    if entry.stamp == *stamp {
+        return Ok(Some(entry.by_id.clone()));
+    }
+    if stamp.len <= entry.stamp.len || !verify_log_prefix(file, entry)? {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(None);
+    }
+    parse_room_log_lines(BufReader::new(&mut *file), path, &mut entry.by_id)?;
+    entry.tail = read_log_tail(file, stamp.len)?;
+    entry.stamp = stamp.clone();
+    Ok(Some(entry.by_id.clone()))
+}
+
+fn open_room_log_for_read(path: &Path) -> BotResult<Option<(File, LogFileStamp)>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            lock(&ROOM_LOG_CACHE).remove(path);
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    ensure_regular_file(path)?;
+    let stamp = LogFileStamp::from_metadata(&file.metadata()?);
+    Ok(Some((file, stamp)))
+}
+
+fn store_room_log_cache(
+    cache: &mut HashMap<PathBuf, CachedRoomLog>,
+    path: &Path,
+    entry: CachedRoomLog,
+) {
+    if cache.len() >= ROOM_LOG_CACHE_MAX_ENTRIES && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), entry);
+}
+
+fn load_room_log_map(path: &Path) -> BotResult<HashMap<String, BotGroupMessage>> {
+    let Some((mut file, stamp)) = open_room_log_for_read(path)? else {
+        return Ok(HashMap::new());
+    };
+    let mut cache = lock(&ROOM_LOG_CACHE);
+    if let Some(entry) = cache.get_mut(path)
+        && let Some(cached) = try_refresh_cached_room_log(&mut file, path, &stamp, entry)?
+    {
+        return Ok(cached);
+    }
+    let mut by_id = HashMap::new();
+    parse_room_log_lines(BufReader::new(&mut file), path, &mut by_id)?;
+    let tail = read_log_tail(&mut file, stamp.len)?;
+    store_room_log_cache(
+        &mut cache,
+        path,
+        CachedRoomLog {
+            stamp,
+            tail,
+            by_id: by_id.clone(),
+        },
+    );
+    Ok(by_id)
+}
+
+pub fn read_group_room_messages(
+    group_dir: &Path,
+    thread_id: Option<&str>,
+    context: impl Fn(&BotGroupMessage) -> BotGroupRequestContext,
+) -> BotResult<Vec<BotGroupMessage>> {
+    let filename = room_log_filename(thread_id)?;
+    open_group_logs(group_dir)?;
+    let path = group_dir.join(filename);
+    let by_id = load_room_log_map(&path)?;
     let mut messages: Vec<BotGroupMessage> = by_id.into_values().collect();
     messages.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
     compute_group_request_views(&mut messages, context);
@@ -1149,13 +1524,19 @@ fn turn_outcome(
     active_worktree: bool,
 ) -> (BotGroupRequestStatus, Option<String>) {
     use BotGroupRequestStatus as Status;
-    use BotGroupTurnStatus::{Completed, Failed, Silent};
+    use BotGroupTurnStatus::{Completed, Failed, Interrupted, Silent};
 
     let Some(turn) = turn else {
         return (Status::Open, None);
     };
     match turn.status {
         Failed => (Status::Blocked, turn.error.clone()),
+        Interrupted => (
+            Status::Blocked,
+            turn.error
+                .clone()
+                .or_else(|| Some(INTERRUPTED_TURN_RESULT.into())),
+        ),
         _ if success == Status::Done && active_worktree => (Status::Open, None),
         Silent => silent_turn_outcome(success),
         Completed => (success, turn.reply.clone()),
@@ -1264,10 +1645,10 @@ pub fn freeze_member_turns_in_room(
         if touched {
             *next_event_seq = next_event_seq.saturating_add(1);
             msg.event_seq = *next_event_seq;
-            append_group_message_snapshot(group_dir, thread_id, &msg)?;
             updated.push(msg);
         }
     }
+    append_group_message_snapshots(group_dir, thread_id, &updated)?;
     Ok(updated)
 }
 
@@ -2141,44 +2522,8 @@ fn next_mixed_sidebar_order(
     }
 }
 
-fn slugify_group_base(name: &str) -> String {
-    let mut slug = String::new();
-    let mut pending_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if pending_dash && !slug.is_empty() {
-                slug.push('-');
-            }
-            slug.push(ch.to_ascii_lowercase());
-            pending_dash = false;
-            if slug.len() >= MAX_SLUG_BASE_LEN {
-                break;
-            }
-        } else if !slug.is_empty() {
-            pending_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "group".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn allocate_group_slug(root: &Path, name: &str) -> String {
-    let base = slugify_group_base(name);
-    if fs::symlink_metadata(root.join(&base)).is_err() {
-        return base;
-    }
-    let mut idx = 2_u64;
-    loop {
-        let candidate = format!("{base}-{idx}");
-        if fs::symlink_metadata(root.join(&candidate)).is_err() {
-            return candidate;
-        }
-        idx += 1;
-    }
+    allocate_slug_with_fallback(root, name, "group")
 }
 
 fn init_group_directory(group_dir: &Path, record: &BotGroupRecord) -> BotResult<()> {
@@ -2198,20 +2543,7 @@ fn write_group_json(group_dir: &Path, disk: &BotGroupDiskRecord) -> BotResult<()
 }
 
 fn write_atomic_private(target: &Path, bytes: &[u8]) -> Result<()> {
-    ensure_not_symlink(target)?;
-    tiechui_config::private::write_atomic(target, bytes)?;
-    Ok(())
-}
-
-fn ensure_not_symlink(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            fail(format!("refusing to overwrite symlink {}", path.display()))
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    write_atomic_file(target, bytes, true)
 }
 
 fn ensure_regular_file(path: &Path) -> BotResult<()> {
@@ -2225,24 +2557,11 @@ fn ensure_regular_file(path: &Path) -> BotResult<()> {
     Ok(())
 }
 
-fn remove_file_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
 fn with_group_file_lock<T>(
     lock_path: &Path,
     action: impl FnOnce() -> BotResult<T>,
 ) -> BotResult<T> {
-    let mut inner: Option<BotResult<T>> = None;
-    with_file_lock(lock_path, || {
-        inner = Some(action());
-        Ok(())
-    })?;
-    inner.ok_or_else(|| BotError::internal("bot-groups file lock callback did not run"))?
+    with_bot_file_lock(lock_path, action)
 }
 
 fn groups_root(home: &Path) -> BotResult<PathBuf> {
@@ -2800,5 +3119,133 @@ mod tests {
         assert_eq!(canceled.status, BotGroupRequestStatus::Canceled);
         assert_eq!(canceled.result.as_deref(), Some("检查通过"));
         assert!(canceled.late);
+    }
+
+    #[test]
+    fn interrupted_turn_without_request_stop_settles_to_blocked() {
+        use BotGroupIntent::{Ask, Handoff};
+        use BotGroupRequestStatus as Status;
+        use BotGroupTurnStatus::Interrupted;
+
+        for (intent, error, expected) in [
+            (Ask, None, "回合已中断"),
+            (Ask, Some("会话被关闭"), "会话被关闭"),
+            (Handoff, None, "回合已中断"),
+            (Handoff, Some("连接断开"), "连接断开"),
+        ] {
+            let turn = BotGroupTurn {
+                status: Interrupted,
+                error: error.map(str::to_owned),
+                ..reply(None, "", &[])
+            };
+            let mut rows = [request(intent, turn)];
+            let refs =
+                compute_group_request_views(&mut rows, |_| BotGroupRequestContext::ActiveWorktree);
+            let view = rows[0].request_view.as_ref().expect("request view");
+            assert_eq!(view.status, Status::Blocked, "{intent:?}");
+            assert_eq!(view.result.as_deref(), Some(expected));
+            assert!(!view.late);
+            assert_eq!(refs.get(&rows[0].seq), Some(&rows[0].seq));
+        }
+    }
+
+    #[test]
+    fn append_room_snapshots_batches_and_reconciles_incremental_log_cache() {
+        let dir = tempfile::tempdir().expect("room");
+        let m1 = message(1, "第一条", &[]);
+        let m2 = message(2, "第二条", &[1]);
+        BotGroupRegistry::append_room_snapshots(dir.path(), None, &[m1.clone(), m2.clone()])
+            .expect("batch append");
+
+        let read1 = read_group_room_messages(dir.path(), None, |_| BotGroupRequestContext::Turn)
+            .expect("read1");
+        assert_eq!(read1.len(), 2);
+        assert_eq!(read1[0].text, "第一条");
+        assert_eq!(read1[1].text, "第二条");
+
+        let m3 = message(3, "第三条", &[2]);
+        let mut m2_updated = m2;
+        m2_updated.text = "第二条-更新".into();
+        BotGroupRegistry::append_room_snapshots(dir.path(), None, &[m2_updated, m3])
+            .expect("second batch");
+        let read2 = read_group_room_messages(dir.path(), None, |_| BotGroupRequestContext::Turn)
+            .expect("read2");
+        assert_eq!(read2.len(), 3);
+        assert_eq!(read2[1].text, "第二条-更新");
+        assert_eq!(read2[2].text, "第三条");
+
+        let m4 = message(4, "外部追加", &[3]);
+        let log_path = dir.path().join(MAIN_LOG_FILENAME);
+        {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .expect("open");
+            serde_json::to_writer(&mut file, &m4).expect("write");
+            file.write_all(b"\n").expect("nl");
+        }
+        let read3 = read_group_room_messages(dir.path(), None, |_| BotGroupRequestContext::Turn)
+            .expect("read3");
+        assert_eq!(read3.len(), 4);
+        assert_eq!(read3[3].text, "外部追加");
+
+        let mut replacement = Vec::new();
+        for seq in 1..=6 {
+            let row = message(seq, &format!("重写后的较长消息正文-{seq:02}"), &[]);
+            serde_json::to_writer(&mut replacement, &row).expect("serialize");
+            replacement.push(b'\n');
+        }
+        fs::write(&log_path, &replacement).expect("overwrite");
+        let read4 = read_group_room_messages(dir.path(), None, |_| BotGroupRequestContext::Turn)
+            .expect("read4");
+        assert_eq!(read4.len(), 6);
+        assert_eq!(read4[0].text, "重写后的较长消息正文-01");
+        assert_eq!(read4[5].text, "重写后的较长消息正文-06");
+    }
+
+    #[test]
+    fn mutate_single_when_and_caches_stay_consistent() {
+        let home = tempfile::tempdir().expect("home");
+        let groups = BotGroupRegistry::new(home.path().to_path_buf());
+        let mk_member = |id: &str| BotGroupMember {
+            derived: None,
+            seat_id: id.into(),
+            session_id: ThreadId(format!("s-{id}")),
+            session_path: format!("/tmp/s-{id}.jsonl"),
+            stopped_through_seq: 0,
+            cursor_event_seq: 0,
+        };
+        let g1 = groups
+            .create("群一", vec![mk_member("a"), mk_member("b")], None, Some(1))
+            .expect("g1");
+        let g2 = groups
+            .create("群二", vec![mk_member("a"), mk_member("b")], None, Some(2))
+            .expect("g2");
+
+        assert_eq!(groups.list_cached().expect("list").len(), 2);
+        assert_eq!(groups.get_cached(&g1.id).expect("get_cached").name, "群一");
+
+        let (updated, ()) = groups
+            .mutate_single_when(
+                &g1.id,
+                Some(g1.revision),
+                true,
+                |group| {
+                    group.event_seq = 42;
+                    Ok(())
+                },
+                |()| true,
+            )
+            .expect("mutate_single_when");
+        assert_eq!(updated.event_seq, 42);
+        assert_eq!(updated.revision, g1.revision + 1);
+        assert_eq!(groups.get_cached(&g1.id).expect("cached g1").event_seq, 42);
+        let listed = groups.list_cached().expect("cached list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.iter().find(|g| g.id == g1.id).unwrap().event_seq, 42);
+
+        groups.delete(&g2.id).expect("delete g2");
+        assert!(groups.get_cached(&g2.id).is_err());
+        assert_eq!(groups.list_cached().expect("after delete").len(), 1);
     }
 }

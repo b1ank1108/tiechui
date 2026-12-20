@@ -9,7 +9,8 @@ use tiechui_protocol::app::{
     BotGroupBudgetState as BudgetState, BotGroupContinueParams, BotGroupContinueResult,
     BotGroupIntent as Intent, BotGroupNotice as Notice, BotGroupOpenSeatKind,
     BotGroupOpenSeatParams, BotGroupRequestStatus as Status, BotGroupRequestStop as RequestStop,
-    BotGroupRetryTurnParams, BotGroupRetryTurnResult, BotGroupWorktreeEvent,
+    BotGroupRequestView as RequestView, BotGroupRetryTurnParams, BotGroupRetryTurnResult,
+    BotGroupWorktreeEvent,
 };
 mod seats;
 pub(in crate::app_server) use seats::open_seat;
@@ -145,9 +146,11 @@ impl<'a> RoomEdit<'a> {
     }
 
     fn persist_snapshots(mut self, bump_revision: bool) -> BotResult<Changes> {
-        for row in &self.changes.snapshots {
-            append_group_message_snapshot(&self.group.path, self.thread, row)?;
-        }
+        BotGroupRegistry::append_room_snapshots(
+            &self.group.path,
+            self.thread,
+            &self.changes.snapshots,
+        )?;
         if let Some((seat_id, _)) = &self.changes.release {
             let cancel = CancellationToken::new();
             let frozen = freeze_member_turns_in_room(
@@ -180,12 +183,12 @@ async fn edit_room_snapshots<T: Send + 'static>(
     let srv = server.clone();
     let tid = thread_id.clone();
     let (mut updated, out, changes, bots) = run_group_op(server, move |groups, bots| {
-        let all = bots.list()?;
-        let (updated, (out, changes)) = groups.mutate_when(
+        let all = bots.list_cached()?;
+        let (updated, (out, changes)) = groups.mutate_single_when(
             &group_id,
             None,
             bump_revision,
-            |group, _| {
+            |group| {
                 let mut room = RoomEdit::load(&srv, group, tid.as_deref(), &all)?;
                 let out = edit(&mut room)?;
                 Ok((out, room.persist_snapshots(bump_revision)?))
@@ -443,51 +446,71 @@ impl RoomEdit<'_> {
         Ok(count)
     }
 
-    fn retry_turn(
-        &mut self,
+    fn locate_retry_target(
+        &self,
         operation_id: &str,
-        selection: Option<BotGroupModelOverride>,
-    ) -> BotResult<()> {
-        let Some((row_index, turn_index)) = self.rows.iter().enumerate().find_map(|(ri, row)| {
-            row.turns
-                .iter()
-                .position(|t| t.operation_id == operation_id)
-                .map(|ti| (ri, ti))
-        }) else {
-            return Err(BotError::invalid("未找到要重试的回复"));
-        };
-        let (revoked, status, seat_id) = {
-            let turn = &self.rows[row_index].turns[turn_index];
-            (turn.revoked, turn.status, turn.seat_id.clone())
-        };
-        if revoked {
+    ) -> BotResult<(usize, usize, BotGroupMember, SeatProfile)> {
+        let (row_index, turn_index) = self
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(ri, row)| {
+                row.turns
+                    .iter()
+                    .position(|t| t.operation_id == operation_id)
+                    .map(|ti| (ri, ti))
+            })
+            .ok_or_else(|| BotError::invalid("未找到要重试的回复"))?;
+        let turn = &self.rows[row_index].turns[turn_index];
+        if turn.revoked {
             return Err(BotError::invalid("该成员已移出群聊，无法重试"));
         }
         if !matches!(
-            status,
+            turn.status,
             BotGroupTurnStatus::Failed | BotGroupTurnStatus::Interrupted
         ) {
             return Err(BotError::invalid("只能重试失败或已中断的回复"));
         }
         let member = self
-            .member(&seat_id)
+            .member(&turn.seat_id)
             .cloned()
             .ok_or_else(|| BotError::invalid("该 Bot 已不在当前群聊中，无法重试"))?;
         let seat = self
             .profiles
-            .get(seat_id.as_str())
+            .get(turn.seat_id.as_str())
+            .cloned()
             .ok_or_else(|| BotError::invalid("该 Bot 不存在，无法重试"))?;
         if seat.paused {
             return Err(BotError::invalid("该 Bot 已暂停，请先恢复后再重试"));
         }
+        Ok((row_index, turn_index, member, seat))
+    }
+
+    fn unblock_seat_for_retry(&mut self, row_index: usize, seat_id: &str) -> BotResult<()> {
+        let row = &self.rows[row_index];
+        let max_stopped = row.root_seq.unwrap_or(row.seq).saturating_sub(1);
+        let members = room_membership_mut(self.group, self.thread)?.members;
+        if let Some(member) = members.iter_mut().find(|m| m.seat_id == seat_id) {
+            member.stopped_through_seq = member.stopped_through_seq.min(max_stopped);
+        }
+        self.members = room_members_slice(self.group, self.thread)?.to_vec();
+        Ok(())
+    }
+
+    fn retry_turn(
+        &mut self,
+        operation_id: &str,
+        selection: Option<BotGroupModelOverride>,
+    ) -> BotResult<()> {
+        let (row_index, turn_index, member, seat) = self.locate_retry_target(operation_id)?;
+        let seat_id = member.seat_id.clone();
         if let Some(selection) = selection {
             self.group
                 .model_overrides
                 .insert(seat_id.clone(), selection);
         }
-        let seat = seat
-            .clone()
-            .with_model_override(self.group.model_overrides.get(&seat_id));
+        let seat = seat.with_model_override(self.group.model_overrides.get(&seat_id));
+        self.unblock_seat_for_retry(row_index, &seat_id)?;
 
         let next_event_seq = self.group.event_seq.saturating_add(1);
         let retry_stop_gen =
@@ -495,24 +518,7 @@ impl RoomEdit<'_> {
                 .bot_groups
                 .stop_generation(&self.group.id, self.thread, &seat_id);
         let row = &mut self.rows[row_index];
-        {
-            let turn = &mut row.turns[turn_index];
-            set_turn_seat(turn, seat);
-            turn.session_id = member.session_id;
-            turn.session_path = member.session_path;
-            turn.session_turn_id = None;
-            turn.submission_id = None;
-            turn.handoff = None;
-            turn.reply = None;
-            turn.error = None;
-            turn.handed_off.clear();
-            turn.completed_event_seq = None;
-            turn.completed_at = None;
-            turn.frozen_turn = None;
-            turn.mention_spans.clear();
-            turn.status = BotGroupTurnStatus::Queued;
-            turn.snapshot_event_seq = next_event_seq;
-        }
+        reset_turn_for_retry(&mut row.turns[turn_index], seat, member, next_event_seq);
         row.request_stop = None;
         let mut job = QueuedTurnJob::from_turn(row, &row.turns[turn_index]);
         job.retry_stop_gen = Some(retry_stop_gen);
@@ -520,6 +526,29 @@ impl RoomEdit<'_> {
         self.save(row_index);
         self.reconcile_requests(None)
     }
+}
+
+fn reset_turn_for_retry(
+    turn: &mut BotGroupTurn,
+    seat: SeatProfile,
+    member: BotGroupMember,
+    snapshot_event_seq: u64,
+) {
+    set_turn_seat(turn, seat);
+    turn.session_id = member.session_id;
+    turn.session_path = member.session_path;
+    turn.session_turn_id = None;
+    turn.submission_id = None;
+    turn.handoff = None;
+    turn.reply = None;
+    turn.error = None;
+    turn.handed_off.clear();
+    turn.completed_event_seq = None;
+    turn.completed_at = None;
+    turn.frozen_turn = None;
+    turn.mention_spans.clear();
+    turn.status = BotGroupTurnStatus::Queued;
+    turn.snapshot_event_seq = snapshot_event_seq;
 }
 
 pub(super) async fn continue_root(server: &Arc<Server>, params: Value) -> Reply {
@@ -606,6 +635,140 @@ pub(in crate::app_server) struct WorktreeWake {
     pub text: String,
 }
 
+fn build_worktree_notice(
+    target: &str,
+    seat_name: &str,
+    wake: &WorktreeWake,
+    request_id: Option<String>,
+) -> Notice {
+    Notice::Worktree {
+        seat_id: target.to_owned(),
+        seat_name: seat_name.to_owned(),
+        worker_session_id: wake.worker.clone(),
+        branch: wake.branch.clone(),
+        status: wake.status.into(),
+        request_id,
+        event: if wake.summary.is_some() {
+            BotGroupWorktreeEvent::Completed
+        } else {
+            BotGroupWorktreeEvent::Waiting
+        },
+    }
+}
+
+struct WorktreeLinkedRequest {
+    root: Option<u64>,
+    request_id: Option<String>,
+    refs: Vec<u64>,
+    stopped: bool,
+}
+
+impl RoomEdit<'_> {
+    fn detach_worktree_request(
+        &mut self,
+        target: &str,
+        worker: &ThreadId,
+        completed: bool,
+    ) -> WorktreeLinkedRequest {
+        let linked = self.rows.iter().position(|m| {
+            m.to.as_deref() == Some(target) && m.worktree_session_ids.contains(worker)
+        });
+        if let Some(i) = linked
+            && completed
+        {
+            self.rows[i]
+                .worktree_session_ids
+                .retain(|sid| sid != worker);
+            self.save(i);
+        }
+        let Some(request) = linked.map(|i| &self.rows[i]) else {
+            return WorktreeLinkedRequest {
+                root: None,
+                request_id: None,
+                refs: Vec::new(),
+                stopped: false,
+            };
+        };
+        WorktreeLinkedRequest {
+            root: request.root_seq,
+            request_id: Some(request.id.clone()),
+            refs: vec![request.seq],
+            stopped: request.request_stop.is_some(),
+        }
+    }
+
+    fn can_wake_for_worktree(&self, target: &str, root: Option<u64>) -> bool {
+        self.available(target, root.unwrap_or(u64::MAX))
+            && super::super::bots::bots_enabled_for_home(&self.server.home)
+    }
+
+    fn record_stopped_worktree_summary(
+        &mut self,
+        target: &str,
+        seat_name: &str,
+        linked: WorktreeLinkedRequest,
+        notice: Notice,
+        status: &str,
+        summary: String,
+    ) -> BotResult<()> {
+        let mut row = self.row(linked.root, summary)?;
+        row.author = self.author(target, seat_name);
+        row.intent = Some(if status == "completed" {
+            Intent::Done
+        } else {
+            Intent::Blocked
+        });
+        row.refs = linked.refs;
+        row.notice = Some(notice);
+        self.append(row);
+        self.reconcile_requests(None)
+    }
+
+    fn deliver_worktree_notice(
+        &mut self,
+        target: &str,
+        seat_name: &str,
+        linked: WorktreeLinkedRequest,
+        notice: Notice,
+        wake: WorktreeWake,
+    ) -> BotResult<()> {
+        if linked.stopped {
+            if let Some(summary) = wake.summary {
+                self.record_stopped_worktree_summary(
+                    target,
+                    seat_name,
+                    linked,
+                    notice,
+                    wake.status,
+                    summary,
+                )?;
+            }
+            return Ok(());
+        }
+        let mut row = self.row(linked.root, wake.text)?;
+        row.refs = linked.refs;
+        row.notice = Some(notice);
+        self.wake(target, row)?;
+        self.reconcile_requests(None)
+    }
+
+    fn apply_worktree_wake(&mut self, target: &str, wake: WorktreeWake) -> BotResult<bool> {
+        if self.member(target).is_none() {
+            return Ok(false);
+        }
+        let linked = self.detach_worktree_request(target, &wake.worker, wake.summary.is_some());
+        if !linked.stopped && !self.can_wake_for_worktree(target, linked.root) {
+            return Ok(true);
+        }
+        let Some(seat_name) = self.profiles.get(target).map(|bot| bot.name.clone()) else {
+            return Ok(false);
+        };
+        let notice = build_worktree_notice(target, &seat_name, &wake, linked.request_id.clone());
+        self.deliver_worktree_notice(target, &seat_name, linked, notice, wake)?;
+        Ok(true)
+    }
+}
+
 pub(in crate::app_server) async fn worktree_wake(
     server: &Arc<Server>,
     origin: TaskGroupOrigin,
@@ -618,71 +781,7 @@ pub(in crate::app_server) async fn worktree_wake(
         origin.group_id.clone(),
         origin.thread_id.clone(),
         false,
-        move |room| {
-            if room.member(&target).is_none() {
-                return Ok(false);
-            }
-            let linked = room.rows.iter().position(|m| {
-                m.to.as_deref() == Some(&target) && m.worktree_session_ids.contains(&wake.worker)
-            });
-            if let Some(i) = linked
-                && wake.summary.is_some()
-            {
-                room.rows[i]
-                    .worktree_session_ids
-                    .retain(|sid| sid != &wake.worker);
-                room.save(i);
-            }
-            let request = linked.map(|i| &room.rows[i]);
-            let root = request.and_then(|m| m.root_seq);
-            let request_id = request.map(|m| m.id.clone());
-            let refs = request.iter().map(|m| m.seq).collect();
-            let stopped = request.is_some_and(|m| m.request_stop.is_some());
-            if !stopped
-                && (!room.available(&target, root.unwrap_or(u64::MAX))
-                    || !super::super::bots::bots_enabled_for_home(&room.server.home))
-            {
-                return Ok(true);
-            }
-            let Some(bot) = room.profiles.get(target.as_str()) else {
-                return Ok(false);
-            };
-            let notice = Notice::Worktree {
-                seat_id: target.clone(),
-                seat_name: bot.name.clone(),
-                worker_session_id: wake.worker,
-                branch: wake.branch,
-                status: wake.status.into(),
-                request_id,
-                event: if wake.summary.is_some() {
-                    BotGroupWorktreeEvent::Completed
-                } else {
-                    BotGroupWorktreeEvent::Waiting
-                },
-            };
-            if stopped {
-                if let Some(summary) = wake.summary {
-                    let mut row = room.row(root, summary)?;
-                    row.author = room.author(&target, &bot.name);
-                    row.intent = Some(if wake.status == "completed" {
-                        Intent::Done
-                    } else {
-                        Intent::Blocked
-                    });
-                    row.refs = refs;
-                    row.notice = Some(notice);
-                    room.append(row);
-                    room.reconcile_requests(None)?;
-                }
-                return Ok(true);
-            }
-            let mut row = room.row(root, wake.text)?;
-            row.refs = refs;
-            row.notice = Some(notice);
-            room.wake(&target, row)?;
-            room.reconcile_requests(None)?;
-            Ok(true)
-        },
+        move |room| room.apply_worktree_wake(&target, wake),
     )
     .await;
     match result {
@@ -751,107 +850,81 @@ impl RoomEdit<'_> {
         Ok(())
     }
 
-    fn deliver_results(
-        &mut self,
-        root: u64,
-        from: &str,
-        result_refs: &HashMap<u64, u64>,
-    ) -> BotResult<()> {
-        if !self.available(from, root)
-            || lock(&self.server.bot_groups.active).values().any(|active| {
-                let j = &active.job;
-                j.group_id == self.group.id
-                    && j.thread_id.as_deref() == self.thread
-                    && j.root_seq == root
-                    && j.seat_id == from
-            })
-        {
-            return Ok(());
-        }
+    fn has_active_turn_for_root(&self, root: u64, seat_id: &str) -> bool {
+        lock(&self.server.bot_groups.active).values().any(|active| {
+            let j = &active.job;
+            j.group_id == self.group.id
+                && j.thread_id.as_deref() == self.thread
+                && j.root_seq == root
+                && j.seat_id == seat_id
+        })
+    }
+
+    fn collect_pending_peer_results(&self, root: u64, from: &str) -> Option<Vec<usize>> {
         let mut delivered = HashMap::new();
         let mut pending = Vec::new();
-        for row in self
-            .rows
-            .iter()
-            .rev()
-            .filter(|m| m.root_seq.unwrap_or(m.seq) == root)
-        {
-            if row.turns.iter().any(|t| {
-                t.seat_id == from
-                    && matches!(
-                        t.status,
-                        BotGroupTurnStatus::Running | BotGroupTurnStatus::Waiting
-                    )
-            }) {
-                return Ok(());
+        for (index, row) in self.rows.iter().enumerate().rev() {
+            if row.root_seq.unwrap_or(row.seq) != root {
+                continue;
             }
-            if let Some(Notice::PeerResults {
-                seat_id,
-                request_ids,
-                ..
-            }) = &row.notice
-                && seat_id == from
-            {
-                for id in request_ids {
-                    delivered.entry(id).or_insert(
-                        row.turns
-                            .first()
-                            .map_or(row.event_seq, |t| t.snapshot_event_seq),
-                    );
-                }
+            if row_has_live_turn(row, from) {
+                return None;
             }
+            record_delivered_peer_results(&mut delivered, row, from);
             let Some(view) = &row.request_view else {
                 continue;
             };
-            if !matches!(&row.author, BotGroupAuthor::Seat { seat_id, .. } if seat_id == from)
-                || view.status == Status::Canceled
-                || delivered.get(&row.id).is_some_and(|&event| {
-                    row.turns
-                        .first()
-                        .is_none_or(|turn| turn.snapshot_event_seq <= event)
-                })
-            {
+            if !is_undelivered_request(row, view, from, &delivered) {
                 continue;
             }
             if view.status == Status::Open {
-                return Ok(());
+                return None;
             }
-            pending.push((row, view));
+            pending.push(index);
         }
-        if pending.is_empty() {
-            return Ok(());
-        }
+        pending.reverse();
+        Some(pending)
+    }
+
+    fn build_peer_results_payload(
+        &self,
+        pending: &[usize],
+        result_refs: &HashMap<u64, u64>,
+    ) -> (String, Vec<String>, Vec<u64>) {
         let mut text = String::from("本轮请求的结果已到齐：");
-        let mut request_ids = Vec::new();
-        let mut refs = Vec::new();
-        for (request, view) in pending.into_iter().rev() {
-            let kind = if request.intent == Some(Intent::Ask) {
-                "提问"
-            } else {
-                "交办"
+        let mut request_ids = Vec::with_capacity(pending.len());
+        let mut refs = Vec::with_capacity(pending.len());
+        for &index in pending {
+            let request = &self.rows[index];
+            let Some(view) = request.request_view.as_ref() else {
+                continue;
             };
-            let label = match view.status {
-                Status::Answered => "已回答",
-                Status::Done => "已完成",
-                Status::Blocked => "受阻",
-                Status::Unanswered => "未作答",
-                Status::Canceled | Status::Open => unreachable!(),
-            };
-            let result = preview_result(view.result.as_deref().unwrap_or("（无文本回复）"))
-                .replace(['\r', '\n'], " ");
-            let name = request
-                .turns
-                .first()
-                .map(|t| t.seat_name.as_str())
-                .or(request.to.as_deref())
-                .unwrap_or_default();
-            text.push_str(&format!("\n- {kind} · {name} · {label}：{result}"));
+            text.push_str(&format_peer_results_line(request, view));
             request_ids.push(request.id.clone());
             let seq = result_refs[&request.seq];
             if !refs.contains(&seq) {
                 refs.push(seq);
             }
         }
+        (text, request_ids, refs)
+    }
+
+    fn deliver_results(
+        &mut self,
+        root: u64,
+        from: &str,
+        result_refs: &HashMap<u64, u64>,
+    ) -> BotResult<()> {
+        if !self.available(from, root) || self.has_active_turn_for_root(root, from) {
+            return Ok(());
+        }
+        let Some(pending) = self.collect_pending_peer_results(root, from) else {
+            return Ok(());
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let (text, request_ids, refs) = self.build_peer_results_payload(&pending, result_refs);
         let mut row = self.row(Some(root), text)?;
         row.refs = refs;
         row.notice = Some(Notice::PeerResults {
@@ -1152,23 +1225,63 @@ impl RoomEdit<'_> {
         Ok(())
     }
 
-    fn finish(&mut self, job: &QueuedTurnJob, turn: Turn, snapshot_seq: u64) -> BotResult<()> {
-        let Some(i) = self.rows.iter().position(|m| m.id == job.message_id) else {
+    fn record_late_turn_outcome(
+        &mut self,
+        job: &QueuedTurnJob,
+        name: &str,
+        stopped: bool,
+        outcome: BotGroupTurnStatus,
+        reply: String,
+        late_error: Option<String>,
+    ) -> BotResult<()> {
+        if stopped && outcome == BotGroupTurnStatus::Completed {
+            self.record_late_result(job, name, Intent::Done, reply)?;
+        } else if let Some(text) = late_error {
+            self.record_late_result(job, name, Intent::Blocked, text)?;
+        }
+        Ok(())
+    }
+
+    fn wake_handoff_targets(
+        &mut self,
+        job: &QueuedTurnJob,
+        name: &str,
+        source_seq: Option<u64>,
+        handoffs: Vec<tiechui_workspace::ReplyHandoffTarget>,
+    ) -> BotResult<()> {
+        let Some(source_seq) = source_seq else {
             return Ok(());
         };
-        let reply = extract_assistant_reply_text(&turn);
+        for target in handoffs {
+            let seat = &self.profiles[&target.seat_id];
+            let mut relay = self.row(Some(job.root_seq), format!("{name} 点名 {}", seat.name))?;
+            relay.id = format!("handoff:{}:{}", job.operation_id, target.seat_id);
+            relay.author = self.author(&job.seat_id, name);
+            relay.refs.push(source_seq);
+            relay.handoff_from = Some(BotGroupHandoffSource {
+                seat_id: job.seat_id.clone(),
+                seat_name: name.to_owned(),
+                target_seat_id: target.seat_id.clone(),
+                target_seat_name: seat.name.clone(),
+                mention_offset: Some(target.mention_byte_offset),
+            });
+            self.wake(&target.seat_id, relay)?;
+        }
+        Ok(())
+    }
+
+    fn classify_turn_finish(&self, job: &QueuedTurnJob, turn: &Turn) -> TurnFinishOutcome {
+        let reply = extract_assistant_reply_text(turn);
         let stopped = is_job_stopped_in_room(&self.server.bot_groups, &self.members, job);
-        let outcome = classify_finished_turn(&turn, &reply);
+        let outcome = classify_finished_turn(turn, &reply);
         let status = if stopped {
             BotGroupTurnStatus::Interrupted
         } else {
             outcome
         };
-        let late_error = turn
-            .error
-            .as_ref()
-            .filter(|_| stopped && outcome == BotGroupTurnStatus::Failed)
-            .cloned();
+        let late_error = (stopped && outcome == BotGroupTurnStatus::Failed)
+            .then(|| turn.error.clone())
+            .flatten();
         let handoffs = resolve_allowed_handoffs(
             status == BotGroupTurnStatus::Completed,
             &reply,
@@ -1177,21 +1290,28 @@ impl RoomEdit<'_> {
             &self.members,
             &self.profiles,
         );
-        let Some(turn_index) = apply_finished_turn_to_message(
-            &mut self.rows[i],
-            &job.operation_id,
-            job.turn_snapshot_seq,
-            turn,
+        TurnFinishOutcome {
+            reply,
+            stopped,
+            outcome,
             status,
-            &reply,
-            handoffs.iter().map(|h| h.seat_id.clone()).collect(),
-            self.group.event_seq + 1,
-        ) else {
-            return Ok(());
-        };
-        assign_group_turn_seq(&mut self.rows, i, turn_index)?;
-        self.save(i);
-        let row = &self.rows[i];
+            late_error,
+            handoffs,
+        }
+    }
+
+    fn sync_finished_row(
+        &mut self,
+        row_index: usize,
+        turn_index: usize,
+        job: &QueuedTurnJob,
+        status: BotGroupTurnStatus,
+        snapshot_seq: u64,
+        reply: &str,
+    ) -> BotResult<(String, Option<u64>)> {
+        assign_group_turn_seq(&mut self.rows, row_index, turn_index)?;
+        self.save(row_index);
+        let row = &self.rows[row_index];
         let name = row.turns[turn_index].seat_name.clone();
         let source_seq = row.turns[turn_index].seq;
         let show_latest = row.intent.is_none() && row.notice.is_none();
@@ -1201,34 +1321,142 @@ impl RoomEdit<'_> {
             status,
             snapshot_seq,
             &name,
-            show_latest.then_some(reply.as_str()),
+            show_latest.then_some(reply),
         )?;
-        if stopped && outcome == BotGroupTurnStatus::Completed {
-            self.record_late_result(job, &name, Intent::Done, reply)?;
-        } else if let Some(text) = late_error {
-            self.record_late_result(job, &name, Intent::Blocked, text)?;
-        }
-        self.reconcile_requests(Some(job))?;
-        let Some(source_seq) = source_seq else {
+        Ok((name, source_seq))
+    }
+
+    fn finish(&mut self, job: &QueuedTurnJob, turn: Turn, snapshot_seq: u64) -> BotResult<()> {
+        let Some(i) = self.rows.iter().position(|m| m.id == job.message_id) else {
             return Ok(());
         };
-        for target in handoffs {
-            let seat = &self.profiles[&target.seat_id];
-            let mut relay = self.row(Some(job.root_seq), format!("{name} 点名 {}", seat.name))?;
-            relay.id = format!("handoff:{}:{}", job.operation_id, target.seat_id);
-            relay.author = self.author(&job.seat_id, &name);
-            relay.refs.push(source_seq);
-            relay.handoff_from = Some(BotGroupHandoffSource {
-                seat_id: job.seat_id.clone(),
-                seat_name: name.clone(),
-                target_seat_id: target.seat_id.clone(),
-                target_seat_name: seat.name.clone(),
-                mention_offset: Some(target.mention_byte_offset),
-            });
-            self.wake(&target.seat_id, relay)?;
-        }
-        Ok(())
+        let finished = self.classify_turn_finish(job, &turn);
+        let Some(turn_index) = apply_finished_turn_to_message(
+            &mut self.rows[i],
+            &job.operation_id,
+            job.turn_snapshot_seq,
+            turn,
+            finished.status,
+            &finished.reply,
+            finished
+                .handoffs
+                .iter()
+                .map(|h| h.seat_id.clone())
+                .collect(),
+            self.group.event_seq + 1,
+        ) else {
+            return Ok(());
+        };
+        let (name, source_seq) = self.sync_finished_row(
+            i,
+            turn_index,
+            job,
+            finished.status,
+            snapshot_seq,
+            &finished.reply,
+        )?;
+        self.record_late_turn_outcome(
+            job,
+            &name,
+            finished.stopped,
+            finished.outcome,
+            finished.reply,
+            finished.late_error,
+        )?;
+        self.reconcile_requests(Some(job))?;
+        self.wake_handoff_targets(job, &name, source_seq, finished.handoffs)
     }
+}
+
+struct TurnFinishOutcome {
+    reply: String,
+    stopped: bool,
+    outcome: BotGroupTurnStatus,
+    status: BotGroupTurnStatus,
+    late_error: Option<String>,
+    handoffs: Vec<tiechui_workspace::ReplyHandoffTarget>,
+}
+
+fn row_has_live_turn(row: &BotGroupMessage, seat_id: &str) -> bool {
+    row.turns.iter().any(|t| {
+        t.seat_id == seat_id
+            && matches!(
+                t.status,
+                BotGroupTurnStatus::Running | BotGroupTurnStatus::Waiting
+            )
+    })
+}
+
+fn record_delivered_peer_results<'a>(
+    delivered: &mut HashMap<&'a str, u64>,
+    row: &'a BotGroupMessage,
+    from: &str,
+) {
+    let Some(Notice::PeerResults {
+        seat_id,
+        request_ids,
+        ..
+    }) = &row.notice
+    else {
+        return;
+    };
+    if seat_id != from {
+        return;
+    }
+    let event = row
+        .turns
+        .first()
+        .map_or(row.event_seq, |t| t.snapshot_event_seq);
+    for id in request_ids {
+        delivered.entry(id.as_str()).or_insert(event);
+    }
+}
+
+fn is_undelivered_request(
+    row: &BotGroupMessage,
+    view: &RequestView,
+    from: &str,
+    delivered: &HashMap<&str, u64>,
+) -> bool {
+    if view.status == Status::Canceled {
+        return false;
+    }
+    if !matches!(&row.author, BotGroupAuthor::Seat { seat_id, .. } if seat_id == from) {
+        return false;
+    }
+    !delivered.get(row.id.as_str()).is_some_and(|&event| {
+        row.turns
+            .first()
+            .is_none_or(|turn| turn.snapshot_event_seq <= event)
+    })
+}
+
+fn request_status_label(status: Status) -> &'static str {
+    match status {
+        Status::Answered => "已回答",
+        Status::Done => "已完成",
+        Status::Blocked => "受阻",
+        Status::Unanswered => "未作答",
+        Status::Canceled | Status::Open => unreachable!(),
+    }
+}
+
+fn format_peer_results_line(request: &BotGroupMessage, view: &RequestView) -> String {
+    let kind = if request.intent == Some(Intent::Ask) {
+        "提问"
+    } else {
+        "交办"
+    };
+    let label = request_status_label(view.status);
+    let result = preview_result(view.result.as_deref().unwrap_or("（无文本回复）"))
+        .replace(['\r', '\n'], " ");
+    let name = request
+        .turns
+        .first()
+        .map(|t| t.seat_name.as_str())
+        .or(request.to.as_deref())
+        .unwrap_or_default();
+    format!("\n- {kind} · {name} · {label}：{result}")
 }
 
 pub(super) async fn update_in_progress(
