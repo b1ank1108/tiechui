@@ -83,7 +83,7 @@ async fn edit_room_snapshots<T: Send + 'static>(
     server: &Arc<Server>,
     group_id: String,
     thread_id: Option<String>,
-    stop: bool,
+    update_group: bool,
     edit: impl FnOnce(&mut RoomEdit<'_>) -> BotResult<T> + Send + 'static,
 ) -> Result<(BotGroupRecord, T, Vec<BotGroupMessage>), rpc::Error> {
     let mutex = server.bot_groups.group_mutex(&group_id);
@@ -95,7 +95,7 @@ async fn edit_room_snapshots<T: Send + 'static>(
         let result = groups.mutate_when(
             &group_id,
             None,
-            stop,
+            update_group,
             |group, _| {
                 let thread = tid.as_deref();
                 let members = room_members_slice(group, thread)?.to_vec();
@@ -117,12 +117,12 @@ async fn edit_room_snapshots<T: Send + 'static>(
                 }
                 Ok((out, room.changes))
             },
-            |(_, changes)| stop || !changes.snapshots.is_empty(),
+            |(_, changes)| update_group || !changes.snapshots.is_empty(),
         )?;
         Ok((result, all))
     })
     .await?;
-    if !stop && changes.snapshots.is_empty() {
+    if !update_group && changes.snapshots.is_empty() {
         return Ok((updated, out, Vec::new()));
     }
     interrupt_live_sessions(server, changes.interrupt).await;
@@ -140,7 +140,7 @@ async fn edit_room_snapshots<T: Send + 'static>(
             &bots,
         ));
     }
-    if stop {
+    if update_group {
         emit_group_event(
             server,
             &updated.id,
@@ -264,6 +264,7 @@ impl RoomEdit<'_> {
         let (held, paused) = root.map_or((false, false), |seq| self.budget(seq));
         let mut turn = build_queued_turn(
             &self.server.bot_groups,
+            self.group,
             member,
             bot,
             self.group.event_seq + 1,
@@ -327,7 +328,11 @@ impl RoomEdit<'_> {
         Ok(count)
     }
 
-    fn retry_turn(&mut self, operation_id: &str) -> BotResult<()> {
+    fn retry_turn(
+        &mut self,
+        operation_id: &str,
+        selection: Option<BotGroupModelOverride>,
+    ) -> BotResult<()> {
         let Some((row_index, turn_index)) = self.rows.iter().enumerate().find_map(|(ri, row)| {
             row.turns
                 .iter()
@@ -361,6 +366,10 @@ impl RoomEdit<'_> {
         if bot.paused {
             return Err(BotError::invalid("该 Bot 已暂停，请先恢复后再重试"));
         }
+        if let Some(selection) = selection {
+            self.group.model_overrides.insert(bot_id.clone(), selection);
+        }
+        let bot = effective_bot(self.group, bot.clone());
 
         let next_event_seq = self.group.event_seq.saturating_add(1);
         let retry_stop_gen =
@@ -370,12 +379,9 @@ impl RoomEdit<'_> {
         let row = &mut self.rows[row_index];
         {
             let turn = &mut row.turns[turn_index];
-            turn.bot_name = bot.name.clone();
-            turn.avatar = bot.avatar.clone();
-            turn.runtime = bot.runtime.clone();
-            turn.model = bot.model.clone();
-            turn.session_id = member.session_id.clone();
-            turn.session_path = member.session_path.clone();
+            set_turn_bot(turn, bot);
+            turn.session_id = member.session_id;
+            turn.session_path = member.session_path;
             turn.session_turn_id = None;
             turn.submission_id = None;
             turn.reply = None;
@@ -410,12 +416,16 @@ pub(super) async fn continue_root(server: &Arc<Server>, params: Value) -> Reply 
 pub(super) async fn retry_turn(server: &Arc<Server>, params: Value) -> Reply {
     super::super::bots::require_bots_enabled(server)?;
     let p: BotGroupRetryTurnParams = parse(params)?;
+    let selection = validated_model_override(server, p.runtime, p.model)?;
     let op_id = p.operation_id.clone();
-    let (group, (), emitted) =
-        edit_room_snapshots(server, p.group_id, p.thread_id, false, move |room| {
-            room.retry_turn(&p.operation_id)
-        })
-        .await?;
+    let (group, (), emitted) = edit_room_snapshots(
+        server,
+        p.group_id,
+        p.thread_id,
+        selection.is_some(),
+        move |room| room.retry_turn(&p.operation_id, selection),
+    )
+    .await?;
     let message = emitted
         .into_iter()
         .find(|m| m.turns.iter().any(|t| t.operation_id == op_id))
@@ -1090,6 +1100,7 @@ pub(super) async fn end_job(
     job: &QueuedTurnJob,
     status: BotGroupTurnStatus,
     error: Option<String>,
+    attempted_bot: Option<BotRecord>,
 ) {
     let job = job.clone();
     let _ = edit_room(
@@ -1112,6 +1123,9 @@ pub(super) async fn end_job(
                 return Ok(());
             }
             if turn.completed_at.is_none() {
+                if let Some(bot) = attempted_bot {
+                    set_turn_bot(turn, bot);
+                }
                 turn.status = status;
                 turn.error = error;
                 turn.completed_at = Some(tiechui_session::now_ms());
