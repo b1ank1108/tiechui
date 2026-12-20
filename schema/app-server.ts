@@ -158,6 +158,8 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
  */
 mention_spans?: Array<BotGroupMentionSpan>, refs?: Array<number>, intent?: BotGroupIntent | null, to?: string | null, ref_spans?: Array<BotGroupRefSpan>, request_view?: BotGroupRequestView | null, request_stop?: BotGroupRequestStop | null, worktree_session_ids?: Array<ThreadId>, notice?: BotGroupNotice | null, };
 
+export type BotGroupModelOverride = { runtime: string, model?: string | null, };
+
 export type BotGroupNotice = { "kind": "peer_results", bot_id: string, bot_name: string, request_ids: Array<string>, } | { "kind": "worktree", bot_id: string, bot_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
 
 export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
@@ -170,7 +172,7 @@ export type BotGroupRecord = { id: string, name: string, slug: string,
 /**
  * Computed dynamically from `$TIECHUI_HOME/bot-groups/<slug>`.
  */
-path: string, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, member_live: Array<BotGroupMemberLive>, created_at: number, updated_at: number, };
+path: string, members: Array<BotGroupMember>, model_overrides?: { [key in string]: BotGroupModelOverride }, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, member_live: Array<BotGroupMemberLive>, created_at: number, updated_at: number, };
 
 export type BotGroupRefSpan = { start: number, end: number, seq: number, };
 
@@ -184,13 +186,15 @@ export type BotGroupRequestStop = { "scope": "room", through_seq: number, } | { 
 
 export type BotGroupRequestView = { status: BotGroupRequestStatus, result?: string | null, late?: boolean, };
 
-export type BotGroupRetryTurnParams = { group_id: string, thread_id?: string | null, operation_id: string, };
+export type BotGroupRetryTurnParams = { group_id: string, thread_id?: string | null, operation_id: string, runtime?: string | null, model?: string | null, };
 
 export type BotGroupRetryTurnResult = { group: BotGroupRecord, message: BotGroupMessage, turn: BotGroupTurn, };
 
 export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, expected_wake?: Array<string> | null, content: Array<InputContent>, };
 
 export type BotGroupSendResult = { group: BotGroupRecord, message: BotGroupMessage, };
+
+export type BotGroupSetModelParams = { group_id: string, bot_id: string, runtime?: string | null, model?: string | null, };
 
 export type BotGroupStopParams = { group_id: string, thread_id?: string | null, bot_id?: string | null, };
 

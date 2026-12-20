@@ -312,6 +312,7 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
         id: "bg-1".into(),
         name: "Ops Room".into(),
         slug: "ops-room".into(),
+        model_overrides: Default::default(),
         members: vec![
             BotGroupMember {
                 bot_id: "bot-a".into(),
@@ -761,6 +762,7 @@ fn relocate_handles_long_path_hashed_session_dirs_and_profile_flag() {
         id: "bg-long".into(),
         name: "Long Group".into(),
         slug: "long-group".into(),
+        model_overrides: Default::default(),
         members: vec![
             BotGroupMember {
                 bot_id: "bot-long".into(),

@@ -131,6 +131,7 @@ impl BotGroupRegistry {
                 slug,
                 path: group_dir.clone(),
                 members,
+                model_overrides: BTreeMap::new(),
                 former_session_ids: Vec::new(),
                 threads: Vec::new(),
                 reply_mode: effective_mode,
@@ -231,6 +232,9 @@ fn find_mutable_group_checked(
 }
 
 fn persist_mutated_group(group: &mut BotGroupRecord, bump_revision: bool) -> BotResult<()> {
+    group
+        .model_overrides
+        .retain(|id, _| group.members.iter().any(|member| member.bot_id == *id));
     if bump_revision {
         group.revision = group.revision.saturating_add(1);
     }

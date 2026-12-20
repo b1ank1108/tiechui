@@ -1123,6 +1123,53 @@ async fn bot_groups_handoff_chain_silent_history_threads_revocation_and_doctor()
 }
 
 #[tokio::test]
+async fn seat_model_removed_member_loses_override() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_MODEL_MEMBER_HOME",
+        "app_server::bot_groups_tests::seat_model_removed_member_loses_override",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![]).await;
+    let (bot, group) = task_group(&mut client).await;
+    let method = "bots/groups/set_model";
+    let metadata = group.path.join("group.json");
+    let before = std::fs::read(&metadata).unwrap();
+    for invalid in [
+        json!({ "group_id": group.id, "bot_id": bot.id, "runtime": "unknown" }),
+        json!({ "group_id": group.id, "bot_id": bot.id, "model": "fixture/m1" }),
+    ] {
+        assert_eq!(
+            client.call(method, invalid).await.unwrap_err()["code"],
+            -32602
+        );
+    }
+    assert_eq!(std::fs::read(&metadata).unwrap(), before);
+    let params =
+        json!({ "group_id": group.id, "bot_id": bot.id, "runtime": "chui", "model": "fixture/m1" });
+    let updated: BotGroupRecord = client.call_ok(method, params.clone()).await;
+    assert_eq!(
+        updated.model_overrides[&bot.id].model.as_deref(),
+        Some("fixture/m1")
+    );
+    let remaining = [&group.members[0].bot_id, &group.members[2].bot_id];
+    let removed: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({ "group_id": group.id, "member_bot_ids": remaining }),
+        )
+        .await;
+    assert!(removed.model_overrides.is_empty());
+    let disk: Value = serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
+    assert!(disk.get("model_overrides").is_none());
+    assert_eq!(
+        client.call(method, params).await.unwrap_err()["code"],
+        -32602
+    );
+    client.close().await;
+}
+
+#[tokio::test]
 async fn bot_groups_follow_default_permission_mode_and_external_model_normalization() {
     assert_eq!(
         super::normalize_bot_model_for_session("codex", "o3"),

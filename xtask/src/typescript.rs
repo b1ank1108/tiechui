@@ -72,6 +72,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotGroupReadParams>();
         d.visit::<app::BotGroupReadResult>();
         d.visit::<app::BotGroupUpdateParams>();
+        d.visit::<app::BotGroupSetModelParams>();
         d.visit::<app::BotGroupCreateThreadParams>();
         d.visit::<app::BotGroupCreateThreadResult>();
         d.visit::<app::BotGroupDeleteThreadParams>();

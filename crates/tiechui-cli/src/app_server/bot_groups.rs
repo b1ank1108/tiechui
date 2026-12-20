@@ -16,11 +16,11 @@ use tiechui_protocol::app::{
     BotGroupCreateParams, BotGroupCreateThreadParams, BotGroupCreateThreadResult,
     BotGroupDeleteParams, BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind,
     BotGroupHandoffSource, BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMemberLive,
-    BotGroupMentionSpan, BotGroupMessage, BotGroupPreviewAudienceParams, BotGroupReadParams,
-    BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams, BotGroupSendParams,
-    BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus,
-    BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState,
-    validate_bot_group_name_str,
+    BotGroupMentionSpan, BotGroupMessage, BotGroupModelOverride, BotGroupPreviewAudienceParams,
+    BotGroupReadParams, BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams,
+    BotGroupSendParams, BotGroupSendResult, BotGroupSetModelParams, BotGroupStopParams,
+    BotGroupThread, BotGroupTurn, BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember,
+    BotGroupsChanged, BotRecord, LiveState, validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -69,6 +69,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "bots/groups/read"
             | "bots/groups/preview_audience"
             | "bots/groups/update"
+            | "bots/groups/set_model"
             | "bots/groups/create_thread"
             | "bots/groups/delete_thread"
             | "bots/groups/rename_thread"
@@ -88,6 +89,7 @@ async fn dispatch_group_crud(server: &Arc<Server>, method: &str, params: Value) 
         "bots/groups/read" => Some(read(server, params).await),
         "bots/groups/preview_audience" => Some(preview_audience(server, params).await),
         "bots/groups/update" => Some(update(server, params).await),
+        "bots/groups/set_model" => Some(set_model(server, params).await),
         "bots/groups/delete" => Some(delete_group(server, params).await),
         _ => None,
     }
@@ -914,6 +916,55 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     for (tid, msg) in diff.upserted_messages {
         emit_message_upserted(server, tid.as_deref(), updated.clone(), msg, &all_bots);
     }
+    publish_group_update(server, updated).await
+}
+
+#[cfg(feature = "workspace")]
+fn validated_model_override(
+    server: &Server,
+    runtime: Option<String>,
+    model: Option<String>,
+) -> Result<Option<BotGroupModelOverride>, rpc::Error> {
+    let Some(runtime) = runtime else {
+        return if model.is_some() {
+            Err(invalid("指定模型时必须提供 Runtime"))
+        } else {
+            Ok(None)
+        };
+    };
+    super::bots::validate_session_defaults(server, &runtime, model.as_deref(), None, None)?;
+    Ok(Some(BotGroupModelOverride { runtime, model }))
+}
+
+#[cfg(feature = "workspace")]
+async fn set_model(server: &Arc<Server>, params: Value) -> Reply {
+    super::bots::require_bots_enabled(server)?;
+    let p: BotGroupSetModelParams = parse(params)?;
+    let selection = validated_model_override(server, p.runtime, p.model)?;
+    let mutex = server.bot_groups.group_mutex(&p.group_id);
+    let _guard = mutex.lock().await;
+    let (mut updated, bots) = run_group_op(server, move |groups, bots| {
+        let all_bots = bots.list()?;
+        let (updated, ()) = groups.mutate(&p.group_id, None, true, |group, _| {
+            if !group.members.iter().any(|m| m.bot_id == p.bot_id) {
+                return Err(BotError::invalid("该 Bot 不在当前群聊中"));
+            }
+            if let Some(selection) = selection {
+                group.model_overrides.insert(p.bot_id, selection);
+            } else {
+                group.model_overrides.remove(&p.bot_id);
+            }
+            Ok(())
+        })?;
+        Ok((updated, all_bots))
+    })
+    .await?;
+    enrich_group_live_state(server, &mut updated, &bots);
+    publish_group_update(server, updated).await
+}
+
+#[cfg(feature = "workspace")]
+async fn publish_group_update(server: &Arc<Server>, updated: BotGroupRecord) -> Reply {
     emit_group_event(
         server,
         &updated.id,

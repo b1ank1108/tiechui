@@ -58,6 +58,49 @@ fn roster() -> Vec<BotGroupNamedMember> {
 }
 
 #[test]
+fn model_overrides_round_trip_and_follow_group_membership() {
+    use serde_json::{Value, json};
+
+    let temp = tempfile::tempdir().unwrap();
+    let reg = BotGroupRegistry::new(temp.path().join("home"));
+    let group = reg
+        .create(
+            "评审组",
+            vec![member("a", "s1"), member("b", "s2"), member("c", "s3")],
+            None,
+            None,
+        )
+        .unwrap();
+    let path = group.path.join("group.json");
+    let read_disk = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    let mut disk = read_disk();
+    assert!(disk.get("model_overrides").is_none());
+    disk["model_overrides"] = json!({
+        "a": { "runtime": "chui", "model": "local/beta" },
+        "b": { "runtime": "fake" }
+    });
+    fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+    let loaded = reg.get(&group.id).unwrap();
+    assert_eq!(
+        serde_json::to_value(&loaded).unwrap()["model_overrides"],
+        disk["model_overrides"]
+    );
+
+    let (updated, ()) = reg
+        .mutate(&group.id, None, true, |group, _| {
+            group.members.retain(|m| m.bot_id != "b");
+            Ok(())
+        })
+        .unwrap();
+    let expected = json!({ "a": { "runtime": "chui", "model": "local/beta" } });
+    assert_eq!(read_disk()["model_overrides"], expected);
+    assert_eq!(
+        serde_json::to_value(updated).unwrap()["model_overrides"],
+        expected
+    );
+}
+
+#[test]
 fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
