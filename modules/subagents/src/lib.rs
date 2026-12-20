@@ -230,11 +230,10 @@ impl RuntimeExtension for Service {
         let mut entries = apply_runtime_event(&mut state, event, branch);
         entries.extend(std::mem::take(&mut state.pending_entries));
         let mut events = Vec::new();
-        if matches!(event, RuntimeEvent::Extension { name, .. } if name == SUBAGENTS_EVENT) {
-            state.emitted = Some(state.revision);
-        } else if state.emitted != Some(state.revision) {
-            state.emitted = Some(state.revision);
-            events.push((SUBAGENTS_EVENT.into(), json!(state.view(false))));
+        let command_view =
+            matches!(event, RuntimeEvent::Extension { name, .. } if name == SUBAGENTS_EVENT);
+        if !command_view && state.emitted != Some(state.revision) {
+            events.push((SUBAGENTS_EVENT.into(), json!(state.take_view(false))));
         }
         drop(state);
         self.changed();

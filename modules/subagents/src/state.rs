@@ -233,7 +233,8 @@ impl State {
         ordered.chain(unindexed).collect::<Vec<_>>().into_iter()
     }
 
-    pub fn view(&self, open: bool) -> SubagentsView {
+    pub fn take_view(&mut self, open: bool) -> SubagentsView {
+        self.emitted = Some(self.revision);
         SubagentsView {
             records: self.ordered_records().cloned().collect(),
             open,
