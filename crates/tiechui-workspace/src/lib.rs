@@ -425,7 +425,6 @@ impl Workspace {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod terminal_resume_tests {
     use super::*;
     use std::time::{Duration, Instant};

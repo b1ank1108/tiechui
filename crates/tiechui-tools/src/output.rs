@@ -1183,7 +1183,6 @@ fn json_equivalent_at(left: &Value, right: &Value, depth: usize) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod json_eq_tests {
     use super::*;
     use serde_json::json;

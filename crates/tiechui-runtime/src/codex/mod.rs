@@ -321,7 +321,6 @@ async fn send_steer_outcome(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn watch_turn_start_timeout(
     shared: Arc<Shared>,
     events: mpsc::WeakSender<BackendEvent>,

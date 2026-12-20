@@ -1,8 +1,5 @@
-use std::io::Write;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
@@ -17,14 +14,11 @@ use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTaskPriority, ProjectTaskStatus, ProjectTaskStepInput,
     TaskScope,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::loopback;
+
 pub(crate) const TASK_CREDENTIAL_VERSION: u32 = 1;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TaskSessionCredential {
@@ -41,15 +35,6 @@ pub(crate) struct TaskLoopbackRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct TaskLoopbackResponse {
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +329,7 @@ pub(crate) async fn run(args: &ArgMatches) -> Result<(), String> {
     let cred = load_credential_from_env()?;
     let result = call_loopback(&cred, &action).await?;
     let rendered = render_cli_output(&action, &result, json_out)?;
-    write_stdout_line(&rendered)
+    loopback::write_stdout_line(&rendered)
 }
 
 fn opt_str(args: &ArgMatches, key: &str) -> Option<String> {
@@ -530,78 +515,22 @@ fn parse_cli_action(sub: &str, args: &ArgMatches) -> Result<(TaskAgentAction, bo
 }
 
 fn load_credential_from_env() -> Result<TaskSessionCredential, String> {
-    let raw = std::env::var(tiechui_runtime::TASK_CREDENTIAL_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| {
-            format!(
-                "{} is not set; `chui task` requires an active session task credential",
-                tiechui_runtime::TASK_CREDENTIAL_ENV
-            )
-        })?;
-    let path = Path::new(&raw);
-    verify_credential_file(path)?;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let cred: TaskSessionCredential = serde_json::from_str(&text)
-        .map_err(|e| format!("{}: invalid task session credential: {e}", path.display()))?;
-    validate_credential(cred)
-}
-
-fn verify_credential_file(path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "{}: expected a regular credential file",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(format!(
-                "{}: insecure credential permissions (expected 0600)",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_credential(cred: TaskSessionCredential) -> Result<TaskSessionCredential, String> {
-    if cred.version != TASK_CREDENTIAL_VERSION || cred.token.trim().is_empty() {
-        return Err("invalid or unsupported task session credential".into());
-    }
-    let addr: SocketAddr = cred
-        .endpoint
-        .parse()
-        .map_err(|e| format!("invalid task loopback endpoint {}: {e}", cred.endpoint))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!(
-            "refusing non-loopback task endpoint {}",
-            cred.endpoint
-        ));
-    }
+    let cred: TaskSessionCredential = loopback::load_credential_file(
+        tiechui_runtime::TASK_CREDENTIAL_ENV,
+        "`chui task` requires an active session task credential",
+        "task",
+    )?;
+    loopback::validate_credential_common(
+        cred.version,
+        TASK_CREDENTIAL_VERSION,
+        &cred.token,
+        &cred.endpoint,
+        "task",
+    )?;
     Ok(cred)
 }
 
 async fn call_loopback(
-    cred: &TaskSessionCredential,
-    action: &TaskAgentAction,
-) -> Result<Value, String> {
-    let addr: SocketAddr = cred
-        .endpoint
-        .parse()
-        .map_err(|e| format!("invalid endpoint: {e}"))?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "timed out connecting to chui app-server task endpoint".to_owned())?
-        .map_err(|e| format!("failed to connect to chui app-server task endpoint: {e}"))?;
-    exchange_loopback(stream, cred, action).await
-}
-
-async fn exchange_loopback(
-    stream: TcpStream,
     cred: &TaskSessionCredential,
     action: &TaskAgentAction,
 ) -> Result<Value, String> {
@@ -611,37 +540,7 @@ async fn exchange_loopback(
         method: method.to_owned(),
         params,
     };
-    let mut payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    payload.push('\n');
-    tokio::time::timeout(REQUEST_TIMEOUT, async move {
-        let (read_half, mut write_half) = stream.into_split();
-        write_half
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        write_half.flush().await.map_err(|e| e.to_string())?;
-        read_loopback_reply(read_half).await
-    })
-    .await
-    .map_err(|_| "task request timed out".to_owned())?
-}
-
-async fn read_loopback_reply(read_half: tokio::net::tcp::OwnedReadHalf) -> Result<Value, String> {
-    let mut reader = BufReader::new(read_half).take(MAX_RESPONSE_BYTES);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Err("chui app-server closed task connection without replying".into());
-    }
-    let resp: TaskLoopbackResponse =
-        serde_json::from_str(&line).map_err(|e| format!("invalid task response: {e}"))?;
-    if !resp.ok {
-        return Err(resp.error.unwrap_or_else(|| "task request rejected".into()));
-    }
-    Ok(resp.result.unwrap_or(Value::Null))
+    loopback::call_loopback(&cred.endpoint, &req, "task", "task").await
 }
 
 fn render_cli_output(
@@ -654,11 +553,6 @@ fn render_cli_output(
     } else {
         Ok(format_action_value(action, value))
     }
-}
-
-fn write_stdout_line(text: &str) -> Result<(), String> {
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{text}").map_err(|e| e.to_string())
 }
 
 pub(crate) fn format_action_value(action: &TaskAgentAction, value: &Value) -> String {
@@ -1200,7 +1094,6 @@ pub(crate) fn register_native_task_tools(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

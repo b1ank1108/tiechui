@@ -115,7 +115,6 @@ pub fn set_initial_title(session: &Path, title: &str) -> Result<bool, SessionErr
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

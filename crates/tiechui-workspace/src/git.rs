@@ -1024,7 +1024,6 @@ fn render_new_file_patch(rel: &str, text: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

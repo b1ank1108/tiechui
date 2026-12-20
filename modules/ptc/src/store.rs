@@ -1386,7 +1386,6 @@ fn create_private_temp(session_dir: &PrivateDir) -> Result<(File, String), ToolE
 }
 
 #[cfg(all(test, unix))]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::tests::TestTempDir;

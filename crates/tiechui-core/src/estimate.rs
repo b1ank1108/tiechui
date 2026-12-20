@@ -103,18 +103,29 @@ struct PendingUsage {
     tail_tokens: Option<u64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn update_message_anchor(
-    ctx: &AnchorContext<'_>,
+struct MessageAnchorInput<'a> {
     index: usize,
-    entry: &Entry,
-    message: &Message,
+    entry: &'a Entry,
+    message: &'a Message,
     stop_reason: Option<StopReason>,
     usage: Option<Usage>,
-    model: Option<&ModelRef>,
+    model: Option<&'a ModelRef>,
+}
+
+fn update_message_anchor(
+    ctx: &AnchorContext<'_>,
+    input: MessageAnchorInput<'_>,
     pending: &mut Option<PendingUsage>,
     anchor: &mut Option<(usize, Usage, UsageAnchorMeta)>,
 ) {
+    let MessageAnchorInput {
+        index,
+        entry,
+        message,
+        stop_reason,
+        usage,
+        model,
+    } = input;
     if message.role == Role::System {
         *anchor = None;
         *pending = None;
@@ -207,12 +218,14 @@ pub(super) fn anchored(ctx: &AnchorContext<'_>) -> Result<Option<u64>, String> {
                 ..
             } => update_message_anchor(
                 ctx,
-                index,
-                entry,
-                message,
-                *stop_reason,
-                *usage,
-                model.as_ref(),
+                MessageAnchorInput {
+                    index,
+                    entry,
+                    message,
+                    stop_reason: *stop_reason,
+                    usage: *usage,
+                    model: model.as_ref(),
+                },
                 &mut pending,
                 &mut anchor,
             ),

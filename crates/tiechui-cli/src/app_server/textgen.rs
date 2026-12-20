@@ -460,7 +460,8 @@ fn cancelled_error() -> rpc::Error {
     failure(REQUEST_CANCELLED_CODE, "request cancelled")
 }
 
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod tests {
     use super::*;
 

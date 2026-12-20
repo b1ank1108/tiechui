@@ -515,9 +515,7 @@ impl BotGroupEngine {
 #[cfg(feature = "workspace")]
 fn map_bot_err(error: BotError) -> rpc::Error {
     match error.kind {
-        BotErrorKind::InvalidInput | BotErrorKind::Conflict | BotErrorKind::VersionConflict => {
-            invalid(error.message)
-        }
+        BotErrorKind::InvalidInput | BotErrorKind::Conflict => invalid(error.message),
         BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -2394,17 +2392,30 @@ fn resolve_allowed_handoffs(
 }
 
 #[cfg(feature = "workspace")]
-#[allow(clippy::too_many_arguments)]
-fn apply_finished_turn_to_message(
-    msg: &mut BotGroupMessage,
-    operation_id: &str,
+struct FinishedTurnPatch<'a> {
+    operation_id: &'a str,
     turn_snapshot_seq: u64,
     finished_turn: Turn,
     final_status: BotGroupTurnStatus,
-    reply_text: &str,
+    reply_text: &'a str,
     handed_off: Vec<String>,
     completed_seq: u64,
+}
+
+#[cfg(feature = "workspace")]
+fn apply_finished_turn_to_message(
+    msg: &mut BotGroupMessage,
+    patch: FinishedTurnPatch<'_>,
 ) -> Option<usize> {
+    let FinishedTurnPatch {
+        operation_id,
+        turn_snapshot_seq,
+        finished_turn,
+        final_status,
+        reply_text,
+        handed_off,
+        completed_seq,
+    } = patch;
     let index = msg.turns.iter().position(|t| {
         !t.revoked && t.operation_id == operation_id && t.snapshot_event_seq == turn_snapshot_seq
     })?;

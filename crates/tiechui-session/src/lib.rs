@@ -16,7 +16,7 @@ use tiechui_model::{Content, Message, Role, StopReason};
 use tokio_util::sync::CancellationToken;
 
 pub use browse::{
-    Part, Summary, list_in, parse_leading_pasted_envelope, preview, read_header,
+    FileStamp, Part, Summary, list_in, parse_leading_pasted_envelope, preview, read_header,
     strip_pasted_text_envelopes, summaries, summaries_in, summaries_in_without_text,
     summaries_without_text,
 };

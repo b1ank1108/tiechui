@@ -439,7 +439,6 @@ pub fn extract_models(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

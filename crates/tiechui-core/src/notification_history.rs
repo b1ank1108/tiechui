@@ -57,7 +57,7 @@ fn replay_custom(
     true
 }
 
-fn notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn> {
+pub fn build_notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn> {
     let items = details
         .get("notifications")
         .and_then(|value| serde_json::from_value::<Vec<NotificationItem>>(value.clone()).ok())
@@ -72,6 +72,10 @@ fn notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn>
         TurnStatus::Completed
     };
     Some(new_turn(entry, status, vec![notice.into_item()]))
+}
+
+fn notification_turn(entry: &Entry, details: &serde_json::Value) -> Option<Turn> {
+    build_notification_turn(entry, details)
 }
 
 fn settle(

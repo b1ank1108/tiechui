@@ -644,7 +644,6 @@ pub fn validate_project_task_linked_sessions(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use serde_json::json;
 

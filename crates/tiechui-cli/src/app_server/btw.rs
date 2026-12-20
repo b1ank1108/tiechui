@@ -268,7 +268,6 @@ async fn await_btw_settle(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use std::sync::Mutex;
 

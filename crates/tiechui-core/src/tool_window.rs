@@ -1401,7 +1401,6 @@ pub(crate) fn render_availability_notice(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use tiechui_module_tool_search::ToolSearchModule;

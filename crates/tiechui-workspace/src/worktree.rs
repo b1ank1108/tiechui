@@ -1395,7 +1395,6 @@ fn utc_yyyymmdd(millis: u64) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

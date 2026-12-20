@@ -3,15 +3,18 @@
 
 mod agents;
 mod bot_groups;
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod bot_groups_tests;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod bots_tests;
 mod btw;
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod btw_tests;
 mod builtin_mcp;
 mod client;
@@ -33,10 +36,12 @@ mod subagents;
 mod subagents_tests;
 mod task_sessions;
 mod tasks;
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod tasks_tests;
 mod textgen;
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod textgen_tests;
 mod turns;
 mod usage;
@@ -45,7 +50,8 @@ mod usage_tests;
 mod visuals;
 #[cfg(feature = "workspace")]
 mod workspace;
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod worktree_tests;
 
 use std::collections::hash_map::RandomState;
@@ -5183,7 +5189,6 @@ fn append_unspoken_bot_worktree_sessions(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 pub(super) mod tests {
     use super::*;
     use tiechui_protocol::{Turn, TurnId, TurnStatus};

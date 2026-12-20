@@ -442,9 +442,9 @@ fn trust(home: &Path, cwd: &Path, arguments: &str) -> String {
     }
 }
 
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
+#[cfg(feature = "workspace")]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use std::path::Path;
 

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Command;

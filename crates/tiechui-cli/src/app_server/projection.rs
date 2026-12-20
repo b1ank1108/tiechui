@@ -897,7 +897,6 @@ fn build_deferred_tool_output_preview(output: &Value, is_error: bool, total_byte
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;

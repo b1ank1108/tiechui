@@ -204,7 +204,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn stdin_echo_guard_disables_and_restores_pty_echo() {
         use std::ffi::CStr;
         use std::io::{Read, Write};
@@ -279,7 +278,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn shell_resolution_prefers_bin_bash_then_executable_bash_on_path_then_sh() {
         let directory = tempfile::tempdir().unwrap();
         let bin_bash = directory.path().join("bin-bash");

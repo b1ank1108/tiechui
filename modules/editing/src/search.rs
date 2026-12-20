@@ -721,7 +721,6 @@ async fn grep(input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> 
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[tokio::test]

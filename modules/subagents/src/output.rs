@@ -439,7 +439,6 @@ pub fn prefix(text: &str, bytes: usize) -> String {
 }
 
 #[cfg(all(test, unix))]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};

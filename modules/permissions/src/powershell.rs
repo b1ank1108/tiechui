@@ -4879,7 +4879,6 @@ fn push_access(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

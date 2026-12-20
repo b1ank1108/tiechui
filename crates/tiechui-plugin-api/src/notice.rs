@@ -61,7 +61,6 @@ pub fn budget_for_window(context_window: Option<u64>) -> usize {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
