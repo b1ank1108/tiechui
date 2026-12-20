@@ -741,6 +741,39 @@ fn recalled_slash_commands_keep_browsing_history() {
 }
 
 #[test]
+fn recalled_mentions_and_skills_keep_browsing_history() {
+    let mut app = ready(60);
+    app.event(event(EventKind::ResourcesUpdated {
+        resources: vec![Resource {
+            id: "skill:alpha".into(),
+            kind: ResourceKind::Skill,
+            name: "alpha".into(),
+            description: "alpha skill".into(),
+            source: Some("user".into()),
+            search_terms: vec![],
+            manual: false,
+            reference: "/skills/alpha/SKILL.md".into(),
+            path: Some("/skills/alpha/SKILL.md".into()),
+        }],
+    }));
+    typed(&mut app, "older entry");
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "see @zz");
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "run $al");
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Enter));
+
+    app.key(key(KeyCode::Up));
+    assert_eq!(draft(&mut app), ["› run $al"]);
+    app.key(key(KeyCode::Up));
+    assert_eq!(draft(&mut app), ["› see @zz"]);
+    app.key(key(KeyCode::Up));
+    assert_eq!(draft(&mut app), ["› older entry"]);
+}
+
+#[test]
 fn stash_swaps_drafts_and_restores_after_a_temporary_submit() {
     let mut app = ready(40);
     app.paste("long draft");

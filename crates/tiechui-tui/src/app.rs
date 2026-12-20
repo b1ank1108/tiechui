@@ -2138,6 +2138,13 @@ impl App {
     }
 
     fn refresh_mention(&mut self) {
+        let recalled = self
+            .browsing
+            .is_some_and(|(_, revision)| revision == self.composer.revision());
+        if recalled {
+            self.mention = None;
+            return;
+        }
         let Some((range, query, skills)) = self.composer.resource_token() else {
             self.mention = None;
             self.dismissed = None;

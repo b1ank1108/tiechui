@@ -298,8 +298,9 @@ impl ClaudeBackend {
         let run = self.spawn_process(start).await?;
         let run = self.handshake(run, start).await?;
         let applied = if self.catalogue.lock().has_ultracode_candidate() {
-            let id = self.next_request_id();
-            self.probe_settings(&run, id).await
+            let first_id = self.next_request_id();
+            let retry_id = self.next_request_id();
+            self.probe_settings(&run, first_id, retry_id).await
         } else {
             wire::AppliedSettings::default()
         };
@@ -313,21 +314,52 @@ impl ClaudeBackend {
         Ok(run)
     }
 
-    async fn probe_settings(&self, run: &Run, id: String) -> wire::AppliedSettings {
-        self.read_settings(run, id).await.unwrap_or_else(|error| {
-            debug(&error);
-            wire::AppliedSettings::default()
-        })
+    async fn probe_settings(
+        &self,
+        run: &Run,
+        first_id: String,
+        retry_id: String,
+    ) -> wire::AppliedSettings {
+        match self.read_settings_raw(run, first_id).await {
+            Ok(applied) => applied,
+            Err(first) if is_unsupported_get_settings(&first) => {
+                debug(&first.message);
+                wire::AppliedSettings::default()
+            }
+            Err(first) => {
+                debug(&format!(
+                    "get_settings failed once ({}); retrying",
+                    first.message
+                ));
+                match self.read_settings_raw(run, retry_id).await {
+                    Ok(applied) => applied,
+                    Err(second) => {
+                        eprintln!(
+                            "chui claude: warning: get_settings probe failed after retry: {}",
+                            second.message
+                        );
+                        wire::AppliedSettings::default()
+                    }
+                }
+            }
+        }
     }
 
     async fn read_settings(&self, run: &Run, id: String) -> Result<wire::AppliedSettings, String> {
-        let reply = self
-            .ask(run, id, json!({"subtype":"get_settings"}))
+        self.read_settings_raw(run, id)
             .await
-            .map_err(|refusal| refusal.message)?;
+            .map_err(|err| err.message)
+    }
+
+    async fn read_settings_raw(
+        &self,
+        run: &Run,
+        id: String,
+    ) -> Result<wire::AppliedSettings, Refusal> {
+        let reply = self.ask(run, id, json!({"subtype":"get_settings"})).await?;
         serde_json::from_value::<wire::Settings>(reply)
             .map(|settings| settings.applied)
-            .map_err(|error| format!("claude get_settings: {error}"))
+            .map_err(|error| Refusal::from(format!("claude get_settings: {error}")))
     }
 
     async fn update_availability(&self, available: bool) {
@@ -954,8 +986,11 @@ impl Backend for ClaudeBackend {
             .find_model(model)
             .is_some_and(wire::Model::supports_ultracode)
         {
-            let id = self.next_request_id();
-            let applied = self.probe_settings(self.running()?, id).await;
+            let first_id = self.next_request_id();
+            let retry_id = self.next_request_id();
+            let applied = self
+                .probe_settings(self.running()?, first_id, retry_id)
+                .await;
             self.update_availability(applied.available()).await;
             if self.effort.as_deref() != Some("off") {
                 self.effort = applied.selection();
@@ -998,6 +1033,13 @@ fn effort_request(effort: Option<&str>, leaving_ultracode: bool) -> Value {
 /// `None` lifts the cap: Claude goes back to the thinking it was started with.
 fn thinking_cap(tokens: Option<u64>) -> Value {
     json!({"subtype": "set_max_thinking_tokens", "max_thinking_tokens": tokens})
+}
+
+fn is_unsupported_get_settings(refusal: &Refusal) -> bool {
+    let msg = refusal.message.to_ascii_lowercase();
+    msg.contains("unsupported")
+        || msg.contains("unknown control")
+        || msg.contains("unknown subtype")
 }
 
 fn model_refused(model: &str, refusal: Refusal) -> String {

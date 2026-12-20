@@ -407,12 +407,10 @@ pub(crate) async fn emit(host: &dyn CommandHost, event: BtwEvent) -> Result<(), 
     .await
 }
 pub(crate) fn clamp(level: ThinkingLevel, model: &ModelInfo) -> ThinkingLevel {
-    model
-        .thinking_levels
-        .iter()
-        .copied()
-        .rfind(|candidate| *candidate as u8 <= level as u8)
-        .unwrap_or(ThinkingLevel::Off)
+    if model.thinking_levels.is_empty() {
+        return ThinkingLevel::Off;
+    }
+    level.clamp(&model.thinking_levels)
 }
 fn text(text: String) -> Content {
     Content::Text { text, opaque: None }

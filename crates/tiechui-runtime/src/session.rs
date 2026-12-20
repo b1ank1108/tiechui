@@ -367,26 +367,18 @@ async fn configure_options(
     Ok(requested)
 }
 
-/// Opens or creates the session file, starts the backend's thread (resuming the one the file
-/// names) and runs the session until `shutdown` is cancelled, its submissions close or the
-/// backend goes away.
-pub async fn open_session(
+struct ResumePoint {
+    stored_thread: Option<String>,
+    resume: Option<String>,
+    resume_at: Option<history::NativeTurn>,
+}
+
+fn select_resume_point(
+    store: &SessionStore,
     runtime: &str,
-    capabilities: RuntimeCapabilities,
-    mut backend: Box<dyn Backend>,
-    config: SessionConfig,
-    shutdown: CancellationToken,
-) -> Result<Opened, String> {
-    let (store, visuals) = open_runtime_store(runtime, &config, &shutdown).await?;
-    let path = store.path().to_owned();
-    let cwd = store.header().cwd.clone();
-    let id = store.header().id.clone();
-    let queue = InputQueue::restore(&store)?;
-    let stored_thread = history::external_id_for(&store, runtime);
-    let origin = match &config.open {
-        Open::From { origin, .. } => Some(origin),
-        _ => None,
-    };
+    origin: Option<&SessionOrigin>,
+) -> ResumePoint {
+    let stored_thread = history::external_id_for(store, runtime);
     let (resume, resume_at) = match origin {
         Some(SessionOrigin::Fork { thread_id, source }) => {
             (Some(thread_id.clone()), source.clone())
@@ -396,9 +388,31 @@ pub async fn open_session(
             stored_thread.clone(),
             stored_thread
                 .as_deref()
-                .and_then(|thread| history::pending_revert(&store, thread)),
+                .and_then(|thread| history::pending_revert(store, thread)),
         ),
     };
+    ResumePoint {
+        stored_thread,
+        resume,
+        resume_at,
+    }
+}
+
+struct LaunchInputs {
+    is_subagent: bool,
+    is_new: bool,
+    requested_model: Option<String>,
+    stored_options: RuntimeOptions,
+    requested_mode: Option<&'static str>,
+    effective_mode: String,
+    persist_initial_mode: bool,
+}
+
+fn prepare_launch_inputs(
+    store: &SessionStore,
+    runtime: &str,
+    config: &SessionConfig,
+) -> LaunchInputs {
     let is_subagent = matches!(config.open, Open::Subagent { .. });
     let is_new =
         matches!(config.open, Open::New { .. }) || (is_subagent && store.entries().is_empty());
@@ -408,35 +422,41 @@ pub async fn open_session(
         .map(|m| strip_runtime_prefix(runtime, m))
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
-        .or_else(|| history::stored_model(&store, runtime));
-    let stored_options = history::stored_options(&store, runtime).unwrap_or_default();
-    let stored_mode = tiechui_session::stored_permission_mode(&store);
+        .or_else(|| history::stored_model(store, runtime));
+    let stored_options = history::stored_options(store, runtime).unwrap_or_default();
+    let stored_mode = tiechui_session::stored_permission_mode(store);
     let explicit_mode = config
         .mode
         .as_deref()
         .map(|mode| tiechui_session::normalize_permission_mode(mode).unwrap_or("rules"));
     let requested_mode = explicit_mode.or(stored_mode);
-    let effective_mode = requested_mode.unwrap_or("rules").to_owned();
-    let persist_initial_mode = explicit_mode.is_some() && explicit_mode != stored_mode;
-    let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
-    let (plan_tx, mcp_plans) = mpsc::channel(1);
-    let builtin_mcp = match config.mcp_hook.as_ref() {
-        Some(hook) => (hook.0)(&id, &cwd, visuals.as_ref(), plan_tx)?,
-        None => None,
-    };
-    let (mut started, backend_events) = match backend
-        .start(StartParams {
-            cwd: cwd.clone(),
-            visuals: visuals.clone(),
-            model: requested_model.clone(),
-            mode: requested_mode.map(str::to_owned),
-            resume: resume.clone(),
-            resume_at,
-            env,
-            builtin_mcp,
-        })
-        .await
-    {
+    LaunchInputs {
+        is_subagent,
+        is_new,
+        requested_model,
+        stored_options,
+        requested_mode,
+        effective_mode: requested_mode.unwrap_or("rules").to_owned(),
+        persist_initial_mode: explicit_mode.is_some() && explicit_mode != stored_mode,
+    }
+}
+
+struct StartedBackend {
+    started: Started,
+    backend_events: mpsc::Receiver<BackendEvent>,
+    thread_options: RuntimeOptions,
+    requested_options: RuntimeOptions,
+}
+
+async fn start_and_configure_backend(
+    runtime: &str,
+    backend: &mut dyn Backend,
+    origin: Option<&SessionOrigin>,
+    config: &SessionConfig,
+    params: StartParams,
+    stored_options: &RuntimeOptions,
+) -> Result<StartedBackend, String> {
+    let (mut started, backend_events) = match backend.start(params).await {
         Ok(started) => started,
         Err(error) => {
             backend.shutdown().await;
@@ -449,9 +469,9 @@ pub async fn open_session(
     }
     let thread_options = started.runtime_options.clone();
     let requested_options = match configure_options(
-        &mut *backend,
+        backend,
         &mut started,
-        &stored_options,
+        stored_options,
         config.runtime_options.as_ref(),
     )
     .await
@@ -468,21 +488,27 @@ pub async fn open_session(
         backend.shutdown().await;
         return Err(error);
     }
-    let (events, receiver, state) = EventBus::new_with_receipts(EVENT_CAPACITY);
-    let (submissions, ops) = mpsc::channel(64);
-    let (history, history_requests) = branch::channel();
-    let model_ref = ModelRef {
-        provider: runtime.to_owned(),
-        model: ModelId(started.model.id.clone()),
-    };
-    let (context, total) = history::usage(&store);
-    let tracks_turn_end = history::tracks_turn_end(&store);
-    let initial_models = vec![started.model.clone()];
-    let persist_initial_model = requested_model.is_some_and(|m| is_new || m != started.model.id);
-    let end_snapshots = SnapshotWaiter::default();
-    let background_work = Arc::new(AtomicBool::new(false));
+    Ok(StartedBackend {
+        started,
+        backend_events,
+        thread_options,
+        requested_options,
+    })
+}
+
+fn select_handoff_state(
+    store: &SessionStore,
+    runtime: &str,
+    origin: Option<&SessionOrigin>,
+    resume: Option<&str>,
+    started: &Started,
+) -> (
+    Option<String>,
+    Option<RuntimeHandoff>,
+    Option<RuntimeHandoff>,
+) {
     let initial_switch = origin.and_then(|_| {
-        let from = tiechui_session::stored_runtime(&store)
+        let from = tiechui_session::stored_runtime(store)
             .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.to_owned());
         (from != runtime).then_some(from)
     });
@@ -498,12 +524,12 @@ pub async fn open_session(
         Some(SessionOrigin::Handoff { from_thread_id, .. }) => {
             Some((runtime, Some(from_thread_id.as_str()), false))
         }
-        None if resume.is_some() && !started.resumed => Some((runtime, resume.as_deref(), false)),
+        None if resume.is_some() && !started.resumed => Some((runtime, resume, false)),
         _ => None,
     };
     let (initial_handoff, pending_handoff) = if let Some((from, thread, resumed)) = handoff_from {
         let handoff = crate::handoff::build_handoff(
-            &store,
+            store,
             from,
             thread,
             runtime,
@@ -512,14 +538,156 @@ pub async fn open_session(
         );
         (handoff, None)
     } else {
-        let pending = crate::handoff::pending_handoff_for(&store, runtime, &started.external_id);
+        let pending = crate::handoff::pending_handoff_for(store, runtime, &started.external_id);
         (None, pending)
     };
+    (initial_switch, initial_handoff, pending_handoff)
+}
+
+struct SessionAssembly {
+    runtime: String,
+    capabilities: RuntimeCapabilities,
+    backend: Box<dyn Backend>,
+    config: SessionConfig,
+    shutdown: CancellationToken,
+    store: SessionStore,
+    visuals: Option<tiechui_session::SessionVisuals>,
+    queue: InputQueue,
+    mcp_plans: mpsc::Receiver<McpPlanRequest>,
+    launch: LaunchInputs,
+    stored_thread: Option<String>,
+    had_resume: bool,
+    replay_on_start: bool,
+    started_backend: StartedBackend,
+    initial_switch: Option<String>,
+    initial_handoff: Option<RuntimeHandoff>,
+    pending_handoff: Option<RuntimeHandoff>,
+}
+
+/// Opens or creates the session file, starts the backend's thread (resuming the one the file
+/// names) and runs the session until `shutdown` is cancelled, its submissions close or the
+/// backend goes away.
+pub async fn open_session(
+    runtime: &str,
+    capabilities: RuntimeCapabilities,
+    mut backend: Box<dyn Backend>,
+    config: SessionConfig,
+    shutdown: CancellationToken,
+) -> Result<Opened, String> {
+    let (store, visuals) = open_runtime_store(runtime, &config, &shutdown).await?;
+    let cwd = store.header().cwd.clone();
+    let id = store.header().id.clone();
+    let queue = InputQueue::restore(&store)?;
+    let origin = match &config.open {
+        Open::From { origin, .. } => Some(origin),
+        _ => None,
+    };
+    let resume_point = select_resume_point(&store, runtime, origin);
+    let launch = prepare_launch_inputs(&store, runtime, &config);
+    let env = resolve_start_env(config.env_hook.as_ref(), &id, &cwd)?;
+    let (plan_tx, mcp_plans) = mpsc::channel(1);
+    let builtin_mcp = config
+        .mcp_hook
+        .as_ref()
+        .map(|hook| (hook.0)(&id, &cwd, visuals.as_ref(), plan_tx))
+        .transpose()?
+        .flatten();
+    let start_params = StartParams {
+        cwd: cwd.clone(),
+        visuals: visuals.clone(),
+        model: launch.requested_model.clone(),
+        mode: launch.requested_mode.map(str::to_owned),
+        resume: resume_point.resume.clone(),
+        resume_at: resume_point.resume_at,
+        env,
+        builtin_mcp,
+    };
+    let started_backend = start_and_configure_backend(
+        runtime,
+        &mut *backend,
+        origin,
+        &config,
+        start_params,
+        &launch.stored_options,
+    )
+    .await?;
+    let (initial_switch, initial_handoff, pending_handoff) = select_handoff_state(
+        &store,
+        runtime,
+        origin,
+        resume_point.resume.as_deref(),
+        &started_backend.started,
+    );
     let replay_on_start = origin.is_some();
-    let resume_failed = resume.is_some() && !started.resumed;
+    Ok(spawn_opened_session(SessionAssembly {
+        runtime: runtime.to_owned(),
+        capabilities,
+        backend,
+        config,
+        shutdown,
+        store,
+        visuals,
+        queue,
+        mcp_plans,
+        launch,
+        stored_thread: resume_point.stored_thread,
+        had_resume: resume_point.resume.is_some(),
+        replay_on_start,
+        started_backend,
+        initial_switch,
+        initial_handoff,
+        pending_handoff,
+    }))
+}
+
+fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
+    let SessionAssembly {
+        runtime,
+        capabilities,
+        backend,
+        config,
+        shutdown,
+        store,
+        visuals,
+        queue,
+        mcp_plans,
+        launch,
+        stored_thread,
+        had_resume,
+        replay_on_start,
+        started_backend,
+        initial_switch,
+        initial_handoff,
+        pending_handoff,
+    } = assembly;
+    let path = store.path().to_owned();
+    let cwd = store.header().cwd.clone();
+    let id = store.header().id.clone();
+    let (events, receiver, state) = EventBus::new_with_receipts(EVENT_CAPACITY);
+    let (submissions, ops) = mpsc::channel(64);
+    let (history, history_requests) = branch::channel();
+    let StartedBackend {
+        started,
+        backend_events,
+        thread_options,
+        requested_options,
+    } = started_backend;
+    let model_ref = ModelRef {
+        provider: runtime.clone(),
+        model: ModelId(started.model.id.clone()),
+    };
+    let (context, total) = history::usage(&store);
+    let tracks_turn_end = history::tracks_turn_end(&store);
+    let initial_models = vec![started.model.clone()];
+    let persist_initial_model = launch
+        .requested_model
+        .is_some_and(|m| launch.is_new || m != started.model.id);
+    let end_snapshots = SnapshotWaiter::default();
+    let background_work = Arc::new(AtomicBool::new(false));
+    let resume_failed = had_resume && !started.resumed;
     let external_id = started.external_id.clone();
     let session = Session {
-        runtime: runtime.to_owned(),
+        runtime,
         capabilities,
         backend,
         startup_events: backend_events.len(),
@@ -528,11 +696,11 @@ pub async fn open_session(
         mcp_plans,
         store: Some(store),
         path: path.clone(),
-        mode: effective_mode,
-        persist_initial_mode,
-        persist_initial_options: requested_options != stored_options,
+        mode: launch.effective_mode,
+        persist_initial_mode: launch.persist_initial_mode,
+        persist_initial_options: requested_options != launch.stored_options,
         requested_options,
-        accepted_options: options::matching_preferences(&stored_options, &thread_options),
+        accepted_options: options::matching_preferences(&launch.stored_options, &thread_options),
         thread_options,
         started,
         models: initial_models,
@@ -566,14 +734,14 @@ pub async fn open_session(
         cwd: cwd.clone(),
         cancel: shutdown.clone(),
         end_snapshots: end_snapshots.clone(),
-        is_subagent,
+        is_subagent: launch.is_subagent,
         compaction: idle_compaction::State::default(),
         idle_compaction: config.idle_compaction,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
     let task = tokio::spawn(session.run(ops, shutdown));
-    Ok(Opened {
+    Opened {
         history,
         initial_handoff,
         visuals,
@@ -589,7 +757,7 @@ pub async fn open_session(
         cwd,
         end_snapshots,
         background_work,
-    })
+    }
 }
 
 mod turn_state {

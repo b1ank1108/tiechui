@@ -30,6 +30,8 @@ const REQUEST_CANCELLED_CODE: i64 = -32800;
 pub(super) struct CancelRegistry {
     by_rpc: HashMap<(u64, String), CancellationToken>,
     by_request_id: HashMap<String, (u64, CancellationToken)>,
+    #[cfg(feature = "workspace")]
+    finished_rpc: VecDeque<(u64, String)>,
     pre_cancelled_rpc: VecDeque<(u64, String)>,
     #[cfg(feature = "workspace")]
     pre_cancelled: VecDeque<String>,
@@ -74,6 +76,7 @@ impl CancelRegistry {
     ) -> CancellationToken {
         let token = parent.child_token();
         let key = (client_id, rpc_key(rpc_id));
+        take_queued(&mut self.finished_rpc, &key);
         let pre_rpc = take_queued(&mut self.pre_cancelled_rpc, &key);
         let pre_req =
             request_id.is_some_and(|id| take_queued(&mut self.pre_cancelled, &id.to_owned()));
@@ -91,7 +94,10 @@ impl CancelRegistry {
 
     #[cfg(feature = "workspace")]
     pub(super) fn finish(&mut self, client_id: u64, rpc_id: &Id, request_id: Option<&str>) {
-        self.by_rpc.remove(&(client_id, rpc_key(rpc_id)));
+        let key = (client_id, rpc_key(rpc_id));
+        if self.by_rpc.remove(&key).is_some() {
+            push_bounded(&mut self.finished_rpc, key);
+        }
         if let Some(req_id) = request_id {
             self.by_request_id.remove(req_id);
         }
@@ -110,12 +116,18 @@ impl CancelRegistry {
         let key = (client_id, rpc_key(rpc_id));
         if let Some(token) = self.by_rpc.remove(&key) {
             token.cancel();
-        } else {
-            push_bounded(&mut self.pre_cancelled_rpc, key);
+            return;
         }
+        #[cfg(feature = "workspace")]
+        if take_queued(&mut self.finished_rpc, &key) {
+            return;
+        }
+        push_bounded(&mut self.pre_cancelled_rpc, key);
     }
 
     pub(super) fn remove_client(&mut self, client_id: u64) {
+        #[cfg(feature = "workspace")]
+        self.finished_rpc.retain(|(owner, _)| *owner != client_id);
         self.pre_cancelled_rpc
             .retain(|(owner, _)| *owner != client_id);
         self.by_rpc.retain(|(owner, _), token| {
@@ -436,4 +448,35 @@ fn prepare_commit_job(
 #[cfg(feature = "workspace")]
 fn cancelled_error() -> rpc::Error {
     failure(REQUEST_CANCELLED_CODE, "request cancelled")
+}
+
+#[cfg(all(test, feature = "workspace"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_cancel_after_finish_does_not_poison_reused_rpc_id() {
+        let mut reg = CancelRegistry::default();
+        let root = CancellationToken::new();
+        let rpc_id = Id::Number(42);
+
+        let first = reg.register(1, &rpc_id, Some("req-1"), &root);
+        assert!(!first.is_cancelled());
+        reg.finish(1, &rpc_id, Some("req-1"));
+
+        // Late $/cancelRequest for the already-finished rpc_id must be ignored.
+        reg.cancel_rpc(1, &rpc_id);
+
+        let second = reg.register(1, &rpc_id, Some("req-2"), &root);
+        assert!(
+            !second.is_cancelled(),
+            "reused rpc_id must not be pre-cancelled by a stale late cancel"
+        );
+
+        // A genuine early cancel before registration still cancels the upcoming rpc_id.
+        let early_id = Id::Number(99);
+        reg.cancel_rpc(1, &early_id);
+        let early = reg.register(1, &early_id, None, &root);
+        assert!(early.is_cancelled());
+    }
 }
