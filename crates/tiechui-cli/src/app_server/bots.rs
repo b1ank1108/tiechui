@@ -171,6 +171,7 @@ pub(super) async fn maybe_complete_first_run(
     let cwd = cwd.to_path_buf();
     let thread_id = thread.clone();
     let ws = server.workspace.clone();
+    let groups = server.bot_groups.clone();
     let exe = resolve_chui_exe();
     let flipped = tokio::task::spawn_blocking(move || {
         let Some(bot) = tiechui_workspace::bot_for_cwd(&home, &cwd) else {
@@ -179,11 +180,7 @@ pub(super) async fn maybe_complete_first_run(
         if !bot.first_run {
             return false;
         }
-        let is_group_session = tiechui_workspace::BotGroupRegistry::new(home.clone())
-            .all_group_session_ids()
-            .ok()
-            .is_some_and(|ids| ids.contains(&thread_id));
-        if is_group_session {
+        if groups.group_session_ids(&home).contains(&thread_id) {
             return false;
         }
         let is_main =
@@ -276,20 +273,44 @@ fn validate_update_target(
 }
 
 #[cfg(feature = "workspace")]
+fn bot_settings_changed(before: &BotRecord, after: &BotRecord) -> bool {
+    before.name != after.name
+        || before.runtime != after.runtime
+        || before.model != after.model
+        || before.thinking != after.thinking
+        || before.runtime_options != after.runtime_options
+        || before.permission_mode != after.permission_mode
+}
+
+#[cfg(feature = "workspace")]
+async fn persist_bot_update(
+    server: &Server,
+    params: BotUpdateParams,
+) -> Result<BotRecord, rpc::Error> {
+    let exe = resolve_chui_exe();
+    let groups = server.bot_groups.clone();
+    let home = server.home.clone();
+    run_bot_op(server, move |bots| {
+        if let Some(Some(id)) = &params.chat_session_id
+            && groups.group_session_ids(&home).contains(id)
+        {
+            return Err(tiechui_workspace::BotError::invalid(
+                "群聊席位会话不能设为 Bot 主对话",
+            ));
+        }
+        bots.update(&params, &exe)
+    })
+    .await
+}
+
+#[cfg(feature = "workspace")]
 async fn update(server: &Arc<Server>, params: Value) -> Reply {
     let params: BotUpdateParams = parse(params)?;
     let _guard = server.bots_lock.lock().await;
     let old_bot = load_bot(server, &params.bot_id).await?;
     validate_update_target(server, &old_bot, &params)?;
-    let exe = resolve_chui_exe();
-    let updated = run_bot_op(server, move |bots| bots.update(&params, &exe)).await?;
-    let settings_changed = old_bot.name != updated.name
-        || old_bot.runtime != updated.runtime
-        || old_bot.model != updated.model
-        || old_bot.thinking != updated.thinking
-        || old_bot.runtime_options != updated.runtime_options
-        || old_bot.permission_mode != updated.permission_mode;
-    if settings_changed {
+    let updated = persist_bot_update(server, params).await?;
+    if bot_settings_changed(&old_bot, &updated) {
         server
             .bot_sessions
             .mark_context_dirty(&updated.id, super::bot_sessions::BotContextChange::Settings);
@@ -563,25 +584,32 @@ async fn create_main_chat_session(
 #[cfg(feature = "workspace")]
 pub(super) fn create_bot_member_session(
     home: &Path,
-    bot: &BotRecord,
+    seat: &super::bot_groups::SeatProfile,
     title: &str,
+    opening: Option<&super::bot_groups::SeatSessions>,
     cancel: &CancellationToken,
 ) -> Result<(ThreadId, String), String> {
-    let mut store = SessionStore::create_for_runtime(
-        home,
-        &bot.path,
-        super::requested_runtime(Some(&bot.runtime)),
-        false,
-        cancel,
-    )
+    let create = || {
+        SessionStore::create_for_runtime(
+            home,
+            &seat.cwd,
+            super::requested_runtime(Some(&seat.runtime)),
+            false,
+            cancel,
+        )
+    };
+    let mut store = match opening {
+        Some(sessions) => sessions.create(create),
+        None => create(),
+    }
     .map_err(|e| e.to_string())?;
     seed_session_defaults(
         &mut store,
-        &bot.runtime,
-        bot.model.as_deref(),
-        bot.thinking,
-        bot.runtime_options.as_ref(),
-        bot.permission_mode.as_deref(),
+        &seat.runtime,
+        seat.model.as_deref(),
+        seat.thinking,
+        seat.runtime_options.as_ref(),
+        seat.permission_mode.as_deref(),
         cancel,
     )?;
     tiechui_session::update_meta(store.path(), |meta| {
@@ -829,9 +857,11 @@ pub(super) async fn list_bot_sessions(
     let bot_dir = bot.path.clone();
     let chat_id = bot.chat_session_id.clone();
     let live_sessions = snapshot_live_bot_sessions(server, &bot_dir);
+    let groups = server.bot_groups.clone();
     let listed = blocking(move |cancel| {
         collect_bot_summaries(
             &home,
+            &groups,
             &bot_dir,
             chat_id.as_ref(),
             &live_sessions,
@@ -846,6 +876,7 @@ pub(super) async fn list_bot_sessions(
 #[cfg(feature = "workspace")]
 fn collect_bot_summaries(
     home: &Path,
+    groups: &super::bot_groups::BotGroupEngine,
     bot_dir: &Path,
     chat_id: Option<&ThreadId>,
     live_sessions: &[LiveBotSession],
@@ -864,24 +895,18 @@ fn collect_bot_summaries(
         .iter()
         .map(|s| (s.thread_id.clone(), s.state))
         .collect();
-    let group_sessions = tiechui_workspace::BotGroupRegistry::new(home.to_path_buf())
-        .all_group_session_ids()
-        .unwrap_or_default();
-    let mut seen = HashSet::new();
+    let mut seen = groups.group_session_ids(home);
     let mut out = Vec::new();
     for summary in persisted {
         let item = summary_from_persisted(summary, &live_map);
-        seen.insert(item.thread_id.clone());
-        if chat_id != Some(&item.thread_id) && group_sessions.contains(&item.thread_id) {
-            continue;
+        if seen.insert(item.thread_id.clone()) {
+            out.push(item);
         }
-        out.push(item);
     }
     let unspoken_ctx = UnspokenSessionsCtx {
         home,
         bot_dir,
         chat_id,
-        group_sessions: &group_sessions,
         cancel,
     };
     append_unspoken_sessions(&unspoken_ctx, live_sessions, &mut seen, &mut out);
@@ -895,7 +920,6 @@ struct UnspokenSessionsCtx<'a> {
     home: &'a Path,
     bot_dir: &'a Path,
     chat_id: Option<&'a ThreadId>,
-    group_sessions: &'a HashSet<ThreadId>,
     cancel: &'a CancellationToken,
 }
 
@@ -908,8 +932,6 @@ fn append_unspoken_sessions(
 ) {
     for live in live_sessions {
         if seen.insert(live.thread_id.clone())
-            && (ctx.chat_id == Some(&live.thread_id)
-                || !ctx.group_sessions.contains(&live.thread_id))
             && let Some(item) = summary_from_header_file(&live.path, Some(live.state), ctx.cancel)
         {
             out.push(item);

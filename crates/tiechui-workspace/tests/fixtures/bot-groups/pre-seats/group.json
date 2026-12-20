@@ -1,0 +1,24 @@
+{
+  "id": "bg-old",
+  "name": "评审组",
+  "slug": "review",
+  "members": [
+    {"bot_id":"a","session_id":"s-a","session_path":"/tmp/s-a.jsonl","cursor_event_seq":5},
+    {"bot_id":"b","session_id":"s-b","session_path":"/tmp/s-b.jsonl","stopped_through_seq":9}
+  ],
+  "threads": [{
+    "id": "build",
+    "title": "构建",
+    "members": [
+      {"bot_id":"a","session_id":"build-a","session_path":"/tmp/build-a.jsonl"},
+      {"bot_id":"b","session_id":"build-b","session_path":"/tmp/build-b.jsonl"}
+    ],
+    "created_at": 1010,
+    "updated_at": 1013
+  }],
+  "reply_mode": {"kind":"bot","bot_id":"a"},
+  "revision": 4,
+  "event_seq": 13,
+  "created_at": 1000,
+  "updated_at": 1013
+}

@@ -181,20 +181,33 @@ fn validate_bot_group_json(path: &Path, findings: &mut Vec<String>) {
     }
 }
 
-fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    let meta = fs::symlink_metadata(entry_path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        findings.push(format!(
-            "{}: expected a regular profile file",
-            entry_path.display()
-        ));
-        return Ok(());
+fn check_seat_directories(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    mode(path, 0o700, findings)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            mode(&entry.path(), 0o700, findings)?;
+        } else {
+            findings.push(format!(
+                "{}: expected a seat directory",
+                entry.path().display()
+            ));
+        }
     }
+    Ok(())
+}
+
+fn check_bot_group_file(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
     mode(entry_path, 0o600, findings)?;
     let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
         return Ok(());
     };
-    if name == "group.json" {
+    if matches!(name, "group.json" | "group.json.pre-seats.bak")
+        || name
+            .strip_suffix(".pre-seats.bak")
+            .or_else(|| name.strip_suffix(".pre-graph.bak"))
+            .is_some_and(is_bot_group_log_filename)
+    {
         return Ok(());
     }
     if is_bot_group_log_filename(name) {
@@ -206,6 +219,21 @@ fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Resul
         ));
     }
     Ok(())
+}
+
+fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let meta = fs::symlink_metadata(entry_path)?;
+    if meta.is_dir() && entry_path.file_name().is_some_and(|name| name == "seats") {
+        return check_seat_directories(entry_path, findings);
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            entry_path.display()
+        ));
+        return Ok(());
+    }
+    check_bot_group_file(entry_path, findings)
 }
 
 fn check_bot_group_dir(
@@ -783,6 +811,50 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_accepts_private_bot_group_migration_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let groups = profile.join("bot-groups");
+        let room = groups.join("review");
+        for dir in [&profile, &groups, &room] {
+            make_dir_0700(dir);
+        }
+        write_file_0600(
+            &room.join("group.json"),
+            r#"{"id":"review","slug":"review","name":"Review","revision":1,
+                "created_at":1,"updated_at":1,"reply_mode":{"kind":"all"},"members":[
+                {"seat_id":"a","session_id":"a","session_path":"/a"},
+                {"seat_id":"b","session_id":"b","session_path":"/b"}]}"#,
+        );
+        for name in [
+            "group.json.pre-seats.bak",
+            "messages.jsonl.pre-seats.bak",
+            "thread-a.jsonl.pre-graph.bak",
+        ] {
+            write_file_0600(&room.join(name), "legacy contents");
+        }
+        let check = || {
+            inspect(root.path(), false, &profile, &CancellationToken::new())
+                .unwrap()
+                .0
+        };
+        let findings = check();
+        assert!(findings.is_empty(), "{findings:?}");
+        fs::set_permissions(
+            room.join("messages.jsonl.pre-seats.bak"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            check()
+                .iter()
+                .any(|f| f.contains("expected permissions 0600"))
+        );
     }
 
     #[cfg(unix)]

@@ -9,13 +9,13 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 `{"cwd":"/project","inline_visuals":true}` 可为新会话开启内嵌可视化，省略开关时默认关闭。
 用 `path` 重开时，服务端沿用会话创建时的选择，忽略请求中的 `inline_visuals`。
 
-## 群聊消息引用
+## 群聊消息与开席
 
 `bots/groups/send` 识别正文中指向当前房间已有消息或发言的 `#序号`。
 成员回合完成时为发言取号，自动引用触发消息。静默回合不取号。
 `bots/groups/read` 和 `bots/group_event` 返回正文中有效引用的位置。
 
-群聊成员只在自己的群内回合中使用 `room_post` 和 `room_read`。原生工具和
+群聊成员只能在自己的群内回合中使用 `room_post`、`room_read` 和 `room_seat`。原生工具和
 内置 MCP 使用相同参数，外部 Runtime 也可凭当前会话凭据运行以下命令。
 
 ```sh
@@ -27,12 +27,25 @@ chui bot group post "缺少测试账号" --intent blocked --refs 4
 chui bot group read --seqs 1,3
 chui bot group read --ancestors-of 3
 chui bot group read --since 1
+chui bot group seat --from 开发 --brief "检查登录流程"
+chui bot group seat --from 开发 --brief "检查注册" --brief "检查退出"
+chui bot group seat --name 验收 --brief "核对清单"
 ```
 
 `post` 返回消息 ID 和房间序号 `seq`。提问和交办的 `to` 接受本房间其他未暂停
-成员的名字或 Bot ID。只有该成员可以引用请求序号回报。发起者回合结束且同一
+成员的名字或席位 ID。只有该成员可以引用请求序号回报。发起者回合结束且同一
 根用户消息下的本批结果到齐后，发起者收到一次汇总。读取范围只限当前房间
 或子话题，`seqs`、`ancestors_of`、`since` 三选一。`since` 不含起点，传 0 从头读。
+
+`room_seat` 在当前房间开派生席，返回 `seat_ids`。用 `from` 指定源席位的名字或 ID，
+`brief` 交办一项任务，`briefs` 列表为每项任务各分叉一席（命令行重复传 `--brief`）。
+分叉自己时，等本回合结束后再复制会话。用 `name` 和 `brief` 冷启动一席，默认沿用
+开席方的运行配置，可用 `--runtime`、`--model`、`--permission-mode` 指定。每个新席位
+收到一条 `handoff`，交办完成或主动回报受阻后自动释放，用户可选择留下。
+
+同一群聊的主房间和子话题默认合计可同时运行 4 个回合。等待审批的回合占用名额，
+等待继续的回合不占。用 `bots/groups/update` 把 `max_running_seats` 改为 1–16，
+新上限从下一个启动的回合生效。名额用满后，空闲席位的回合按入队顺序启动。
 
 ## GitHub
 

@@ -73,6 +73,13 @@ struct Room {
 
 impl Room {
     async fn new(respond: impl wiremock::Respond + 'static) -> Self {
+        Self::with_opener_script(respond, None).await
+    }
+
+    async fn with_opener_script(
+        respond: impl wiremock::Respond + 'static,
+        script: Option<Value>,
+    ) -> Self {
         let temp = TempDir::new().unwrap();
         let home = temp.path().join("profile");
         let mock = MockServer::start().await;
@@ -81,18 +88,27 @@ impl Room {
             .mount(&mock)
             .await;
         write_providers_and_config(&home, &mock.uri(), &mock.uri());
-        let mut client = spawn_app_server(temp.path(), &home, temp.path());
+        let mut cmd = app_server_command(temp.path(), &home, temp.path());
+        if let Some(script) = &script {
+            let file = temp.path().join("runtime.json");
+            std::fs::write(&file, script.to_string()).unwrap();
+            cmd.env("CHUI_FAKE_RUNTIME_SCRIPT", file);
+        }
+        let mut client = Client::spawn(cmd);
         let mut ids = Vec::new();
         for name in ["产品", "开发", "测试"] {
-            let bot = client
-                .ok("bots/create", json!({"name":name,"permission_mode":"yolo"}))
-                .await;
+            let mut params = json!({"name":name,"permission_mode":"yolo"});
+            if script.is_some() && ids.is_empty() {
+                params["runtime"] = json!("fake");
+                params["model"] = json!("fake-small");
+            }
+            let bot = client.ok("bots/create", params).await;
             ids.push(bot["id"].clone());
         }
         let group = client
             .ok(
                 "bots/groups/create",
-                json!({"name":"登录重构","member_bot_ids":ids}),
+                json!({"name":"登录重构","resident_seat_ids":ids}),
             )
             .await;
         let params = json!({"group_id":group["id"]});
@@ -179,6 +195,218 @@ fn results(rows: &[Value]) -> Vec<&Value> {
     rows.iter()
         .filter(|m| m["notice"]["kind"] == "peer_results")
         .collect()
+}
+
+#[tokio::test]
+async fn seat_native_batch_forks_the_caller_and_wakes_each_seat() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if tool {
+            return sse(sse_chat("已分派"));
+        }
+        if trigger_seq(&prompt) == 1 {
+            return sse(sse_tool_calls(&[(
+                "batch",
+                "room_seat",
+                json!({"from":"产品","briefs":["检查登录","检查注册","检查退出"]}),
+            )]));
+        }
+        sse(sse_chat("核对完毕"))
+    })
+    .await;
+    let root = room.send("分头核对").await;
+    let rows = room.settled().await;
+    let handoffs = requests(&rows);
+    assert_eq!(handoffs.len(), 3, "{rows:#?}");
+    for (row, (name, brief)) in handoffs.into_iter().zip([
+        ("产品-1", "检查登录"),
+        ("产品-2", "检查注册"),
+        ("产品-3", "检查退出"),
+    ]) {
+        assert_eq!(row["author"]["seat_id"], room.members[0]["seat_id"]);
+        assert_eq!(row["root_message_id"], root["id"]);
+        assert_eq!(row["intent"], "handoff");
+        assert_eq!(row["text"], brief);
+        assert_eq!(row["turns"].as_array().unwrap().len(), 1);
+        let turn = &row["turns"][0];
+        assert_eq!(turn["seat_id"], row["to"]);
+        assert_eq!(turn["seat_name"], name);
+        assert_eq!(turn["reply"], "核对完毕");
+    }
+    assert_eq!(results(&rows).len(), 1);
+    let denied = room
+        .cli(
+            0,
+            &["seat", "--from", "产品", "--brief", "甲", "--brief", "乙"],
+        )
+        .await
+        .unwrap_err();
+    assert!(denied.contains("只能在群聊成员的回合中使用"), "{denied}");
+    assert!(room.client.finish().await.success());
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_cli_cold_starts_in_its_own_directory_without_bot_context() {
+    let command = format!(
+        r#""{}" bot group seat --name 验收 --brief 核对清单 --runtime chui --model alpha/m1 --permission-mode yolo"#,
+        env!("CARGO_BIN_EXE_chui")
+    );
+    let script = json!({"turns":[
+        {"steps":[{"op":"command","command":command,"exec":true},{"op":"text","text":"已交办"}]},
+        {"steps":[{"op":"text","text":"已汇总"}]}
+    ]});
+    let mut room = Room::with_opener_script(sse(sse_chat("验收通过")), Some(script)).await;
+    let bots = room.client.ok("bots/list", json!({})).await;
+    for bot in bots.as_array().unwrap() {
+        let path = Path::new(bot["path"].as_str().unwrap());
+        std::fs::write(path.join("SOUL.md"), "RESIDENT_SOUL_MARKER").unwrap();
+        std::fs::write(path.join("MEMORY.md"), "RESIDENT_MEMORY_MARKER").unwrap();
+    }
+    let root = room.send("请安排验收").await;
+    let rows = room.settled().await;
+    let handoffs = requests(&rows);
+    assert_eq!(handoffs.len(), 1, "{rows:#?}");
+    let row = handoffs[0];
+    assert_eq!(row["author"]["seat_id"], room.members[0]["seat_id"]);
+    assert_eq!(row["root_message_id"], root["id"]);
+    assert_eq!(row["intent"], "handoff");
+    assert_eq!(row["text"], "核对清单");
+    let turn = &row["turns"][0];
+    assert_eq!(turn["seat_name"], "验收");
+    assert_eq!(turn["seat_id"], row["to"]);
+    assert_eq!(turn["reply"], "验收通过");
+    let read = room
+        .client
+        .ok("bots/groups/read", room.params.clone())
+        .await;
+    let cwd = room
+        .home
+        .join("bot-groups")
+        .join(read["group"]["slug"].as_str().unwrap())
+        .join("seats")
+        .join(turn["seat_id"].as_str().unwrap());
+    let session = Path::new(turn["session_path"].as_str().unwrap());
+    assert!(cwd.is_dir());
+    assert_eq!(tiechui_session::read_header(session).unwrap().cwd, cwd);
+    let calls = room.mock.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 1);
+    let body = std::str::from_utf8(&calls[0].body).unwrap();
+    assert!(body.contains("以成员「验收」"));
+    assert!(!body.contains("RESIDENT_SOUL_MARKER"));
+    assert!(!body.contains("RESIDENT_MEMORY_MARKER"));
+    assert!(room.client.finish().await.success());
+}
+
+#[tokio::test]
+async fn seat_cold_member_can_fork_itself_without_bot_tools() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if !tool && trigger_seq(&prompt) == 1 {
+            return sse(sse_tool_calls(&[(
+                "fork",
+                "room_seat",
+                json!({"from":"临时","brief":"复核"}),
+            )]));
+        }
+        sse(sse_chat("已完成"))
+    })
+    .await;
+    let opened = room
+        .client
+        .ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":room.params["group_id"],"kind":"cold","name":"临时","brief":"核查"
+            }),
+        )
+        .await;
+    let rows = room.settled().await;
+    let handoffs = requests(&rows);
+    assert_eq!(handoffs.len(), 2, "{rows:#?}");
+    assert_eq!(handoffs[1]["author"]["seat_id"], opened["seat_ids"][0]);
+    assert_eq!(handoffs[1]["turns"][0]["seat_name"], "临时-1");
+    assert_eq!(handoffs[1]["turns"][0]["reply"], "已完成");
+    for request in room.mock.received_requests().await.unwrap() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["function"]["name"] == "room_seat"));
+        assert!(
+            tools
+                .iter()
+                .all(|t| !t["function"]["name"].as_str().unwrap().starts_with("bot_"))
+        );
+    }
+    assert!(room.client.finish().await.success());
+}
+
+#[tokio::test]
+async fn seat_forked_member_cannot_dispatch_worktrees() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if !tool && prompt.contains("FORK_WT_CHECK") {
+            let cmd = format!(
+                r#""{}" bot worktree start demo hi 2>&1 || true"#,
+                env!("CARGO_BIN_EXE_chui")
+            );
+            return sse(sse_tool_calls(&[(
+                "try_wt",
+                "bash",
+                json!({"command": cmd}),
+            )]));
+        }
+        if tool {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let out = payload["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap_or("");
+            return sse(sse_chat(&format!("CLI_OUT:{out}")));
+        }
+        sse(sse_chat("源答复"))
+    })
+    .await;
+    room.send("请准备分叉").await;
+    let _ = room.settled().await;
+    let _ = room
+        .client
+        .ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id": room.params["group_id"],
+                "kind": "fork",
+                "from_seat_id": room.members[0]["seat_id"],
+                "brief": "FORK_WT_CHECK",
+            }),
+        )
+        .await;
+    let rows = room.settled().await;
+    let handoff = requests(&rows).pop().unwrap();
+    let reply = handoff["turns"][0]["reply"].as_str().unwrap_or("");
+    assert!(
+        reply.contains("派生席不能派发会话 Worktree"),
+        "expected worktree rejection, got: {reply}"
+    );
+    let fork_reqs: Vec<Value> = room
+        .mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .filter(|b| b.to_string().contains("FORK_WT_CHECK"))
+        .collect();
+    assert!(!fork_reqs.is_empty());
+    for body in fork_reqs {
+        let tools = body["tools"].as_array().unwrap();
+        assert!(
+            tools.iter().all(|t| !t["function"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("bot_worktree_")),
+            "forked seat must not expose bot_worktree_* tools: {tools:?}"
+        );
+    }
+    assert!(room.client.finish().await.success());
 }
 
 #[tokio::test]
@@ -334,7 +562,7 @@ async fn bot_group_requests_join_after_creator_and_silent_ask() {
     for m in requests(&rows) {
         let r = &m["request_view"];
         assert_eq!(m["refs"], json!([root["seq"]]));
-        assert_eq!(m["author"]["bot_id"], room.members[0]["bot_id"]);
+        assert_eq!(m["author"]["seat_id"], room.members[0]["seat_id"]);
         assert_eq!(m["root_message_id"], root["id"]);
         assert_eq!(m["root_seq"], root["seq"]);
         assert!(m["mention_spans"].is_null());
@@ -351,7 +579,7 @@ async fn bot_group_requests_join_after_creator_and_silent_ask() {
                 .contains(&m["turns"][0]["seq"])
         );
         assert_eq!(m["turns"][0]["refs"], json!([m["seq"]]));
-        assert_eq!(m["turns"][0]["bot_id"], m["to"]);
+        assert_eq!(m["turns"][0]["seat_id"], m["to"]);
         let (status, result) = if m["intent"] == "ask" {
             ("answered", "方案可行")
         } else {
@@ -509,7 +737,7 @@ async fn bot_group_blocked_via_native_cli_and_member_stop() {
             );
         }
         let mut stop = room.params.clone();
-        stop["bot_id"] = room.members[2]["bot_id"].clone();
+        stop["seat_id"] = room.members[2]["seat_id"].clone();
         room.client.ok("bots/groups/stop", stop).await;
         let rows = room.settled().await;
         assert!(
@@ -574,7 +802,7 @@ async fn bot_group_explicit_results_outlive_turn_replies_and_subsequent_stops() 
             json!({"status":status,"result":text})
         );
         let report = rows.iter().find(|r| r["intent"] == status).unwrap();
-        assert_eq!(report["author"]["bot_id"], request["to"]);
+        assert_eq!(report["author"]["seat_id"], request["to"]);
         assert_eq!(report["refs"], json!([request["seq"]]));
         assert!(summary["refs"].as_array().unwrap().contains(&report["seq"]));
         assert!(report["turns"].as_array().unwrap().is_empty());
@@ -685,7 +913,7 @@ async fn bot_group_cli_ask_by_id_and_report_after_initiator_stop() {
     room.send("核查").await;
     room.wait(|rows| rows[0]["turns"][0]["status"] == "running")
         .await;
-    let target = room.members[1]["bot_id"].as_str().unwrap();
+    let target = room.members[1]["seat_id"].as_str().unwrap();
     let request = room
         .cli(0, &["post", "能否发布", "--intent", "ask", "--to", target])
         .await
@@ -694,7 +922,7 @@ async fn bot_group_cli_ask_by_id_and_report_after_initiator_stop() {
     room.wait(|rows| rows[1]["turns"][0]["status"] == "running")
         .await;
     let mut stop = room.params.clone();
-    stop["bot_id"] = room.members[0]["bot_id"].clone();
+    stop["seat_id"] = room.members[0]["seat_id"].clone();
     room.client.ok("bots/groups/stop", stop).await;
     let reported = room
         .cli(
@@ -904,7 +1132,7 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             .client
             .ok(
                 "bots/reset_home",
-                json!({"bot_id":room.members[1]["bot_id"]}),
+                json!({"bot_id":room.members[1]["seat_id"]}),
             )
             .await;
         let main_id = main["session"]["thread_id"].as_str().unwrap();

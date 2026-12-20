@@ -174,7 +174,6 @@ struct EnvironmentStage {
     bot_host: Option<crate::bot::BotHostRef>,
     task_host: Option<crate::task_cli::TaskHostRef>,
     runtimes: Arc<tiechui_runtime::Registry>,
-    bot_session_file: std::sync::Mutex<Option<PathBuf>>,
 }
 
 struct SessionStage {
@@ -373,7 +372,6 @@ async fn resolve_environment(
                     tiechui_runtime::Launch::from_env(),
                 ))
             }),
-        bot_session_file: std::sync::Mutex::new(None),
     })
 }
 
@@ -844,6 +842,7 @@ fn bind_bot_session(
     env: &EnvironmentStage,
     session_id: &str,
     guard: &mut StartupGuard,
+    registry: &mut Registry,
 ) -> Result<Option<PathBuf>, Failure> {
     let Some(host_ref) = &env.bot_host else {
         return Ok(None);
@@ -856,6 +855,14 @@ fn bind_bot_session(
         return Ok(None);
     };
     guard.set_bot_lease(binding.lease);
+    crate::bot::register_native_bot_tools(
+        registry,
+        host_ref.0.clone(),
+        &binding.file_path,
+        binding.is_bot,
+        binding.allow_worktree,
+    )
+    .map_err(runtime_error)?;
     Ok(Some(binding.file_path))
 }
 
@@ -868,10 +875,7 @@ fn register_subagents(
     guard: &mut StartupGuard,
     registry: &mut Registry,
 ) -> Result<Option<tiechui_module_subagents::SubagentsHandle>, Failure> {
-    let bot_session_file = bind_bot_session(env, session_id, guard)?;
-    *env.bot_session_file
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = bot_session_file.clone();
+    let bot_session_file = bind_bot_session(env, session_id, guard, registry)?;
     let confirmation = interactive
         .then(|| env.prompts.clone() as Arc<dyn tiechui_module_subagents::ProjectConfirmation>);
     let external_runtimes: Arc<dyn tiechui_module_subagents::ExternalRuntimes> =
@@ -1065,19 +1069,6 @@ fn describe_bot_fragment(
     }
 }
 
-fn attach_bot_tools(env: &EnvironmentStage, registry: &mut Registry) -> Result<(), Failure> {
-    let file = env
-        .bot_session_file
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let (Some(host_ref), Some(session_file)) = (&env.bot_host, file.as_deref()) {
-        crate::bot::register_native_bot_tools(registry, host_ref.0.clone(), session_file)
-            .map_err(runtime_error)?;
-    }
-    Ok(())
-}
-
 fn attach_task_tools(
     env: &EnvironmentStage,
     registry: &mut Registry,
@@ -1101,7 +1092,6 @@ async fn register_bot_context_provider(
     registry: &mut Registry,
     warnings: &mut Vec<String>,
 ) -> Result<(), Failure> {
-    attach_bot_tools(env, registry)?;
     #[cfg(not(feature = "workspace"))]
     {
         let _ = warnings;

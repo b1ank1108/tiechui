@@ -4,7 +4,7 @@
 mod agy_support;
 
 #[path = "bot_sessions/group.rs"]
-mod bot_groups;
+mod group;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -77,14 +77,18 @@ fn sse_tool_calls(calls: &[(&str, &str, Value)]) -> String {
     )
 }
 
-fn spawn_app_server(root: &Path, home: &Path, cwd: &Path) -> Client {
+fn app_server_command(root: &Path, home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chui"));
     cmd.env("HOME", root)
         .env("TIECHUI_HOME", home)
         .env_remove("CHUI_BOT_SESSION_FILE")
         .current_dir(cwd)
         .arg("app-server");
-    Client::spawn(cmd)
+    cmd
+}
+
+fn spawn_app_server(root: &Path, home: &Path, cwd: &Path) -> Client {
+    Client::spawn(app_server_command(root, home, cwd))
 }
 
 fn write_providers_and_config(home: &Path, alpha_uri: &str, beta_uri: &str) {

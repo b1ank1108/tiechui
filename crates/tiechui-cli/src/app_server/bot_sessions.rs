@@ -64,7 +64,6 @@ struct MemoryTurnGuard {
     forgotten_facts: Vec<String>,
 }
 
-#[derive(Clone)]
 struct ActiveCredential {
     lease_id: u64,
     token: String,
@@ -364,20 +363,56 @@ impl BotSessionHub {
         }
         matched.ok_or_else(|| "unauthorized or revoked bot session credential".into())
     }
+}
 
-    fn verify_caller(&self, server: &Server, caller_id: &str) -> Result<BotRecord, String> {
-        let cred = lock(&self.active)
-            .get(&ThreadId(caller_id.to_owned()))
-            .cloned()
-            .ok_or_else(|| format!("bot session {caller_id} is not active"))?;
-        resolve_bot(&server.home, &cred.cwd)
-            .ok_or_else(|| format!("session {caller_id} does not belong to a registered Bot"))
+#[cfg(feature = "workspace")]
+pub(super) fn is_seat_directory(home: &Path, cwd: &Path) -> Result<bool, String> {
+    if !tiechui_workspace::is_path_within(cwd, &home.join("bot-groups")) {
+        return Ok(false);
     }
+    let groups = tiechui_workspace::list_bot_groups(home).map_err(|e| e.message)?;
+    Ok(groups.iter().any(|group| {
+        group
+            .members
+            .iter()
+            .chain(group.threads.iter().flat_map(|t| &t.members))
+            .filter_map(|m| m.derived.as_ref())
+            .any(|seat| tiechui_workspace::is_path_within(cwd, &seat.cwd))
+    }))
 }
 
 impl Drop for BotSessionHub {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+impl BotSessionHub {
+    fn allow_worktree_for_session(&self, is_bot: bool, thread_id: &ThreadId) -> bool {
+        if !is_bot {
+            return false;
+        }
+        #[cfg(feature = "workspace")]
+        {
+            let derived = self
+                .server
+                .upgrade()
+                .map(|server| {
+                    server
+                        .bot_groups
+                        .is_derived_seat_session(&self.home, thread_id)
+                })
+                .unwrap_or_else(|| {
+                    tiechui_workspace::is_derived_seat_session(&self.home, thread_id)
+                        .unwrap_or(false)
+                });
+            !derived
+        }
+        #[cfg(not(feature = "workspace"))]
+        {
+            let _ = thread_id;
+            true
+        }
     }
 }
 
@@ -388,8 +423,11 @@ impl BotSessionHost for BotSessionHub {
         session_id: &str,
         cwd: &Path,
     ) -> Result<Option<BotSessionBinding>, String> {
-        let Some(bot) = resolve_bot(&self.home, cwd) else {
-            return Ok(None);
+        let bot_id = match resolve_bot(&self.home, cwd) {
+            Some(bot) => Some(bot.id),
+            #[cfg(feature = "workspace")]
+            None if is_seat_directory(&self.home, cwd)? => None,
+            None => return Ok(None),
         };
         let endpoint = self.ensure_endpoint()?;
         let lease_id = self.next_lease.fetch_add(1, Ordering::Relaxed);
@@ -399,12 +437,15 @@ impl BotSessionHost for BotSessionHub {
             endpoint: endpoint.to_string(),
             token: token.clone(),
             session_id: session_id.to_owned(),
-            bot_id: bot.id,
+            bot_id,
         };
         let run_dir = self.home.join("run");
         let file_path = write_credential_atomic(&run_dir, session_id, lease_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
-        self.register_session_context_for_bot(&thread_id, &cred.bot_id);
+        let allow_worktree = self.allow_worktree_for_session(cred.bot_id.is_some(), &thread_id);
+        if let Some(bot_id) = &cred.bot_id {
+            self.register_session_context_for_bot(&thread_id, bot_id);
+        }
         lock(&self.active).insert(
             thread_id.clone(),
             ActiveCredential {
@@ -422,7 +463,12 @@ impl BotSessionHost for BotSessionHub {
             file_path: file_path.clone(),
             revoked: AtomicBool::new(false),
         });
-        Ok(Some(BotSessionBinding { file_path, lease }))
+        Ok(Some(BotSessionBinding {
+            file_path,
+            is_bot: cred.bot_id.is_some(),
+            allow_worktree,
+            lease,
+        }))
     }
 
     async fn execute(
@@ -434,7 +480,10 @@ impl BotSessionHost for BotSessionHub {
             .server
             .upgrade()
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let caller_bot = self.verify_caller(&server, caller_session_id)?;
+        let cwd = lock(&self.active)
+            .get(&ThreadId(caller_session_id.to_owned()))
+            .map(|cred| cred.cwd.clone())
+            .ok_or_else(|| format!("bot session {caller_session_id} is not active"))?;
         #[cfg(feature = "workspace")]
         if action_requires_bots_enabled(&action)
             && !super::bots::bots_enabled_for_home(&server.home)
@@ -442,6 +491,13 @@ impl BotSessionHost for BotSessionHub {
             return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
         }
         server.touch();
+        #[cfg(feature = "workspace")]
+        if let BotSessionAction::Group(action) = action {
+            return super::bot_groups::group_action(&server, caller_session_id, action).await;
+        }
+        let caller_bot = resolve_bot(&server.home, &cwd).ok_or_else(|| {
+            format!("session {caller_session_id} does not belong to a registered Bot")
+        })?;
         dispatch_action(&server, caller_session_id, &caller_bot, action).await
     }
 }
@@ -485,10 +541,6 @@ async fn dispatch_action(
         }
         BotSessionAction::TakeContextUpdate => {
             exec_take_context_update(server, caller_id, caller_bot).await
-        }
-        #[cfg(feature = "workspace")]
-        BotSessionAction::Group(action) => {
-            super::bot_groups::group_action(server, caller_id, caller_bot, action).await
         }
         other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
     }
