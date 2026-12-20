@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,7 +93,7 @@ fn stage_carried_tree(
 impl CarriedSnapshot {
     pub(crate) fn replay(&self, wt_path: &Path, env: &BTreeMap<String, String>) -> Result<()> {
         for rel in &self.deleted {
-            remove_worktree_path(wt_path, rel)?;
+            remove_worktree_path_bytes(wt_path, rel.as_bytes())?;
         }
         let Some(tree_oid) = &self.tree_oid else {
             return Ok(());
@@ -177,25 +178,20 @@ pub(crate) fn collect_status_paths(
     Ok((deleted, non_deleted))
 }
 
-fn is_internal_ephemeral_rel(rel: &str) -> bool {
-    let path = Path::new(rel);
-    if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(".tiechui-upload-"))
+pub(crate) fn is_internal_ephemeral_rel_bytes(rel: &[u8]) -> bool {
+    let parts: Vec<&[u8]> = rel
+        .split(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts
+        .last()
+        .is_some_and(|name| name.starts_with(b".tiechui-upload-"))
     {
         return true;
     }
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy()),
-            _ => None,
-        })
-        .collect();
     parts
         .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case(".tiechui") && w[1].eq_ignore_ascii_case("worktrees"))
+        .any(|w| w[0].eq_ignore_ascii_case(b".tiechui") && w[1].eq_ignore_ascii_case(b"worktrees"))
 }
 
 fn record_status_entry(
@@ -207,7 +203,7 @@ fn record_status_entry(
     deleted: &mut Vec<String>,
     non_deleted: &mut Vec<String>,
 ) -> Result<()> {
-    if is_internal_ephemeral_rel(rel) {
+    if is_internal_ephemeral_rel_bytes(rel.as_bytes()) {
         return Ok(());
     }
     match classify_entry(toplevel, status, rel)? {
@@ -231,28 +227,65 @@ fn record_status_entry(
     Ok(())
 }
 
-pub(crate) fn encode_nul_paths(first: &[String], second: &[String]) -> Vec<u8> {
+#[cfg(unix)]
+pub(crate) fn bytes_to_os_string(bytes: &[u8]) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn bytes_to_os_string(bytes: &[u8]) -> OsString {
+    OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+pub(crate) fn bytes_to_pathbuf(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(bytes_to_os_string(bytes))
+}
+
+pub(crate) fn encode_nul_paths(paths: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
-    for path in first.iter().chain(second.iter()) {
-        out.extend_from_slice(path.as_bytes());
+    for path in paths {
+        out.extend_from_slice(path);
         out.push(0);
     }
     out
 }
 
-pub(crate) fn safe_join_rel(wt_path: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn safe_join_rel_bytes(wt_path: &Path, rel: &[u8]) -> Result<PathBuf> {
+    if rel.is_empty() || rel.contains(&0) {
+        return fail(format!(
+            "unexpected relative path in Git status: {}",
+            String::from_utf8_lossy(rel)
+        ));
+    }
+    let rel_path = bytes_to_pathbuf(rel);
     let mut joined = wt_path.to_path_buf();
-    for comp in Path::new(rel).components() {
+    let mut count = 0usize;
+    for comp in rel_path.components() {
         match comp {
-            Component::Normal(part) => joined.push(part),
-            _ => return fail(format!("unexpected relative path in Git status: {rel}")),
+            Component::Normal(part) => {
+                joined.push(part);
+                count += 1;
+            }
+            _ => {
+                return fail(format!(
+                    "unexpected relative path in Git status: {}",
+                    String::from_utf8_lossy(rel)
+                ));
+            }
         }
+    }
+    if count == 0 {
+        return fail(format!(
+            "unexpected relative path in Git status: {}",
+            String::from_utf8_lossy(rel)
+        ));
     }
     Ok(joined)
 }
 
-pub(crate) fn remove_worktree_path(wt_path: &Path, rel: &str) -> Result<()> {
-    let target = safe_join_rel(wt_path, rel)?;
+pub(crate) fn remove_worktree_path_bytes(wt_path: &Path, rel: &[u8]) -> Result<()> {
+    let target = safe_join_rel_bytes(wt_path, rel)?;
     if !delete_existing_entry(&target)? {
         return Ok(());
     }
@@ -280,9 +313,10 @@ fn prune_empty_ancestors(wt_path: &Path, mut current: Option<&Path>) {
     }
 }
 
-pub(crate) fn prepare_checkout_target(wt_path: &Path, rel: &str) -> Result<()> {
-    let target = safe_join_rel(wt_path, rel)?;
-    if let Some(parent) = Path::new(rel).parent() {
+pub(crate) fn prepare_checkout_target_bytes(wt_path: &Path, rel: &[u8]) -> Result<()> {
+    let target = safe_join_rel_bytes(wt_path, rel)?;
+    let rel_path = bytes_to_pathbuf(rel);
+    if let Some(parent) = rel_path.parent() {
         clear_non_dir_ancestors(wt_path, parent)?;
     }
     clear_dir_if_exists(&target)

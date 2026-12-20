@@ -275,6 +275,18 @@ impl Workspace {
         Ok(self.terminal(id)?.attached_since(resume_token, since_seq))
     }
 
+    pub fn attach_terminal_since_with<R>(
+        &self,
+        id: &str,
+        resume_token: Option<&str>,
+        since_seq: Option<u64>,
+        emit: impl FnOnce(TerminalAttached) -> R,
+    ) -> Result<R> {
+        Ok(self
+            .terminal(id)?
+            .attached_since_with(resume_token, since_seq, emit))
+    }
+
     pub fn write_terminal(&self, id: &str, data: &str) -> Result<()> {
         self.terminal(id)?.write(data.as_bytes())
     }

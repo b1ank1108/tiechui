@@ -1492,6 +1492,11 @@ impl Server {
             self.respond_opened_snapshot(client_id, out, id, opened, None, options);
             return;
         }
+        #[cfg(feature = "workspace")]
+        if method == "terminal/attach" {
+            workspace::respond_terminal_attach(self, client_id, out, id, params);
+            return;
+        }
         let reply = self
             .dispatch_routed(client_id, inbound_seq, &id, method, params)
             .await;

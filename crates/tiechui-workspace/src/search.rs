@@ -81,12 +81,13 @@ pub fn search_with_home_cancellable(
     let excluded_wt = fs::excluded_managed_worktrees(home, root);
     let groups = Mutex::new(Vec::new());
     let total = AtomicU32::new(0);
+    let truncated = AtomicBool::new(false);
     fs::workspace_walk(root, &excluded_wt)
         .overrides(overrides)
         .build_parallel()
         .run(|| {
             Box::new(|entry| {
-                if cancelled() || total.load(Ordering::Relaxed) >= MAX_HITS {
+                if cancelled() || truncated.load(Ordering::Relaxed) {
                     return WalkState::Quit;
                 }
                 let Ok(entry) = entry else {
@@ -103,7 +104,7 @@ pub fn search_with_home_cancellable(
                 let hits = std::fs::read(entry.path())
                     .ok()
                     .and_then(fs::text)
-                    .map(|text| hits(&matcher, &text, &total, cancel))
+                    .map(|text| hits(&matcher, &text, &total, &truncated, cancel))
                     .unwrap_or_default();
                 if cancelled() {
                     return WalkState::Quit;
@@ -131,21 +132,24 @@ pub fn search_with_home_cancellable(
     Ok(SearchResult {
         groups,
         total,
-        truncated: total >= MAX_HITS,
+        truncated: truncated.into_inner(),
     })
 }
 
-/// Each hit takes one slot of the shared `MAX_HITS` budget; the file stops when none is left.
+/// Each hit takes one slot of the shared `MAX_HITS` budget; finding one beyond it marks truncation.
 fn hits(
     matcher: &Regex,
     text: &str,
     budget: &AtomicU32,
+    truncated: &AtomicBool,
     cancel: Option<&AtomicBool>,
 ) -> Vec<SearchHit> {
     let utf16 = |s: &str| s.encode_utf16().count() as u32;
     let mut hits = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || truncated.load(Ordering::Relaxed)
+        {
             break;
         }
         let mut end = line.len().min(MAX_LINE);
@@ -165,6 +169,7 @@ fn hits(
                 })
                 .is_err()
             {
+                truncated.store(true, Ordering::Relaxed);
                 break;
             }
             hits.push(SearchHit {

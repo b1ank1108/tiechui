@@ -201,23 +201,49 @@ struct Repo {
 }
 
 impl Repo {
+    fn is_am(&self) -> bool {
+        self.git_dir.join("rebase-apply").join("applying").exists()
+    }
+
+    fn is_rebase(&self) -> bool {
+        if self.git_dir.join("rebase-merge").is_dir() {
+            return true;
+        }
+        let apply = self.git_dir.join("rebase-apply");
+        apply.is_dir() && !apply.join("applying").exists()
+    }
+
+    fn sequencer_operation(&self) -> Option<GitOperation> {
+        let todo = std::fs::read_to_string(self.git_dir.join("sequencer/todo")).ok()?;
+        let first = todo
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+        match first.split_ascii_whitespace().next()? {
+            "pick" | "p" => Some(GitOperation::CherryPick),
+            "revert" => Some(GitOperation::Revert),
+            _ => None,
+        }
+    }
+
     fn operation(&self) -> Option<GitOperation> {
-        if self.git_dir.join("MERGE_HEAD").exists() {
-            Some(GitOperation::Merge)
-        } else if self.git_dir.join("rebase-merge").is_dir()
-            || self.git_dir.join("rebase-apply").is_dir()
-        {
+        if self.is_rebase() {
             Some(GitOperation::Rebase)
+        } else if self.git_dir.join("MERGE_HEAD").exists() {
+            Some(GitOperation::Merge)
         } else if self.git_dir.join("CHERRY_PICK_HEAD").exists() {
             Some(GitOperation::CherryPick)
         } else if self.git_dir.join("REVERT_HEAD").exists() {
             Some(GitOperation::Revert)
         } else {
-            None
+            self.sequencer_operation()
         }
     }
 
     fn check_no_operation(&self) -> Result<()> {
+        if self.is_am() {
+            return fail("git am 正在进行，无法切换分支");
+        }
         match self.operation() {
             Some(GitOperation::Merge) => fail("合并正在进行，无法切换分支"),
             Some(GitOperation::Rebase) => fail("变基正在进行，无法切换分支"),
@@ -481,11 +507,25 @@ fn commit_hash(hash: &str) -> Result<&str> {
     Ok(hash)
 }
 
+fn verify_commit_object<'a>(
+    root: &Path,
+    hash: &'a str,
+    env: &BTreeMap<String, String>,
+) -> Result<&'a str> {
+    let hash = commit_hash(hash)?;
+    let kind = git(root, &["cat-file", "-t", "--", hash], env)?;
+    if kind.trim() != "commit" {
+        return fail("对象不是提交");
+    }
+    Ok(hash)
+}
+
 pub fn commit_files_with_env(
     root: &Path,
     hash: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<Vec<CommitFile>> {
+    let hash = verify_commit_object(root, hash, env)?;
     let diff = git(
         root,
         &[
@@ -499,7 +539,7 @@ pub fn commit_files_with_env(
             "--raw",
             "--numstat",
             "-z",
-            commit_hash(hash)?,
+            hash,
             "--",
         ],
         env,
@@ -744,14 +784,9 @@ fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String
             GitOperation::CherryPick => step(git(&["cherry-pick", "--continue"]))?,
             GitOperation::Revert => step(git(&["revert", "--continue"]))?,
         },
-        GitOp::Checkout {
-            branch,
-            create: true,
-        } => step(git(&["switch", "-c", branch]))?,
-        GitOp::Checkout {
-            branch,
-            create: false,
-        } => step(git(&["switch", branch]))?,
+        GitOp::Checkout { branch, create } => {
+            step(checkout_branch_command(root, branch, *create, env)?)?;
+        }
         GitOp::CheckoutCommit { hash } => step(git(&["switch", "--detach", commit_hash(hash)?]))?,
         GitOp::CreateBranch { name, hash } => {
             check_new_branch(root, name, env)?;
@@ -768,6 +803,22 @@ fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String
         GitOp::CreatePr => step(command("gh", root, &["pr", "create", "--fill"], env))?,
     }
     Ok(out.trim().to_owned())
+}
+
+fn checkout_branch_command(
+    root: &Path,
+    branch: &str,
+    create: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<Command> {
+    if create {
+        if branch.starts_with('-') {
+            return fail("分支名不合法");
+        }
+        Ok(command("git", root, &["switch", "-c", branch, "--"], env))
+    } else {
+        Ok(command("git", root, &["switch", "--", branch], env))
+    }
 }
 
 fn check_new_branch(root: &Path, name: &str, env: &BTreeMap<String, String>) -> Result<()> {

@@ -114,13 +114,213 @@ fn skip_partial_leading_escape(bytes: &[u8], mut state: EscapeState) -> usize {
     if state == EscapeState::Ground {
         return 0;
     }
-    for (idx, &byte) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == 0x1B
+            && let Some(end) = stop_partial_at_esc(bytes, i, state)
+        {
+            return end;
+        }
         state = state.step(byte);
+        i += 1;
         if state == EscapeState::Ground {
-            return idx + 1;
+            return i;
         }
     }
     bytes.len()
+}
+
+fn stop_partial_at_esc(bytes: &[u8], idx: usize, state: EscapeState) -> Option<usize> {
+    match state {
+        EscapeState::Ground => None,
+        EscapeState::Escape
+        | EscapeState::EscapeIntermediate
+        | EscapeState::Csi
+        | EscapeState::OscEsc
+        | EscapeState::StringEsc => Some(idx),
+        EscapeState::Osc | EscapeState::StringSeq => {
+            if bytes.get(idx + 1) == Some(&b'\\') {
+                Some(idx + 2)
+            } else if idx + 1 < bytes.len() {
+                Some(idx)
+            } else {
+                Some(bytes.len())
+            }
+        }
+    }
+}
+
+fn strip_device_queries(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1B) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1B {
+            i += 1;
+            continue;
+        }
+        match scan_escape_at(bytes, i) {
+            Some((end, true)) => {
+                out.push_str(&input[copy_from..i]);
+                copy_from = end;
+                i = end;
+            }
+            Some((end, false)) => i = end,
+            None => break,
+        }
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn scan_escape_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let next = *bytes.get(start + 1)?;
+    match next {
+        b'[' => scan_csi_at(bytes, start),
+        b']' => scan_osc_at(bytes, start),
+        b'P' => scan_dcs_at(bytes, start),
+        b'Z' => Some((start + 2, true)),
+        0x1B => Some((start + 1, false)),
+        _ => Some((start + 2, false)),
+    }
+}
+
+fn scan_csi_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut i = start + 2;
+    let param_start = i;
+    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+        i += 1;
+    }
+    let param_end = i;
+    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+        i += 1;
+    }
+    let inter_end = i;
+    let final_byte = *bytes.get(i)?;
+    if final_byte == 0x1B {
+        return Some((i, false));
+    }
+    if !(0x40..=0x7E).contains(&final_byte) {
+        return Some((i + 1, false));
+    }
+    let strip = is_csi_device_query(
+        &bytes[param_start..param_end],
+        &bytes[param_end..inter_end],
+        final_byte,
+    );
+    Some((i + 1, strip))
+}
+
+fn is_csi_device_query(params: &[u8], intermediates: &[u8], final_byte: u8) -> bool {
+    if intermediates == b"$" {
+        return matches!(final_byte, b'p' | b'w');
+    }
+    if !intermediates.is_empty() {
+        return false;
+    }
+    is_plain_csi_query(params, final_byte)
+}
+
+fn is_plain_csi_query(params: &[u8], final_byte: u8) -> bool {
+    match final_byte {
+        b'n' | b'c' => true,
+        b't' => is_xtwinops_query(params),
+        b'S' => is_xtsmgraphics_query(params),
+        _ => is_prefixed_csi_query(params, final_byte),
+    }
+}
+
+fn is_prefixed_csi_query(params: &[u8], final_byte: u8) -> bool {
+    match final_byte {
+        b'q' => params.starts_with(b">"),
+        b'm' => params.starts_with(b"?"),
+        b'u' => params == b"?",
+        b'x' => matches!(params, b"" | b"0" | b"1"),
+        _ => false,
+    }
+}
+
+fn is_xtwinops_query(params: &[u8]) -> bool {
+    let first = params.split(|&b| b == b';').next().unwrap_or(b"");
+    matches!(
+        first,
+        b"11" | b"13" | b"14" | b"15" | b"16" | b"18" | b"19" | b"20" | b"21"
+    )
+}
+
+fn is_xtsmgraphics_query(params: &[u8]) -> bool {
+    let Some(rest) = params.strip_prefix(b"?") else {
+        return false;
+    };
+    matches!(rest.split(|&b| b == b';').nth(1), Some(b"1" | b"4"))
+}
+
+fn scan_osc_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let payload_start = start + 2;
+    let mut i = payload_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x07 => {
+                return Some((i + 1, is_osc_device_query(&bytes[payload_start..i])));
+            }
+            0x1B => {
+                let next = *bytes.get(i + 1)?;
+                if next == b'\\' {
+                    return Some((i + 2, is_osc_device_query(&bytes[payload_start..i])));
+                }
+                return Some((i, false));
+            }
+            0x18 | 0x1A => return Some((i + 1, false)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_osc_device_query(payload: &[u8]) -> bool {
+    let Some(sep) = payload.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    let code = &payload[..sep];
+    let rest = &payload[sep + 1..];
+    match code {
+        b"10" | b"11" | b"12" | b"13" | b"14" | b"15" | b"16" | b"17" | b"18" | b"19" => {
+            rest.split(|&b| b == b';').any(|part| part == b"?")
+        }
+        b"4" => rest
+            .split(|&b| b == b';')
+            .skip(1)
+            .step_by(2)
+            .any(|part| part == b"?"),
+        b"52" => rest.split(|&b| b == b';').nth(1) == Some(b"?"),
+        _ => false,
+    }
+}
+
+fn scan_dcs_at(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let payload_start = start + 2;
+    let mut i = payload_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x1B => {
+                let next = *bytes.get(i + 1)?;
+                if next == b'\\' {
+                    let payload = &bytes[payload_start..i];
+                    let strip = payload.starts_with(b"+q") || payload.starts_with(b"$q");
+                    return Some((i + 2, strip));
+                }
+                return Some((i, false));
+            }
+            0x18 | 0x1A => return Some((i + 1, false)),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -151,7 +351,8 @@ impl Output {
                 .iter()
                 .position(|byte| byte & 0xC0 != 0x80)
                 .unwrap_or(bytes.len() - after_esc);
-        String::from_utf8_lossy(&bytes[start..]).into_owned()
+        let raw = String::from_utf8_lossy(&bytes[start..]);
+        strip_device_queries(&raw)
     }
 
     fn slice_delta(&self, since_seq: u64) -> Option<String> {
@@ -170,7 +371,8 @@ impl Output {
             return None;
         }
         let bytes: Vec<u8> = self.buffer.iter().skip(offset).copied().collect();
-        String::from_utf8(bytes).ok()
+        let raw = String::from_utf8(bytes).ok()?;
+        Some(strip_device_queries(&raw))
     }
 }
 
@@ -211,11 +413,36 @@ fn startup_query(pending: &mut Vec<u8>) -> Option<bool> {
 
 /// The longest prefix that is whole UTF-8, leaving a split character for the next read.
 fn complete(bytes: &[u8]) -> usize {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => bytes.len(),
-        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-        Err(_) => bytes.len(),
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => match error.error_len() {
+                None => return offset + error.valid_up_to(),
+                Some(len) => offset += error.valid_up_to() + len,
+            },
+        }
     }
+    bytes.len()
+}
+
+fn publish_output_chunk(output: &Mutex<Output>, sink: &Sink, id: &str, data: String) {
+    let mut output = lock(output);
+    output.append(&data);
+    sink(
+        "terminal/output",
+        json!(TerminalOutput {
+            id: id.to_owned(),
+            seq: output.seq,
+            data,
+        }),
+    );
+}
+
+fn publish_exit(output: &Mutex<Output>, sink: &Sink, id: String, code: i32) {
+    let mut output = lock(output);
+    output.exit = Some(code);
+    sink("terminal/exit", json!(TerminalExit { id, code }));
 }
 
 fn build_command(
@@ -236,6 +463,62 @@ fn build_command(
         }
     }
     command
+}
+
+fn handle_startup_query(
+    pending: &mut Vec<u8>,
+    startup: &mut bool,
+    weak: &std::sync::Weak<Terminal>,
+) -> bool {
+    if !*startup {
+        return true;
+    }
+    let Some(found) = startup_query(pending) else {
+        return false;
+    };
+    *startup = false;
+    if found && let Some(terminal) = weak.upgrade() {
+        // A new pseudoconsole starts at the top left.
+        let _ = terminal.write(b"\x1b[1;1R");
+    }
+    !pending.is_empty()
+}
+
+fn drive_pty_reader(
+    mut reader: Box<dyn Read + Send>,
+    output: Arc<Mutex<Output>>,
+    sink: Sink,
+    id: String,
+    weak: std::sync::Weak<Terminal>,
+) {
+    let mut chunk = [0; 8192];
+    let mut pending = Vec::new();
+    // Clients attach late or more than once, so the server answers the query
+    // and keeps it out of the replay; later queries still reach the client.
+    let mut startup = cfg!(windows);
+    while let Ok(n @ 1..) = reader.read(&mut chunk) {
+        pending.extend_from_slice(&chunk[..n]);
+        if !handle_startup_query(&mut pending, &mut startup, &weak) {
+            continue;
+        }
+        let end = complete(&pending);
+        if end == 0 {
+            continue;
+        }
+        let data = String::from_utf8_lossy(&pending[..end]).into_owned();
+        pending.drain(..end);
+        publish_output_chunk(&output, &sink, &id, data);
+    }
+    if !pending.is_empty() {
+        let data = String::from_utf8_lossy(&pending).into_owned();
+        publish_output_chunk(&output, &sink, &id, data);
+    }
+    let code = weak.upgrade().map_or(0, |terminal| {
+        lock(&terminal.child)
+            .wait()
+            .map_or(-1, |status| status.exit_code() as i32)
+    });
+    publish_exit(&output, &sink, id, code);
 }
 
 impl Terminal {
@@ -264,7 +547,7 @@ impl Terminal {
             Err(err) => return Err(err.into()),
         };
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader()?;
+        let reader = pair.master.try_clone_reader()?;
         let terminal = Arc::new(Self {
             cwd: resolve_existing_prefix(&clean_path(Path::new(&params.cwd))),
             shell: launched_name,
@@ -296,64 +579,22 @@ impl Terminal {
                 }
             });
         }
-        std::thread::spawn(move || {
-            let mut chunk = [0; 8192];
-            let mut pending = Vec::new();
-            // Clients attach late or more than once, so the server answers the query
-            // and keeps it out of the replay; later queries still reach the client.
-            let mut startup = cfg!(windows);
-            while let Ok(n @ 1..) = reader.read(&mut chunk) {
-                pending.extend_from_slice(&chunk[..n]);
-                if startup {
-                    let Some(found) = startup_query(&mut pending) else {
-                        continue;
-                    };
-                    startup = false;
-                    if found && let Some(terminal) = weak.upgrade() {
-                        // A new pseudoconsole starts at the top left.
-                        let _ = terminal.write(b"\x1b[1;1R");
-                    }
-                    if pending.is_empty() {
-                        continue;
-                    }
-                }
-                let end = complete(&pending);
-                let data = String::from_utf8_lossy(&pending[..end]).into_owned();
-                pending.drain(..end);
-                let mut output = lock(&output);
-                output.append(&data);
-                // Sent under the lock, so `attached` falls between two notifications.
-                sink(
-                    "terminal/output",
-                    json!(TerminalOutput {
-                        id: id.clone(),
-                        seq: output.seq,
-                        data,
-                    }),
-                );
-            }
-            let code = weak.upgrade().map_or(0, |terminal| {
-                lock(&terminal.child)
-                    .wait()
-                    .map_or(-1, |status| status.exit_code() as i32)
-            });
-            lock(&output).exit = Some(code);
-            sink("terminal/exit", json!(TerminalExit { id, code }));
-        });
+        std::thread::spawn(move || drive_pty_reader(reader, output, sink, id, weak));
         Ok(terminal)
     }
 
-    pub(crate) fn attached_since(
+    pub(crate) fn attached_since_with<R>(
         &self,
         resume_token: Option<&str>,
         since_seq: Option<u64>,
-    ) -> TerminalAttached {
+        emit: impl FnOnce(TerminalAttached) -> R,
+    ) -> R {
         let output = lock(&self.output);
         let delta = match (resume_token, since_seq) {
             (Some(token), Some(since)) if token == self.resume_token => output.slice_delta(since),
             _ => None,
         };
-        match delta {
+        let attached = match delta {
             Some(buffer) => TerminalAttached {
                 buffer,
                 seq: output.seq,
@@ -370,7 +611,16 @@ impl Terminal {
                 mode: Some(ResumeMode::Full),
                 resume_token: Some(self.resume_token.clone()),
             },
-        }
+        };
+        emit(attached)
+    }
+
+    pub(crate) fn attached_since(
+        &self,
+        resume_token: Option<&str>,
+        since_seq: Option<u64>,
+    ) -> TerminalAttached {
+        self.attached_since_with(resume_token, since_seq, |attached| attached)
     }
 
     #[cfg(all(test, windows))]
@@ -523,6 +773,202 @@ mod tests {
         assert_eq!(complete(b"hello\x1bP1$r"), 10);
         let partial_utf8 = b"hello\xe4\xb8";
         assert_eq!(complete(partial_utf8), 5);
+    }
+
+    #[test]
+    fn complete_skips_earlier_invalid_utf8_without_releasing_trailing_incomplete_sequence() {
+        let decode_chunks = |chunks: &[&[u8]]| -> String {
+            let mut pending = Vec::new();
+            let mut out = String::new();
+            for chunk in chunks {
+                pending.extend_from_slice(chunk);
+                let ready = complete(&pending);
+                if ready > 0 {
+                    out.push_str(&String::from_utf8_lossy(&pending[..ready]));
+                    pending.drain(..ready);
+                }
+            }
+            if !pending.is_empty() {
+                out.push_str(&String::from_utf8_lossy(&pending));
+            }
+            out
+        };
+
+        assert_eq!(complete(b"\xff\xe4\xb8"), 1);
+        assert_eq!(complete(b"\xe4\xb8\xff"), 3);
+        assert_eq!(complete(b"\xff"), 1);
+        assert_eq!(decode_chunks(&[b"\xff\xe4\xb8", b"\xad"]), "\u{FFFD}中");
+        assert_eq!(
+            decode_chunks(&[b"a\xffb\xfe\xf0\x9f\x98", b"\x80z"]),
+            "a\u{FFFD}b\u{FFFD}\u{1f600}z"
+        );
+    }
+
+    #[test]
+    fn skip_partial_leading_escape_stops_at_new_esc_and_preserves_complete_sequences() {
+        assert_eq!(
+            skip_partial_leading_escape(b"12\x1b[31mRED", EscapeState::Csi),
+            2
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b"\x1b[32mGREEN", EscapeState::Escape),
+            0
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b" \x1b[33mY", EscapeState::EscapeIntermediate),
+            1
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b"payload\x1b[34mB", EscapeState::Osc),
+            7
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b"payload\x1b\\AFTER", EscapeState::Osc),
+            9
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b"payload\x1b[35mM", EscapeState::StringSeq),
+            7
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b"payload\x1b\\AFTER", EscapeState::StringSeq),
+            9
+        );
+        assert_eq!(
+            skip_partial_leading_escape(b"\x1b[36mC", EscapeState::OscEsc),
+            0
+        );
+
+        let mut out = Output::default();
+        let leading = "\x1b[38;2\x1b[31mRED\x1b[0m\r\n";
+        out.append(leading);
+        out.append(&"a".repeat(KEEP - leading.len() + 3));
+        let buf = out.full_buffer();
+        assert!(
+            buf.starts_with("\x1b[31mRED\x1b[0m\r\n"),
+            "new ESC sequence should be preserved, got: {:?}",
+            &buf[..buf.len().min(40)]
+        );
+    }
+
+    #[test]
+    fn replay_strips_device_queries_and_preserves_state_sequences() {
+        let mut out = Output::default();
+        let keep_prefix = "\x1b[38;2;255;128;64mCOLOR\x1b[0m\x1b[1;1H\x1b[?25l\x1b[?2026h\
+            \x1b[>1u\x1b[<u\x1b[u\x1b[2 q\x1b[8;24;80t\
+            \x1b]0;title?\x07\x1b]2;what?\x1b\\\x1b]8;;https://example.com/?a=1\x07\
+            \x1b]11;rgb:0000/0000/0000\x07\x1b]52;c;YWJj\x07\x1bP1$r0m\x1b\\";
+        out.append(keep_prefix);
+        let mark = out.seq;
+
+        let queries = concat!(
+            "\x1b[6n",
+            "\x1b[5n",
+            "\x1b[?6n",
+            "\x1b[?996n",
+            "\x1b[c",
+            "\x1b[0c",
+            "\x1b[>c",
+            "\x1b[>0c",
+            "\x1b[=0c",
+            "\x1b[>0q",
+            "\x1b[?2026$p",
+            "\x1b[4$p",
+            "\x1b[?u",
+            "\x1b[14t",
+            "\x1b[18t",
+            "\x1b[21t",
+            "\x1b[?1;1;0S",
+            "\x1b[?2;4;0S",
+            "\x1b[?4m",
+            "\x1b[0x",
+            "\x1b[1$w",
+            "\x1b]4;0;?\x07",
+            "\x1b]10;?\x07",
+            "\x1b]11;?\x1b\\",
+            "\x1b]12;?\x07",
+            "\x1b]52;c;?\x07",
+            "\x1bP+q544e\x1b\\",
+            "\x1bP$qm\x1b\\",
+            "\x1bZ",
+        );
+        out.append(queries);
+        out.append("SPLIT:\x1b[6");
+        out.append("nOK\x1b]11;");
+        out.append("?\x07TAIL\x1b[38;5;196");
+
+        assert_eq!(
+            out.full_buffer(),
+            format!("{keep_prefix}SPLIT:OKTAIL\x1b[38;5;196")
+        );
+        assert_eq!(
+            out.slice_delta(mark).as_deref(),
+            Some("SPLIT:OKTAIL\x1b[38;5;196")
+        );
+    }
+
+    #[derive(Debug)]
+    enum AttachTestFrame {
+        Output(u64),
+        Exit,
+        Attach(u64, Option<i32>),
+    }
+
+    fn assert_attach_order(log: &[AttachTestFrame], idx: usize, seq: u64, exit: Option<i32>) {
+        for before in &log[..idx] {
+            match *before {
+                AttachTestFrame::Output(s) => assert!(s <= seq, "output {s} > attach {seq}"),
+                AttachTestFrame::Exit => assert!(exit.is_some(), "exit preceded attach exit=None"),
+                AttachTestFrame::Attach(_, _) => {}
+            }
+        }
+        for after in &log[idx + 1..] {
+            if let AttachTestFrame::Output(s) = *after {
+                assert!(s > seq, "stale output {s} <= attach {seq} after attach");
+            }
+        }
+    }
+
+    #[test]
+    fn attach_snapshot_and_broadcast_ordering_never_interleaves() {
+        let output = Arc::new(Mutex::new(Output::default()));
+        let frames = Arc::new(Mutex::new(Vec::<AttachTestFrame>::new()));
+        let sink_frames = Arc::clone(&frames);
+        let sink: Sink = Arc::new(move |method, params| {
+            let mut log = lock(&sink_frames);
+            match method {
+                "terminal/output" => {
+                    log.push(AttachTestFrame::Output(params["seq"].as_u64().unwrap()));
+                }
+                "terminal/exit" => log.push(AttachTestFrame::Exit),
+                _ => {}
+            }
+        });
+
+        std::thread::scope(|scope| {
+            let writer_out = Arc::clone(&output);
+            let writer_sink = Arc::clone(&sink);
+            scope.spawn(move || {
+                for i in 0..200 {
+                    publish_output_chunk(&writer_out, &writer_sink, "t", format!("line-{i}\n"));
+                }
+                publish_exit(&writer_out, &writer_sink, "t".into(), 0);
+            });
+
+            for _ in 0..100 {
+                let state = lock(&output);
+                lock(&frames).push(AttachTestFrame::Attach(state.seq, state.exit));
+                drop(state);
+                std::thread::yield_now();
+            }
+        });
+
+        let log = lock(&frames);
+        for (idx, frame) in log.iter().enumerate() {
+            if let AttachTestFrame::Attach(seq, exit) = *frame {
+                assert_attach_order(&log, idx, seq, exit);
+            }
+        }
     }
 
     #[cfg(windows)]
