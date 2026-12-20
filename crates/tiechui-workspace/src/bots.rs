@@ -220,10 +220,11 @@ pub fn render_hot_sync_fragment(
             }
         };
         let mode = bot.permission_mode.as_deref().unwrap_or("跟随主机默认");
-        sections.push(format!(
+        let settings = format!(
             "- 最新 Bot 设置：名称「{}」、Runtime `{}`、默认模型 `{model}`、{options}、权限档 `{mode}`。",
             bot.name, bot.runtime
-        ));
+        );
+        sections.push(escape_fence_body(&settings));
     }
     if let Some(soul_text) = soul {
         changes.push("soul");
