@@ -2461,6 +2461,144 @@ async fn seat_model() {
 }
 
 #[tokio::test]
+async fn seat_model_derived() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_MODEL_DERIVED_HOME",
+        "app_server::bot_groups_tests::seat_model_derived",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            ("开发", vec![sse_chat("源席确认")]),
+            (
+                "开发-1",
+                vec![
+                    hold_for_review("keep"),
+                    sse_chat("已检查"),
+                    sse_chat("复核完成"),
+                ],
+            ),
+            ("开发-2", vec![sse_chat("独立检查完成")]),
+        ]),
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({"bot_id":dev.id, "model":"fixture/m2"}),
+        )
+        .await;
+    let initial = set_group_model(&mut client, &group, &dev.id, "chui", "fixture/m1").await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":dev.path,"allow":true}))
+        .await;
+    let fork = json!({
+        "group_id": group.id, "kind": "fork", "from_seat_id": dev.id, "brief": "检查"
+    });
+    let first: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat", fork.clone()).await;
+    let id = &first.seat_ids[0];
+    let waiting = wait_waiting_member(&mut client, &group.id, id).await;
+    let params = json!({"group_id":group.id, "seat_id":id});
+    let _: BotGroupRecord = client
+        .call_ok("bots/groups/keep_seat", params.clone())
+        .await;
+    decline_review(&mut client, &waiting.session_path).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let handoff_models = requested_models(&mock).await;
+    assert_eq!(handoff_models, ["m1", "m1"]);
+
+    let selected = set_group_model(&mut client, &group, id, "chui", "fixture/m2").await;
+    assert_eq!(
+        selected.model_overrides[id].model.as_deref(),
+        Some("fixture/m2")
+    );
+    let _: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat", fork).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read = send_group_turn(&mut client, &group.id, None, "@开发-1 @开发 分别确认").await;
+    assert_eq!(read.group.model_overrides, selected.model_overrides);
+    let requests = mock.received_requests().await.unwrap();
+    let requests = &requests[handoff_models.len()..];
+    assert_eq!(requests.len(), 3);
+    for (name, model) in [("开发-1", "m2"), ("开发", "m1"), ("开发-2", "m1")] {
+        assert!(
+            requests.iter().any(|request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                body["model"] == model
+                    && request_messages_text(request).contains(&format!("以成员「{name}」的身份"))
+            }),
+            "expected {name} to use {model}"
+        );
+    }
+    let released: BotGroupRecord = client.call_ok("bots/groups/release_seat", params).await;
+    assert_eq!(released.model_overrides, initial.model_overrides);
+    let disk: Value =
+        serde_json::from_slice(&std::fs::read(group.path.join("group.json")).unwrap()).unwrap();
+    assert!(disk["model_overrides"].get(id).is_none());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn seat_model_derived_retry_in_thread() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_MODEL_DERIVED_RETRY_HOME",
+        "app_server::bot_groups_tests::seat_model_derived_retry_in_thread",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![("校对", vec![sse_chat("重试完成")])]),
+    )
+    .await;
+    let (_, group) = task_group(&mut client).await;
+    let thread = &group.threads[0].id;
+    let params = json!({"group_id":group.id, "thread_id":thread});
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":group.id, "thread_id":thread, "kind":"cold",
+                "name":"校对", "model":"fixture/bad", "brief":"核查清单"
+            }),
+        )
+        .await;
+    let id = &opened.seat_ids[0];
+    wait_group_settled(&mut client, &group.id, Some(thread)).await;
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", params.clone()).await;
+    let failed = &read.messages[0].turns[0];
+    assert_eq!(failed.status, BotGroupTurnStatus::Failed);
+    let selected = set_group_model(&mut client, &group, id, "chui", "fixture/m1").await;
+    assert_eq!(
+        selected.model_overrides[id].model.as_deref(),
+        Some("fixture/m1")
+    );
+    let retry: BotGroupRetryTurnResult = client
+        .call_ok(
+            "bots/groups/retry_turn",
+            json!({
+                "group_id":group.id, "thread_id":thread, "operation_id":failed.operation_id,
+                "runtime":"chui", "model":"fixture/m2"
+            }),
+        )
+        .await;
+    assert_eq!(
+        retry.group.model_overrides[id].model.as_deref(),
+        Some("fixture/m2")
+    );
+    assert_eq!(retry.turn.model.as_deref(), Some("fixture/m2"));
+    wait_group_settled(&mut client, &group.id, Some(thread)).await;
+    let done: BotGroupReadResult = client.call_ok("bots/groups/read", params).await;
+    assert_eq!(requested_models(&mock).await, ["bad", "m2"]);
+    assert_eq!(done.messages[0].turns[0].reply.as_deref(), Some("重试完成"));
+    assert_eq!(&done.group.threads[0].released_seats[0].seat_id, id);
+    assert!(!done.group.model_overrides.contains_key(id));
+    client.close().await;
+}
+
+#[tokio::test]
 async fn seat_model_concurrent_open() {
     let Some(home) = isolated_home_child(
         "TC_GROUP_MODEL_CONCURRENT_HOME",

@@ -243,7 +243,8 @@ pub(in crate::app_server) async fn open_seat(
     let mut profile = profiles
         .get(source_id)
         .cloned()
-        .ok_or_else(|| invalid("找不到源席位"))?;
+        .ok_or_else(|| invalid("找不到源席位"))?
+        .with_model_override(group.model_overrides.get(source_id));
     profile.inherit_defaults(&server.home).await;
     let mut roster = named_members(members, &profiles);
     roster.extend(reserved);
@@ -402,6 +403,7 @@ impl RoomEdit<'_> {
             .ok_or_else(|| BotError::invalid("只能释放本房间的派生席"))?;
         self.stop(Some(seat_id))?;
         self.members.remove(index);
+        self.group.model_overrides.remove(seat_id);
         let room = room_membership_mut(self.group, self.thread)?;
         let member = room.members.remove(index);
         let seat = &self.profiles[seat_id];

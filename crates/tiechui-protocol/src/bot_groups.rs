@@ -196,6 +196,15 @@ pub struct BotGroupRecord {
     pub updated_at: u64,
 }
 
+impl BotGroupRecord {
+    pub fn has_seat(&self, seat_id: &str) -> bool {
+        self.members
+            .iter()
+            .chain(self.threads.iter().flat_map(|thread| &thread.members))
+            .any(|member| member.seat_id == seat_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotGroupDiskThread {

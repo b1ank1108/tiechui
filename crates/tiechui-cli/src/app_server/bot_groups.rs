@@ -1111,8 +1111,8 @@ async fn set_model(server: &Arc<Server>, params: Value) -> Reply {
     let (mut updated, bots) = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
         let (updated, ()) = groups.mutate(&p.group_id, None, true, |group, _| {
-            if !resident_ids(group).any(|id| id == &p.seat_id) {
-                return Err(BotError::invalid("该 Bot 不在当前群聊中"));
+            if !group.has_seat(&p.seat_id) {
+                return Err(BotError::invalid("该席位不在当前群聊中"));
             }
             if let Some(selection) = selection {
                 group.model_overrides.insert(p.seat_id, selection);
