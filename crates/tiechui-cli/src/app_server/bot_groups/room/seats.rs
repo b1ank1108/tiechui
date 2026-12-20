@@ -161,6 +161,38 @@ impl Opening {
 }
 
 impl SeatProfile {
+    fn configure_cold(
+        &mut self,
+        server: &Server,
+        runtime: Option<String>,
+        model: Option<String>,
+        permission_mode: Option<String>,
+    ) -> Result<(), rpc::Error> {
+        self.avatar = None;
+        if let Some(runtime) = runtime
+            && runtime != self.runtime
+        {
+            self.runtime = runtime;
+            self.thinking = None;
+            self.runtime_options = None;
+        }
+        self.model = model.or(self.model.take());
+        if let Some(mode) = permission_mode {
+            self.permission_mode = Some(
+                tiechui_session::normalize_permission_mode(&mode)
+                    .ok_or_else(|| invalid("无效的权限档"))?
+                    .to_owned(),
+            );
+        }
+        bots::validate_session_defaults(
+            server,
+            &self.runtime,
+            self.model.as_deref(),
+            self.thinking,
+            self.runtime_options.as_ref(),
+        )
+    }
+
     async fn inherit_defaults(&mut self, home: &Path) {
         if self.runtime == tiechui_protocol::DEFAULT_RUNTIME {
             let (model, thinking) =
@@ -175,6 +207,214 @@ impl SeatProfile {
     }
 }
 
+struct OpeningRoom<'a> {
+    server: &'a Arc<Server>,
+    group: &'a BotGroupRecord,
+    thread: Option<&'a str>,
+    members: &'a [BotGroupMember],
+    profiles: SeatProfiles,
+    opener: Option<QueuedTurnJob>,
+}
+
+enum SeatOpenOutcome {
+    Ready(Vec<OpenedSeat>),
+    Deferred(Vec<String>),
+}
+
+impl<'a> OpeningRoom<'a> {
+    fn new(
+        server: &'a Arc<Server>,
+        group: &'a BotGroupRecord,
+        thread: Option<&'a str>,
+        bots: &[BotRecord],
+        caller: Option<&ThreadId>,
+    ) -> Result<Self, rpc::Error> {
+        let members = room_members_slice(group, thread).map_err(map_bot_err)?;
+        let profiles = room_profiles(members, bots);
+        let opener = if let Some(sid) = caller {
+            let job = server
+                .bot_groups
+                .active_job(sid)
+                .filter(|j| j.group_id == group.id && j.thread_id.as_deref() == thread)
+                .ok_or_else(|| invalid(NOT_IN_TURN))?;
+            if is_job_stopped_in_room(&server.bot_groups, members, &job)
+                || profiles.get(&job.seat_id).is_none_or(|s| s.paused)
+            {
+                return Err(invalid(NOT_IN_TURN));
+            }
+            Some(job)
+        } else {
+            None
+        };
+        Ok(Self {
+            server,
+            group,
+            thread,
+            members,
+            profiles,
+            opener,
+        })
+    }
+
+    fn cold_source(&self) -> Result<&str, rpc::Error> {
+        match (&self.opener, &self.group.reply_mode) {
+            (Some(job), _) => Ok(&job.seat_id),
+            (None, BotGroupReplyMode::Seat { seat_id }) => Ok(seat_id),
+            _ => self
+                .members
+                .iter()
+                .find(|m| m.derived.is_none())
+                .map(|m| m.seat_id.as_str())
+                .ok_or_else(|| invalid("房间没有常驻席")),
+        }
+    }
+
+    async fn resolve_source(
+        &self,
+        source_id: &str,
+        briefs: &[String],
+    ) -> Result<(&BotGroupMember, SeatProfile, Vec<BotGroupNamedMember>), rpc::Error> {
+        if briefs.is_empty() || briefs.iter().any(|b| b.trim().is_empty()) {
+            return Err(invalid("每个席位都需要任务说明"));
+        }
+        let reserved = self
+            .server
+            .bot_groups
+            .reserved_seats(&self.group.id, self.thread);
+        validate_room_capacity(self.members.len() + reserved.len() + briefs.len())
+            .map_err(map_bot_err)?;
+        let source = self
+            .members
+            .iter()
+            .find(|m| m.seat_id == source_id)
+            .ok_or_else(|| invalid("源席位不在本房间"))?;
+        let mut profile = self
+            .profiles
+            .get(source_id)
+            .cloned()
+            .ok_or_else(|| invalid("找不到源席位"))?
+            .with_model_override(self.group.model_overrides.get(source_id));
+        profile.inherit_defaults(&self.server.home).await;
+        let mut roster = named_members(self.members, &self.profiles);
+        roster.extend(reserved);
+        Ok((source, profile, roster))
+    }
+
+    async fn fork(
+        &self,
+        from_seat_id: &str,
+        briefs: &[String],
+        sessions: &Arc<SeatSessions>,
+    ) -> Result<SeatOpenOutcome, rpc::Error> {
+        let (source, profile, roster) = self.resolve_source(from_seat_id, briefs).await?;
+        let own_turn = self
+            .opener
+            .as_ref()
+            .is_some_and(|job| job.session_id == source.session_id);
+        if !own_turn
+            && (self.server.bot_groups.has_inflight(&source.session_id)
+                || self
+                    .server
+                    .live(&source.session_id)
+                    .is_ok_and(|l| lock(&l.projection).busy()))
+        {
+            return Err(invalid("源席位正在运行，无法分叉"));
+        }
+        let openings = Opening::forks(
+            &self.server.bot_groups,
+            from_seat_id,
+            &profile,
+            briefs,
+            &roster,
+            room_released_seats(self.group, self.thread),
+        );
+        if own_turn {
+            let seat_ids = openings.iter().map(|s| s.seat_id.clone()).collect();
+            lock(&self.server.bot_groups.active)
+                .get_mut(&source.session_id)
+                .ok_or_else(|| invalid(NOT_IN_TURN))?
+                .deferred
+                .extend(openings);
+            return Ok(SeatOpenOutcome::Deferred(seat_ids));
+        }
+        let live = self
+            .server
+            .open_existing_headless(PathBuf::from(&source.session_path))
+            .await?;
+        fork_seats(self.server, &live, sessions, openings)
+            .await
+            .map(SeatOpenOutcome::Ready)
+    }
+
+    async fn open(
+        &self,
+        kind: Kind,
+        sessions: &Arc<SeatSessions>,
+    ) -> Result<SeatOpenOutcome, rpc::Error> {
+        match kind {
+            Kind::Fork {
+                from_seat_id,
+                brief,
+            } => self.fork(&from_seat_id, &[brief], sessions).await,
+            Kind::Batch {
+                from_seat_id,
+                briefs,
+            } => self.fork(&from_seat_id, &briefs, sessions).await,
+            Kind::Cold {
+                name,
+                brief,
+                runtime,
+                model,
+                permission_mode,
+            } => {
+                let (_, mut profile, roster) = self
+                    .resolve_source(self.cold_source()?, std::slice::from_ref(&brief))
+                    .await?;
+                profile.name = validate_cold_seat_name(&name, &roster).map_err(map_bot_err)?;
+                profile.configure_cold(self.server, runtime, model, permission_mode)?;
+                let seat_id = self.server.bot_groups.mint_id("seat");
+                let seats_dir = self.group.path.join("seats");
+                profile.cwd = seats_dir.join(&seat_id);
+                let opening = Opening {
+                    seat_id,
+                    brief,
+                    profile,
+                    origin: BotGroupSeatOrigin::Cold,
+                };
+                let title = room_session_title(self.group, self.thread);
+                let seat = opening
+                    .cold_start(self.server, sessions.clone(), title, seats_dir)
+                    .await?;
+                Ok(SeatOpenOutcome::Ready(vec![seat]))
+            }
+        }
+    }
+
+    async fn commit(
+        self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        opened: Vec<OpenedSeat>,
+        sessions: Arc<SeatSessions>,
+    ) -> Reply {
+        let opener = self.opener;
+        let (group, seat_ids, _) = edit_room_snapshots(
+            self.server,
+            self.group.id.clone(),
+            self.thread.map(str::to_owned),
+            guard,
+            true,
+            move |room| {
+                if let Some(job) = &opener {
+                    room.require_active_member(job)?;
+                }
+                room.open_seats(opener.as_ref(), opened, sessions)
+            },
+        )
+        .await?;
+        value(BotGroupOpenSeatResult { group, seat_ids })
+    }
+}
+
 pub(in crate::app_server) async fn open_seat(
     server: &Arc<Server>,
     p: BotGroupOpenSeatParams,
@@ -186,164 +426,19 @@ pub(in crate::app_server) async fn open_seat(
         .group_mutex(&p.group_id)
         .lock_owned()
         .await;
-    let id = p.group_id.clone();
+    let id = p.group_id;
     let (group, all) = run_group_op(server, move |groups, bots| {
         Ok((groups.get(&id)?, bots.list()?))
     })
     .await?;
     SeatSessions::open(server, async |sessions| {
-        let thread = p.thread_id.as_deref();
-        let members = room_members_slice(&group, thread).map_err(map_bot_err)?;
-        let profiles = room_profiles(members, &all);
-        let opener = if let Some(sid) = caller {
-            let job = server
-                .bot_groups
-                .active_job(sid)
-                .filter(|j| j.group_id == group.id && j.thread_id == p.thread_id)
-                .ok_or_else(|| invalid(NOT_IN_TURN))?;
-            if is_job_stopped_in_room(&server.bot_groups, members, &job)
-                || profiles.get(&job.seat_id).is_none_or(|s| s.paused)
-            {
-                return Err(invalid(NOT_IN_TURN));
+        let room = OpeningRoom::new(server, &group, p.thread_id.as_deref(), &all, caller)?;
+        match room.open(p.kind, &sessions).await? {
+            SeatOpenOutcome::Ready(opened) => room.commit(guard, opened, sessions).await,
+            SeatOpenOutcome::Deferred(seat_ids) => {
+                value(BotGroupOpenSeatResult { group, seat_ids })
             }
-            Some(job)
-        } else {
-            None
-        };
-        let (source_id, briefs) = match &p.kind {
-            Kind::Fork {
-                from_seat_id,
-                brief,
-            } => (from_seat_id.as_str(), std::slice::from_ref(brief)),
-            Kind::Batch {
-                from_seat_id,
-                briefs,
-            } => (from_seat_id.as_str(), briefs.as_slice()),
-            Kind::Cold { brief, .. } => {
-                let id = match (&opener, &group.reply_mode) {
-                    (Some(job), _) => &job.seat_id,
-                    (None, BotGroupReplyMode::Seat { seat_id }) => seat_id,
-                    _ => {
-                        &members
-                            .iter()
-                            .find(|m| m.derived.is_none())
-                            .ok_or_else(|| invalid("房间没有常驻席"))?
-                            .seat_id
-                    }
-                };
-                (id.as_str(), std::slice::from_ref(brief))
-            }
-        };
-        if briefs.is_empty() || briefs.iter().any(|b| b.trim().is_empty()) {
-            return Err(invalid("每个席位都需要任务说明"));
         }
-        let reserved = server.bot_groups.reserved_seats(&group.id, thread);
-        validate_room_capacity(members.len() + reserved.len() + briefs.len())
-            .map_err(map_bot_err)?;
-        let source = members
-            .iter()
-            .find(|m| m.seat_id == source_id)
-            .ok_or_else(|| invalid("源席位不在本房间"))?;
-        let mut profile = profiles
-            .get(source_id)
-            .cloned()
-            .ok_or_else(|| invalid("找不到源席位"))?
-            .with_model_override(group.model_overrides.get(source_id));
-        profile.inherit_defaults(&server.home).await;
-        let mut roster = named_members(members, &profiles);
-        roster.extend(reserved);
-        let opened = match &p.kind {
-            Kind::Cold {
-                name,
-                brief,
-                runtime,
-                model,
-                permission_mode,
-            } => {
-                profile.name = validate_cold_seat_name(name, &roster).map_err(map_bot_err)?;
-                profile.avatar = None;
-                if let Some(runtime) = runtime
-                    && runtime != &profile.runtime
-                {
-                    profile.runtime = runtime.clone();
-                    profile.thinking = None;
-                    profile.runtime_options = None;
-                }
-                profile.model = model.clone().or(profile.model);
-                if let Some(mode) = permission_mode {
-                    profile.permission_mode = Some(
-                        tiechui_session::normalize_permission_mode(mode)
-                            .ok_or_else(|| invalid("无效的权限档"))?
-                            .to_owned(),
-                    );
-                }
-                bots::validate_session_defaults(
-                    server,
-                    &profile.runtime,
-                    profile.model.as_deref(),
-                    profile.thinking,
-                    profile.runtime_options.as_ref(),
-                )?;
-                let seat_id = server.bot_groups.mint_id("seat");
-                let seats_dir = group.path.join("seats");
-                profile.cwd = seats_dir.join(&seat_id);
-                let opening = Opening {
-                    seat_id,
-                    brief: brief.clone(),
-                    profile,
-                    origin: BotGroupSeatOrigin::Cold,
-                };
-                let title = room_session_title(&group, thread);
-                vec![
-                    opening
-                        .cold_start(server, sessions.clone(), title, seats_dir)
-                        .await?,
-                ]
-            }
-            Kind::Fork { from_seat_id, .. } | Kind::Batch { from_seat_id, .. } => {
-                let own_turn = opener
-                    .as_ref()
-                    .is_some_and(|job| job.session_id == source.session_id);
-                if !own_turn
-                    && (server.bot_groups.has_inflight(&source.session_id)
-                        || server
-                            .live(&source.session_id)
-                            .is_ok_and(|l| lock(&l.projection).busy()))
-                {
-                    return Err(invalid("源席位正在运行，无法分叉"));
-                }
-                let openings = Opening::forks(
-                    &server.bot_groups,
-                    from_seat_id,
-                    &profile,
-                    briefs,
-                    &roster,
-                    room_released_seats(&group, thread),
-                );
-                if own_turn {
-                    let seat_ids = openings.iter().map(|s| s.seat_id.clone()).collect();
-                    lock(&server.bot_groups.active)
-                        .get_mut(&source.session_id)
-                        .ok_or_else(|| invalid(NOT_IN_TURN))?
-                        .deferred
-                        .extend(openings);
-                    return value(BotGroupOpenSeatResult { group, seat_ids });
-                }
-                let live = server
-                    .open_existing_headless(PathBuf::from(&source.session_path))
-                    .await?;
-                fork_seats(server, &live, &sessions, openings).await?
-            }
-        };
-        let (group, seat_ids, _) =
-            edit_room_snapshots(server, p.group_id, p.thread_id, guard, true, move |room| {
-                if let Some(job) = &opener {
-                    room.require_active_member(job)?;
-                }
-                room.open_seats(opener.as_ref(), opened, sessions)
-            })
-            .await?;
-        value(BotGroupOpenSeatResult { group, seat_ids })
     })
     .await
 }
@@ -396,13 +491,19 @@ impl RoomEdit<'_> {
         };
         match request.request_view.as_ref().map(|v| v.status) {
             Some(Status::Done) => true,
-            Some(Status::Blocked) if request.request_stop.is_none() => self.rows.iter().any(|row| {
-                results.get(&request.seq) == Some(&row.seq)
-                    && row.intent == Some(Intent::Blocked)
-                    && matches!(&row.author, BotGroupAuthor::Seat { seat_id: author, .. } if author == seat_id)
-            }),
+            Some(Status::Blocked) if request.request_stop.is_none() => results
+                .get(&request.seq)
+                .is_some_and(|seq| self.seat_reported_blocked(seat_id, *seq)),
             _ => false,
         }
+    }
+
+    fn seat_reported_blocked(&self, seat_id: &str, result_seq: u64) -> bool {
+        self.rows.iter().any(|row| {
+            row.seq == result_seq
+                && row.intent == Some(Intent::Blocked)
+                && matches!(&row.author, BotGroupAuthor::Seat { seat_id: author, .. } if author == seat_id)
+        })
     }
 
     pub(super) fn release_seat(&mut self, seat_id: &str) -> BotResult<()> {

@@ -387,22 +387,27 @@ pub fn append_group_message_snapshot(
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let mut line = if message.mention_spans.is_empty()
-        && message.ref_spans.is_empty()
-        && message.request_view.is_none()
-        && message.turns.iter().all(|t| {
-            t.mention_spans.is_empty() && t.ref_spans.is_empty() && t.queue_reason.is_none()
-        }) {
-        serde_json::to_vec(message)?
-    } else {
-        let mut clean = message.clone();
-        clear_computed_fields(&mut clean);
-        serde_json::to_vec(&clean)?
-    };
+    let mut line = encode_group_message_snapshot(message)?;
     line.push(b'\n');
     file.write_all(&line)?;
     file.sync_data()?;
     Ok(())
+}
+
+fn encode_group_message_snapshot(message: &BotGroupMessage) -> serde_json::Result<Vec<u8>> {
+    if message.mention_spans.is_empty()
+        && message.ref_spans.is_empty()
+        && message.request_view.is_none()
+        && message.turns.iter().all(|t| {
+            t.mention_spans.is_empty() && t.ref_spans.is_empty() && t.queue_reason.is_none()
+        })
+    {
+        serde_json::to_vec(message)
+    } else {
+        let mut clean = message.clone();
+        clear_computed_fields(&mut clean);
+        serde_json::to_vec(&clean)
+    }
 }
 
 #[derive(Deserialize)]
@@ -475,10 +480,14 @@ impl SpeakerFormat {
         }
         for turn in array_field(row, "turns") {
             changed |= self.speaker(turn)?;
-            for span in array_field(turn, "mention_spans") {
-                changed |= self.speaker(span)?;
-            }
+            changed |= self.mention_spans(turn)?;
         }
+        changed |= self.mention_spans(row)?;
+        Ok(changed)
+    }
+
+    fn mention_spans(self, row: &mut Value) -> BotResult<bool> {
+        let mut changed = false;
         for span in array_field(row, "mention_spans") {
             changed |= self.speaker(span)?;
         }
@@ -506,13 +515,7 @@ fn group_file_for_upgrade(group_dir: &Path) -> BotResult<Option<GroupFile>> {
     };
     let bytes = fs::read(source)?;
     let mut group: Value = serde_json::from_slice(&bytes)?;
-    let mut changed = upgrade_room_members(&mut group)?;
-    for thread in array_field(&mut group, "threads") {
-        changed |= upgrade_room_members(thread)?;
-    }
-    if let Some(mode) = group.get_mut("reply_mode") {
-        changed |= SpeakerFormat::Seats.speaker(mode)?;
-    }
+    let needs_upgrade = upgrade_group_speakers(&mut group)?;
     let disk: BotGroupDiskRecord = serde_json::from_value(group)?;
     let slug = group_dir
         .file_name()
@@ -521,8 +524,19 @@ fn group_file_for_upgrade(group_dir: &Path) -> BotResult<Option<GroupFile>> {
     disk.validate(slug).map_err(BotError::invalid)?;
     Ok(Some(GroupFile {
         record: disk,
-        needs_upgrade: changed,
+        needs_upgrade,
     }))
+}
+
+fn upgrade_group_speakers(group: &mut Value) -> BotResult<bool> {
+    let mut changed = upgrade_room_members(group)?;
+    for thread in array_field(group, "threads") {
+        changed |= upgrade_room_members(thread)?;
+    }
+    if let Some(mode) = group.get_mut("reply_mode") {
+        changed |= SpeakerFormat::Seats.speaker(mode)?;
+    }
+    Ok(changed)
 }
 
 fn upgrade_room_members(room: &mut Value) -> BotResult<bool> {
@@ -539,20 +553,29 @@ enum RoomLogFormat {
     Seats,
 }
 
+impl RoomLogFormat {
+    fn inspect_line(self, line: &str) -> BotResult<Self> {
+        let check_speakers = matches!(self, Self::Seats) && line.contains("\"bot_id\"");
+        if !check_speakers && !line.contains("\"peer_request\"") {
+            return Ok(self);
+        }
+        let mut row: Value = serde_json::from_str(line)?;
+        if row.get("peer_request").is_some() {
+            Ok(Self::Requests)
+        } else if check_speakers && SpeakerFormat::Seats.message(&mut row)? {
+            Ok(Self::Graph)
+        } else {
+            Ok(self)
+        }
+    }
+}
+
 fn room_log_format(path: &Path) -> BotResult<RoomLogFormat> {
     let mut format = RoomLogFormat::Seats;
     for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
-        let check_speakers = matches!(format, RoomLogFormat::Seats) && line.contains("\"bot_id\"");
-        if !check_speakers && !line.contains("\"peer_request\"") {
-            continue;
-        }
-        let mut row: Value = serde_json::from_str(&line)?;
-        if row.get("peer_request").is_some() {
-            return Ok(RoomLogFormat::Requests);
-        }
-        if check_speakers && SpeakerFormat::Seats.message(&mut row)? {
-            format = RoomLogFormat::Graph;
+        format = format.inspect_line(&line?)?;
+        if matches!(format, RoomLogFormat::Requests) {
+            break;
         }
     }
     Ok(format)
@@ -576,8 +599,17 @@ fn upgrade_group_logs_locked(group_dir: &Path) -> BotResult<()> {
     }
     ensure_not_symlink(group_dir)?;
     let group = group_file_for_upgrade(group_dir)?;
+    upgrade_room_logs(group_dir, group.as_ref())?;
+    if let Some(group) = group.filter(|file| file.needs_upgrade) {
+        write_upgraded_group(group_dir, &group.record)?;
+    }
+    lock(&OPEN_GROUP_LOGS).insert(group_dir.to_owned());
+    Ok(())
+}
+
+fn upgrade_room_logs(group_dir: &Path, group: Option<&GroupFile>) -> BotResult<()> {
     let mut seat_logs = Vec::new();
-    for path in room_log_paths(group_dir, group.as_ref())? {
+    for path in room_log_paths(group_dir, group)? {
         if let Some(source) = upgrade_message_graph(&path)? {
             seat_logs.push((path, source));
         }
@@ -585,15 +617,15 @@ fn upgrade_group_logs_locked(group_dir: &Path) -> BotResult<()> {
     for (path, source) in seat_logs {
         upgrade_room_seats(&path, &source)?;
     }
-    if let Some(group) = group.filter(|file| file.needs_upgrade) {
-        let path = group_dir.join(GROUP_JSON_FILENAME);
-        if path.try_exists()? {
-            backup_group_file(&path, &path.with_extension("json.pre-seats.bak"))?;
-        }
-        write_group_json(group_dir, &group.record)?;
-    }
-    lock(&OPEN_GROUP_LOGS).insert(group_dir.to_owned());
     Ok(())
+}
+
+fn write_upgraded_group(group_dir: &Path, record: &BotGroupDiskRecord) -> BotResult<()> {
+    let path = group_dir.join(GROUP_JSON_FILENAME);
+    if path.try_exists()? {
+        backup_group_file(&path, &path.with_extension("json.pre-seats.bak"))?;
+    }
+    write_group_json(group_dir, record)
 }
 
 fn room_log_paths(group_dir: &Path, group: Option<&GroupFile>) -> BotResult<HashSet<PathBuf>> {
@@ -643,18 +675,25 @@ fn upgrade_message_graph(path: &Path) -> BotResult<Option<PathBuf>> {
         RoomLogFormat::Seats => Ok(None),
         RoomLogFormat::Graph => Ok(Some(source.to_owned())),
         RoomLogFormat::Requests => {
-            let bytes = upgraded_room_log(read_legacy_snapshots(source)?)?;
-            if source == path {
-                backup_group_file(path, &graph_backup)?;
-            }
-            write_atomic_private(path, &bytes)?;
+            upgrade_request_log(path, source, &graph_backup)?;
             Ok(Some(path.to_owned()))
         }
     }
 }
 
-fn upgrade_room_seats(path: &Path, source: &Path) -> BotResult<()> {
-    let mut bytes = Vec::new();
+fn upgrade_request_log(path: &Path, source: &Path, backup: &Path) -> BotResult<()> {
+    let bytes = upgraded_room_log(read_legacy_snapshots(source)?)?;
+    if source == path {
+        backup_group_file(path, backup)?;
+    }
+    write_atomic_private(path, &bytes)?;
+    Ok(())
+}
+
+fn read_room_rows_as_seats(
+    source: &Path,
+    mut visit: impl FnMut(Value) -> BotResult<()>,
+) -> BotResult<()> {
     for line in BufReader::new(File::open(source)?).lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -662,10 +701,19 @@ fn upgrade_room_seats(path: &Path, source: &Path) -> BotResult<()> {
         }
         let mut row: Value = serde_json::from_str(&line)?;
         SpeakerFormat::Seats.message(&mut row)?;
+        visit(row)?;
+    }
+    Ok(())
+}
+
+fn upgrade_room_seats(path: &Path, source: &Path) -> BotResult<()> {
+    let mut bytes = Vec::new();
+    read_room_rows_as_seats(source, |row| {
         BotGroupMessage::deserialize(&row)?;
         serde_json::to_writer(&mut bytes, &row)?;
         bytes.push(b'\n');
-    }
+        Ok(())
+    })?;
     if source == path {
         backup_group_file(path, &path.with_extension("jsonl.pre-seats.bak"))?;
     }
@@ -754,13 +802,7 @@ impl LegacyRequest {
 
 fn read_legacy_snapshots(path: &Path) -> BotResult<Vec<LegacySnapshot>> {
     let mut by_id: HashMap<String, LegacySnapshot> = HashMap::new();
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut row = serde_json::from_str(&line)?;
-        SpeakerFormat::Seats.message(&mut row)?;
+    read_room_rows_as_seats(path, |row| {
         let mut snapshot: LegacySnapshot = serde_json::from_value(row)
             .map_err(|e| BotError::internal(format!("invalid {}: {e}", path.display())))?;
         let id = &snapshot.message.id;
@@ -774,7 +816,8 @@ fn read_legacy_snapshots(path: &Path) -> BotResult<Vec<LegacySnapshot>> {
             }
         }
         by_id.insert(id.clone(), snapshot);
-    }
+        Ok(())
+    })?;
     let mut snapshots: Vec<_> = by_id.into_values().collect();
     snapshots.sort_by_key(|s| s.message.seq);
     Ok(snapshots)

@@ -181,30 +181,23 @@ fn validate_bot_group_json(path: &Path, findings: &mut Vec<String>) {
     }
 }
 
-fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    let meta = fs::symlink_metadata(entry_path)?;
-    if meta.is_dir() && entry_path.file_name().is_some_and(|name| name == "seats") {
-        mode(entry_path, 0o700, findings)?;
-        for entry in fs::read_dir(entry_path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                mode(&entry.path(), 0o700, findings)?;
-            } else {
-                findings.push(format!(
-                    "{}: expected a seat directory",
-                    entry.path().display()
-                ));
-            }
+fn check_seat_directories(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    mode(path, 0o700, findings)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            mode(&entry.path(), 0o700, findings)?;
+        } else {
+            findings.push(format!(
+                "{}: expected a seat directory",
+                entry.path().display()
+            ));
         }
-        return Ok(());
     }
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        findings.push(format!(
-            "{}: expected a regular profile file",
-            entry_path.display()
-        ));
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn check_bot_group_file(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
     mode(entry_path, 0o600, findings)?;
     let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
         return Ok(());
@@ -226,6 +219,21 @@ fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Resul
         ));
     }
     Ok(())
+}
+
+fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let meta = fs::symlink_metadata(entry_path)?;
+    if meta.is_dir() && entry_path.file_name().is_some_and(|name| name == "seats") {
+        return check_seat_directories(entry_path, findings);
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        findings.push(format!(
+            "{}: expected a regular profile file",
+            entry_path.display()
+        ));
+        return Ok(());
+    }
+    check_bot_group_file(entry_path, findings)
 }
 
 fn check_bot_group_dir(

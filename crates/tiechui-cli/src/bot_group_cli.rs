@@ -141,32 +141,40 @@ fn parse_seat(args: &ArgMatches) -> Result<RoomSeat, String> {
     })
 }
 
+fn parse_post(args: &ArgMatches) -> Result<RoomPost, String> {
+    Ok(RoomPost {
+        text: required_arg(args, "text")?,
+        refs: args
+            .get_many::<u64>("refs")
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect(),
+        intent: serde_json::from_value(json!(args.get_one::<String>("intent")))
+            .map_err(|e| e.to_string())?,
+        to: args.get_one::<String>("to").cloned(),
+    })
+}
+
+fn parse_read(args: &ArgMatches) -> Result<BotGroupHistoryQuery, String> {
+    if let Some(seqs) = args.get_many::<u64>("seqs") {
+        Ok(BotGroupHistoryQuery::Seqs {
+            seqs: seqs.copied().collect(),
+        })
+    } else if let Some(&ancestors_of) = args.get_one::<u64>("ancestors-of") {
+        Ok(BotGroupHistoryQuery::AncestorsOf { ancestors_of })
+    } else {
+        Ok(BotGroupHistoryQuery::Since {
+            since: *args.get_one::<u64>("since").ok_or("missing query")?,
+        })
+    }
+}
+
 pub(super) fn parse(args: &ArgMatches) -> Result<(BotSessionAction, bool), String> {
     let (sub, args) = args.subcommand().ok_or("missing bot group subcommand")?;
     let action = match sub {
-        "post" => GroupAction::Post(RoomPost {
-            text: required_arg(args, "text")?,
-            refs: args
-                .get_many::<u64>("refs")
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect(),
-            intent: serde_json::from_value(json!(args.get_one::<String>("intent")))
-                .map_err(|e| e.to_string())?,
-            to: args.get_one::<String>("to").cloned(),
-        }),
-        "read" => GroupAction::Read(if let Some(seqs) = args.get_many::<u64>("seqs") {
-            BotGroupHistoryQuery::Seqs {
-                seqs: seqs.copied().collect(),
-            }
-        } else if let Some(&ancestors_of) = args.get_one::<u64>("ancestors-of") {
-            BotGroupHistoryQuery::AncestorsOf { ancestors_of }
-        } else {
-            BotGroupHistoryQuery::Since {
-                since: *args.get_one::<u64>("since").ok_or("missing query")?,
-            }
-        }),
+        "post" => GroupAction::Post(parse_post(args)?),
+        "read" => GroupAction::Read(parse_read(args)?),
         "seat" => GroupAction::Seat(parse_seat(args)?),
         _ => return Err(format!("unknown bot group command {sub}")),
     };

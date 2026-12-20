@@ -273,15 +273,24 @@ fn validate_update_target(
 }
 
 #[cfg(feature = "workspace")]
-async fn update(server: &Arc<Server>, params: Value) -> Reply {
-    let params: BotUpdateParams = parse(params)?;
-    let _guard = server.bots_lock.lock().await;
-    let old_bot = load_bot(server, &params.bot_id).await?;
-    validate_update_target(server, &old_bot, &params)?;
+fn bot_settings_changed(before: &BotRecord, after: &BotRecord) -> bool {
+    before.name != after.name
+        || before.runtime != after.runtime
+        || before.model != after.model
+        || before.thinking != after.thinking
+        || before.runtime_options != after.runtime_options
+        || before.permission_mode != after.permission_mode
+}
+
+#[cfg(feature = "workspace")]
+async fn persist_bot_update(
+    server: &Server,
+    params: BotUpdateParams,
+) -> Result<BotRecord, rpc::Error> {
     let exe = resolve_chui_exe();
     let groups = server.bot_groups.clone();
     let home = server.home.clone();
-    let updated = run_bot_op(server, move |bots| {
+    run_bot_op(server, move |bots| {
         if let Some(Some(id)) = &params.chat_session_id
             && groups.group_session_ids(&home).contains(id)
         {
@@ -291,14 +300,17 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
         }
         bots.update(&params, &exe)
     })
-    .await?;
-    let settings_changed = old_bot.name != updated.name
-        || old_bot.runtime != updated.runtime
-        || old_bot.model != updated.model
-        || old_bot.thinking != updated.thinking
-        || old_bot.runtime_options != updated.runtime_options
-        || old_bot.permission_mode != updated.permission_mode;
-    if settings_changed {
+    .await
+}
+
+#[cfg(feature = "workspace")]
+async fn update(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotUpdateParams = parse(params)?;
+    let _guard = server.bots_lock.lock().await;
+    let old_bot = load_bot(server, &params.bot_id).await?;
+    validate_update_target(server, &old_bot, &params)?;
+    let updated = persist_bot_update(server, params).await?;
+    if bot_settings_changed(&old_bot, &updated) {
         server
             .bot_sessions
             .mark_context_dirty(&updated.id, super::bot_sessions::BotContextChange::Settings);

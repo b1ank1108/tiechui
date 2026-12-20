@@ -122,6 +122,53 @@ enum ActionResult {
     OpenSeat(BotGroupOpenSeatParams),
 }
 
+impl<'a> RoomEdit<'a> {
+    fn load(
+        server: &'a Server,
+        group: &'a mut BotGroupRecord,
+        thread: Option<&'a str>,
+        bots: &[BotRecord],
+    ) -> BotResult<Self> {
+        let members = room_members_slice(group, thread)?.to_vec();
+        let rows =
+            read_group_room_messages(&group.path, thread, |row| request_context(server, row))?;
+        let profiles = room_profiles(&members, bots);
+        Ok(Self {
+            server,
+            group,
+            thread,
+            members,
+            rows,
+            profiles,
+            changes: Changes::default(),
+        })
+    }
+
+    fn persist_snapshots(mut self, bump_revision: bool) -> BotResult<Changes> {
+        for row in &self.changes.snapshots {
+            append_group_message_snapshot(&self.group.path, self.thread, row)?;
+        }
+        if let Some((seat_id, _)) = &self.changes.release {
+            let cancel = CancellationToken::new();
+            let frozen = freeze_member_turns_in_room(
+                &self.group.path,
+                self.thread,
+                seat_id,
+                |turn| snapshot_frozen_turn_from_session(self.server, turn, &cancel),
+                &mut self.group.event_seq,
+            )?;
+            self.changes
+                .snapshots
+                .retain(|row| !frozen.iter().any(|m| m.id == row.id));
+            self.changes.snapshots.extend(frozen);
+            if !bump_revision {
+                self.group.revision = self.group.revision.saturating_add(1);
+            }
+        }
+        Ok(self.changes)
+    }
+}
+
 async fn edit_room_snapshots<T: Send + 'static>(
     server: &Arc<Server>,
     group_id: String,
@@ -139,47 +186,11 @@ async fn edit_room_snapshots<T: Send + 'static>(
             None,
             bump_revision,
             |group, _| {
-                let thread = tid.as_deref();
-                let members = room_members_slice(group, thread)?.to_vec();
-                let rows = read_group_room_messages(&group.path, thread, |row| {
-                    request_context(&srv, row)
-                })?;
-                let profiles = room_profiles(&members, &all);
-                let mut room = RoomEdit {
-                    server: &srv,
-                    group,
-                    thread,
-                    members,
-                    rows,
-                    profiles,
-                    changes: Changes::default(),
-                };
+                let mut room = RoomEdit::load(&srv, group, tid.as_deref(), &all)?;
                 let out = edit(&mut room)?;
-                for row in &room.changes.snapshots {
-                    append_group_message_snapshot(&room.group.path, thread, row)?;
-                }
-                if let Some((seat_id, _)) = &room.changes.release {
-                    let cancel = CancellationToken::new();
-                    let frozen = freeze_member_turns_in_room(
-                        &room.group.path,
-                        thread,
-                        seat_id,
-                        |turn| snapshot_frozen_turn_from_session(&srv, turn, &cancel),
-                        &mut room.group.event_seq,
-                    )?;
-                    room.changes
-                        .snapshots
-                        .retain(|row| !frozen.iter().any(|m| m.id == row.id));
-                    room.changes.snapshots.extend(frozen);
-                    if !bump_revision {
-                        room.group.revision = room.group.revision.saturating_add(1);
-                    }
-                }
-                Ok((out, room.changes))
+                Ok((out, room.persist_snapshots(bump_revision)?))
             },
-            |(_, changes)| {
-                bump_revision || changes.release.is_some() || !changes.snapshots.is_empty()
-            },
+            |(_, changes)| changes.should_persist(bump_revision),
         )?;
         if let Some(sessions) = &changes.opened_sessions {
             sessions.release_reservations();
@@ -187,47 +198,71 @@ async fn edit_room_snapshots<T: Send + 'static>(
         Ok((updated, out, changes, all))
     })
     .await?;
-    let group_changed = bump_revision || changes.release.is_some();
-    if !group_changed && changes.snapshots.is_empty() {
-        return Ok((updated, out, Vec::new()));
-    }
-    if !changes.jobs.is_empty() || !changes.interrupt.is_empty() {
-        server
-            .bot_groups
-            .schedule(&updated, changes.jobs, &changes.interrupt);
-    }
-    interrupt_live_sessions(server, changes.interrupt).await;
-    if let Some((seat_id, session_id)) = changes.release {
-        server.force_close(&session_id).await;
-        lock(&server.bot_groups.stop_generations).remove(&(
-            updated.id.clone(),
-            thread_id.clone(),
-            seat_id,
-        ));
-    }
-    enrich_group_live_state(server, &mut updated, &bots);
-    let mut emitted = Vec::with_capacity(changes.snapshots.len());
-    for msg in changes.snapshots {
-        emitted.push(emit_message_upserted(
-            server,
-            thread_id.as_deref(),
-            updated.clone(),
-            msg,
-            &bots,
-        ));
-    }
-    if group_changed {
-        emit_group_event(
-            server,
-            &updated.id,
-            thread_id.as_deref(),
-            BotGroupEventKind::GroupUpdated {
-                group: Box::new(updated.clone()),
-            },
-        );
-    }
-    let _ = broadcast_groups_changed(server).await?;
+    let emitted = changes
+        .apply_committed(server, &mut updated, thread_id, &bots, bump_revision)
+        .await?;
     Ok((updated, out, emitted))
+}
+
+impl Changes {
+    fn group_changed(&self, bump_revision: bool) -> bool {
+        bump_revision || self.release.is_some()
+    }
+
+    fn should_persist(&self, bump_revision: bool) -> bool {
+        self.group_changed(bump_revision) || !self.snapshots.is_empty()
+    }
+
+    async fn apply_committed(
+        self,
+        server: &Arc<Server>,
+        group: &mut BotGroupRecord,
+        thread_id: Option<String>,
+        bots: &[BotRecord],
+        bump_revision: bool,
+    ) -> Result<Vec<BotGroupMessage>, rpc::Error> {
+        if !self.should_persist(bump_revision) {
+            return Ok(Vec::new());
+        }
+        let group_changed = self.group_changed(bump_revision);
+        if !self.jobs.is_empty() || !self.interrupt.is_empty() {
+            server
+                .bot_groups
+                .schedule(group, self.jobs, &self.interrupt);
+        }
+        interrupt_live_sessions(server, self.interrupt).await;
+        if let Some((seat_id, session_id)) = self.release {
+            server.force_close(&session_id).await;
+            lock(&server.bot_groups.stop_generations).remove(&(
+                group.id.clone(),
+                thread_id.clone(),
+                seat_id,
+            ));
+        }
+        enrich_group_live_state(server, group, bots);
+        let mut emitted = Vec::with_capacity(self.snapshots.len());
+        for msg in self.snapshots {
+            emitted.push(emit_message_upserted(
+                server,
+                thread_id.as_deref(),
+                group.clone(),
+                msg,
+                bots,
+            ));
+        }
+        if group_changed {
+            emit_group_event(
+                server,
+                &group.id,
+                thread_id.as_deref(),
+                BotGroupEventKind::GroupUpdated {
+                    group: Box::new(group.clone()),
+                },
+            );
+        }
+        broadcast_groups_changed(server).await?;
+        Ok(emitted)
+    }
 }
 
 async fn edit_room<T: Send + 'static>(
@@ -668,6 +703,15 @@ pub(in crate::app_server) async fn worktree_wake(
     }
 }
 
+fn result_recipient(row: &BotGroupMessage) -> Option<(u64, String)> {
+    let BotGroupAuthor::Seat { seat_id, .. } = &row.author else {
+        return None;
+    };
+    let view = row.request_view.as_ref()?;
+    (!view.late && !matches!(view.status, Status::Open | Status::Canceled))
+        .then(|| (row.root_seq.unwrap_or(row.seq), seat_id.clone()))
+}
+
 impl RoomEdit<'_> {
     fn project_requests(&mut self) -> HashMap<u64, u64> {
         tiechui_workspace::compute_group_request_views(&mut self.rows, |row| {
@@ -696,12 +740,8 @@ impl RoomEdit<'_> {
             if row.request_view == before {
                 continue;
             }
-            if let BotGroupAuthor::Seat { seat_id, .. } = &row.author
-                && row.request_view.as_ref().is_some_and(|view| {
-                    !view.late && !matches!(view.status, Status::Open | Status::Canceled)
-                })
-            {
-                recipients.insert((row.root_seq.unwrap_or(row.seq), seat_id.clone()));
+            if let Some(recipient) = result_recipient(row) {
+                recipients.insert(recipient);
             }
             self.save(i);
         }
@@ -863,37 +903,38 @@ impl RoomEdit<'_> {
                 Ok(ActionResult::Reply(json!({"history":history})))
             }
             GroupAction::Post(post) => self.post(job, post).map(ActionResult::Reply),
-            GroupAction::Seat(seat) => {
-                let kind = match seat {
-                    RoomSeat::Fork { from, brief } => BotGroupOpenSeatKind::Fork {
-                        from_seat_id: self.resolve_seat(&from)?,
-                        brief,
-                    },
-                    RoomSeat::Batch { from, briefs } => BotGroupOpenSeatKind::Batch {
-                        from_seat_id: self.resolve_seat(&from)?,
-                        briefs,
-                    },
-                    RoomSeat::Cold {
-                        name,
-                        brief,
-                        runtime,
-                        model,
-                        permission_mode,
-                    } => BotGroupOpenSeatKind::Cold {
-                        name,
-                        brief,
-                        runtime,
-                        model,
-                        permission_mode,
-                    },
-                };
-                Ok(ActionResult::OpenSeat(BotGroupOpenSeatParams {
-                    group_id: job.group_id.clone(),
-                    thread_id: job.thread_id.clone(),
-                    kind,
-                }))
-            }
+            GroupAction::Seat(seat) => Ok(ActionResult::OpenSeat(BotGroupOpenSeatParams {
+                group_id: job.group_id.clone(),
+                thread_id: job.thread_id.clone(),
+                kind: self.resolve_seat_request(seat)?,
+            })),
         }
+    }
+
+    fn resolve_seat_request(&self, seat: RoomSeat) -> BotResult<BotGroupOpenSeatKind> {
+        Ok(match seat {
+            RoomSeat::Fork { from, brief } => BotGroupOpenSeatKind::Fork {
+                from_seat_id: self.resolve_seat(&from)?,
+                brief,
+            },
+            RoomSeat::Batch { from, briefs } => BotGroupOpenSeatKind::Batch {
+                from_seat_id: self.resolve_seat(&from)?,
+                briefs,
+            },
+            RoomSeat::Cold {
+                name,
+                brief,
+                runtime,
+                model,
+                permission_mode,
+            } => BotGroupOpenSeatKind::Cold {
+                name,
+                brief,
+                runtime,
+                model,
+                permission_mode,
+            },
+        })
     }
 
     fn post(&mut self, job: &QueuedTurnJob, post: RoomPost) -> BotResult<Value> {
@@ -1213,6 +1254,27 @@ pub(super) async fn update_in_progress(
     .await;
 }
 
+impl RoomEdit<'_> {
+    fn apply_deferred_forks(
+        &mut self,
+        job: &QueuedTurnJob,
+        deferred: Result<Vec<seats::OpenedSeat>, rpc::Error>,
+        sessions: Arc<SeatSessions>,
+    ) -> BotResult<()> {
+        match deferred {
+            Ok(opened) if !opened.is_empty() => {
+                self.open_seats(Some(job), opened, sessions)?;
+            }
+            Err(err) => {
+                let row = self.row(Some(job.root_seq), format!("分叉失败：{}", err.message))?;
+                self.append(row);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn finish_turn(
     server: &Arc<Server>,
     job: &QueuedTurnJob,
@@ -1245,17 +1307,7 @@ pub(super) async fn finish_turn(
             guard,
             deferred.as_ref().is_ok_and(|seats| !seats.is_empty()),
             move |room| {
-                match deferred {
-                    Ok(opened) if !opened.is_empty() => {
-                        room.open_seats(Some(&job), opened, sessions)?;
-                    }
-                    Err(err) => {
-                        let row =
-                            room.row(Some(job.root_seq), format!("分叉失败：{}", err.message))?;
-                        room.append(row);
-                    }
-                    _ => {}
-                }
+                room.apply_deferred_forks(&job, deferred, sessions)?;
                 room.finish(&job, turn, snapshot_seq)
             },
         )

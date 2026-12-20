@@ -185,6 +185,20 @@ async fn dispatch_group_crud(server: &Arc<Server>, method: &str, params: Value) 
     }
 }
 
+#[cfg(feature = "workspace")]
+async fn dispatch_room(server: &Arc<Server>, method: &str, params: Value) -> Reply {
+    match method {
+        "bots/groups/create_thread" => create_thread(server, params).await,
+        "bots/groups/delete_thread" => delete_thread(server, params).await,
+        "bots/groups/rename_thread" => rename_thread(server, params).await,
+        "bots/groups/send" => send(server, params).await,
+        "bots/groups/stop" => room::stop(server, params).await,
+        "bots/groups/continue" => room::continue_root(server, params).await,
+        "bots/groups/retry_turn" => room::retry_turn(server, params).await,
+        _ => Err(failure(-32601, format!("unknown method {method}"))),
+    }
+}
+
 pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) -> Reply {
     #[cfg(not(feature = "workspace"))]
     {
@@ -197,17 +211,10 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
             return reply;
         }
         match method {
-            "bots/groups/create_thread" => create_thread(server, params).await,
-            "bots/groups/delete_thread" => delete_thread(server, params).await,
-            "bots/groups/rename_thread" => rename_thread(server, params).await,
-            "bots/groups/send" => send(server, params).await,
             "bots/groups/open_seat" => open_seat(server, parse(params)?, None).await,
             "bots/groups/keep_seat" => room::keep_seat(server, parse(params)?).await,
             "bots/groups/release_seat" => room::release_seat(server, parse(params)?).await,
-            "bots/groups/stop" => room::stop(server, params).await,
-            "bots/groups/continue" => room::continue_root(server, params).await,
-            "bots/groups/retry_turn" => room::retry_turn(server, params).await,
-            _ => Err(failure(-32601, format!("unknown method {method}"))),
+            _ => dispatch_room(server, method, params).await,
         }
     }
 }
@@ -687,6 +694,22 @@ fn build_mention_roster_for_message(
             push_member(&member.seat_id, &seat.name);
         }
     }
+    add_message_speakers(
+        msg,
+        all_bots,
+        room_released_seats(group, thread_id),
+        push_member,
+    );
+    named
+}
+
+#[cfg(feature = "workspace")]
+fn add_message_speakers(
+    msg: &BotGroupMessage,
+    all_bots: &[BotRecord],
+    released: &[BotGroupReleasedSeat],
+    mut push_member: impl FnMut(&str, &str),
+) {
     if let BotGroupAuthor::Seat {
         seat_id, seat_name, ..
     } = &msg.author
@@ -702,15 +725,11 @@ fn build_mention_roster_for_message(
         for target_id in &turn.handed_off {
             if let Some(bot) = all_bots.iter().find(|b| &b.id == target_id) {
                 push_member(&bot.id, &bot.name);
-            } else if let Some(seat) = room_released_seats(group, thread_id)
-                .iter()
-                .find(|s| &s.seat_id == target_id)
-            {
+            } else if let Some(seat) = released.iter().find(|s| &s.seat_id == target_id) {
                 push_member(target_id, &seat.seat_name);
             }
         }
     }
-    named
 }
 
 #[cfg(feature = "workspace")]
@@ -2021,11 +2040,11 @@ fn preflight_turn_job(
 }
 
 #[cfg(feature = "workspace")]
-async fn execute_queued_turn(
+async fn prepare_queued_turn(
     server: &Arc<Server>,
     engine: &Arc<BotGroupEngine>,
     job: &QueuedTurnJob,
-) {
+) -> Option<PreparedTurnExecution> {
     let preflight = {
         let group_mutex = engine.group_mutex(&job.group_id);
         let _guard = group_mutex.lock().await;
@@ -2036,15 +2055,66 @@ async fn execute_queued_turn(
         })
         .await
     };
-    let prepared = match preflight {
-        Ok(PreflightOutcome::Ready(p)) => *p,
+    match preflight {
+        Ok(PreflightOutcome::Ready(p)) => Some(*p),
         Ok(PreflightOutcome::Aborted(Some((status, error)))) => {
             room::end_job(server, job, status, error, None).await;
-            return;
+            None
         }
-        _ => return,
-    };
+        _ => None,
+    }
+}
 
+#[cfg(feature = "workspace")]
+async fn lock_queued_turn_for_submission(
+    server: &Arc<Server>,
+    engine: &BotGroupEngine,
+    job: &QueuedTurnJob,
+    thread_id: &ThreadId,
+    seat: &SeatProfile,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let guard = engine.group_mutex(&job.group_id).lock_owned().await;
+    let member = match job_member_now(server, job).await {
+        Ok(Some(member)) => member,
+        missing => {
+            server.force_close(thread_id).await;
+            drop(guard);
+            if let Err(err) = missing {
+                room::end_job(
+                    server,
+                    job,
+                    BotGroupTurnStatus::Failed,
+                    Some(err.message),
+                    Some(seat.clone()),
+                )
+                .await;
+            }
+            return None;
+        }
+    };
+    if is_member_stopped_for_job(engine, &member, job) {
+        drop(guard);
+        room::end_job(server, job, BotGroupTurnStatus::Interrupted, None, None).await;
+        return None;
+    }
+    if let Some(queue) = lock(&engine.queues).get_mut(&job.group_id)
+        && queue.workers.len() > queue.limit
+    {
+        queue.pending.push_front(job.clone());
+        return None;
+    }
+    Some(guard)
+}
+
+#[cfg(feature = "workspace")]
+async fn execute_queued_turn(
+    server: &Arc<Server>,
+    engine: &Arc<BotGroupEngine>,
+    job: &QueuedTurnJob,
+) {
+    let Some(prepared) = prepare_queued_turn(server, engine, job).await else {
+        return;
+    };
     let (thread_id, live, handoff) = match server
         .open_bot_group_session(prepared.session_path, &prepared.seat, &engine.shutdown)
         .await
@@ -2064,42 +2134,15 @@ async fn execute_queued_turn(
             return;
         }
     };
-
     super::wait_live_not_busy(&live, &engine.shutdown).await;
     if engine.shutdown.is_cancelled() {
         return;
     }
-    let guard = engine.group_mutex(&job.group_id).lock_owned().await;
-    let member = match job_member_now(server, job).await {
-        Ok(Some(member)) => member,
-        missing => {
-            server.force_close(&thread_id).await;
-            drop(guard);
-            if let Err(err) = missing {
-                room::end_job(
-                    server,
-                    job,
-                    BotGroupTurnStatus::Failed,
-                    Some(err.message),
-                    Some(prepared.seat),
-                )
-                .await;
-            }
-            return;
-        }
+    let Some(guard) =
+        lock_queued_turn_for_submission(server, engine, job, &thread_id, &prepared.seat).await
+    else {
+        return;
     };
-    if is_member_stopped_for_job(engine, &member, job) {
-        drop(guard);
-        room::end_job(server, job, BotGroupTurnStatus::Interrupted, None, None).await;
-        return;
-    }
-    if let Some(queue) = lock(&engine.queues).get_mut(&job.group_id)
-        && queue.workers.len() > queue.limit
-    {
-        queue.pending.push_front(job.clone());
-        return;
-    }
-
     let before_turn_ids: HashSet<TurnId> = {
         let events = lock(&live.projection).snapshot();
         super::bot_sessions::fold_snapshot_turns(&events)
