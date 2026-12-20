@@ -36,10 +36,11 @@ pub use bot_groups::{
     assign_group_turn_seq, bot_group_message_body, bot_session_origin, build_member_turn_prompt,
     compute_group_ref_spans, compute_group_request_views, compute_message_mention_spans,
     compute_turn_mention_spans, ensure_unique_group_name, freeze_member_turns_in_room,
-    is_silent_reply, is_silent_reply as is_silent_bot_reply, list_bot_groups,
-    mask_non_mention_bytes, next_group_seq, read_group_history, read_group_room_messages,
-    read_group_room_page, resolve_group_refs, resolve_reply_handoffs, resolve_updated_reply_mode,
-    resolve_user_audience, room_log_filename, scan_mention_spans, validate_cold_seat_name,
+    is_derived_seat_session, is_silent_reply, is_silent_reply as is_silent_bot_reply,
+    list_bot_groups, mask_non_mention_bytes, next_group_seq, read_group_history,
+    read_group_room_messages, read_group_room_page, resolve_group_refs, resolve_reply_handoffs,
+    resolve_updated_reply_mode, resolve_user_audience, room_log_filename, scan_mention_spans,
+    validate_cold_seat_name,
 };
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,

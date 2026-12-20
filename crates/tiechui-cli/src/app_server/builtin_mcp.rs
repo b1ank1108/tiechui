@@ -63,6 +63,7 @@ struct ActiveMcpLease {
     cwd: PathBuf,
     runtime: String,
     is_bot: bool,
+    allow_worktree: bool,
     unlocked_tools: HashSet<String>,
     write_visual: Option<Arc<WriteVisual>>,
     plans: mpsc::Sender<McpPlanRequest>,
@@ -332,20 +333,30 @@ impl BuiltinMcpHub {
         let addr = self.ensure_endpoint()?;
         let lease_id = self.next_lease.fetch_add(1, Ordering::Relaxed);
         let token = generate_secret_token(lease_id)?;
+        let tid = ThreadId(thread_id.to_owned());
         #[cfg(feature = "workspace")]
-        let is_bot = tiechui_workspace::bot_for_cwd(&self.home, cwd).is_some();
-        #[cfg(feature = "workspace")]
-        let unlocked_tools = if super::bot_sessions::is_seat_directory(&self.home, cwd)? {
-            group_cli::specs()
-                .into_iter()
-                .map(|(_, name, ..)| name.to_owned())
-                .collect()
-        } else {
-            HashSet::new()
+        let (is_bot, allow_worktree, unlocked_tools) = {
+            let is_bot = tiechui_workspace::bot_for_cwd(&self.home, cwd).is_some();
+            let is_derived = self
+                .server
+                .upgrade()
+                .map(|server| server.bot_groups.is_derived_seat_session(&self.home, &tid))
+                .unwrap_or_else(|| {
+                    tiechui_workspace::is_derived_seat_session(&self.home, &tid).unwrap_or(false)
+                });
+            let allow_worktree = is_bot && !is_derived;
+            let unlocked = if super::bot_sessions::is_seat_directory(&self.home, cwd)? {
+                group_cli::specs()
+                    .into_iter()
+                    .map(|(_, name, ..)| name.to_owned())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            (is_bot, allow_worktree, unlocked)
         };
         #[cfg(not(feature = "workspace"))]
-        let (is_bot, unlocked_tools) = (false, HashSet::new());
-        let tid = ThreadId(thread_id.to_owned());
+        let (is_bot, allow_worktree, unlocked_tools) = (false, false, HashSet::new());
         lock(&self.leases).insert(
             tid.clone(),
             ActiveMcpLease {
@@ -355,6 +366,7 @@ impl BuiltinMcpHub {
                 cwd: cwd.to_path_buf(),
                 runtime: runtime.to_owned(),
                 is_bot,
+                allow_worktree,
                 unlocked_tools,
                 write_visual: visuals
                     .filter(|_| runtime == "codex")
@@ -2168,6 +2180,9 @@ fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
     }
     for def in deferred_tool_defs() {
         let name = def["name"].as_str().unwrap_or("");
+        if !lease.allow_worktree && name.starts_with("bot_worktree_") {
+            continue;
+        }
         if lease.is_bot || lease.unlocked_tools.contains(name) {
             tools.push(def);
         }

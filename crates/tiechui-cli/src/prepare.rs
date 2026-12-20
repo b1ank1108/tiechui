@@ -860,6 +860,7 @@ fn bind_bot_session(
         host_ref.0.clone(),
         &binding.file_path,
         binding.is_bot,
+        binding.allow_worktree,
     )
     .map_err(runtime_error)?;
     Ok(Some(binding.file_path))

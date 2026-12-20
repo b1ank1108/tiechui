@@ -291,6 +291,16 @@ pub(super) async fn dispatch_action(
 }
 
 #[cfg(feature = "workspace")]
+fn ensure_worktree_caller_allowed(server: &Server, caller_id: &str) -> Result<(), String> {
+    if tiechui_workspace::is_derived_seat_session(&server.home, &ThreadId(caller_id.to_owned()))
+        .map_err(|e| e.message)?
+    {
+        return Err("派生席不能派发会话 Worktree".into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
 async fn exec_worktree_start(
     server: &Arc<Server>,
     caller_id: &str,
@@ -301,6 +311,7 @@ async fn exec_worktree_start(
     if prompt.is_empty() {
         return Err("prompt must not be empty".into());
     }
+    ensure_worktree_caller_allowed(server, caller_id)?;
     let (runtime, config) = resolve_dispatch_defaults(server, caller_bot, &params)?;
     let home = server.home.clone();
     let bot_id = caller_bot.id.clone();

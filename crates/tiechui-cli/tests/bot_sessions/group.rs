@@ -341,6 +341,75 @@ async fn seat_cold_member_can_fork_itself_without_bot_tools() {
 }
 
 #[tokio::test]
+async fn seat_forked_member_cannot_dispatch_worktrees() {
+    let mut room = Room::new(|req: &wiremock::Request| {
+        let (prompt, tool) = last_prompt(req);
+        if !tool && prompt.contains("FORK_WT_CHECK") {
+            let cmd = format!(
+                r#""{}" bot worktree start demo hi 2>&1 || true"#,
+                env!("CARGO_BIN_EXE_chui")
+            );
+            return sse(sse_tool_calls(&[(
+                "try_wt",
+                "bash",
+                json!({"command": cmd}),
+            )]));
+        }
+        if tool {
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            let out = payload["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap_or("");
+            return sse(sse_chat(&format!("CLI_OUT:{out}")));
+        }
+        sse(sse_chat("源答复"))
+    })
+    .await;
+    room.send("请准备分叉").await;
+    let _ = room.settled().await;
+    let _ = room
+        .client
+        .ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id": room.params["group_id"],
+                "kind": "fork",
+                "from_seat_id": room.members[0]["seat_id"],
+                "brief": "FORK_WT_CHECK",
+            }),
+        )
+        .await;
+    let rows = room.settled().await;
+    let handoff = requests(&rows).pop().unwrap();
+    let reply = handoff["turns"][0]["reply"].as_str().unwrap_or("");
+    assert!(
+        reply.contains("派生席不能派发会话 Worktree"),
+        "expected worktree rejection, got: {reply}"
+    );
+    let fork_reqs: Vec<Value> = room
+        .mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .filter(|b| b.to_string().contains("FORK_WT_CHECK"))
+        .collect();
+    assert!(!fork_reqs.is_empty());
+    for body in fork_reqs {
+        let tools = body["tools"].as_array().unwrap();
+        assert!(
+            tools.iter().all(|t| !t["function"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("bot_worktree_")),
+            "forked seat must not expose bot_worktree_* tools: {tools:?}"
+        );
+    }
+    assert!(room.client.finish().await.success());
+}
+
+#[tokio::test]
 async fn bot_group_room_read_scopes_all_three_modes_to_the_active_thread() {
     let mut room = Room::new(|req: &wiremock::Request| {
         let (prompt, tool) = last_prompt(req);

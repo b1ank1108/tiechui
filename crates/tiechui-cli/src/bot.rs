@@ -156,6 +156,7 @@ pub(crate) trait BotCredentialHandle: Send + Sync {
 pub(crate) struct BotSessionBinding {
     pub file_path: PathBuf,
     pub is_bot: bool,
+    pub allow_worktree: bool,
     pub lease: Arc<dyn BotCredentialHandle>,
 }
 
@@ -905,11 +906,16 @@ pub(crate) fn register_native_bot_tools(
     host: Arc<dyn BotSessionHost>,
     session_file: &Path,
     is_bot: bool,
+    allow_worktree: bool,
 ) -> Result<(), ToolError> {
     for (kind, name, description, input_schema) in tool_specs()
         .into_iter()
-        .chain(worktree_cli::worktree_tool_specs())
         .filter(|_| is_bot)
+        .chain(
+            worktree_cli::worktree_tool_specs()
+                .into_iter()
+                .filter(|_| allow_worktree),
+        )
         .chain(group_cli::specs())
     {
         registry.register_tool(Arc::new(BotSessionTool {

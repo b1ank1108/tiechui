@@ -1519,6 +1519,106 @@ async fn seat_residents_only_for_bot_deletion_and_new_threads() {
 }
 
 #[tokio::test]
+async fn seat_cold_runtime_switch_clears_inherited_model() {
+    let Some(home) = super::tests::isolated_home_child_with(
+        "TC_SEAT_COLD_RT_HOME",
+        "app_server::bot_groups_tests::seat_cold_runtime_switch_clears_inherited_model",
+        |cmd, home| {
+            let dir = home.parent().unwrap();
+            cmd.env(tiechui_runtime::fake::SCRIPT_ENV, dir.join("runtime.json"))
+                .env(tiechui_runtime::fake::LOG_ENV, dir.join("runtime.log"));
+        },
+    ) else {
+        return;
+    };
+    let dir = home.parent().unwrap();
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![("切原生", vec![sse_chat("原生完成")])]),
+    )
+    .await;
+    let fake_bot: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({"name":"外部","runtime":"fake","model":"fake-small"}),
+        )
+        .await;
+    let native_bot: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({"name":"原生","runtime":"chui","model":"fixture/m2"}),
+        )
+        .await;
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name":"切运行时冷启动",
+                "resident_seat_ids":[fake_bot.id, native_bot.id]
+            }),
+        )
+        .await;
+    std::fs::write(
+        dir.join("runtime.json"),
+        json!({"turns":[{"steps":[{"op":"text","text":"外部完成"}]}]}).to_string(),
+    )
+    .unwrap();
+
+    let to_native: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":group.id,"kind":"cold","name":"切原生","brief":"核查","runtime":"chui"
+            }),
+        )
+        .await;
+    let native_seat = to_native
+        .group
+        .members
+        .iter()
+        .find(|m| m.seat_id == to_native.seat_ids[0])
+        .unwrap()
+        .derived
+        .as_ref()
+        .unwrap();
+    assert_eq!(native_seat.runtime, "chui");
+    assert_eq!(native_seat.model.as_deref(), Some("fixture/m1"));
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({
+                "group_id":group.id,"reply_mode":{"kind":"seat","seat_id":native_bot.id}
+            }),
+        )
+        .await;
+    let to_fake: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":group.id,"kind":"cold","name":"切外部","brief":"复核","runtime":"fake"
+            }),
+        )
+        .await;
+    let fake_seat = to_fake
+        .group
+        .members
+        .iter()
+        .find(|m| m.seat_id == to_fake.seat_ids[0])
+        .unwrap()
+        .derived
+        .as_ref()
+        .unwrap();
+    assert_eq!(fake_seat.runtime, "fake");
+    assert_eq!(fake_seat.model, None);
+    wait_group_settled(&mut client, &group.id, None).await;
+    let log = std::fs::read_to_string(dir.join("runtime.log")).unwrap();
+    assert!(log.contains("model=none"), "{log}");
+    client.close().await;
+}
+
+#[tokio::test]
 async fn seat_fork_member_batch_waits_for_its_turn_end() {
     use tiechui_protocol::app::{
         BotGroupAuthor, BotGroupIntent, BotGroupOpenSeatKind, BotGroupOpenSeatParams,

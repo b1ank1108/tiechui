@@ -398,6 +398,14 @@ impl BotGroupEngine {
         ids
     }
 
+    pub(super) fn is_derived_seat_session(&self, home: &Path, session_id: &ThreadId) -> bool {
+        // Read reservations first so a concurrent commit to group.json cannot escape both checks.
+        if lock(&self.opening_sessions).contains(session_id) {
+            return true;
+        }
+        tiechui_workspace::is_derived_seat_session(home, session_id).unwrap_or(false)
+    }
+
     fn schedule(&self, group: &BotGroupRecord, jobs: Vec<QueuedTurnJob>, interrupted: &[ThreadId]) {
         self.update_queue(&group.id, |queue| {
             queue.limit = group.max_running_seats;

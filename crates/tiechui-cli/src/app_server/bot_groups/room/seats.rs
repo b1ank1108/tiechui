@@ -173,6 +173,7 @@ impl SeatProfile {
             && runtime != self.runtime
         {
             self.runtime = runtime;
+            self.model = None;
             self.thinking = None;
             self.runtime_options = None;
         }
@@ -375,6 +376,7 @@ impl<'a> OpeningRoom<'a> {
                 let seat_id = self.server.bot_groups.mint_id("seat");
                 let seats_dir = self.group.path.join("seats");
                 profile.cwd = seats_dir.join(&seat_id);
+                profile.inherit_defaults(&self.server.home).await;
                 let opening = Opening {
                     seat_id,
                     brief,

@@ -387,6 +387,35 @@ impl Drop for BotSessionHub {
     }
 }
 
+impl BotSessionHub {
+    fn allow_worktree_for_session(&self, is_bot: bool, thread_id: &ThreadId) -> bool {
+        if !is_bot {
+            return false;
+        }
+        #[cfg(feature = "workspace")]
+        {
+            let derived = self
+                .server
+                .upgrade()
+                .map(|server| {
+                    server
+                        .bot_groups
+                        .is_derived_seat_session(&self.home, thread_id)
+                })
+                .unwrap_or_else(|| {
+                    tiechui_workspace::is_derived_seat_session(&self.home, thread_id)
+                        .unwrap_or(false)
+                });
+            !derived
+        }
+        #[cfg(not(feature = "workspace"))]
+        {
+            let _ = thread_id;
+            true
+        }
+    }
+}
+
 #[tiechui_plugin_api::async_trait]
 impl BotSessionHost for BotSessionHub {
     fn issue_session_file(
@@ -413,6 +442,7 @@ impl BotSessionHost for BotSessionHub {
         let run_dir = self.home.join("run");
         let file_path = write_credential_atomic(&run_dir, session_id, lease_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
+        let allow_worktree = self.allow_worktree_for_session(cred.bot_id.is_some(), &thread_id);
         if let Some(bot_id) = &cred.bot_id {
             self.register_session_context_for_bot(&thread_id, bot_id);
         }
@@ -436,6 +466,7 @@ impl BotSessionHost for BotSessionHub {
         Ok(Some(BotSessionBinding {
             file_path,
             is_bot: cred.bot_id.is_some(),
+            allow_worktree,
             lease,
         }))
     }

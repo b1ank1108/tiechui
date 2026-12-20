@@ -1309,6 +1309,20 @@ pub fn bot_session_origin(
     Ok(BotSessionOrigin::Chat(session_id.clone()))
 }
 
+pub fn is_derived_seat_session(home: &Path, session_id: &ThreadId) -> BotResult<bool> {
+    for group in list_bot_groups(home)? {
+        let rooms = std::iter::once(&group.members)
+            .chain(group.threads.iter().map(|thread| &thread.members));
+        if rooms
+            .flatten()
+            .any(|m| &m.session_id == session_id && m.derived.is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn is_silent_reply(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed == "NO_REPLY" || trimmed == "[[SILENT]]"
