@@ -10,7 +10,7 @@ use tiechui_protocol::app::{
     BOTS_DISABLED_CODE, BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent,
     BotGroupEventKind, BotGroupNotice, BotGroupOpenSeatResult, BotGroupReadResult, BotGroupRecord,
     BotGroupReplyMode, BotGroupRequestStatus, BotGroupRetryTurnResult, BotGroupSendResult,
-    BotGroupTurnStatus, BotRecord, LiveState, SessionSummary, Snapshot,
+    BotGroupTurnStatus, BotRecord, BotResetHomeResult, LiveState, SessionSummary, Snapshot,
 };
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTasksChanged, TaskGroupOrigin, TaskScope,
@@ -827,6 +827,138 @@ async fn seat_fork() {
     }));
     assert_eq!(bot_dirs(), before);
     client.close().await;
+}
+
+#[tokio::test]
+async fn seat_fork_session_hidden_from_bot_list() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_FORK_LIST_HOME",
+        "app_server::bot_groups_tests::seat_fork_session_hidden_from_bot_list",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![sse_chat("源席位答复"), sse_chat("分叉检查完成")],
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let main: BotResetHomeResult = client
+        .call_ok("bots/reset_home", json!({"bot_id":dev.id}))
+        .await;
+    let extra: Snapshot = client
+        .call_ok("session/open", json!({"cwd":dev.path}))
+        .await;
+    send_group_turn(&mut client, &group.id, None, "@开发 第一次评审").await;
+
+    let mut viewer = TestClient::new(client.server_clone());
+    let mut list = async || {
+        let sessions: Vec<SessionSummary> = viewer
+            .call_ok("session/list", json!({"cwd":dev.path}))
+            .await;
+        sessions
+            .into_iter()
+            .map(|s| s.thread_id)
+            .collect::<Vec<_>>()
+    };
+    let mut samples = Vec::new();
+    let opened = {
+        let open = client.call_ok::<BotGroupOpenSeatResult>(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"再次核查"}),
+        );
+        tokio::pin!(open);
+        loop {
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut open) {
+                break result;
+            }
+            samples.push(list().await);
+        }
+    };
+    assert!(
+        !samples.is_empty(),
+        "no session/list completed during open_seat"
+    );
+    samples.push(list().await);
+    viewer.disconnect();
+    wait_group_settled(&mut client, &group.id, None).await;
+    client.close().await;
+
+    let seat = &opened.group.members[2];
+    assert_eq!(opened.seat_ids, std::slice::from_ref(&seat.seat_id));
+    for ids in samples {
+        assert!(
+            !ids.contains(&seat.session_id),
+            "session/list exposed forked seat {:?} in {ids:?}",
+            seat.session_id
+        );
+        assert!(ids.contains(&main.session.thread_id));
+        assert!(ids.contains(&extra.thread_id));
+    }
+}
+
+#[tokio::test]
+async fn seat_fork_cannot_become_the_bot_main_chat() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_FORK_MAIN_HOME",
+        "app_server::bot_groups_tests::seat_fork_cannot_become_the_bot_main_chat",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("已核查")]).await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"核查"}),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let result = client
+        .call(
+            "bots/update",
+            json!({"bot_id":dev.id,"chat_session_id":opened.group.members[2].session_id}),
+        )
+        .await;
+    let bots: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    client.close().await;
+    let bot = bots.iter().find(|bot| bot.id == dev.id).unwrap();
+    assert!(bot.first_run);
+    assert!(bot.chat_session_id.is_none(), "{:?}", bot.chat_session_id);
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn seat_cold_session_hidden_from_its_working_directory() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_COLD_LIST_HOME",
+        "app_server::bot_groups_tests::seat_cold_session_hidden_from_its_working_directory",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![sse_chat("席位核查完成"), sse_chat("普通会话答复")],
+    )
+    .await;
+    let (group, _, _) = audience_group(&mut client).await;
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"cold","name":"验收","brief":"核查"}),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let seat = &opened.group.members[2];
+    let cwd = &seat.derived.as_ref().unwrap().cwd;
+    let ordinary: Snapshot = client.call_ok("session/open", json!({"cwd":cwd})).await;
+    super::worktree_tests::run_user_turn(&mut client, &ordinary.thread_id, "查看目录").await;
+    let listed: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({"cwd":cwd,"archived":true}))
+        .await;
+    client.close().await;
+    assert!(listed.iter().any(|s| s.thread_id == ordinary.thread_id));
+    assert!(!listed.iter().any(|s| s.thread_id == seat.session_id));
 }
 
 #[tokio::test]

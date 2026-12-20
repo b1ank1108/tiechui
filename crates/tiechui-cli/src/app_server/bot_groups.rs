@@ -267,6 +267,7 @@ pub(super) struct BotGroupEngine {
     group_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     queues: Mutex<HashMap<String, GroupQueue>>,
     active: Mutex<HashMap<ThreadId, room::ActiveTurn>>,
+    opening_sessions: Mutex<HashSet<ThreadId>>,
     stop_generations: Mutex<HashMap<StopGenKey, u64>>,
     next_id: AtomicU64,
     shutdown: CancellationToken,
@@ -280,6 +281,7 @@ impl BotGroupEngine {
             group_locks: Mutex::default(),
             queues: Mutex::default(),
             active: Mutex::default(),
+            opening_sessions: Mutex::default(),
             stop_generations: Mutex::default(),
             next_id: AtomicU64::new(1),
             shutdown: CancellationToken::new(),
@@ -308,6 +310,27 @@ impl BotGroupEngine {
     fn mint_id(&self, prefix: &str) -> String {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}-{}-{seq}", tiechui_session::now_ms())
+    }
+
+    pub(super) fn create_seat_session(
+        &self,
+        create: impl FnOnce() -> Result<SessionStore, tiechui_session::SessionError>,
+    ) -> Result<SessionStore, tiechui_session::SessionError> {
+        // SessionStore creates the file before returning its generated ID.
+        let mut opening = lock(&self.opening_sessions);
+        let store = create()?;
+        opening.insert(ThreadId(store.header().id.clone()));
+        Ok(store)
+    }
+
+    pub(super) fn group_session_ids(&self, home: &Path) -> HashSet<ThreadId> {
+        // Read reservations first so a concurrent commit to group.json cannot escape both snapshots.
+        let opening = lock(&self.opening_sessions).clone();
+        let mut ids = BotGroupRegistry::new(home.to_path_buf())
+            .all_group_session_ids()
+            .unwrap_or_default();
+        ids.extend(opening);
+        ids
     }
 
     fn schedule(&self, group: &BotGroupRecord, jobs: Vec<QueuedTurnJob>, interrupted: &[ThreadId]) {
@@ -747,7 +770,7 @@ fn create_resident(
 ) -> BotResult<BotGroupMember> {
     let seat = SeatProfile::from(bot).with_model_override(selection);
     let (session_id, session_path) =
-        super::bots::create_bot_member_session(home, &seat, title, cancel)
+        super::bots::create_bot_member_session(home, &seat, title, None, cancel)
             .map_err(BotError::internal)?;
     Ok(BotGroupMember {
         derived: None,

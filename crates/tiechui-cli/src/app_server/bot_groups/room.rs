@@ -81,6 +81,7 @@ struct Changes {
     snapshots: Vec<BotGroupMessage>,
     jobs: Vec<QueuedTurnJob>,
     interrupt: Vec<ThreadId>,
+    opened_sessions: Vec<ThreadId>,
     release: Option<(String, ThreadId)>,
 }
 
@@ -131,9 +132,9 @@ async fn edit_room_snapshots<T: Send + 'static>(
 ) -> Result<(BotGroupRecord, T, Vec<BotGroupMessage>), rpc::Error> {
     let srv = server.clone();
     let tid = thread_id.clone();
-    let ((mut updated, (out, changes)), bots) = run_group_op(server, move |groups, bots| {
+    let (mut updated, out, changes, bots) = run_group_op(server, move |groups, bots| {
         let all = bots.list()?;
-        let result = groups.mutate_when(
+        let (updated, (out, changes)) = groups.mutate_when(
             &group_id,
             None,
             bump_revision,
@@ -180,7 +181,13 @@ async fn edit_room_snapshots<T: Send + 'static>(
                 bump_revision || changes.release.is_some() || !changes.snapshots.is_empty()
             },
         )?;
-        Ok((result, all))
+        if !changes.opened_sessions.is_empty() {
+            let mut opening = lock(&srv.bot_groups.opening_sessions);
+            for id in &changes.opened_sessions {
+                opening.remove(id);
+            }
+        }
+        Ok((updated, out, changes, all))
     })
     .await?;
     let group_changed = bump_revision || changes.release.is_some();

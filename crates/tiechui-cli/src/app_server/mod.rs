@@ -237,6 +237,15 @@ enum AttachHolder {
     Reload(Option<u64>),
 }
 
+enum ForkTarget {
+    Client {
+        client_id: u64,
+        item_id: String,
+    },
+    #[cfg(feature = "workspace")]
+    Seat,
+}
+
 struct RuntimeReload {
     epoch: SessionEpoch,
     projection: Arc<Mutex<Projection>>,
@@ -2095,6 +2104,8 @@ impl Server {
         if let Some(bot) = tiechui_workspace::bot_for_cwd(&self.home, Path::new(&params.cwd)) {
             return bots::list_bot_sessions(self, &bot, params.archived).await;
         }
+        #[cfg(feature = "workspace")]
+        let groups = self.bot_groups.clone();
         let home = self.home.clone();
         let cwd = PathBuf::from(&params.cwd);
         let live_entries: Vec<(ThreadId, PathBuf, PathBuf, LiveState, String)> =
@@ -2144,6 +2155,14 @@ impl Server {
                 &live_entries,
                 &mut out,
             );
+            #[cfg(feature = "workspace")]
+            if cwds
+                .iter()
+                .any(|path| tiechui_workspace::is_path_within(path, &home.join("bot-groups")))
+            {
+                let group_sessions = groups.group_session_ids(&home);
+                out.retain(|s| !group_sessions.contains(&s.thread_id));
+            }
             out.sort_by_key(|s| std::cmp::Reverse(s.modified));
             Ok(out)
         })
@@ -3893,9 +3912,11 @@ impl Server {
     ) -> Result<HolderLease, rpc::Error> {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
-        let (thread, live) = self
-            .fork_session(&live, Some(params.item_id), AttachHolder::Open(client_id))
-            .await?;
+        let target = ForkTarget::Client {
+            client_id,
+            item_id: params.item_id,
+        };
+        let (thread, live) = self.fork_session(&live, target).await?;
         Ok(HolderLease {
             thread,
             live,
@@ -3908,15 +3929,27 @@ impl Server {
     async fn fork_session(
         self: &Arc<Self>,
         live: &Arc<Live>,
-        item: Option<String>,
-        holder: AttachHolder,
+        target: ForkTarget,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let item = match &target {
+            ForkTarget::Client { item_id, .. } => Some(item_id.clone()),
+            #[cfg(feature = "workspace")]
+            ForkTarget::Seat => None,
+        };
         let (store, end, origin) = self.fork_source(live, item).await?;
         let home = self.home.clone();
-        let (forked, inherited) = blocking(move |cancel| {
-            let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
+        #[cfg(feature = "workspace")]
+        let groups = self.bot_groups.clone();
+        let (forked, inherited, holder) = blocking(move |cancel| {
+            let copy = || store.fork(&end, cancel);
+            let (fork, holder) = match target {
+                ForkTarget::Client { client_id, .. } => (copy(), AttachHolder::Open(client_id)),
+                #[cfg(feature = "workspace")]
+                ForkTarget::Seat => (groups.create_seat_session(copy), AttachHolder::Reload(None)),
+            };
+            let fork = fork.map_err(|e| e.to_string())?;
             let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);
-            Ok((fork.path().to_owned(), inherited))
+            Ok((fork.path().to_owned(), inherited, holder))
         })
         .await?;
         self.start_fork(holder, &live.runtime, forked, origin, inherited)

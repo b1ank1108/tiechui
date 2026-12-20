@@ -1,5 +1,5 @@
 use super::*;
-use crate::app_server::{self, AttachHolder, bots};
+use crate::app_server::{self, ForkTarget, bots};
 use tiechui_protocol::app::{
     BotGroupDerivedSeat, BotGroupOpenSeatKind as Kind, BotGroupOpenSeatParams,
     BotGroupOpenSeatResult, BotGroupReplyMode, BotGroupSeatOrigin, BotGroupSeatParams,
@@ -92,9 +92,7 @@ impl Opening {
     }
 
     async fn fork(self, server: &Arc<Server>, live: &Arc<Live>) -> Result<OpenedSeat, rpc::Error> {
-        let (id, fork) = server
-            .fork_session(live, None, AttachHolder::Reload(None))
-            .await?;
+        let (id, fork) = server.fork_session(live, ForkTarget::Seat).await?;
         if fork.runtime != self.profile.runtime
             && let Err(err) = server
                 .switch_runtime(
@@ -118,11 +116,18 @@ impl Opening {
         seats_dir: PathBuf,
     ) -> Result<OpenedSeat, rpc::Error> {
         let home = server.home.clone();
+        let groups = server.bot_groups.clone();
         app_server::blocking(move |cancel| {
             tiechui_config::private::create_dir_all(&seats_dir).map_err(|e| e.to_string())?;
             tiechui_config::private::create_dir_all(&self.profile.cwd)
                 .map_err(|e| e.to_string())?;
-            let (id, path) = bots::create_bot_member_session(&home, &self.profile, &title, cancel)?;
+            let (id, path) = bots::create_bot_member_session(
+                &home,
+                &self.profile,
+                &title,
+                Some(&groups),
+                cancel,
+            )?;
             Ok(self.with_session(id, path))
         })
         .await
@@ -431,6 +436,7 @@ impl RoomEdit<'_> {
         } in opened
         {
             let id = member.seat_id.clone();
+            self.changes.opened_sessions.push(member.session_id.clone());
             self.profiles.insert(id.clone(), profile);
             room_membership_mut(self.group, self.thread)?
                 .members
