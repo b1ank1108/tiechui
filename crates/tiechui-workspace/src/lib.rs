@@ -443,8 +443,14 @@ mod terminal_resume_tests {
             env: None,
         };
         ws.create_terminal(create()).unwrap();
-        ws.write_terminal("term-resume", "echo MARKER_ONE\n")
-            .unwrap();
+        #[cfg(windows)]
+        let (cmd_one, cmd_two) = ("echo MARKER_ONE\r\n", "echo MARKER_TWO\r\n");
+        #[cfg(not(windows))]
+        let (cmd_one, cmd_two) = (
+            "printf '%s%s\\n' MARKER _ONE\n",
+            "printf '%s%s\\n' MARKER _TWO\n",
+        );
+        ws.write_terminal("term-resume", cmd_one).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let first = loop {
             let att = ws.attach_terminal("term-resume").unwrap();
@@ -469,8 +475,7 @@ mod terminal_resume_tests {
         assert_eq!(idle_delta.resume_token.as_deref(), Some(token1.as_str()));
 
         // Emit more output and resume from `first.seq`.
-        ws.write_terminal("term-resume", "echo MARKER_TWO\n")
-            .unwrap();
+        ws.write_terminal("term-resume", cmd_two).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let delta = loop {
             let att = ws

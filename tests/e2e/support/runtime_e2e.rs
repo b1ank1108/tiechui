@@ -48,6 +48,83 @@ pub struct RuntimeFixture {
     spec: RuntimeSpec,
 }
 
+fn binary_stamp(path: &Path) -> String {
+    let meta = std::fs::metadata(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}-{}-{}", meta.dev(), meta.ino(), meta.len())
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        format!("{}-{mtime}", meta.len())
+    }
+}
+
+fn same_binary(src: &Path, dst: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino() && a.len() == b.len()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+fn ensure_warm_shared_exe(spec: &RuntimeSpec) -> PathBuf {
+    let src = Path::new(spec.fake_exe);
+    let shared_dir = src.parent().unwrap().join("e2e-shims");
+    let shared_exe = shared_dir.join(spec.bin_name);
+    let stamp = binary_stamp(src);
+    let marker = shared_dir.join(format!(".{}-{stamp}.warm", spec.runtime_id));
+    if marker.is_file() && same_binary(src, &shared_exe) {
+        return shared_exe;
+    }
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let lock_path = shared_dir.join(format!("{}.lock", spec.runtime_id));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    if !(marker.is_file() && same_binary(src, &shared_exe)) {
+        if !same_binary(src, &shared_exe) {
+            let _ = std::fs::remove_file(&shared_exe);
+            if std::fs::hard_link(src, &shared_exe).is_err() {
+                std::fs::copy(src, &shared_exe).unwrap();
+            }
+        }
+        std::process::Command::new(&shared_exe)
+            .arg("--version")
+            .output()
+            .unwrap();
+        std::fs::write(&marker, b"warm\n").unwrap();
+    }
+    shared_exe
+}
+
+fn link_fake_runtime(shared_exe: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(shared_exe, target).unwrap();
+    #[cfg(not(unix))]
+    if std::fs::hard_link(shared_exe, target).is_err() {
+        std::fs::copy(shared_exe, target).unwrap();
+    }
+}
+
 impl RuntimeFixture {
     pub fn new(spec: RuntimeSpec) -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -55,13 +132,9 @@ impl RuntimeFixture {
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::create_dir_all(root.path().join("home")).unwrap();
         std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        let shared_exe = ensure_warm_shared_exe(&spec);
         let fake = root.path().join("bin").join(spec.bin_name);
-        std::fs::copy(spec.fake_exe, &fake).unwrap();
-        // Warm the copied binary once so OS scanning does not eat into short test timeouts.
-        std::process::Command::new(&fake)
-            .arg("--version")
-            .output()
-            .unwrap();
+        link_fake_runtime(&shared_exe, &fake);
         Self { root, cwd, spec }
     }
 

@@ -1114,10 +1114,10 @@ async fn snapshot_timeout_and_failure_do_not_block_managed_worktree_turns() {
     let orig_path = std::env::var("PATH").unwrap_or_default();
 
     let slow_bin = scripts_dir.path().join("slow-bin");
-    write_executable_script(&slow_bin, "git", "#!/bin/sh\nsleep 5\n");
+    write_executable_script(&slow_bin, "git", "#!/bin/sh\nexec sleep 30\n");
     let (timeout_record, timeout_err) =
         run_turn_with_snapshot_options(tiechui_module_rewind::SnapshotOptions {
-            timeout: Duration::from_millis(80),
+            timeout: Duration::from_millis(150),
             env: BTreeMap::from([("PATH".into(), format!("{}:{orig_path}", slow_bin.display()))]),
         })
         .await;
@@ -1135,7 +1135,7 @@ async fn snapshot_timeout_and_failure_do_not_block_managed_worktree_turns() {
     );
     let (fail_record, fail_err) =
         run_turn_with_snapshot_options(tiechui_module_rewind::SnapshotOptions {
-            timeout: Duration::from_secs(2),
+            timeout: Duration::from_secs(15),
             env: BTreeMap::from([("PATH".into(), format!("{}:{orig_path}", fail_bin.display()))]),
         })
         .await;
