@@ -1795,7 +1795,6 @@ fn other_dones(kind: &str, item: &Value) -> Option<(String, Vec<ToolDone>)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
