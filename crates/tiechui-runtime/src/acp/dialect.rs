@@ -56,6 +56,7 @@ pub struct InitializeInfo {
     pub concurrent_prompts: bool,
     pub load_session: bool,
     pub resume_session: bool,
+    pub fork_session: bool,
 }
 
 #[derive(Debug, Clone)]

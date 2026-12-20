@@ -69,6 +69,7 @@ fn make_live(
         cwd,
         runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
         external_id: None,
+        history: None,
         capabilities: tiechui_protocol::RuntimeCapabilities::native(),
         submissions,
         shutdown: CancellationToken::new(),

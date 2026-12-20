@@ -19,7 +19,7 @@ mod visuals;
 use std::path::PathBuf;
 
 use client::Client;
-use runtime_e2e::{is_completed, snapshot};
+use runtime_e2e::{is_completed, snapshot, submit_op, user_message_item_id};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tiechui_protocol::app::{SessionSummary, Snapshot};
@@ -296,31 +296,51 @@ async fn rejected_runtime_options_do_not_reach_the_driver_or_replace_either_sele
     assert_eq!(reopened["runtime_options"], expected);
 }
 
+fn history_requests(thread: &str, item: &str, entry: &str) -> [(&'static str, Value); 4] {
+    let at = json!({"thread_id": thread, "item_id": item});
+    let rewind = json!({"thread_id": thread, "item_id": item, "mode": "chat_only"});
+    let branch = json!({"thread_id": thread, "op": {"kind": "branch", "entry_id": entry}});
+    [
+        ("session/fork", at.clone()),
+        ("session/branch", at),
+        ("session/rewind", rewind),
+        ("session/submit", branch),
+    ]
+}
+
 #[tokio::test]
-async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_natively() {
+async fn external_history_capabilities_are_enabled_and_other_gates_still_apply() {
     let fixture = Fixture::new();
     fixture.script(json!({"turns": []}));
     let mut client = fixture.client().await;
+    let list = client.ok("runtimes/list", json!({})).await;
+    for id in ["codex", "claude", "agy"] {
+        let caps = &runtime(&list, id)["capabilities"];
+        for feature in ["branch", "fork", "rewind"] {
+            assert_eq!(caps[feature], true, "{id} {feature}");
+        }
+    }
     let fake = open_fake(&mut client, &fixture).await;
     assert_eq!(fake.runtime.as_deref(), Some("fake"));
     let caps = fake.capabilities.unwrap();
     assert_eq!(caps.steering, SteeringMode::Inject);
-    assert!(!caps.branch && !caps.shell);
+    assert!(caps.branch && caps.fork && caps.rewind && !caps.shell);
     assert!(
         caps.commands && caps.permissions && !caps.thinking && caps.runtime_options && caps.model
     );
     let thread = fake.thread_id.0.clone();
 
+    for (method, params) in history_requests(&thread, "x", "x") {
+        let error = client.call(method, params).await.unwrap_err();
+        assert_eq!(error["code"], -32000, "{method}: {error}");
+        let expected = if method == "session/submit" {
+            "x is not on the current branch"
+        } else {
+            "unknown message x"
+        };
+        assert_eq!(error["message"], expected, "{method}: {error}");
+    }
     let refused = [
-        (
-            "session/branch",
-            json!({"thread_id": thread, "item_id": "x"}),
-        ),
-        ("session/fork", json!({"thread_id": thread, "item_id": "x"})),
-        (
-            "session/rewind",
-            json!({"thread_id": thread, "item_id": "x", "mode": "chat_only"}),
-        ),
         ("btw/open", json!({"thread_id": thread})),
         ("btw/ask", json!({"thread_id": thread, "content": []})),
     ];
@@ -341,7 +361,6 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
         ),
         (json!({"kind": "compact", "instructions": null}), "compact"),
         (json!({"kind": "run_shell", "command": "ls"}), "run_shell"),
-        (json!({"kind": "branch", "entry_id": "x"}), "branch"),
     ];
     for (op, feature) in ops {
         let error = client
@@ -387,6 +406,397 @@ async fn gated_entries_fail_with_runtime_unsupported_on_a_fake_session_but_work_
             json!({"thread_id": native.thread_id, "op": {"kind": "set_thinking", "level": "off"}}),
         )
         .await;
+}
+
+async fn run_fake_turn(client: &mut Client, session: &Snapshot, text: &str) -> String {
+    submit_op(client, &session.thread_id.0, user_input(text)).await;
+    let events = client.until(is_completed).await;
+    assert_eq!(
+        runtime_e2e::completed_status(&events),
+        TurnStatus::Completed
+    );
+    user_message_item_id(&events)
+}
+
+async fn three_turns(fixture: &Fixture) -> (Client, Snapshot, String, String) {
+    fixture.script(json!({"turns": [
+        {"steps": [{"op": "native_turn", "id": "n1"}, {"op": "text", "text": "first reply"}]},
+        {"steps": [{"op": "native_turn", "id": "n2"}, {"op": "text", "text": "second reply"}]},
+        {"steps": [{"op": "native_turn", "id": "n3"}, {"op": "text", "text": "third reply"}]},
+    ]}));
+    let mut client = fixture.client().await;
+    let session = open_fake(&mut client, fixture).await;
+    run_fake_turn(&mut client, &session, "ALPHA").await;
+    let second = run_fake_turn(&mut client, &session, "BRAVO").await;
+    let third = run_fake_turn(&mut client, &session, "CHARLIE").await;
+    (client, session, second, third)
+}
+
+async fn current_snapshot(client: &mut Client, session: &Snapshot) -> Snapshot {
+    let params = json!({"thread_id": session.thread_id});
+    snapshot(client.ok("session/snapshot", params).await)
+}
+
+fn runtime_records(session: &Snapshot, kind: &str) -> Vec<Value> {
+    runtime_e2e::entries(&session.path, "custom")
+        .into_iter()
+        .filter(|entry| entry["custom_kind"] == kind)
+        .map(|mut entry| entry["data"].take())
+        .collect()
+}
+
+fn logged_inputs(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .log_lines()
+        .iter()
+        .filter_map(|line| line.strip_prefix("start_turn "))
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect()
+}
+
+async fn assert_retained_handoff(fixture: &Fixture, client: &mut Client, session: &Snapshot) {
+    let threads = runtime_records(session, "runtime.thread");
+    assert_eq!(threads.len(), 2);
+    assert_ne!(threads[0]["id"], threads[1]["id"]);
+    let handoffs = runtime_records(session, "runtime.handoff");
+    assert_eq!(handoffs.len(), 1);
+    let handoff = &handoffs[0];
+    assert_eq!(handoff["from_runtime"], "fake");
+    assert_eq!(handoff["to_runtime"], "fake");
+    assert_eq!(handoff["from_thread_id"], threads[0]["id"]);
+    assert_eq!(handoff["to_thread_id"], threads[1]["id"]);
+    assert_eq!(handoff["strategy"], "full_thread_summary");
+    assert_eq!(handoff["covered_turns"], 2);
+    let messages = runtime_e2e::entries(&session.path, "message");
+    assert_eq!(handoff["first_entry_id"], messages[0]["id"]);
+    assert_eq!(handoff["last_entry_id"], messages[3]["id"]);
+    let text = handoff["text"].as_str().unwrap();
+    for retained in ["ALPHA", "first reply", "BRAVO", "second reply"] {
+        assert!(text.contains(retained), "{text}");
+    }
+    assert!(
+        !text.contains("CHARLIE") && !text.contains("third reply"),
+        "{text}"
+    );
+    let EventKind::ThreadStarted { thread, .. } = &session.events[0].event else {
+        panic!("missing thread replay");
+    };
+    let history = serde_json::to_string(&thread.turns).unwrap();
+    assert!(!history.contains("CHARLIE") && !history.contains("third reply"));
+    let divider = thread
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .find_map(tiechui_protocol::RuntimeHandoff::from_item)
+        .unwrap();
+    assert_eq!(serde_json::to_value(divider).unwrap(), *handoff);
+
+    run_fake_turn(client, session, "follow up").await;
+    run_fake_turn(client, session, "again").await;
+    let inputs = logged_inputs(fixture);
+    assert_eq!(
+        inputs[3..],
+        [format!("{text}\n\nfollow up"), "again".into()]
+    );
+}
+
+#[tokio::test]
+async fn external_fork_hands_off_through_the_selected_turn_and_leaves_the_source_alone() {
+    let fixture = Fixture::new();
+    let (mut client, source, second, _) = three_turns(&fixture).await;
+    let before = std::fs::read(&source.path).unwrap();
+    let at = json!({"thread_id": source.thread_id, "item_id": second});
+    let fork = snapshot(client.ok("session/fork", at).await);
+    assert_ne!(fork.thread_id, source.thread_id);
+    assert_eq!(fork.runtime.as_deref(), Some("fake"));
+    assert_retained_handoff(&fixture, &mut client, &fork).await;
+    assert_eq!(std::fs::read(&source.path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn external_fork_of_an_inherited_last_turn_cannot_copy_the_new_thread() {
+    let fixture = Fixture::new();
+    fixture.script(json!({
+        "fork_thread": {"error": "the target belongs to the previous thread"},
+        "turns": [{"steps": []}, {"steps": []}]
+    }));
+    let mut client = fixture.client().await;
+    let session = open_fake(&mut client, &fixture).await;
+    let first = run_fake_turn(&mut client, &session, "retained").await;
+    let second = run_fake_turn(&mut client, &session, "discarded").await;
+    let branch = json!({"thread_id": session.thread_id, "item_id": second});
+    client.ok("session/branch", branch).await;
+    let at = json!({"thread_id": session.thread_id, "item_id": first});
+    let fork = snapshot(client.ok("session/fork", at).await);
+    let handoffs = runtime_records(&fork, "runtime.handoff");
+    assert_eq!(handoffs.len(), 1);
+    assert_eq!(handoffs[0]["covered_turns"], 1);
+    assert!(
+        !fixture
+            .log_lines()
+            .iter()
+            .any(|line| line.starts_with("fork_thread "))
+    );
+}
+
+#[tokio::test]
+async fn external_branch_hands_off_only_the_turns_before_the_edited_message() {
+    let fixture = Fixture::new();
+    let (mut client, session, _, third) = three_turns(&fixture).await;
+    let at = json!({"thread_id": session.thread_id, "item_id": third});
+    let result = client.ok("session/branch", at).await;
+    assert!(result["submission_id"].is_string());
+    let branched = current_snapshot(&mut client, &session).await;
+    assert_eq!(branched.path, session.path);
+    assert_retained_handoff(&fixture, &mut client, &branched).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "workspace")]
+async fn external_rewind_restores_the_preflight_snapshot_and_hands_off_the_retained_turns() {
+    let fixture = Fixture::new();
+    runtime_e2e::init_git_repo_with_file(&fixture.cwd, "note.txt", "before\n");
+    let (mut client, session, _, third) = three_turns(&fixture).await;
+    let mut at = json!({"thread_id": session.thread_id, "item_id": third});
+    let check = client.ok("turn/rewind_check", at.clone()).await;
+    assert_eq!(check["mode"], "snapshot", "{check}");
+    let note = fixture.cwd.join("note.txt");
+    std::fs::write(&note, "after\n").unwrap();
+    at["mode"] = check["mode"].clone();
+    let result = client.ok("session/rewind", at).await;
+    assert_eq!(result["mode"], "snapshot");
+    assert_eq!(result["conflicts"], json!([]));
+    assert!(result["submission_id"].is_string());
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "before\n");
+    let rewound = current_snapshot(&mut client, &session).await;
+    assert_retained_handoff(&fixture, &mut client, &rewound).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "workspace")]
+async fn external_snapshot_preflight_reports_a_shared_directory_before_rewind() {
+    let fixture = Fixture::new();
+    runtime_e2e::init_git_repo_with_file(&fixture.cwd, "note.txt", "before\n");
+    fixture.script(json!({"turns": [{"steps": []}]}));
+    let mut client = fixture.client().await;
+    let session = open_fake(&mut client, &fixture).await;
+    let item = run_fake_turn(&mut client, &session, "first").await;
+    let other = open_fake(&mut client, &fixture).await;
+    let mut at = json!({"thread_id": session.thread_id, "item_id": item});
+    let check = client.ok("turn/rewind_check", at.clone()).await;
+    assert_eq!(check["mode"], "chat_only", "{check}");
+    assert_eq!(check["conflicting_session"]["thread_id"], other.thread_id.0);
+    let before = std::fs::read(&session.path).unwrap();
+    at["mode"] = json!("snapshot");
+    let error = client.call("session/rewind", at).await.unwrap_err();
+    assert_eq!(error["message"], check["reason"]);
+    assert_eq!(std::fs::read(&session.path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn external_patch_rewind_skips_foreign_native_ids_and_reopens_with_the_retained_handoff() {
+    let fixture = Fixture::new();
+    fixture.script(json!({
+        "revert_thread": {"error": "a different thread owns this id"},
+        "turns": [
+            {"steps": [{"op": "native_turn", "id": "old-1"}]},
+            {"steps": [{"op": "native_turn", "id": "old-2"}]},
+            {"steps": []}
+        ]
+    }));
+    let mut client = fixture.client().await;
+    let session = open_fake(&mut client, &fixture).await;
+    let thread = &session.thread_id;
+    run_fake_turn(&mut client, &session, "retained").await;
+    let second = run_fake_turn(&mut client, &session, "old message").await;
+    run_fake_turn(&mut client, &session, "no native id").await;
+    let messages = runtime_e2e::entries(&session.path, "message");
+    submit_op(
+        &mut client,
+        &thread.0,
+        json!({"kind": "branch", "entry_id": messages[2]["parent_id"]}),
+    )
+    .await;
+    let mut at = json!({"thread_id": thread, "item_id": second});
+    let check = client.ok("turn/rewind_check", at.clone()).await;
+    assert_eq!(check["mode"], "patch");
+    at["mode"] = check["mode"].clone();
+    let result = client.ok("session/rewind", at).await;
+    assert_eq!(result["mode"], "patch");
+    assert!(result["submission_id"].is_string());
+    client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    let reopened = snapshot(
+        client
+            .ok("session/open", json!({"path": session.path}))
+            .await,
+    );
+    run_fake_turn(&mut client, &reopened, "new message").await;
+    let log = fixture.log_lines();
+    assert!(!log.iter().any(|line| line.starts_with("revert_thread ")));
+    let text = logged_inputs(&fixture).pop().unwrap();
+    assert!(text.starts_with("Runtime context handoff (full_thread_summary)"));
+    assert!(text.contains("retained") && text.ends_with("new message"));
+    assert!(!text.contains("old message") && !text.contains("no native id"));
+}
+
+#[tokio::test]
+async fn native_history_results_resume_the_fork_and_replay_the_original_without_handoff() {
+    let fixture = Fixture::new();
+    fixture.script(json!({
+        "fork_thread": {"result": "copied-thread"},
+        "revert_thread": {"result": null},
+        "turns": [
+            {"steps": [{"op": "native_turn", "id": "original-1"}]},
+            {"steps": [{"op": "native_turn", "id": "original-2"}]},
+            {"steps": [{"op": "native_turn", "id": "replacement"}]},
+            {"steps": []},
+        ]
+    }));
+    let mut client = fixture.client().await;
+    let session = open_fake(&mut client, &fixture).await;
+    let thread = &session.thread_id;
+    let first = run_fake_turn(&mut client, &session, "retained").await;
+    let second = run_fake_turn(&mut client, &session, "discarded").await;
+    let at = json!({"thread_id": thread, "item_id": first});
+    let fork = snapshot(client.ok("session/fork", at).await);
+    assert_eq!(
+        runtime_records(&fork, "runtime.thread").last().unwrap()["id"],
+        "copied-thread"
+    );
+    assert!(
+        fixture
+            .log_lines()
+            .iter()
+            .any(|line| line.starts_with("start resume=copied-thread "))
+    );
+    let mut item = second;
+    for method in ["session/branch", "session/rewind"] {
+        let mut params = json!({"thread_id": thread, "item_id": item});
+        if method == "session/rewind" {
+            params["mode"] = json!("chat_only");
+        }
+        client.ok(method, params).await;
+        let replay = current_snapshot(&mut client, &session).await;
+        let EventKind::ThreadStarted {
+            thread: history, ..
+        } = &replay.events[0].event
+        else {
+            panic!("missing thread replay");
+        };
+        assert_eq!(history.turns.len(), 1);
+        assert!(
+            serde_json::to_string(&history.turns)
+                .unwrap()
+                .contains("retained")
+        );
+        item = run_fake_turn(&mut client, &session, "replacement").await;
+    }
+    assert!(runtime_records(&session, "runtime.handoff").is_empty());
+    assert!(runtime_records(&fork, "runtime.handoff").is_empty());
+    assert_eq!(runtime_records(&session, "runtime.thread").len(), 1);
+    assert_eq!(
+        fixture
+            .log_lines()
+            .iter()
+            .filter(|line| line.starts_with("start "))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn external_native_errors_leave_the_session_and_thread_unchanged() {
+    let fixture = Fixture::new();
+    fixture.script(json!({
+        "fork_thread": {"error": "driver refused fork"},
+        "revert_thread": {"error": "driver refused revert"},
+        "turns": [
+            {"steps": [{"op": "native_turn", "id": "native-1"}]},
+            {"steps": [{"op": "native_turn", "id": "native-2"}]},
+        ]
+    }));
+    let mut client = fixture.client().await;
+    let session = open_fake(&mut client, &fixture).await;
+    let first = run_fake_turn(&mut client, &session, "first").await;
+    let second = run_fake_turn(&mut client, &session, "second").await;
+    let before = std::fs::read(&session.path).unwrap();
+    for (method, item, reason) in [
+        ("session/fork", &first, "driver refused fork"),
+        ("session/branch", &second, "driver refused revert"),
+        ("session/rewind", &second, "driver refused revert"),
+    ] {
+        let mut params = json!({"thread_id": session.thread_id, "item_id": item});
+        if method == "session/rewind" {
+            params["mode"] = json!("chat_only");
+        }
+        let error = client.call(method, params).await.unwrap_err();
+        assert_eq!(error["message"], reason, "{method}: {error}");
+        assert_eq!(std::fs::read(&session.path).unwrap(), before, "{method}");
+    }
+    let sessions = client.ok("session/list", json!({"cwd": fixture.cwd})).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    let calls = fixture.log_lines();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|line| line.starts_with("start "))
+            .count(),
+        1
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|line| line == "fork_thread last=native-1 at_tip=false")
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|line| *line == "revert_thread before=native-2 last=native-1")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn busy_gate_refuses_external_history_changes_without_writing_the_session() {
+    for (step, reason) in [
+        (json!({"op": "hang"}), "回合运行中"),
+        (
+            json!({"op": "approval", "tool": "bash", "values": ["echo SHOULD_NOT_ARRIVE"]}),
+            "存在待决审批",
+        ),
+        (
+            json!({"op": "subagent", "id": "child", "phase": "spawn"}),
+            "后台子代理仍在运行",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.script(json!({"turns": [{"steps": []}, {"steps": [step]}]}));
+        let mut client = fixture.client().await;
+        let session = open_fake(&mut client, &fixture).await;
+        let thread = &session.thread_id.0;
+        let item = run_fake_turn(&mut client, &session, "first").await;
+        submit_op(&mut client, thread, user_input("busy")).await;
+        client
+            .until(|event| match step["op"].as_str().unwrap() {
+                "hang" => matches!(event, EventKind::TurnStarted { .. }),
+                "approval" => matches!(event, EventKind::ApprovalRequested { .. }),
+                _ => is_completed(event),
+            })
+            .await;
+
+        let before = std::fs::read(&session.path).unwrap();
+        for (method, params) in history_requests(thread, &item, thread) {
+            let error = client.call(method, params).await.unwrap_err();
+            assert!(
+                error["message"].as_str().unwrap().contains(reason),
+                "{method}: {error}"
+            );
+            assert_eq!(std::fs::read(&session.path).unwrap(), before, "{method}");
+        }
+    }
 }
 
 fn structure(events: &[tiechui_protocol::Event]) -> Vec<(String, String, Vec<String>)> {

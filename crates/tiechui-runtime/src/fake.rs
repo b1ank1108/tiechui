@@ -44,8 +44,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::agents;
 use crate::backend::{
-    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, ScopedKnownItem, StartParams,
-    Started, SteerOutcome, Steered, SubagentUpdate, TurnStart,
+    Backend, BackendEvent, BackendItem, ChildOf, CommandAction, NativeOutcome, ScopedKnownItem,
+    StartParams, Started, SteerOutcome, Steered, SubagentUpdate, TurnStart,
 };
 use crate::registry::{Driver, Launch, Probe};
 use crate::tool_output;
@@ -67,6 +67,9 @@ impl Driver for FakeDriver {
 
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
+            branch: true,
+            fork: true,
+            rewind: true,
             model: true,
             runtime_options: true,
             commands: true,
@@ -78,6 +81,7 @@ impl Driver for FakeDriver {
 
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
+            "branch",
             "run_command",
             "command_input",
             "permissions",
@@ -190,6 +194,21 @@ fn commands() -> Vec<CommandInfo> {
 }
 
 impl FakeBackend {
+    fn history_result<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: &str,
+    ) -> Result<NativeOutcome<T>, String> {
+        let Some(response) = self.script.get(operation) else {
+            return Ok(NativeOutcome::Handoff);
+        };
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        serde_json::from_value(response["result"].clone())
+            .map(NativeOutcome::Native)
+            .map_err(|error| format!("{operation}: {error}"))
+    }
+
     fn log(&self, line: &str) {
         if let Some(path) = &self.log
             && let Ok(mut file) = std::fs::OpenOptions::new()
@@ -212,7 +231,7 @@ impl Backend for FakeBackend {
         let external_id = params
             .resume
             .clone()
-            .unwrap_or_else(|| format!("fake-thread-{}", std::process::id()));
+            .unwrap_or_else(|| format!("fake-thread-{}", tiechui_session::new_id()));
         self.log(&format!(
             "start resume={} model={} id={external_id}",
             params.resume.as_deref().unwrap_or("none"),
@@ -242,6 +261,30 @@ impl Backend for FakeBackend {
             },
             rx,
         ))
+    }
+
+    async fn fork_thread(
+        &mut self,
+        last_turn_id: Option<&str>,
+        at_tip: bool,
+    ) -> Result<NativeOutcome<String>, String> {
+        self.log(&format!(
+            "fork_thread last={} at_tip={at_tip}",
+            last_turn_id.unwrap_or("none")
+        ));
+        self.history_result("fork_thread")
+    }
+
+    async fn revert_thread(
+        &mut self,
+        before_turn_id: &str,
+        last_turn_id: Option<&str>,
+    ) -> Result<NativeOutcome<()>, String> {
+        self.log(&format!(
+            "revert_thread before={before_turn_id} last={}",
+            last_turn_id.unwrap_or("none")
+        ));
+        self.history_result("revert_thread")
     }
 
     async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
@@ -482,6 +525,12 @@ impl Player {
 
     async fn play_control(&mut self, op: &str, step: &Value) -> bool {
         match op {
+            "native_turn" => {
+                self.send(BackendEvent::NativeTurnId(
+                    step["id"].as_str().map(str::to_owned),
+                ))
+                .await
+            }
             "sleep" => {
                 tokio::time::sleep(Duration::from_millis(step["ms"].as_u64().unwrap_or(0))).await;
                 true

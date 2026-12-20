@@ -998,25 +998,24 @@ fn rewind_check(
     let at = locate(home, session, item, cancel)?;
     let discarded = [at.own.clone(), at.later.clone()].concat();
     #[cfg(feature = "workspace")]
-    if tiechui_workspace::session_worktree(home, &at.cwd).is_some() {
-        return worktree_rewind_check(home, at, &discarded, live_sessions, cancel);
-    }
-    let _ = live_sessions;
-    #[cfg(feature = "workspace")]
-    if at.external
-        && let Ok(Ok((reference, _))) = resolve_ready_snapshot(&at)
     {
-        return Ok(RewindCheck {
-            mode: RewindMode::Snapshot,
-            reason: None,
-            snapshot_ref: Some(reference),
-            conflicting_session: None,
-            commands: at.rewind_commands,
-            files: vec![],
-            safe: vec![],
-            r#unsafe: vec![],
-        });
+        let managed = tiechui_workspace::session_worktree(home, &at.cwd).is_some();
+        if managed || at.external {
+            let snapshot = resolve_ready_snapshot(&at)?;
+            if managed || snapshot.is_ok() {
+                return worktree_rewind_check(
+                    home,
+                    at,
+                    &discarded,
+                    snapshot,
+                    live_sessions,
+                    cancel,
+                );
+            }
+        }
     }
+    #[cfg(not(feature = "workspace"))]
+    let _ = live_sessions;
     build_patch_rewind_check(&at.store, &discarded, None, at.rewind_commands, cancel)
 }
 
@@ -1025,6 +1024,7 @@ fn worktree_rewind_check(
     home: &Path,
     at: Located,
     discarded: &[String],
+    snapshot: Result<(String, String), String>,
     live_sessions: &LiveSessionList,
     cancel: &CancellationToken,
 ) -> Result<RewindCheck, String> {
@@ -1048,7 +1048,7 @@ fn worktree_rewind_check(
             r#unsafe: vec![],
         });
     }
-    let fallback_reason = match resolve_ready_snapshot(&at)? {
+    let fallback_reason = match snapshot {
         Ok((reference, _tree)) => {
             return Ok(RewindCheck {
                 mode: RewindMode::Snapshot,
@@ -1169,7 +1169,7 @@ fn prepare_snapshot_rewind(
     live_sessions: &LiveSessionList,
     cancel: &CancellationToken,
 ) -> Result<PreparedRewind, String> {
-    if tiechui_workspace::session_worktree(home, &at.cwd).is_none() {
+    if !at.external && tiechui_workspace::session_worktree(home, &at.cwd).is_none() {
         return Err("whole-directory snapshot restore requires a managed worktree session".into());
     }
     if let Some(conflict) =

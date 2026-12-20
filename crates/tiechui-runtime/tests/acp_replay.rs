@@ -19,7 +19,10 @@ use tiechui_runtime::acp::{
     InitializeInfo, TextDisposition, ToolState, form_elicitation_as_questions,
     interaction_permission_as_questions,
 };
-use tiechui_runtime::{Launch, Open, Opened, SessionConfig, open_session};
+use tiechui_runtime::{
+    Backend, BuiltinMcpConfig, Launch, NativeOutcome, Open, Opened, SessionConfig, StartParams,
+    Started, open_session,
+};
 use tiechui_session::SessionStore;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -94,6 +97,39 @@ impl AcpRig {
             wakeup_idle: Duration::from_millis(120),
         };
         config
+    }
+
+    async fn start_backend(&self, resume: Option<String>) -> (AcpBackend, Started) {
+        let mut backend = AcpBackend::new(self.config());
+        let (started, _) = backend
+            .start(StartParams {
+                cwd: self.cwd.clone(),
+                visuals: None,
+                model: None,
+                mode: None,
+                resume,
+                resume_at: None,
+                env: vec![],
+                builtin_mcp: Some(BuiltinMcpConfig {
+                    name: "tiechui".into(),
+                    url: "http://127.0.0.1:49999/mcp".into(),
+                    bearer_token: "test-token".into(),
+                }),
+            })
+            .await
+            .unwrap();
+        (backend, started)
+    }
+
+    async fn fork(
+        &self,
+        last_turn_id: Option<&str>,
+        at_tip: bool,
+    ) -> Result<NativeOutcome<String>, String> {
+        let (mut backend, _) = self.start_backend(None).await;
+        let outcome = backend.fork_thread(last_turn_id, at_tip).await;
+        backend.shutdown().await;
+        outcome
     }
 
     fn log_entries(&self) -> Vec<Value> {
@@ -1013,6 +1049,128 @@ async fn interrupt_sends_session_cancel_withdraws_pending_approval_and_completes
     );
 
     session.close().await;
+}
+
+#[tokio::test]
+async fn fork_at_tip_copies_the_session_and_resumes_the_new_id() {
+    let rig = AcpRig::new();
+    rig.write_scenario(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": {}, "resume": {} } },
+        "newSessionId": "parent",
+        "forkResult": { "sessionId": "child" }
+    }));
+    let (mut parent, _) = rig.start_backend(None).await;
+    let fork = parent.fork_thread(None, true).await.unwrap();
+    parent.set_model("gemini-2.5-flash").await.unwrap();
+    parent.shutdown().await;
+    let NativeOutcome::Native(id) = fork else {
+        panic!("expected native fork, got {fork:?}");
+    };
+    assert_eq!(id, "child");
+
+    let (mut child, started) = rig.start_backend(Some(id)).await;
+    child.shutdown().await;
+    assert!(started.resumed);
+    assert_eq!(started.external_id, "child");
+
+    let calls = rig.inbound_methods();
+    let params = |method: &str| {
+        let mut matching = calls.iter().filter(|(m, _)| m == method);
+        let (_, request) = matching.next().unwrap();
+        assert!(matching.next().is_none(), "duplicate {method}");
+        &request["params"]
+    };
+    assert_eq!(
+        params("session/fork"),
+        &json!({
+            "sessionId": "parent",
+            "cwd": rig.cwd,
+            "mcpServers": [{
+                "type": "http",
+                "name": "tiechui",
+                "url": "http://127.0.0.1:49999/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer test-token" }]
+            }]
+        })
+    );
+    assert_eq!(params("session/set_model")["sessionId"], "parent");
+    assert_eq!(params("session/resume")["sessionId"], "child");
+}
+
+#[tokio::test]
+async fn fork_before_the_tip_requires_handoff_even_when_negotiated() {
+    let rig = AcpRig::new();
+    rig.write_scenario(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } },
+        "forkResult": { "sessionId": "unexpected" }
+    }));
+    assert_eq!(
+        rig.fork(Some("second"), false).await,
+        Ok(NativeOutcome::Handoff)
+    );
+    assert!(
+        !rig.inbound_methods()
+            .iter()
+            .any(|(m, _)| m == "session/fork")
+    );
+}
+
+#[tokio::test]
+async fn fork_at_tip_without_negotiation_requires_handoff() {
+    for capabilities in [json!({ "resume": {} }), json!({ "fork": null })] {
+        let rig = AcpRig::new();
+        rig.write_scenario(&json!({
+            "agentCapabilities": { "sessionCapabilities": capabilities },
+            "forkResult": { "sessionId": "unexpected" }
+        }));
+        assert_eq!(rig.fork(None, true).await, Ok(NativeOutcome::Handoff));
+        assert!(
+            !rig.inbound_methods()
+                .iter()
+                .any(|(m, _)| m == "session/fork")
+        );
+    }
+}
+
+#[tokio::test]
+async fn fork_rpc_error_is_returned_without_handoff() {
+    let rig = AcpRig::new();
+    rig.write_scenario(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } },
+        "forkError": { "code": -32601, "message": "fork rejected" }
+    }));
+    assert_eq!(
+        rig.fork(None, true).await,
+        Err("acp session/fork: fork rejected".into())
+    );
+}
+
+#[tokio::test]
+async fn fork_rejects_the_original_session_id() {
+    let rig = AcpRig::new();
+    rig.write_scenario(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } },
+        "newSessionId": "parent",
+        "forkResult": { "sessionId": "parent" }
+    }));
+    assert_eq!(
+        rig.fork(None, true).await,
+        Err("acp session/fork returned the source sessionId".into())
+    );
+}
+
+#[tokio::test]
+async fn revert_requires_handoff_even_when_fork_is_negotiated() {
+    let rig = AcpRig::new();
+    rig.write_scenario(&json!({
+        "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+    }));
+    let (mut backend, _) = rig.start_backend(None).await;
+    let before = rig.inbound_methods();
+    let outcome = backend.revert_thread("third", Some("second")).await;
+    backend.shutdown().await;
+    assert_eq!(outcome, Ok(NativeOutcome::Handoff));
+    assert_eq!(rig.inbound_methods(), before);
 }
 
 #[tokio::test]

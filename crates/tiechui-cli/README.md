@@ -27,6 +27,13 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 
 ## 外部会话选项
 
+`runtimes/list` 和会话快照中的 `branch`、`fork`、`rewind` 分别控制编辑重发、
+分叉和回退入口。Codex、Claude Code 和 agy 均声明这三项能力。外部会话只在
+空闲时接受这些操作。分叉保留目标轮，编辑重发和回退只保留目标轮之前的对话。
+外部会话分叉失败时，服务删除本次新建的分叉文件，保留源会话并返回错误。
+无法原生处理时，服务在同一运行时新开线程并交接保留的对话。回退文件时沿用
+`turn/rewind_check` 返回的模式。
+
 `chui app-server` 在 `runtimes/list` 中用 `capabilities.runtime_options` 标明驱动
 是否支持调整执行选项。打开会话后从当前模型的 `runtime_options` 读取可选值。
 例如用 `session/submit` 提交 `{"kind":"set_runtime_options","options":{"effort":"high"}}`

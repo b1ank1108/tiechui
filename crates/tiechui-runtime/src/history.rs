@@ -28,6 +28,7 @@ use tiechui_session::{Entry, EntryKind, Header, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 pub const THREAD_ENTRY: &str = "runtime.thread";
+pub(crate) const BRANCH_ENTRY: &str = "session.branch";
 const OPTIONS_ENTRY: &str = "runtime.options";
 pub const ITEM_ENTRY: &str = "runtime.item";
 pub const DERIVED_ENTRY: &str = "runtime.derived_turn";
@@ -51,6 +52,12 @@ struct DerivedData {
     reason: DerivedReason,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTurn {
+    pub thread: String,
+    pub id: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct TurnEndData {
     turn: TurnId,
@@ -61,6 +68,8 @@ struct TurnEndData {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_turn: Option<NativeTurn>,
 }
 
 pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
@@ -96,6 +105,7 @@ pub fn turn_end_entry(
     error: Option<&str>,
     model: Option<&str>,
     empty_started_at: Option<u64>,
+    native_turn: Option<NativeTurn>,
 ) -> EntryKind {
     EntryKind::Custom {
         kind: TURN_END_ENTRY.into(),
@@ -105,6 +115,7 @@ pub fn turn_end_entry(
             empty_started_at,
             error: turn_error(status, error),
             model: model.filter(|m| !m.is_empty()).map(str::to_owned),
+            native_turn,
         })
         .unwrap_or(Value::Null),
     }
@@ -248,6 +259,50 @@ pub fn external_id_for(store: &SessionStore, runtime: &str) -> Option<String> {
         .iter()
         .rev()
         .find_map(|entry| thread_id_for(entry, store.header(), runtime))
+}
+
+/// The id and owning thread recorded at the end of this local turn on the active branch.
+pub fn native_turn_for(store: &SessionStore, turn: &TurnId) -> Option<NativeTurn> {
+    native_turn_on(&on_branch(store), &turn.0)
+}
+
+fn turn_end(entry: &Entry) -> Option<TurnEndData> {
+    match &entry.kind {
+        EntryKind::Custom { kind, data } if kind == TURN_END_ENTRY => {
+            TurnEndData::deserialize(data).ok()
+        }
+        _ => None,
+    }
+}
+
+fn native_turn_on(branch: &[&Entry], turn: &str) -> Option<NativeTurn> {
+    branch
+        .iter()
+        .rev()
+        .filter_map(|entry| turn_end(entry))
+        .find(|end| end.turn.0 == turn)
+        .and_then(|end| end.native_turn)
+}
+
+pub(crate) fn pending_revert(store: &SessionStore, thread: &str) -> Option<NativeTurn> {
+    let branch = on_branch(store);
+    let marker = branch.iter().rposition(
+        |entry| matches!(&entry.kind, EntryKind::Custom { kind, .. } if kind == BRANCH_ENTRY),
+    )?;
+    let (kept, after) = branch.split_at(marker);
+    let mut root = None;
+    for entry in after {
+        if crate::starts_turn(entry) {
+            root = Some(entry.id.as_str());
+        } else if let Some(end) = turn_end(entry)
+            && end.status == TurnStatus::Completed
+            && root == Some(end.turn.0.as_str())
+        {
+            return None;
+        }
+    }
+    let last = kept.iter().rev().find(|entry| crate::starts_turn(entry))?;
+    native_turn_on(kept, &last.id).filter(|turn| turn.thread == thread)
 }
 
 fn thread_id_for(entry: &Entry, header: &Header, runtime: &str) -> Option<String> {
@@ -1079,6 +1134,51 @@ mod tests {
     }
 
     #[test]
+    fn turn_end_preserves_native_turn_and_reads_legacy_entries() {
+        let legacy = json!({"turn": "local", "status": "completed"});
+        let mut current = legacy.clone();
+        current["native_turn"] = json!({"thread": "thread-a", "id": "external-1"});
+        for data in [legacy, current] {
+            let end: TurnEndData = serde_json::from_value(data.clone()).unwrap();
+            assert_eq!(serde_json::to_value(end).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn native_turn_lookup_follows_the_active_branch_and_the_original_thread() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("mock", "thread-a"));
+        let (legacy, _) = append(&mut store, text_user("legacy"));
+        append(&mut store, raw_turn_end(&legacy, "completed", None));
+        let (local, _) = append(&mut store, text_user("current"));
+        let turn = TurnId(local);
+        let native = NativeTurn {
+            thread: "thread-a".into(),
+            id: "external-1".into(),
+        };
+        append(
+            &mut store,
+            turn_end_entry(
+                &turn,
+                TurnStatus::Completed,
+                None,
+                None,
+                None,
+                Some(native.clone()),
+            ),
+        );
+        append(&mut store, thread_entry("mock", "thread-b"));
+        let reopened =
+            SessionStore::open_read_only(store.path(), &CancellationToken::new()).unwrap();
+        assert_eq!(native_turn_for(&reopened, &turn), Some(native));
+        assert_eq!(native_turn_for(&reopened, &TurnId(legacy)), None);
+
+        store.branch_to(&turn.0).unwrap();
+        append(&mut store, raw_turn_end(&turn.0, "interrupted", None));
+        assert_eq!(native_turn_for(&store, &turn), None);
+    }
+
+    #[test]
     fn thread_entry_sets_turn_end_flag_and_external_id_reads_legacy_entries() {
         let EntryKind::Custom { kind, data } = thread_entry("mock", "ext-new") else {
             panic!("expected custom thread entry");
@@ -1100,6 +1200,7 @@ mod tests {
             Some("boom"),
             Some("m1"),
             None,
+            None,
         ) else {
             panic!("expected custom turn_end entry");
         };
@@ -1115,6 +1216,7 @@ mod tests {
             Some(""),
             Some(""),
             None,
+            None,
         ) else {
             panic!("expected custom turn_end entry");
         };
@@ -1124,6 +1226,7 @@ mod tests {
             &TurnId("t3".into()),
             TurnStatus::Interrupted,
             Some("ignored"),
+            None,
             None,
             None,
         ) else {

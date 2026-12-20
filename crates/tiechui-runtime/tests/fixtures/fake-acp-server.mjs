@@ -338,6 +338,15 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (msg.method === "session/fork") {
+    if (scenario.forkError) {
+      send({ jsonrpc: "2.0", id: msg.id, error: scenario.forkError });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: scenario.forkResult });
+    return;
+  }
+
   if (msg.method === "session/resume") {
     if (scenario.resumeError) {
       send({ jsonrpc: "2.0", id: msg.id, error: scenario.resumeError });

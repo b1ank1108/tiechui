@@ -225,7 +225,7 @@ impl Session {
         self.pending_work()
     }
 
-    fn pending_work(&self) -> Option<IdleCompactionSkip> {
+    pub(super) fn pending_work(&self) -> Option<IdleCompactionSkip> {
         if !self.queue.is_empty() || !self.pending_steers.is_empty() {
             return Some(IdleCompactionSkip::Queued);
         }

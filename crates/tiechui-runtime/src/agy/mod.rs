@@ -74,6 +74,9 @@ impl Driver for AgyDriver {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             steering: SteeringMode::Queue,
+            branch: true,
+            fork: true,
+            rewind: true,
             commands: true,
             permissions: true,
             model: true,
@@ -84,6 +87,7 @@ impl Driver for AgyDriver {
 
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
+            "branch",
             "run_command",
             "command_input",
             "permissions",
@@ -444,6 +448,7 @@ mod tests {
                     model: None,
                     mode: None,
                     resume: None,
+                    resume_at: None,
                     env: Vec::new(),
                     builtin_mcp: None,
                 },
