@@ -2230,7 +2230,7 @@ impl Server {
     pub(super) async fn open_bot_group_session(
         self: &Arc<Self>,
         path: PathBuf,
-        bot: &BotRecord,
+        seat: &bot_groups::SeatProfile,
         shutdown: &CancellationToken,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         if let Some((_, existing)) = self.by_path(&path) {
@@ -2242,23 +2242,23 @@ impl Server {
         let stored_mode = stored_permission_mode_opt(&path).await;
         let reload_mode = resolve_group_session_mode_override(
             &self.home,
-            &bot.path,
-            bot.permission_mode.as_deref(),
+            &seat.cwd,
+            seat.permission_mode.as_deref(),
             stored_mode.as_deref(),
         )
         .await;
-        let (default_model, default_thinking) = if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME
+        let (default_model, default_thinking) = if seat.runtime == tiechui_protocol::DEFAULT_RUNTIME
         {
-            resolve_host_default_model_and_thinking(&self.home, &bot.path).await
+            resolve_host_default_model_and_thinking(&self.home, &seat.cwd).await
         } else {
             (None, None)
         };
-        let desired_model = bot
+        let desired_model = seat
             .model
             .as_deref()
-            .map(|m| normalize_bot_model_for_session(&bot.runtime, m))
+            .map(|m| normalize_bot_model_for_session(&seat.runtime, m))
             .or(default_model);
-        let desired_thinking = bot.thinking.or(default_thinking);
+        let desired_thinking = seat.thinking.or(default_thinking);
         let (thread, live) = match self.by_path(&path) {
             Some((thread, live)) => {
                 if !lock(&live.projection).busy()
@@ -2271,11 +2271,11 @@ impl Server {
                 }
             }
             None => {
-                if bot.runtime == tiechui_protocol::DEFAULT_RUNTIME {
+                if seat.runtime == tiechui_protocol::DEFAULT_RUNTIME {
                     sync_unopened_bot_session_model(&path, desired_model.as_deref()).await?;
                 }
                 let options = Options {
-                    mode: reload_mode.or_else(|| bot.permission_mode.clone()),
+                    mode: reload_mode.or_else(|| seat.permission_mode.clone()),
                     ..Default::default()
                 };
                 self.start(
@@ -2300,7 +2300,7 @@ impl Server {
                             &cur_thinking_levels,
                         ))
             });
-            let runtime_options = bot.runtime_options.clone().filter(|options| {
+            let runtime_options = seat.runtime_options.clone().filter(|options| {
                 model_override.is_some()
                     || lock(&live.projection)
                         .runtime_options()
@@ -3006,7 +3006,9 @@ impl Server {
                 .await;
         }
         if let Op::SwitchRuntime { runtime, model } = op {
-            return self.switch_runtime(client_id, thread, runtime, model).await;
+            return self
+                .switch_runtime(Some(client_id), thread, runtime, model)
+                .await;
         }
         if let Op::Branch { ref entry_id } = op {
             let live = self.live(thread)?;
@@ -3019,7 +3021,7 @@ impl Server {
 
     async fn switch_runtime(
         self: &Arc<Self>,
-        client_id: u64,
+        initiator: Option<u64>,
         thread: &ThreadId,
         target: String,
         model: Option<String>,
@@ -3085,7 +3087,7 @@ impl Server {
             from_runtime: live.runtime.clone(),
             from_thread_id: live.external_id.clone(),
         };
-        self.replace_runtime(client_id, &live, &target, model, origin, guard)
+        self.replace_runtime(initiator, &live, &target, model, origin, guard)
             .await?;
         Ok(SubmitResult {
             submission_id: self.next_submission_id(),
@@ -3094,7 +3096,7 @@ impl Server {
 
     async fn replace_runtime(
         self: &Arc<Self>,
-        client_id: u64,
+        initiator: Option<u64>,
         live: &Live,
         target: &str,
         model: Option<String>,
@@ -3106,12 +3108,12 @@ impl Server {
         let path = live.path.clone();
         let projection = live.projection.clone();
         let epoch = SessionEpoch(lock(&projection).epoch().0 + 1);
-        let carried = live.clients_for_reload(Some(client_id))?;
+        let carried = live.clients_for_reload(initiator)?;
         let _switch_guard = self.retention_coordinator.begin_open(path.clone());
         self.force_close(thread).await;
 
         let started = self
-            .start_switched_runtime(live, target, model, origin, epoch, client_id)
+            .start_switched_runtime(live, target, model, origin, epoch, initiator)
             .await;
 
         let reloaded = match started {
@@ -3125,12 +3127,11 @@ impl Server {
                         Open::Path(path.clone()),
                         restore_epoch,
                         Some(projection),
-                        AttachHolder::Reload(Some(client_id)),
+                        AttachHolder::Reload(initiator),
                     )
                     .await
                 {
-                    let _ =
-                        self.merge_reloaded_clients(thread, &restored, carried, Some(client_id));
+                    let _ = self.merge_reloaded_clients(thread, &restored, carried, initiator);
                 }
                 return Err(error);
             }
@@ -3138,7 +3139,7 @@ impl Server {
 
         drop(_switch_guard);
         let (should_close, needs_block_sync) =
-            self.merge_reloaded_clients(thread, &reloaded, carried, Some(client_id));
+            self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
         drop(guard);
         if should_close {
             shutdown_live(reloaded).await;
@@ -3167,9 +3168,9 @@ impl Server {
         model: Option<String>,
         origin: SessionOrigin,
         epoch: SessionEpoch,
-        client_id: u64,
+        initiator: Option<u64>,
     ) -> Result<Arc<Live>, rpc::Error> {
-        let holder = AttachHolder::Reload(Some(client_id));
+        let holder = AttachHolder::Reload(initiator);
         let from_runtime = &live.runtime;
         let path = &live.path;
         let projection = live.projection.clone();
@@ -3779,16 +3780,8 @@ impl Server {
     ) -> Result<HolderLease, rpc::Error> {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
-        let (store, end, origin) = self.fork_source(&live, params.item_id).await?;
-        let home = self.home.clone();
-        let (forked, inherited) = blocking(move |cancel| {
-            let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
-            let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);
-            Ok((fork.path().to_owned(), inherited))
-        })
-        .await?;
         let (thread, live) = self
-            .start_fork(client_id, &live.runtime, forked, origin, inherited)
+            .fork_session(&live, Some(params.item_id), AttachHolder::Open(client_id))
             .await?;
         Ok(HolderLease {
             thread,
@@ -3799,17 +3792,46 @@ impl Server {
         })
     }
 
+    async fn fork_session(
+        self: &Arc<Self>,
+        live: &Arc<Live>,
+        item: Option<String>,
+        holder: AttachHolder,
+    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+        let (store, end, origin) = self.fork_source(live, item).await?;
+        let home = self.home.clone();
+        let (forked, inherited) = blocking(move |cancel| {
+            let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
+            let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);
+            Ok((fork.path().to_owned(), inherited))
+        })
+        .await?;
+        self.start_fork(holder, &live.runtime, forked, origin, inherited)
+            .await
+    }
+
     async fn fork_source(
         &self,
         live: &Arc<Live>,
-        item: String,
+        item: Option<String>,
     ) -> Result<(SessionStore, String, Option<SessionOrigin>), rpc::Error> {
         live.wait_for_end_snapshots().await;
         let path = live.path.clone();
         let external = live.history.is_some();
         let (store, turn, end) = blocking(move |cancel| {
             let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-            let (turn, end) = turn_end(&store, &item, external)?;
+            let (turn, end) = if let Some(item) = item {
+                turn_end(&store, &item, external)?
+            } else {
+                let tip = store.current_leaf().unwrap_or(&store.header().id);
+                let turn = store
+                    .path_to_root(tip)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .rfind(|entry| starts_turn(entry))
+                    .map_or(&store.header().id, |entry| &entry.id);
+                (TurnId(turn.clone()), tip.to_owned())
+            };
             Ok((store, turn, end))
         })
         .await?;
@@ -3825,13 +3847,12 @@ impl Server {
 
     async fn start_fork(
         self: &Arc<Self>,
-        client_id: u64,
+        holder: AttachHolder,
         runtime: &str,
         forked: PathBuf,
         origin: Option<SessionOrigin>,
         inherited: Result<(), String>,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
-        let holder = AttachHolder::Open(client_id);
         let external = origin.is_some();
         let mut started = match (inherited, origin) {
             (Err(error), _) => Err(internal(error)),
@@ -3907,7 +3928,7 @@ impl Server {
                 .await
                 .map_err(internal)?
             {
-                self.replace_runtime(client_id, live, &live.runtime, None, origin, guard)
+                self.replace_runtime(Some(client_id), live, &live.runtime, None, origin, guard)
                     .await?;
             } else {
                 let watermark = live.state.watermark();
@@ -5128,6 +5149,14 @@ pub(super) mod tests {
         marker: &str,
         test_name: &str,
     ) -> Option<PathBuf> {
+        isolated_home_child_with(marker, test_name, |_, _| {})
+    }
+
+    pub(in crate::app_server) fn isolated_home_child_with(
+        marker: &str,
+        test_name: &str,
+        configure: impl FnOnce(&Path, &mut std::process::Command),
+    ) -> Option<PathBuf> {
         if let Some(home) = std::env::var_os(marker) {
             return Some(PathBuf::from(home));
         }
@@ -5141,6 +5170,7 @@ pub(super) mod tests {
             ("TIECHUI_HOME", home.as_os_str()),
             ("HOME", dir.path().as_os_str()),
         ]);
+        configure(dir.path(), &mut cmd);
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(

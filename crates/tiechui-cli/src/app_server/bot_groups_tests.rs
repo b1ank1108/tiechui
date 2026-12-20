@@ -8,9 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
     BOTS_DISABLED_CODE, BotGroupCreateThreadResult, BotGroupDeleteResult, BotGroupEvent,
-    BotGroupEventKind, BotGroupNotice, BotGroupReadResult, BotGroupRecord, BotGroupReplyMode,
-    BotGroupRequestStatus, BotGroupRetryTurnResult, BotGroupSendResult, BotGroupTurnStatus,
-    BotRecord, LiveState, SessionSummary, Snapshot,
+    BotGroupEventKind, BotGroupNotice, BotGroupOpenSeatResult, BotGroupReadResult, BotGroupRecord,
+    BotGroupReplyMode, BotGroupRequestStatus, BotGroupRetryTurnResult, BotGroupSendResult,
+    BotGroupTurnStatus, BotRecord, LiveState, SessionSummary, Snapshot,
 };
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreator, ProjectTasksChanged, TaskGroupOrigin, TaskScope,
@@ -342,6 +342,823 @@ async fn audience_group(client: &mut TestClient) -> (BotGroupRecord, BotRecord, 
         )
         .await;
     (group, dev, qa)
+}
+
+#[tokio::test]
+async fn seat_fork() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_FORK_HOME",
+        "app_server::bot_groups_tests::seat_fork",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![sse_chat("源席位的独立答复"), sse_chat("分叉检查完成")],
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let bot_dirs = || {
+        std::fs::read_dir(home.join("bots"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = bot_dirs();
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({"group_id":group.id,"content":[{"kind":"text","text":"第一次评审"}]}),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let source = &group.members[0];
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"再次核查"}),
+        )
+        .await;
+    let seat = &opened.group.members[2];
+    assert_eq!(opened.seat_ids, std::slice::from_ref(&seat.seat_id));
+    let derived = seat.derived.as_ref().unwrap();
+    assert_eq!(derived.name, "开发-1");
+    assert_eq!(derived.avatar, dev.avatar);
+    assert_eq!(derived.cwd, dev.path);
+    assert_eq!(derived.model.as_deref(), Some("fixture/m1"));
+    assert_eq!(
+        derived.origin,
+        tiechui_protocol::app::BotGroupSeatOrigin::Fork {
+            from_seat_id: dev.id
+        }
+    );
+    assert_ne!(seat.session_id, source.session_id);
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    let handoff = &read.messages[1];
+    assert_eq!(handoff.author, tiechui_protocol::app::BotGroupAuthor::User);
+    assert_eq!(
+        handoff.intent,
+        Some(tiechui_protocol::app::BotGroupIntent::Handoff)
+    );
+    assert_eq!(handoff.to.as_ref(), Some(&seat.seat_id));
+    assert_eq!(handoff.root_seq, None);
+    assert_eq!(handoff.text, "再次核查");
+    assert_eq!(handoff.turns[0].reply.as_deref(), Some("分叉检查完成"));
+    let fork = std::fs::read_to_string(&seat.session_path).unwrap();
+    let original = std::fs::read_to_string(&source.session_path).unwrap();
+    let header: Value = serde_json::from_str(fork.lines().next().unwrap()).unwrap();
+    assert_eq!(header["parent_session"], source.session_path);
+    assert!(
+        fork.split_once('\n')
+            .unwrap()
+            .1
+            .starts_with(original.split_once('\n').unwrap().1)
+    );
+    let requests = mock.received_requests().await.unwrap();
+    let payload: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let mut messages = payload["messages"].as_array().unwrap().iter();
+    assert!(messages.any(|msg| msg["role"] == "assistant"
+        && extract_message_content_text(msg).contains("源席位的独立答复")));
+    assert!(messages.any(|msg| {
+        let text = extract_message_content_text(msg);
+        msg["role"] == "user"
+            && text.contains("以成员「开发-1」")
+            && text.contains("[handoff] 再次核查")
+    }));
+    assert_eq!(bot_dirs(), before);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn seat_release() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_RELEASE_HOME",
+        "app_server::bot_groups_tests::seat_release",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("验收通过")]).await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    std::fs::write(dev.path.join("SOUL.md"), "RESIDENT_SOUL_MARKER").unwrap();
+    std::fs::write(dev.path.join("MEMORY.md"), "RESIDENT_MEMORY_MARKER").unwrap();
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"cold","name":"验收","brief":"核对清单"}),
+        )
+        .await;
+    let seat = opened.group.members.last().unwrap();
+    let derived = seat.derived.as_ref().unwrap();
+    let cwd = group.path.join("seats").join(&seat.seat_id);
+    assert_eq!(derived.cwd, cwd);
+    assert_eq!(derived.model.as_deref(), Some("fixture/m1"));
+    #[cfg(unix)]
+    assert_mode(&cwd, 0o700);
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    let row = &read.messages[0];
+    assert_eq!(
+        row.request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Done
+    );
+    assert_eq!(read.group.members, group.members);
+    assert_eq!(read.group.released_seats.len(), 1);
+    assert_eq!(read.group.released_seats[0].seat_id, seat.seat_id);
+    assert_eq!(read.group.released_seats[0].seat_name, "验收");
+    assert_eq!(
+        read.group.former_session_ids,
+        std::slice::from_ref(&seat.session_id)
+    );
+    assert!(client.server_clone().live(&seat.session_id).is_err());
+    assert!(row.turns[0].revoked);
+    assert!(row.turns[0].frozen_turn.is_some());
+    assert_eq!(row.turns[0].reply.as_deref(), Some("验收通过"));
+    let text = request_messages_text(&mock.received_requests().await.unwrap()[0]);
+    assert!(text.contains("以成员「验收」"));
+    assert!(!text.contains("RESIDENT_SOUL_MARKER"));
+    assert!(!text.contains("RESIDENT_MEMORY_MARKER"));
+    set_mode_0600(&home.join("providers.toml"));
+    assert_doctor_ok(&home).await;
+    client.close().await;
+}
+
+fn hold_for_review(id: &str) -> String {
+    sse_tool_calls(&[(id, "bash", json!({"command":"echo REVIEW > review.txt"}))])
+}
+
+#[tokio::test]
+async fn seat_release_during_cold_start_does_not_reopen_the_session() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_CLOSE_HOME",
+        "app_server::bot_groups_tests::seat_release_during_cold_start_does_not_reopen_the_session",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("继续评审")]).await;
+    let (group, _, _) = audience_group(&mut client).await;
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id":group.id,"kind":"cold","name":"临时检查","brief":"检查"
+            }),
+        )
+        .await;
+    let seat = &opened.group.members[2];
+    let _: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/release_seat",
+            json!({
+                "group_id":group.id, "seat_id":seat.seat_id
+            }),
+        )
+        .await;
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id":group.id, "content":[{"kind":"text","text":"继续"}]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    assert_eq!(
+        read.messages[0].turns[0].status,
+        BotGroupTurnStatus::Interrupted
+    );
+    assert_eq!(read.messages[1].turns[0].reply.as_deref(), Some("继续评审"));
+    assert!(
+        client.server_clone().live(&seat.session_id).is_err(),
+        "released session reopened"
+    );
+    client.close().await;
+}
+
+async fn decline_review(client: &mut TestClient, path: &str) {
+    let snapshot: Snapshot = client.call_ok("session/open", json!({"path":path})).await;
+    let approval_id = snapshot
+        .events
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.event {
+            tiechui_protocol::EventKind::ApprovalRequested { approval_id, .. } => {
+                Some(approval_id.clone())
+            }
+            _ => None,
+        })
+        .expect("pending approval");
+    let _: Value = client.call_ok("session/submit", json!({
+        "thread_id":snapshot.thread_id,
+        "op":Op::ApprovalResponse { approval_id, turn_id: None, decision: ApprovalDecision::Deny { reason: None } }
+    })).await;
+}
+
+#[tokio::test]
+async fn seat_release_kept_until_manually_stopped() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_KEEP_HOME",
+        "app_server::bot_groups_tests::seat_release_kept_until_manually_stopped",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            hold_for_review("keep"),
+            sse_chat("已核查"),
+            hold_for_review("release"),
+        ],
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":dev.path,"allow":true}))
+        .await;
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"核查"}),
+        )
+        .await;
+    let seat = &opened.group.members[2];
+    let waiting = wait_waiting_member(&mut client, &group.id, &seat.seat_id).await;
+    assert_eq!(waiting.seat_name, "开发-1");
+    let params = json!({"group_id":group.id,"seat_id":seat.seat_id});
+    let kept: BotGroupRecord = client
+        .call_ok("bots/groups/keep_seat", params.clone())
+        .await;
+    assert!(kept.members[2].derived.as_ref().unwrap().kept);
+    decline_review(&mut client, &seat.session_path).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    assert_eq!(
+        read.messages[0].request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Done
+    );
+    assert_eq!(read.group.members[2].seat_id, seat.seat_id);
+    assert!(read.group.released_seats.is_empty());
+    let preview: Value = client
+        .call_ok(
+            "bots/groups/preview_audience",
+            json!({"group_id":group.id,"text":"@开发-1 再查"}),
+        )
+        .await;
+    assert_eq!(preview["wake"], json!([seat.seat_id]));
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({"group_id":group.id,"content":[{"kind":"text","text":"@开发-1 再查"}]}),
+        )
+        .await;
+    assert_eq!(sent.message.turns[0].seat_id, seat.seat_id);
+    assert_eq!(sent.message.mention_spans.len(), 1);
+    wait_waiting_member(&mut client, &group.id, &seat.seat_id).await;
+    let released: BotGroupRecord = client.call_ok("bots/groups/release_seat", params).await;
+    assert_eq!(released.members, group.members);
+    assert_eq!(released.released_seats[0].seat_id, seat.seat_id);
+    assert!(released.waiting_members.is_empty());
+    assert!(client.server_clone().live(&seat.session_id).is_err());
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    assert_eq!(
+        read.messages[1].turns[0].status,
+        BotGroupTurnStatus::Interrupted
+    );
+    for row in &read.messages {
+        assert!(row.turns[0].revoked);
+        assert!(row.turns[0].frozen_turn.is_some());
+    }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn seat_release_distinguishes_reports_failures_and_room_stop() {
+    use crate::bot::{GroupAction, group_cli::RoomPost};
+    use tiechui_protocol::app::{BotGroupAuthor, BotGroupIntent};
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_REPORT_HOME",
+        "app_server::bot_groups_tests::seat_release_distinguishes_reports_failures_and_room_stop",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "开发-1",
+                vec![hold_for_review("report"), sse_chat("NO_REPLY")],
+            ),
+            ("开发-2", vec![hold_for_review("stop")]),
+        ]),
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":dev.path,"allow":true}))
+        .await;
+    let params = json!({"group_id":group.id});
+    let fork = json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"测试"});
+    let opened: BotGroupOpenSeatResult =
+        client.call_ok("bots/groups/open_seat", fork.clone()).await;
+    let seat = &opened.group.members[2];
+    wait_waiting_member(&mut client, &group.id, &seat.seat_id).await;
+    let server = client.server_clone();
+    let report = GroupAction::Post(RoomPost {
+        text: "缺少资料".into(),
+        refs: vec![1],
+        intent: Some(BotGroupIntent::Blocked),
+        to: None,
+    });
+    super::bot_groups::group_action(&server, &seat.session_id.0, report)
+        .await
+        .unwrap();
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", params.clone()).await;
+    assert_eq!(
+        read.messages[0].request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Blocked
+    );
+    assert!(
+        matches!(&read.messages[1].author, BotGroupAuthor::Seat { seat_id, .. } if seat_id == &seat.seat_id)
+    );
+    assert!(read.group.released_seats.is_empty());
+    decline_review(&mut client, &seat.session_path).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", params.clone()).await;
+    assert_eq!(read.group.released_seats[0].seat_id, seat.seat_id);
+    assert!(server.live(&seat.session_id).is_err());
+
+    let failed: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat",
+        json!({"group_id":group.id,"kind":"cold","name":"失败席","model":"fixture/bad","brief":"会失败"})).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", params.clone()).await;
+    let request = read.messages.last().unwrap();
+    assert_eq!(
+        request.request_view.as_ref().unwrap().status,
+        BotGroupRequestStatus::Blocked
+    );
+    assert_eq!(request.turns[0].status, BotGroupTurnStatus::Failed);
+    assert_eq!(read.group.members[2].seat_id, failed.seat_ids[0]);
+    let canceled: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat", fork).await;
+    let waiting = wait_waiting_member(&mut client, &group.id, &canceled.seat_ids[0]).await;
+    assert_eq!(waiting.seat_name, "开发-2");
+    let _: BotGroupRecord = client.call_ok("bots/groups/stop", params.clone()).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client.call_ok("bots/groups/read", params).await;
+    assert_eq!(
+        read.messages
+            .last()
+            .unwrap()
+            .request_view
+            .as_ref()
+            .unwrap()
+            .status,
+        BotGroupRequestStatus::Canceled
+    );
+    assert_eq!(read.group.members[3].seat_id, canceled.seat_ids[0]);
+    assert_eq!(read.group.released_seats.len(), 1);
+    client.close().await;
+}
+
+fn room_files(group: &BotGroupRecord) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    std::fs::read_dir(&group.path)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn seat_open_rejects() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_REJECT_HOME",
+        "app_server::bot_groups_tests::seat_open_rejects",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![("开发", vec![hold_for_review("busy")])]),
+    )
+    .await;
+    let (group, dev, qa) = audience_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":dev.path,"allow":true}))
+        .await;
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({"group_id":group.id,"content":[{"kind":"text","text":"等待审批"}]}),
+        )
+        .await;
+    client
+        .wait_matching("source turn waiting", |msg| {
+            let turn = &msg["params"]["event"]["message"]["turns"][0];
+            (turn["seat_id"] == dev.id && turn["status"] == "waiting").then_some(())
+        })
+        .await;
+    let before = room_files(&group);
+    for (kind, message) in [
+        (
+            json!({"kind":"fork","from_seat_id":dev.id,"brief":"审核"}),
+            "正在运行",
+        ),
+        (
+            json!({"kind":"cold","name":" 开发 ","brief":"审核"}),
+            "already exists",
+        ),
+        (
+            json!({"kind":"cold","name":"aLL","brief":"审核"}),
+            "reserved",
+        ),
+        (
+            json!({"kind":"cold","name":"  ","brief":"审核"}),
+            "seat name",
+        ),
+        (
+            json!({"kind":"batch","from_seat_id":qa.id,"briefs":["正常"," "]}),
+            "任务说明",
+        ),
+        (
+            json!({"kind":"batch","from_seat_id":qa.id,"briefs":vec!["任务";15]}),
+            "16",
+        ),
+    ] {
+        let mut params = kind;
+        params["group_id"] = json!(group.id);
+        let err = client
+            .call("bots/groups/open_seat", params)
+            .await
+            .unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap().contains(message),
+            "{err:?}"
+        );
+        assert_eq!(room_files(&group), before);
+    }
+    assert!(!group.path.join("seats").exists());
+    let _: BotGroupRecord = client
+        .call_ok("bots/groups/stop", json!({"group_id":group.id}))
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let _: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat",
+        json!({"group_id":group.id,"kind":"cold","name":"审校","brief":"核对","model":"fixture/bad"})).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let mut ids = vec![dev.id, qa.id];
+    for i in 1..=14 {
+        let bot: BotRecord = client
+            .call_ok("bots/create", json!({"name":format!("常驻{i}")}))
+            .await;
+        ids.push(bot.id);
+    }
+    let full: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({"group_id":group.id,"resident_seat_ids":&ids[..15]}),
+        )
+        .await;
+    assert_eq!(full.members.len(), 16);
+    let before = room_files(&group);
+    for (method, params) in [
+        (
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"cold","name":"溢出","brief":"核对"}),
+        ),
+        (
+            "bots/groups/update",
+            json!({"group_id":group.id,"resident_seat_ids":ids}),
+        ),
+    ] {
+        let err = client.call(method, params).await.unwrap_err();
+        assert!(err["message"].as_str().unwrap().contains("16"), "{err:?}");
+        assert_eq!(room_files(&group), before);
+    }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn seat_residents_only_for_bot_deletion_and_new_threads() {
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_RESIDENTS_HOME",
+        "app_server::bot_groups_tests::seat_residents_only_for_bot_deletion_and_new_threads",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) =
+        setup_retry_mock_client(&home, ModelAndBotResponder::new(vec![])).await;
+    let (group, dev, qa) = audience_group(&mut client).await;
+    let mut args = json!({"group_id":group.id,"kind":"cold","name":"审校","brief":"核对","model":"fixture/bad"});
+    let main: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat", args.clone()).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let err = client
+        .call("bots/delete", json!({"bot_id":dev.id}))
+        .await
+        .unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("2 人群聊"),
+        "{err:?}"
+    );
+    let thread: BotGroupCreateThreadResult = client
+        .call_ok("bots/groups/create_thread", json!({"group_id":group.id}))
+        .await;
+    assert_eq!(thread.thread.members.len(), 2);
+    assert!(thread.thread.members.iter().all(|m| m.derived.is_none()));
+    args["thread_id"] = json!(thread.thread.id);
+    let sub: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat", args).await;
+    wait_group_settled(&mut client, &group.id, Some(&thread.thread.id)).await;
+    let updated: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/update",
+            json!({
+                "group_id":group.id,"resident_seat_ids":[qa.id, dev.id]
+            }),
+        )
+        .await;
+    assert_eq!(updated.members[0].seat_id, qa.id);
+    assert_eq!(updated.members[2], main.group.members[2]);
+    assert_eq!(
+        updated.threads[0].members[2],
+        sub.group.threads[0].members[2]
+    );
+    let released: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/release_seat",
+            json!({
+                "group_id":group.id,"thread_id":thread.thread.id,"seat_id":sub.seat_ids[0]
+            }),
+        )
+        .await;
+    assert_eq!(
+        released.threads[0].released_seats[0].seat_id,
+        sub.seat_ids[0]
+    );
+    assert!(released.released_seats.is_empty());
+    assert_eq!(released.members, updated.members);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn seat_fork_member_batch_waits_for_its_turn_end() {
+    use tiechui_protocol::app::{
+        BotGroupAuthor, BotGroupIntent, BotGroupOpenSeatKind, BotGroupOpenSeatParams,
+    };
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_SELF_HOME",
+        "app_server::bot_groups_tests::seat_fork_member_batch_waits_for_its_turn_end",
+    ) else {
+        return;
+    };
+    let (mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![
+            (
+                "开发",
+                vec![
+                    hold_for_review("batch"),
+                    sse_chat("本轮收尾"),
+                    sse_chat("汇总完成"),
+                ],
+            ),
+            ("开发-1", vec![sse_chat("第一个结果")]),
+            ("开发-2", vec![sse_chat("第二个结果")]),
+            ("开发-3", vec![sse_chat("第三个结果")]),
+        ]),
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":dev.path,"allow":true}))
+        .await;
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id":group.id,"content":[{"kind":"text","text":"并行核查"}]
+            }),
+        )
+        .await;
+    let waiting = wait_waiting_member(&mut client, &group.id, &dev.id).await;
+    client
+        .wait_matching("opening turn waiting", |msg| {
+            let turn = &msg["params"]["event"]["message"]["turns"][0];
+            (turn["session_id"] == waiting.session_id.0 && turn["status"] == "waiting")
+                .then_some(())
+        })
+        .await;
+    let briefs = vec!["甲".to_owned(), "乙".to_owned(), "丙".to_owned()];
+    let params = BotGroupOpenSeatParams {
+        group_id: group.id.clone(),
+        thread_id: None,
+        kind: BotGroupOpenSeatKind::Batch {
+            from_seat_id: dev.id.clone(),
+            briefs: briefs.clone(),
+        },
+    };
+    let server = client.server_clone();
+    let before = room_files(&group);
+    let result = super::bot_groups::open_seat(&server, params.clone(), Some(&waiting.session_id))
+        .await
+        .unwrap();
+    let opened: BotGroupOpenSeatResult = serde_json::from_value(result).unwrap();
+    assert_eq!(opened.seat_ids.len(), 3);
+    for (kind, error) in [
+        (
+            json!({"kind":"cold","name":"开发-2","brief":"同名"}),
+            "already exists",
+        ),
+        (
+            json!({"kind":"batch","from_seat_id":group.members[1].seat_id,"briefs":vec!["分片";12]}),
+            "16",
+        ),
+    ] {
+        let mut request = kind;
+        request["group_id"] = json!(group.id);
+        let rejected = client
+            .call("bots/groups/open_seat", request)
+            .await
+            .unwrap_err();
+        assert!(
+            rejected["message"].as_str().unwrap().contains(error),
+            "{rejected}"
+        );
+    }
+    assert_eq!(room_files(&group), before);
+    decline_review(&mut client, &waiting.session_path).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    let requests: Vec<_> = read
+        .messages
+        .iter()
+        .filter(|m| m.intent == Some(BotGroupIntent::Handoff))
+        .collect();
+    assert_eq!(requests.len(), 3);
+    for (i, row) in requests.iter().enumerate() {
+        assert!(matches!(&row.author, BotGroupAuthor::Seat { seat_id, .. } if seat_id == &dev.id));
+        assert_eq!(row.root_message_id.as_ref(), Some(&sent.message.id));
+        assert_eq!(row.refs, [sent.message.seq]);
+        assert_eq!(row.to.as_ref(), Some(&opened.seat_ids[i]));
+        assert_eq!(row.text, briefs[i]);
+        assert_eq!(row.turns[0].seat_name, format!("开发-{}", i + 1));
+        assert_eq!(
+            row.request_view.as_ref().unwrap().status,
+            BotGroupRequestStatus::Done
+        );
+    }
+    assert_eq!(read.group.released_seats.len(), 3);
+    assert_eq!(
+        read.messages
+            .iter()
+            .filter(|m| matches!(m.notice, Some(BotGroupNotice::PeerResults { .. })))
+            .count(),
+        1
+    );
+    let requests = mock.received_requests().await.unwrap();
+    let mut forks = 0;
+    for req in requests {
+        let text = request_messages_text(&req);
+        if text.contains("以成员「开发-") {
+            forks += 1;
+            let payload: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(
+                payload["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "assistant"
+                        && extract_message_content_text(m).contains("本轮收尾"))
+            );
+        }
+    }
+    assert_eq!(forks, 3);
+    assert!(
+        super::bot_groups::open_seat(&server, params, Some(&waiting.session_id))
+            .await
+            .is_err()
+    );
+    client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn seat_fork_external_native_and_handoff() {
+    let Some(home) = super::tests::isolated_home_child_with(
+        "TC_SEAT_EXTERNAL_HOME",
+        "app_server::bot_groups_tests::seat_fork_external_native_and_handoff",
+        |dir, cmd| {
+            cmd.env(tiechui_runtime::fake::SCRIPT_ENV, dir.join("runtime.json"))
+                .env(tiechui_runtime::fake::LOG_ENV, dir.join("runtime.log"));
+        },
+    ) else {
+        return;
+    };
+    let dir = home.parent().unwrap();
+    let (mock, mut client) = setup_mock_server_and_client(&home, vec![sse_chat("核查完毕")]).await;
+    let mut bots = Vec::new();
+    for name in ["原生", "交接"] {
+        let bot: BotRecord = client
+            .call_ok(
+                "bots/create",
+                json!({
+                    "name":name, "runtime":"fake", "model":"fake-small"
+                }),
+            )
+            .await;
+        bots.push(bot);
+    }
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({"name":"外部群","resident_seat_ids":[bots[0].id,bots[1].id]}),
+        )
+        .await;
+    for bot in bots {
+        let mut script = json!({"turns":[{"steps":[{"op":"text","text":"外部答复"}]}]});
+        if bot.name == "原生" {
+            script["fork_thread"] = json!({"result":"native-fork-id"});
+        }
+        std::fs::write(dir.join("runtime.json"), script.to_string()).unwrap();
+        let _: BotGroupSendResult = client.call_ok("bots/groups/send", json!({
+            "group_id":group.id,"content":[{"kind":"text","text":format!("@{} 请答复",bot.name)}]
+        })).await;
+        wait_group_settled(&mut client, &group.id, None).await;
+        let opened: BotGroupOpenSeatResult = client
+            .call_ok(
+                "bots/groups/open_seat",
+                json!({
+                    "group_id":group.id,"kind":"fork","from_seat_id":bot.id,"brief":"继续核查"
+                }),
+            )
+            .await;
+        wait_group_settled(&mut client, &group.id, None).await;
+        let read: BotGroupReadResult = client
+            .call_ok("bots/groups/read", json!({"group_id":group.id}))
+            .await;
+        let turn = &read.messages.last().unwrap().turns[0];
+        assert_eq!(turn.reply.as_deref(), Some("外部答复"), "{turn:?}");
+        assert_eq!(turn.runtime, "fake");
+        assert_eq!(turn.model, bot.model);
+        assert_eq!(turn.seat_id, opened.seat_ids[0]);
+        let contents = std::fs::read_to_string(&turn.session_path).unwrap();
+        assert_eq!(
+            contents.contains(tiechui_protocol::HANDOFF_KIND),
+            bot.name == "交接"
+        );
+    }
+    let log = std::fs::read_to_string(dir.join("runtime.log")).unwrap();
+    assert_eq!(log.matches("fork_thread ").count(), 2, "{log}");
+    assert!(log.contains("start resume=native-fork-id"), "{log}");
+    assert!(
+        log.lines().any(|line| line.starts_with("start_turn ")
+            && line.contains("外部答复")
+            && line.contains("继续核查")),
+        "{log}"
+    );
+    let source = &group.members[1];
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id":source.seat_id, "runtime":"chui", "model":"fixture/m1"
+            }),
+        )
+        .await;
+    let switched: BotGroupOpenSeatResult = client.call_ok("bots/groups/open_seat", json!({
+        "group_id":group.id, "kind":"fork", "from_seat_id":source.seat_id, "brief":"核查新配置"
+    })).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    let turn = &read.messages.last().unwrap().turns[0];
+    assert_eq!(turn.runtime, "chui");
+    assert_eq!(turn.session_id, switched.group.members[2].session_id);
+    assert_eq!(turn.reply.as_deref(), Some("核查完毕"));
+    let body: Value =
+        serde_json::from_slice(&mock.received_requests().await.unwrap()[0].body).unwrap();
+    assert!(
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "assistant"
+                && extract_message_content_text(m).contains("外部答复"))
+    );
+    client.close().await;
 }
 
 #[tokio::test]

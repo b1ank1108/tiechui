@@ -80,6 +80,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotGroupAudiencePreview>();
         d.visit::<app::BotGroupSendParams>();
         d.visit::<app::BotGroupSendResult>();
+        d.visit::<app::BotGroupOpenSeatKind>();
+        d.visit::<app::BotGroupOpenSeatParams>();
+        d.visit::<app::BotGroupOpenSeatResult>();
+        d.visit::<app::BotGroupSeatParams>();
         d.visit::<app::BotGroupStopParams>();
         d.visit::<app::BotGroupContinueParams>();
         d.visit::<app::BotGroupContinueResult>();

@@ -17,15 +17,16 @@ use tiechui_protocol::app::{
     BotGroupDeleteParams, BotGroupDeleteThreadParams, BotGroupEvent, BotGroupEventKind,
     BotGroupHandoffSource, BotGroupLatest, BotGroupListParams, BotGroupMember, BotGroupMemberLive,
     BotGroupMentionSpan, BotGroupMessage, BotGroupPreviewAudienceParams, BotGroupReadParams,
-    BotGroupReadResult, BotGroupRecord, BotGroupRenameThreadParams, BotGroupSendParams,
-    BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn, BotGroupTurnStatus,
-    BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState,
-    validate_bot_group_name_str,
+    BotGroupReadResult, BotGroupRecord, BotGroupReleasedSeat, BotGroupRenameThreadParams,
+    BotGroupSendParams, BotGroupSendResult, BotGroupStopParams, BotGroupThread, BotGroupTurn,
+    BotGroupTurnStatus, BotGroupUpdateParams, BotGroupWaitingMember, BotGroupsChanged, BotRecord,
+    LiveState, validate_bot_group_name_str,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
-    InputContent, InputDelivery, Item, KnownItem, Op, ThreadId, Turn, TurnId, TurnStatus,
+    InputContent, InputDelivery, Item, KnownItem, Op, RuntimeOptions, ThinkingLevel, ThreadId,
+    Turn, TurnId, TurnStatus,
 };
 #[cfg(feature = "workspace")]
 use tiechui_session::SessionStore;
@@ -59,7 +60,82 @@ const AUTO_THREAD_TITLE_MAX_CHARS: usize = 40;
 #[cfg(feature = "workspace")]
 mod room;
 #[cfg(feature = "workspace")]
-pub(super) use room::{WorktreeWake, group_action, link_worktree, worktree_wake};
+pub(super) use room::{WorktreeWake, group_action, link_worktree, open_seat, worktree_wake};
+
+#[cfg(feature = "workspace")]
+#[derive(Clone)]
+pub(super) struct SeatProfile {
+    name: String,
+    avatar: Option<String>,
+    pub(super) runtime: String,
+    pub(super) model: Option<String>,
+    pub(super) thinking: Option<ThinkingLevel>,
+    pub(super) permission_mode: Option<String>,
+    pub(super) runtime_options: Option<RuntimeOptions>,
+    pub(super) cwd: PathBuf,
+    paused: bool,
+}
+
+#[cfg(feature = "workspace")]
+impl From<&BotRecord> for SeatProfile {
+    fn from(bot: &BotRecord) -> Self {
+        Self {
+            name: bot.name.clone(),
+            avatar: bot.avatar.clone(),
+            runtime: bot.runtime.clone(),
+            model: bot.model.clone(),
+            thinking: bot.thinking,
+            permission_mode: bot.permission_mode.clone(),
+            runtime_options: bot.runtime_options.clone(),
+            cwd: bot.path.clone(),
+            paused: bot.paused,
+        }
+    }
+}
+
+#[cfg(feature = "workspace")]
+impl SeatProfile {
+    fn resolve(member: &BotGroupMember, bots: &[BotRecord]) -> Option<Self> {
+        if let Some(seat) = &member.derived {
+            return Some(Self {
+                name: seat.name.clone(),
+                avatar: seat.avatar.clone(),
+                runtime: seat.runtime.clone(),
+                model: seat.model.clone(),
+                thinking: seat.thinking,
+                permission_mode: seat.permission_mode.clone(),
+                runtime_options: None,
+                cwd: seat.cwd.clone(),
+                paused: false,
+            });
+        }
+        bots.iter().find(|b| b.id == member.seat_id).map(Self::from)
+    }
+}
+
+#[cfg(feature = "workspace")]
+type SeatProfiles = HashMap<String, SeatProfile>;
+
+#[cfg(feature = "workspace")]
+fn room_profiles(members: &[BotGroupMember], bots: &[BotRecord]) -> SeatProfiles {
+    members
+        .iter()
+        .filter_map(|m| Some((m.seat_id.clone(), SeatProfile::resolve(m, bots)?)))
+        .collect()
+}
+
+#[cfg(feature = "workspace")]
+fn named_members(members: &[BotGroupMember], profiles: &SeatProfiles) -> Vec<BotGroupNamedMember> {
+    members
+        .iter()
+        .filter_map(|m| {
+            Some(BotGroupNamedMember {
+                seat_id: m.seat_id.clone(),
+                name: profiles.get(&m.seat_id)?.name.clone(),
+            })
+        })
+        .collect()
+}
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(
@@ -73,6 +149,9 @@ pub(super) fn handles(method: &str) -> bool {
             | "bots/groups/delete_thread"
             | "bots/groups/rename_thread"
             | "bots/groups/send"
+            | "bots/groups/open_seat"
+            | "bots/groups/keep_seat"
+            | "bots/groups/release_seat"
             | "bots/groups/stop"
             | "bots/groups/continue"
             | "bots/groups/retry_turn"
@@ -109,6 +188,9 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
             "bots/groups/delete_thread" => delete_thread(server, params).await,
             "bots/groups/rename_thread" => rename_thread(server, params).await,
             "bots/groups/send" => send(server, params).await,
+            "bots/groups/open_seat" => open_seat(server, parse(params)?, None).await,
+            "bots/groups/keep_seat" => room::keep_seat(server, parse(params)?).await,
+            "bots/groups/release_seat" => room::release_seat(server, parse(params)?).await,
             "bots/groups/stop" => room::stop(server, params).await,
             "bots/groups/continue" => room::continue_root(server, params).await,
             "bots/groups/retry_turn" => room::retry_turn(server, params).await,
@@ -147,7 +229,7 @@ pub(super) struct BotGroupEngine {
     group_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     workers: Mutex<HashMap<ThreadId, WorkerSlot>>,
     inflight_sessions: Mutex<HashMap<ThreadId, usize>>,
-    active: Mutex<HashMap<ThreadId, QueuedTurnJob>>,
+    active: Mutex<HashMap<ThreadId, room::ActiveTurn>>,
     stop_generations: Mutex<HashMap<StopGenKey, u64>>,
     next_id: AtomicU64,
     shutdown: CancellationToken,
@@ -302,14 +384,13 @@ async fn run_group_op<T: Send + 'static>(
 
 #[cfg(feature = "workspace")]
 fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[BotRecord]) {
-    let bot_by_id: HashMap<&str, &BotRecord> = bots.iter().map(|b| (b.id.as_str(), b)).collect();
     let sessions = lock(&server.sessions);
     let mut waiting = Vec::new();
     let mut member_live = Vec::new();
     let main_status = compute_room_live_state(
         server,
         &sessions,
-        &bot_by_id,
+        bots,
         None,
         &group.members,
         &mut waiting,
@@ -320,7 +401,7 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
         let t_status = compute_room_live_state(
             server,
             &sessions,
-            &bot_by_id,
+            bots,
             Some(thread.id.as_str()),
             &thread.members,
             &mut waiting,
@@ -338,7 +419,7 @@ fn enrich_group_live_state(server: &Server, group: &mut BotGroupRecord, bots: &[
 fn compute_room_live_state(
     server: &Server,
     sessions: &HashMap<ThreadId, Arc<Live>>,
-    bot_by_id: &HashMap<&str, &BotRecord>,
+    bots: &[BotRecord],
     thread_id: Option<&str>,
     members: &[BotGroupMember],
     waiting_out: &mut Vec<BotGroupWaitingMember>,
@@ -352,12 +433,14 @@ fn compute_room_live_state(
             .map(|live| lock(&live.projection).state());
         let effective = match live_state {
             Some(LiveState::Waiting) => {
-                let bot = bot_by_id.get(member.seat_id.as_str()).copied();
+                let seat = SeatProfile::resolve(member, bots);
                 waiting_out.push(BotGroupWaitingMember {
                     thread_id: thread_id.map(str::to_owned),
                     seat_id: member.seat_id.clone(),
-                    seat_name: bot.map_or_else(|| member.seat_id.clone(), |b| b.name.clone()),
-                    avatar: bot.and_then(|b| b.avatar.clone()),
+                    seat_name: seat
+                        .as_ref()
+                        .map_or_else(|| member.seat_id.clone(), |s| s.name.clone()),
+                    avatar: seat.and_then(|s| s.avatar),
                     session_id: member.session_id.clone(),
                     session_path: member.session_path.clone(),
                 });
@@ -449,8 +532,6 @@ fn build_mention_roster_for_message(
     all_bots: &[BotRecord],
     msg: &BotGroupMessage,
 ) -> Vec<BotGroupNamedMember> {
-    let bot_by_id: HashMap<&str, &BotRecord> =
-        all_bots.iter().map(|b| (b.id.as_str(), b)).collect();
     let members = room_members_slice(group, thread_id).unwrap_or(&group.members);
     let mut seen: HashSet<(String, String)> = HashSet::with_capacity(members.len());
     let mut named: Vec<BotGroupNamedMember> = Vec::with_capacity(members.len());
@@ -463,10 +544,10 @@ fn build_mention_roster_for_message(
         }
     };
     for member in members {
-        if let Some(bot) = bot_by_id.get(member.seat_id.as_str())
-            && !bot.paused
+        if let Some(seat) = SeatProfile::resolve(member, all_bots)
+            && !seat.paused
         {
-            push_member(&bot.id, &bot.name);
+            push_member(&member.seat_id, &seat.name);
         }
     }
     if let BotGroupAuthor::Seat {
@@ -482,8 +563,13 @@ fn build_mention_roster_for_message(
     for turn in &msg.turns {
         push_member(&turn.seat_id, &turn.seat_name);
         for target_id in &turn.handed_off {
-            if let Some(bot) = bot_by_id.get(target_id.as_str()) {
+            if let Some(bot) = all_bots.iter().find(|b| &b.id == target_id) {
                 push_member(&bot.id, &bot.name);
+            } else if let Some(seat) = room_released_seats(group, thread_id)
+                .iter()
+                .find(|s| &s.seat_id == target_id)
+            {
+                push_member(target_id, &seat.seat_name);
             }
         }
     }
@@ -555,6 +641,16 @@ async fn list(server: &Server, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
+fn validate_room_capacity(count: usize) -> BotResult<()> {
+    if count > BOT_GROUP_MAX_SEATS {
+        return Err(BotError::invalid(format!(
+            "房间最多支持 {BOT_GROUP_MAX_SEATS} 个席位"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
 fn validate_requested_member_ids(
     resident_seat_ids: &[String],
     bots: &[BotRecord],
@@ -564,11 +660,7 @@ fn validate_requested_member_ids(
             "群聊至少需要 {BOT_GROUP_MIN_RESIDENT_SEATS} 名成员"
         )));
     }
-    if resident_seat_ids.len() > BOT_GROUP_MAX_SEATS {
-        return Err(BotError::invalid(format!(
-            "群聊最多支持 {BOT_GROUP_MAX_SEATS} 名成员"
-        )));
-    }
+    validate_room_capacity(resident_seat_ids.len())?;
     let by_id: HashMap<&str, &BotRecord> = bots.iter().map(|b| (b.id.as_str(), b)).collect();
     let mut seen = HashSet::with_capacity(resident_seat_ids.len());
     let mut resolved = Vec::with_capacity(resident_seat_ids.len());
@@ -593,21 +685,29 @@ fn create_room_members_for_bots(
     room_title: &str,
     cancel: &CancellationToken,
 ) -> BotResult<Vec<BotGroupMember>> {
-    let mut members = Vec::with_capacity(bots.len());
-    for bot in bots {
-        let (session_id, session_path) =
-            super::bots::create_bot_member_session(home, bot, room_title, cancel)
-                .map_err(BotError::internal)?;
-        members.push(BotGroupMember {
-            derived: None,
-            seat_id: bot.id.clone(),
-            session_id,
-            session_path,
-            stopped_through_seq: 0,
-            cursor_event_seq: 0,
-        });
-    }
-    Ok(members)
+    bots.iter()
+        .map(|bot| create_resident(home, bot, room_title, cancel))
+        .collect()
+}
+
+#[cfg(feature = "workspace")]
+fn create_resident(
+    home: &Path,
+    bot: &BotRecord,
+    title: &str,
+    cancel: &CancellationToken,
+) -> BotResult<BotGroupMember> {
+    let (session_id, session_path) =
+        super::bots::create_bot_member_session(home, &SeatProfile::from(bot), title, cancel)
+            .map_err(BotError::internal)?;
+    Ok(BotGroupMember {
+        derived: None,
+        seat_id: bot.id.clone(),
+        session_id,
+        session_path,
+        stopped_through_seq: 0,
+        cursor_event_seq: 0,
+    })
 }
 
 #[cfg(feature = "workspace")]
@@ -684,8 +784,8 @@ async fn preview_audience(server: &Server, params: Value) -> Reply {
         let group = groups.get(&params.group_id)?;
         let members = room_members_slice(&group, params.thread_id.as_deref())?;
         let bots = bots.list()?;
-        let bot_by_id = bots.iter().map(|bot| (bot.id.as_str(), bot)).collect();
-        Ok(room_audience(&params.text, &group, members, &bot_by_id))
+        let profiles = room_profiles(members, &bots);
+        Ok(room_audience(&params.text, &group, members, &profiles))
     })
     .await?;
     value(preview)
@@ -732,8 +832,11 @@ fn reconcile_room_members(
     let target_ids: HashSet<&str> = target_bots.iter().map(|b| b.id.as_str()).collect();
     let mut removed_seat_ids = Vec::new();
     let mut old_by_bot: HashMap<String, BotGroupMember> = HashMap::new();
+    let mut derived = Vec::new();
     for member in existing_members.drain(..) {
-        if target_ids.contains(member.seat_id.as_str()) {
+        if member.derived.is_some() {
+            derived.push(member);
+        } else if target_ids.contains(member.seat_id.as_str()) {
             old_by_bot.insert(member.seat_id.clone(), member);
         } else {
             if !former_session_ids.contains(&member.session_id) {
@@ -743,24 +846,15 @@ fn reconcile_room_members(
             removed_seat_ids.push(member.seat_id);
         }
     }
-    let mut rebuilt = Vec::with_capacity(target_bots.len());
+    let mut rebuilt = Vec::with_capacity(target_bots.len() + derived.len());
     for bot in target_bots {
         if let Some(existing) = old_by_bot.remove(&bot.id) {
             rebuilt.push(existing);
         } else {
-            let (session_id, session_path) =
-                super::bots::create_bot_member_session(home, bot, room_title, cancel)
-                    .map_err(BotError::internal)?;
-            rebuilt.push(BotGroupMember {
-                derived: None,
-                seat_id: bot.id.clone(),
-                session_id,
-                session_path,
-                stopped_through_seq: 0,
-                cursor_event_seq: 0,
-            });
+            rebuilt.push(create_resident(home, bot, room_title, cancel)?);
         }
     }
+    rebuilt.extend(derived);
     *existing_members = rebuilt;
     Ok(removed_seat_ids)
 }
@@ -831,6 +925,17 @@ fn apply_group_membership_update(
     all_bots: &[BotRecord],
 ) -> BotResult<MembershipDiffResult> {
     let selected = validate_requested_member_ids(resident_seat_ids, all_bots)?;
+    let rooms = std::iter::once((None, &group.members)).chain(
+        group
+            .threads
+            .iter()
+            .map(|t| (Some(t.id.as_str()), &t.members)),
+    );
+    for (thread, members) in rooms {
+        let derived = members.iter().filter(|m| m.derived.is_some()).count();
+        let reserved = server.bot_groups.reserved_seats(&group.id, thread);
+        validate_room_capacity(selected.len() + derived + reserved.len())?;
+    }
     let cancel = CancellationToken::new();
     let mut diff = MembershipDiffResult {
         closed_sessions: Vec::new(),
@@ -929,14 +1034,23 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
+fn resident_ids(group: &BotGroupRecord) -> impl Iterator<Item = &String> {
+    group
+        .members
+        .iter()
+        .filter(|m| m.derived.is_none())
+        .map(|m| &m.seat_id)
+}
+
+#[cfg(feature = "workspace")]
 pub(super) async fn on_bot_deleting(server: &Arc<Server>, bot_id: &str) -> Result<(), rpc::Error> {
     let groups = run_group_op(server, |groups, _| groups.list()).await?;
     let affected: Vec<BotGroupRecord> = groups
         .into_iter()
-        .filter(|g| g.members.iter().any(|m| m.seat_id == bot_id))
+        .filter(|g| resident_ids(g).any(|id| id == bot_id))
         .collect();
     for group in &affected {
-        if group.members.len() <= BOT_GROUP_MIN_RESIDENT_SEATS {
+        if resident_ids(group).count() <= BOT_GROUP_MIN_RESIDENT_SEATS {
             return Err(invalid(format!(
                 "该 Bot 仍在 2 人群聊「{}」中，请先删除群聊或补充其他成员",
                 group.name
@@ -944,11 +1058,9 @@ pub(super) async fn on_bot_deleting(server: &Arc<Server>, bot_id: &str) -> Resul
         }
     }
     for group in affected {
-        let remaining: Vec<String> = group
-            .members
-            .iter()
-            .filter(|m| m.seat_id != bot_id)
-            .map(|m| m.seat_id.clone())
+        let remaining: Vec<String> = resident_ids(&group)
+            .filter(|id| *id != bot_id)
+            .cloned()
             .collect();
         let req = serde_json::to_value(BotGroupUpdateParams {
             group_id: group.id,
@@ -982,7 +1094,7 @@ async fn create_thread(server: &Arc<Server>, params: Value) -> Reply {
     let ((mut updated, created_thread), all_bots) = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
         let res = groups.mutate(&group_id, None, true, |group, _| {
-            let member_ids: Vec<String> = group.members.iter().map(|m| m.seat_id.clone()).collect();
+            let member_ids: Vec<String> = resident_ids(group).cloned().collect();
             let selected = validate_requested_member_ids(&member_ids, &all_bots)?;
             let cancel = CancellationToken::new();
             let room_title = format!(
@@ -1168,18 +1280,48 @@ fn room_members_slice<'a>(
 }
 
 #[cfg(feature = "workspace")]
-fn room_members_mut<'a>(
+fn room_released_seats<'a>(
+    group: &'a BotGroupRecord,
+    thread_id: Option<&str>,
+) -> &'a [BotGroupReleasedSeat] {
+    match thread_id {
+        None => &group.released_seats,
+        Some(id) => group
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .map_or(&[], |t| t.released_seats.as_slice()),
+    }
+}
+
+#[cfg(feature = "workspace")]
+struct RoomMembership<'a> {
+    members: &'a mut Vec<BotGroupMember>,
+    former: &'a mut Vec<ThreadId>,
+    released: &'a mut Vec<BotGroupReleasedSeat>,
+}
+
+#[cfg(feature = "workspace")]
+fn room_membership_mut<'a>(
     group: &'a mut BotGroupRecord,
     thread_id: Option<&str>,
-) -> BotResult<&'a mut [BotGroupMember]> {
+) -> BotResult<RoomMembership<'a>> {
     let Some(tid) = thread_id else {
-        return Ok(&mut group.members);
+        return Ok(RoomMembership {
+            members: &mut group.members,
+            former: &mut group.former_session_ids,
+            released: &mut group.released_seats,
+        });
     };
     group
         .threads
         .iter_mut()
         .find(|t| t.id == tid)
-        .map(|t| t.members.as_mut_slice())
+        .map(|t| RoomMembership {
+            members: &mut t.members,
+            former: &mut t.former_session_ids,
+            released: &mut t.released_seats,
+        })
         .ok_or_else(|| BotError::invalid(format!("群子话题 {tid} 不存在")))
 }
 
@@ -1187,16 +1329,16 @@ fn room_members_mut<'a>(
 fn build_queued_turn(
     engine: &BotGroupEngine,
     member: &BotGroupMember,
-    bot: &BotRecord,
+    seat: &SeatProfile,
     snapshot_seq: u64,
 ) -> BotGroupTurn {
     BotGroupTurn {
         operation_id: engine.mint_id("op"),
-        seat_id: bot.id.clone(),
-        seat_name: bot.name.clone(),
-        avatar: bot.avatar.clone(),
-        runtime: bot.runtime.clone(),
-        model: bot.model.clone(),
+        seat_id: member.seat_id.clone(),
+        seat_name: seat.name.clone(),
+        avatar: seat.avatar.clone(),
+        runtime: seat.runtime.clone(),
+        model: seat.model.clone(),
         session_id: member.session_id.clone(),
         session_path: member.session_path.clone(),
         session_turn_id: None,
@@ -1222,20 +1364,10 @@ fn room_audience(
     text: &str,
     group: &BotGroupRecord,
     members: &[BotGroupMember],
-    bot_by_id: &HashMap<&str, &BotRecord>,
+    profiles: &SeatProfiles,
 ) -> BotGroupAudiencePreview {
-    let named: Vec<BotGroupNamedMember> = members
-        .iter()
-        .filter_map(|m| {
-            bot_by_id
-                .get(m.seat_id.as_str())
-                .map(|b| BotGroupNamedMember {
-                    seat_id: b.id.clone(),
-                    name: b.name.clone(),
-                })
-        })
-        .collect();
-    resolve_user_audience(text, &group.reply_mode, &named, |id| bot_by_id[id].paused)
+    let named = named_members(members, profiles);
+    resolve_user_audience(text, &group.reply_mode, &named, |id| profiles[id].paused)
 }
 
 #[cfg(feature = "workspace")]
@@ -1293,8 +1425,8 @@ fn prepare_send_in_group(
         return Err(BotError::invalid("群聊消息不能为空"));
     }
     let members = room_members_slice(group, thread_id)?.to_vec();
-    let bot_by_id = all_bots.iter().map(|bot| (bot.id.as_str(), bot)).collect();
-    let audience = room_audience(&text, group, &members, &bot_by_id);
+    let profiles = room_profiles(&members, all_bots);
+    let audience = room_audience(&text, group, &members, &profiles);
     if let Err(err) = validate_audience(&audience, params.expected_wake.as_deref()) {
         return Ok(GroupSend::Rejected(err));
     }
@@ -1318,11 +1450,11 @@ fn prepare_send_in_group(
             .iter()
             .find(|m| m.seat_id == target_seat_id)
             .ok_or_else(|| BotError::invalid("群聊成员已移出"))?;
-        let bot = bot_by_id
+        let seat = profiles
             .get(target_seat_id.as_str())
-            .filter(|bot| !bot.paused)
+            .filter(|seat| !seat.paused)
             .ok_or_else(|| BotError::invalid("群聊成员不存在或已暂停"))?;
-        let turn = build_queued_turn(engine, member, bot, msg_event_seq);
+        let turn = build_queued_turn(engine, member, seat, msg_event_seq);
         turns.push(turn);
     }
 
@@ -1577,7 +1709,7 @@ async fn run_member_worker(
 
 #[cfg(feature = "workspace")]
 struct PreparedTurnExecution {
-    bot: BotRecord,
+    seat: SeatProfile,
     active_session_id: ThreadId,
     session_path: PathBuf,
     rotated_old_session: Option<ThreadId>,
@@ -1596,34 +1728,21 @@ fn stored_session_runtime_name(path: &Path) -> Option<String> {
     let cancel = CancellationToken::new();
     let store = SessionStore::open_read_only(path, &cancel).ok()?;
     Some(
-        store
-            .header()
-            .runtime
-            .clone()
+        tiechui_session::stored_runtime(&store)
             .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.into()),
     )
 }
 
 #[cfg(feature = "workspace")]
-fn room_member_slices_mut<'a>(
-    group: &'a mut BotGroupRecord,
-    thread_id: Option<&str>,
-) -> BotResult<(&'a mut Vec<BotGroupMember>, &'a mut Vec<ThreadId>, String)> {
-    let Some(tid) = thread_id else {
-        let title = format!("群聊：{}", group.name);
-        return Ok((&mut group.members, &mut group.former_session_ids, title));
-    };
-    let group_name = group.name.clone();
-    let thread = group
-        .threads
-        .iter_mut()
-        .find(|t| t.id == tid)
-        .ok_or_else(|| BotError::invalid(format!("群子话题 {tid} 不存在")))?;
-    let title = format!(
-        "群聊：{group_name} / {}",
-        thread.title.as_deref().unwrap_or("子话题")
-    );
-    Ok((&mut thread.members, &mut thread.former_session_ids, title))
+fn room_session_title(group: &BotGroupRecord, thread_id: Option<&str>) -> String {
+    match thread_id.and_then(|id| group.threads.iter().find(|t| t.id == id)) {
+        Some(thread) => format!(
+            "群聊：{} / {}",
+            group.name,
+            thread.title.as_deref().unwrap_or("子话题")
+        ),
+        None => format!("群聊：{}", group.name),
+    }
 }
 
 #[cfg(feature = "workspace")]
@@ -1632,30 +1751,31 @@ fn rotate_member_session_if_runtime_changed(
     groups: &BotGroupRegistry,
     job: &QueuedTurnJob,
     member: &BotGroupMember,
-    bot: &BotRecord,
+    seat: &SeatProfile,
 ) -> BotResult<(BotGroupMember, Option<ThreadId>)> {
     if stored_session_runtime_name(Path::new(&member.session_path)).as_deref()
-        == Some(bot.runtime.as_str())
+        == Some(seat.runtime.as_str())
     {
         return Ok((member.clone(), None));
     }
     let cancel = CancellationToken::new();
     let (_, out) = groups.mutate(&job.group_id, None, false, |group, _| {
         let group_path = group.path.clone();
-        let (members, former_ids, room_title) =
-            room_member_slices_mut(group, job.thread_id.as_deref())?;
-        let Some(slot) = members
+        let room_title = room_session_title(group, job.thread_id.as_deref());
+        let room = room_membership_mut(group, job.thread_id.as_deref())?;
+        let Some(slot) = room
+            .members
             .iter_mut()
             .find(|m| m.seat_id == job.seat_id && m.session_id == member.session_id)
         else {
             return Ok((member.clone(), None));
         };
         let (new_sid, new_spath) =
-            super::bots::create_bot_member_session(home, bot, &room_title, &cancel)
+            super::bots::create_bot_member_session(home, seat, &room_title, &cancel)
                 .map_err(BotError::internal)?;
         let old_sid = slot.session_id.clone();
-        if !former_ids.contains(&old_sid) {
-            former_ids.push(old_sid.clone());
+        if !room.former.contains(&old_sid) {
+            room.former.push(old_sid.clone());
         }
         slot.session_id = new_sid.clone();
         slot.session_path = new_spath.clone();
@@ -1663,7 +1783,7 @@ fn rotate_member_session_if_runtime_changed(
         sync_rotated_turn_session_on_disk(
             &group_path,
             job,
-            bot,
+            seat,
             &new_sid,
             &new_spath,
             &mut group.event_seq,
@@ -1677,7 +1797,7 @@ fn rotate_member_session_if_runtime_changed(
 fn sync_rotated_turn_session_on_disk(
     group_path: &Path,
     job: &QueuedTurnJob,
-    bot: &BotRecord,
+    seat: &SeatProfile,
     new_sid: &ThreadId,
     new_spath: &str,
     event_seq: &mut u64,
@@ -1695,8 +1815,8 @@ fn sync_rotated_turn_session_on_disk(
     };
     turn.session_id = new_sid.clone();
     turn.session_path = new_spath.to_owned();
-    turn.runtime = bot.runtime.clone();
-    turn.model = bot.model.clone();
+    turn.runtime = seat.runtime.clone();
+    turn.model = seat.model.clone();
     *event_seq = event_seq.saturating_add(1);
     msg.event_seq = *event_seq;
     append_group_message_snapshot(group_path, job.thread_id.as_deref(), msg)
@@ -1707,7 +1827,7 @@ fn build_turn_prompt_content(
     group_now: &BotGroupRecord,
     room_msgs: &[BotGroupMessage],
     trigger_msg: &BotGroupMessage,
-    bot: &BotRecord,
+    seat: &SeatProfile,
     member: &BotGroupMember,
     job: &QueuedTurnJob,
 ) -> Vec<InputContent> {
@@ -1724,8 +1844,8 @@ fn build_turn_prompt_content(
     let prompt = build_member_turn_prompt(&MemberTurnPromptInput {
         group_name: &group_now.name,
         thread_title,
-        seat_id: &bot.id,
-        seat_name: &bot.name,
+        seat_id: &member.seat_id,
+        seat_name: &seat.name,
         cursor_event_seq: member.cursor_event_seq,
         room_messages: room_msgs,
         trigger_message: trigger_msg,
@@ -1775,28 +1895,24 @@ fn preflight_turn_job(
             None,
         ))));
     };
-    let Some(bot) = all_bots
-        .iter()
-        .find(|b| b.id == job.seat_id && !b.paused)
-        .cloned()
-    else {
+    let Some(seat) = SeatProfile::resolve(&member, &all_bots).filter(|s| !s.paused) else {
         return Ok(PreflightOutcome::Aborted(Some((
             BotGroupTurnStatus::Failed,
             Some("Bot 已被移除或暂停".into()),
         ))));
     };
     let (effective_member, rotated_old_session) =
-        rotate_member_session_if_runtime_changed(home, groups, job, &member, &bot)?;
+        rotate_member_session_if_runtime_changed(home, groups, job, &member, &seat)?;
     let content = build_turn_prompt_content(
         &group_now,
         &room_msgs,
         &trigger_msg,
-        &bot,
+        &seat,
         &effective_member,
         job,
     );
     Ok(PreflightOutcome::Ready(Box::new(PreparedTurnExecution {
-        bot,
+        seat,
         active_session_id: effective_member.session_id,
         session_path: PathBuf::from(effective_member.session_path),
         rotated_old_session,
@@ -1840,7 +1956,7 @@ async fn execute_queued_turn(
     let (thread_id, live) = match server
         .open_bot_group_session(
             prepared.session_path.clone(),
-            &prepared.bot,
+            &prepared.seat,
             &engine.shutdown,
         )
         .await
@@ -1860,6 +1976,10 @@ async fn execute_queued_turn(
         }
     };
 
+    if !lock(&engine.workers).contains_key(&job.session_id) {
+        server.force_close(&thread_id).await;
+        return;
+    }
     wait_until_session_not_busy(&live, &engine.shutdown).await;
     if engine.shutdown.is_cancelled() {
         return;
@@ -1881,7 +2001,7 @@ async fn execute_queued_turn(
         delivery: InputDelivery::FollowUp,
         client_id: None,
     };
-    lock(&engine.active).insert(thread_id.clone(), active_job.clone());
+    lock(&engine.active).insert(thread_id.clone(), room::ActiveTurn::new(active_job.clone()));
     let submission_id = match server.send_submission(&thread_id, &live, op, false).await {
         Ok(sub_id) => sub_id,
         Err(err) => {
@@ -1901,10 +2021,10 @@ async fn execute_queued_turn(
         turn.submission_id = Some(submission_id);
         turn.session_id = prepared.active_session_id;
         turn.session_path = prepared.session_path.display().to_string();
-        turn.seat_name = prepared.bot.name;
-        turn.avatar = prepared.bot.avatar;
-        turn.runtime = prepared.bot.runtime;
-        turn.model = prepared.bot.model;
+        turn.seat_name = prepared.seat.name;
+        turn.avatar = prepared.seat.avatar;
+        turn.runtime = prepared.seat.runtime;
+        turn.model = prepared.seat.model;
     })
     .await;
     let obs_ctx = TurnObserverCtx {
@@ -1916,11 +2036,13 @@ async fn execute_queued_turn(
         before_turn_ids: &before_turn_ids,
     };
     let finished = observe_member_turn_to_completion(&obs_ctx).await;
-    lock(&engine.active).remove(&thread_id);
     if let Some(turn) = finished {
-        room::finish_turn(server, &active_job, turn, prepared.snapshot_seq).await;
-    } else if !engine.shutdown.is_cancelled() {
-        room::end_job(server, &active_job, BotGroupTurnStatus::Interrupted, None).await;
+        room::finish_turn(server, &active_job, &live, turn, prepared.snapshot_seq).await;
+    } else {
+        lock(&engine.active).remove(&thread_id);
+        if !engine.shutdown.is_cancelled() {
+            room::end_job(server, &active_job, BotGroupTurnStatus::Interrupted, None).await;
+        }
     }
 }
 
@@ -2088,28 +2210,16 @@ fn resolve_allowed_handoffs(
     speaker_seat_id: &str,
     eff_root_seq: u64,
     members_snapshot: &[BotGroupMember],
-    bot_by_id: &HashMap<&str, &BotRecord>,
+    profiles: &SeatProfiles,
 ) -> Vec<tiechui_workspace::ReplyHandoffTarget> {
     if !can_handoff {
         return Vec::new();
     }
-    let named_members: Vec<BotGroupNamedMember> = members_snapshot
-        .iter()
-        .filter_map(|m| {
-            bot_by_id
-                .get(m.seat_id.as_str())
-                .map(|b| BotGroupNamedMember {
-                    seat_id: b.id.clone(),
-                    name: b.name.clone(),
-                })
-        })
-        .collect();
-    resolve_reply_handoffs(reply_text, speaker_seat_id, &named_members)
+    let named = named_members(members_snapshot, profiles);
+    resolve_reply_handoffs(reply_text, speaker_seat_id, &named)
         .into_iter()
         .filter(|target| {
-            bot_by_id
-                .get(target.seat_id.as_str())
-                .is_some_and(|bot| !bot.paused)
+            !profiles[&target.seat_id].paused
                 && members_snapshot
                     .iter()
                     .any(|m| m.seat_id == target.seat_id && m.stopped_through_seq < eff_root_seq)
@@ -2130,7 +2240,7 @@ fn apply_finished_turn_to_message(
     completed_seq: u64,
 ) -> Option<usize> {
     let index = msg.turns.iter().position(|t| {
-        t.operation_id == operation_id && t.snapshot_event_seq == turn_snapshot_seq
+        !t.revoked && t.operation_id == operation_id && t.snapshot_event_seq == turn_snapshot_seq
     })?;
     let turn = &mut msg.turns[index];
     turn.session_turn_id = Some(finished_turn.id.clone());
@@ -2160,7 +2270,8 @@ fn sync_member_cursor_and_room_latest(
     if matches!(
         final_status,
         BotGroupTurnStatus::Completed | BotGroupTurnStatus::Silent
-    ) && let Some(m) = room_members_mut(group, thread_id)?
+    ) && let Some(m) = room_membership_mut(group, thread_id)?
+        .members
         .iter_mut()
         .find(|m| m.seat_id == job.seat_id && m.session_id == job.session_id)
     {
@@ -2240,6 +2351,12 @@ pub(super) fn rotate_member_session_for_test(
         request_id: None,
         retry_stop_gen: None,
     };
-    rotate_member_session_if_runtime_changed(home, &groups, &dummy_job, &member, &bot)
-        .expect("rotate succeeds")
+    rotate_member_session_if_runtime_changed(
+        home,
+        &groups,
+        &dummy_job,
+        &member,
+        &SeatProfile::from(&bot),
+    )
+    .expect("rotate succeeds")
 }

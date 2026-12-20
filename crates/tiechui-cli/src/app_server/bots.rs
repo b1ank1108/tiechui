@@ -563,25 +563,25 @@ async fn create_main_chat_session(
 #[cfg(feature = "workspace")]
 pub(super) fn create_bot_member_session(
     home: &Path,
-    bot: &BotRecord,
+    seat: &super::bot_groups::SeatProfile,
     title: &str,
     cancel: &CancellationToken,
 ) -> Result<(ThreadId, String), String> {
     let mut store = SessionStore::create_for_runtime(
         home,
-        &bot.path,
-        super::requested_runtime(Some(&bot.runtime)),
+        &seat.cwd,
+        super::requested_runtime(Some(&seat.runtime)),
         false,
         cancel,
     )
     .map_err(|e| e.to_string())?;
     seed_session_defaults(
         &mut store,
-        &bot.runtime,
-        bot.model.as_deref(),
-        bot.thinking,
-        bot.runtime_options.as_ref(),
-        bot.permission_mode.as_deref(),
+        &seat.runtime,
+        seat.model.as_deref(),
+        seat.thinking,
+        seat.runtime_options.as_ref(),
+        seat.permission_mode.as_deref(),
         cancel,
     )?;
     tiechui_session::update_meta(store.path(), |meta| {

@@ -162,6 +162,12 @@ mention_spans?: Array<BotGroupMentionSpan>, refs?: Array<number>, intent?: BotGr
 
 export type BotGroupNotice = { "kind": "peer_results", seat_id: string, seat_name: string, request_ids: Array<string>, } | { "kind": "worktree", seat_id: string, seat_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
 
+export type BotGroupOpenSeatKind = { "kind": "fork", from_seat_id: string, brief: string, } | { "kind": "batch", from_seat_id: string, briefs: Array<string>, } | { "kind": "cold", name: string, brief: string, runtime?: string, model?: string, permission_mode?: string, };
+
+export type BotGroupOpenSeatParams = { group_id: string, thread_id?: string | null, } & ({ "kind": "fork", from_seat_id: string, brief: string, } | { "kind": "batch", from_seat_id: string, briefs: Array<string>, } | { "kind": "cold", name: string, brief: string, runtime?: string, model?: string, permission_mode?: string, });
+
+export type BotGroupOpenSeatResult = { group: BotGroupRecord, seat_ids: Array<string>, };
+
 export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
 
 export type BotGroupReadParams = { group_id: string, thread_id?: string | null, before_seq?: number | null, limit?: number | null, };
@@ -193,6 +199,8 @@ export type BotGroupRetryTurnParams = { group_id: string, thread_id?: string | n
 export type BotGroupRetryTurnResult = { group: BotGroupRecord, message: BotGroupMessage, turn: BotGroupTurn, };
 
 export type BotGroupSeatOrigin = { "kind": "fork", from_seat_id: string, } | { "kind": "cold" };
+
+export type BotGroupSeatParams = { group_id: string, thread_id?: string | null, seat_id: string, };
 
 export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, expected_wake?: Array<string> | null, content: Array<InputContent>, };
 

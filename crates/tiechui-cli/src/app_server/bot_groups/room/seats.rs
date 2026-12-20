@@ -1,0 +1,461 @@
+use super::*;
+use crate::app_server::{self, AttachHolder, bots};
+use tiechui_protocol::app::{
+    BotGroupDerivedSeat, BotGroupOpenSeatKind as Kind, BotGroupOpenSeatParams,
+    BotGroupOpenSeatResult, BotGroupReplyMode, BotGroupSeatOrigin, BotGroupSeatParams,
+};
+use tiechui_workspace::validate_cold_seat_name;
+
+pub(super) struct Opening {
+    seat_id: String,
+    brief: String,
+    profile: SeatProfile,
+    origin: BotGroupSeatOrigin,
+}
+
+pub(super) struct OpenedSeat {
+    member: BotGroupMember,
+    profile: SeatProfile,
+    brief: String,
+}
+
+impl BotGroupEngine {
+    pub(in crate::app_server::bot_groups) fn reserved_seats(
+        &self,
+        group_id: &str,
+        thread: Option<&str>,
+    ) -> Vec<BotGroupNamedMember> {
+        lock(&self.active)
+            .values()
+            .filter(|turn| turn.job.group_id == group_id && turn.job.thread_id.as_deref() == thread)
+            .flat_map(|turn| &turn.deferred)
+            .map(|opening| BotGroupNamedMember {
+                seat_id: opening.seat_id.clone(),
+                name: opening.profile.name.clone(),
+            })
+            .collect()
+    }
+}
+
+pub(super) async fn fork_seats(
+    server: &Arc<Server>,
+    live: &Arc<Live>,
+    openings: Vec<Opening>,
+) -> Result<Vec<OpenedSeat>, rpc::Error> {
+    let mut opened = Vec::with_capacity(openings.len());
+    for opening in openings {
+        match opening.fork(server, live).await {
+            Ok(seat) => opened.push(seat),
+            Err(err) => {
+                for seat in opened {
+                    server.force_close(&seat.member.session_id).await;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(opened)
+}
+
+impl Opening {
+    fn forks(
+        engine: &BotGroupEngine,
+        from_seat_id: &str,
+        profile: &SeatProfile,
+        briefs: &[String],
+        roster: &[BotGroupNamedMember],
+        released: &[BotGroupReleasedSeat],
+    ) -> Vec<Self> {
+        let taken: HashSet<_> = roster
+            .iter()
+            .map(|s| s.name.to_lowercase())
+            .chain(released.iter().map(|s| s.seat_name.to_lowercase()))
+            .collect();
+        let names = (1..)
+            .map(|n| format!("{}-{n}", profile.name))
+            .filter(|name| !taken.contains(&name.to_lowercase()));
+        briefs
+            .iter()
+            .zip(names)
+            .map(|(brief, name)| Self {
+                seat_id: engine.mint_id("seat"),
+                brief: brief.clone(),
+                profile: SeatProfile {
+                    name,
+                    ..profile.clone()
+                },
+                origin: BotGroupSeatOrigin::Fork {
+                    from_seat_id: from_seat_id.to_owned(),
+                },
+            })
+            .collect()
+    }
+
+    async fn fork(self, server: &Arc<Server>, live: &Arc<Live>) -> Result<OpenedSeat, rpc::Error> {
+        let (id, fork) = server
+            .fork_session(live, None, AttachHolder::Reload(None))
+            .await?;
+        if fork.runtime != self.profile.runtime
+            && let Err(err) = server
+                .switch_runtime(
+                    None,
+                    &id,
+                    self.profile.runtime.clone(),
+                    self.profile.model.clone(),
+                )
+                .await
+        {
+            server.force_close(&id).await;
+            return Err(err);
+        }
+        Ok(self.with_session(id, fork.path.display().to_string()))
+    }
+
+    async fn cold_start(
+        self,
+        server: &Server,
+        title: String,
+        seats_dir: PathBuf,
+    ) -> Result<OpenedSeat, rpc::Error> {
+        let home = server.home.clone();
+        app_server::blocking(move |cancel| {
+            tiechui_config::private::create_dir_all(&seats_dir).map_err(|e| e.to_string())?;
+            tiechui_config::private::create_dir_all(&self.profile.cwd)
+                .map_err(|e| e.to_string())?;
+            let (id, path) = bots::create_bot_member_session(&home, &self.profile, &title, cancel)?;
+            Ok(self.with_session(id, path))
+        })
+        .await
+    }
+
+    fn with_session(self, session_id: ThreadId, session_path: String) -> OpenedSeat {
+        let mut seat = self.profile;
+        seat.paused = false;
+        let member = BotGroupMember {
+            seat_id: self.seat_id,
+            session_id,
+            session_path,
+            stopped_through_seq: 0,
+            cursor_event_seq: 0,
+            derived: Some(BotGroupDerivedSeat {
+                name: seat.name.clone(),
+                avatar: seat.avatar.clone(),
+                runtime: seat.runtime.clone(),
+                model: seat.model.clone(),
+                thinking: seat.thinking,
+                permission_mode: seat.permission_mode.clone(),
+                cwd: seat.cwd.clone(),
+                origin: self.origin,
+                kept: false,
+                opened_at: tiechui_session::now_ms(),
+            }),
+        };
+        OpenedSeat {
+            member,
+            profile: seat,
+            brief: self.brief,
+        }
+    }
+}
+
+impl SeatProfile {
+    async fn inherit_defaults(&mut self, home: &Path) {
+        if self.runtime == tiechui_protocol::DEFAULT_RUNTIME {
+            let (model, thinking) =
+                app_server::resolve_host_default_model_and_thinking(home, &self.cwd).await;
+            self.model = self.model.take().or(model);
+            self.thinking = self.thinking.or(thinking);
+        }
+        if self.permission_mode.is_none() {
+            self.permission_mode =
+                Some(app_server::resolve_host_default_permission_mode(home, &self.cwd).await);
+        }
+    }
+}
+
+pub(in crate::app_server) async fn open_seat(
+    server: &Arc<Server>,
+    p: BotGroupOpenSeatParams,
+    caller: Option<&ThreadId>,
+) -> Reply {
+    bots::require_bots_enabled(server)?;
+    let guard = server
+        .bot_groups
+        .group_mutex(&p.group_id)
+        .lock_owned()
+        .await;
+    let id = p.group_id.clone();
+    let (group, all) = run_group_op(server, move |groups, bots| {
+        Ok((groups.get(&id)?, bots.list()?))
+    })
+    .await?;
+    let thread = p.thread_id.as_deref();
+    let members = room_members_slice(&group, thread).map_err(map_bot_err)?;
+    let profiles = room_profiles(members, &all);
+    let opener = if let Some(sid) = caller {
+        let job = server
+            .bot_groups
+            .active_job(sid)
+            .filter(|j| j.group_id == group.id && j.thread_id == p.thread_id)
+            .ok_or_else(|| invalid(NOT_IN_TURN))?;
+        if is_job_stopped_in_room(&server.bot_groups, members, &job)
+            || profiles.get(&job.seat_id).is_none_or(|s| s.paused)
+        {
+            return Err(invalid(NOT_IN_TURN));
+        }
+        Some(job)
+    } else {
+        None
+    };
+    let (source_id, briefs) = match &p.kind {
+        Kind::Fork {
+            from_seat_id,
+            brief,
+        } => (from_seat_id.as_str(), std::slice::from_ref(brief)),
+        Kind::Batch {
+            from_seat_id,
+            briefs,
+        } => (from_seat_id.as_str(), briefs.as_slice()),
+        Kind::Cold { brief, .. } => {
+            let id = match (&opener, &group.reply_mode) {
+                (Some(job), _) => &job.seat_id,
+                (None, BotGroupReplyMode::Seat { seat_id }) => seat_id,
+                _ => {
+                    &members
+                        .iter()
+                        .find(|m| m.derived.is_none())
+                        .ok_or_else(|| invalid("房间没有常驻席"))?
+                        .seat_id
+                }
+            };
+            (id.as_str(), std::slice::from_ref(brief))
+        }
+    };
+    if briefs.is_empty() || briefs.iter().any(|b| b.trim().is_empty()) {
+        return Err(invalid("每个席位都需要任务说明"));
+    }
+    let reserved = server.bot_groups.reserved_seats(&group.id, thread);
+    validate_room_capacity(members.len() + reserved.len() + briefs.len()).map_err(map_bot_err)?;
+    let source = members
+        .iter()
+        .find(|m| m.seat_id == source_id)
+        .ok_or_else(|| invalid("源席位不在本房间"))?;
+    let mut profile = profiles
+        .get(source_id)
+        .cloned()
+        .ok_or_else(|| invalid("找不到源席位"))?;
+    profile.inherit_defaults(&server.home).await;
+    let mut roster = named_members(members, &profiles);
+    roster.extend(reserved);
+    let opened = match &p.kind {
+        Kind::Cold {
+            name,
+            brief,
+            runtime,
+            model,
+            permission_mode,
+        } => {
+            profile.name = validate_cold_seat_name(name, &roster).map_err(map_bot_err)?;
+            profile.avatar = None;
+            if let Some(runtime) = runtime
+                && runtime != &profile.runtime
+            {
+                profile.runtime = runtime.clone();
+                profile.thinking = None;
+                profile.runtime_options = None;
+            }
+            profile.model = model.clone().or(profile.model);
+            if let Some(mode) = permission_mode {
+                profile.permission_mode = Some(
+                    tiechui_session::normalize_permission_mode(mode)
+                        .ok_or_else(|| invalid("无效的权限档"))?
+                        .to_owned(),
+                );
+            }
+            bots::validate_session_defaults(
+                server,
+                &profile.runtime,
+                profile.model.as_deref(),
+                profile.thinking,
+                profile.runtime_options.as_ref(),
+            )?;
+            let seat_id = server.bot_groups.mint_id("seat");
+            let seats_dir = group.path.join("seats");
+            profile.cwd = seats_dir.join(&seat_id);
+            let opening = Opening {
+                seat_id,
+                brief: brief.clone(),
+                profile,
+                origin: BotGroupSeatOrigin::Cold,
+            };
+            let title = room_session_title(&group, thread);
+            vec![opening.cold_start(server, title, seats_dir).await?]
+        }
+        Kind::Fork { from_seat_id, .. } | Kind::Batch { from_seat_id, .. } => {
+            let own_turn = opener
+                .as_ref()
+                .is_some_and(|job| job.session_id == source.session_id);
+            if !own_turn
+                && (server.bot_groups.has_inflight(&source.session_id)
+                    || server
+                        .live(&source.session_id)
+                        .is_ok_and(|l| lock(&l.projection).busy()))
+            {
+                return Err(invalid("源席位正在运行，无法分叉"));
+            }
+            let openings = Opening::forks(
+                &server.bot_groups,
+                from_seat_id,
+                &profile,
+                briefs,
+                &roster,
+                room_released_seats(&group, thread),
+            );
+            if own_turn {
+                let seat_ids = openings.iter().map(|s| s.seat_id.clone()).collect();
+                lock(&server.bot_groups.active)
+                    .get_mut(&source.session_id)
+                    .ok_or_else(|| invalid(NOT_IN_TURN))?
+                    .deferred
+                    .extend(openings);
+                return value(BotGroupOpenSeatResult { group, seat_ids });
+            }
+            let live = server
+                .open_existing_headless(PathBuf::from(&source.session_path))
+                .await?;
+            fork_seats(server, &live, openings).await?
+        }
+    };
+    let (group, seat_ids, _) =
+        edit_room_snapshots(server, p.group_id, p.thread_id, guard, true, move |room| {
+            if let Some(job) = &opener {
+                room.require_active_member(job)?;
+            }
+            room.open_seats(opener.as_ref(), opened)
+        })
+        .await?;
+    value(BotGroupOpenSeatResult { group, seat_ids })
+}
+
+pub(in crate::app_server::bot_groups) async fn keep_seat(
+    server: &Arc<Server>,
+    p: BotGroupSeatParams,
+) -> Reply {
+    let (group, ()) = edit_room(server, p.group_id, p.thread_id, true, move |room| {
+        let seat = room_membership_mut(room.group, room.thread)?
+            .members
+            .iter_mut()
+            .find(|m| m.seat_id == p.seat_id)
+            .and_then(|m| m.derived.as_mut())
+            .ok_or_else(|| BotError::invalid("只能留下本房间的派生席"))?;
+        seat.kept = true;
+        Ok(())
+    })
+    .await?;
+    value(group)
+}
+
+pub(in crate::app_server::bot_groups) async fn release_seat(
+    server: &Arc<Server>,
+    p: BotGroupSeatParams,
+) -> Reply {
+    let (group, ()) = edit_room(server, p.group_id, p.thread_id, false, move |room| {
+        room.release_seat(&p.seat_id)?;
+        room.reconcile_requests(None)
+    })
+    .await?;
+    value(group)
+}
+
+impl RoomEdit<'_> {
+    pub(super) fn should_release(&self, seat_id: &str, results: &HashMap<u64, u64>) -> bool {
+        if self
+            .member(seat_id)
+            .and_then(|m| m.derived.as_ref())
+            .is_none_or(|d| d.kept)
+        {
+            return false;
+        }
+        let Some(request) = self
+            .rows
+            .iter()
+            .find(|row| row.intent == Some(Intent::Handoff) && row.to.as_deref() == Some(seat_id))
+        else {
+            return false;
+        };
+        match request.request_view.as_ref().map(|v| v.status) {
+            Some(Status::Done) => true,
+            Some(Status::Blocked) if request.request_stop.is_none() => self.rows.iter().any(|row| {
+                results.get(&request.seq) == Some(&row.seq)
+                    && row.intent == Some(Intent::Blocked)
+                    && matches!(&row.author, BotGroupAuthor::Seat { seat_id: author, .. } if author == seat_id)
+            }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn release_seat(&mut self, seat_id: &str) -> BotResult<()> {
+        let index = self
+            .members
+            .iter()
+            .position(|m| m.seat_id == seat_id && m.derived.is_some())
+            .ok_or_else(|| BotError::invalid("只能释放本房间的派生席"))?;
+        self.stop(Some(seat_id))?;
+        self.members.remove(index);
+        let room = room_membership_mut(self.group, self.thread)?;
+        let member = room.members.remove(index);
+        let seat = &self.profiles[seat_id];
+        room.former.push(member.session_id.clone());
+        room.released.push(BotGroupReleasedSeat {
+            seat_id: member.seat_id.clone(),
+            seat_name: seat.name.clone(),
+            avatar: seat.avatar.clone(),
+            released_at: tiechui_session::now_ms(),
+        });
+        self.changes.release = Some((member.seat_id, member.session_id));
+        Ok(())
+    }
+
+    pub(super) fn open_seats(
+        &mut self,
+        opener: Option<&QueuedTurnJob>,
+        opened: Vec<OpenedSeat>,
+    ) -> BotResult<Vec<String>> {
+        let mut ids = Vec::with_capacity(opened.len());
+        for OpenedSeat {
+            member,
+            profile,
+            brief,
+        } in opened
+        {
+            let id = member.seat_id.clone();
+            self.profiles.insert(id.clone(), profile);
+            room_membership_mut(self.group, self.thread)?
+                .members
+                .push(member.clone());
+            self.members.push(member);
+            let mut row = if let Some(job) = opener {
+                self.member_post(job, brief, Some(Intent::Handoff), &[])?.0
+            } else {
+                let mut row = self.row(None, brief)?;
+                row.refs = resolve_group_refs(&self.rows, &row.text, &[]);
+                row.author = BotGroupAuthor::User;
+                row.intent = Some(Intent::Handoff);
+                update_room_latest_and_title(
+                    self.group,
+                    self.thread,
+                    None,
+                    &row.text,
+                    false,
+                    row.created_at,
+                );
+                row
+            };
+            row.to = Some(id.clone());
+            self.wake(&id, row)?;
+            ids.push(id);
+        }
+        self.reconcile_requests(None)?;
+        Ok(ids)
+    }
+}
