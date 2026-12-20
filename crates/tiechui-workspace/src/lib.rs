@@ -39,7 +39,7 @@ pub use bot_groups::{
     is_silent_reply, is_silent_reply as is_silent_bot_reply, list_bot_groups,
     mask_non_mention_bytes, next_group_seq, read_group_history, read_group_room_messages,
     read_group_room_page, resolve_group_refs, resolve_reply_handoffs, resolve_updated_reply_mode,
-    resolve_user_audience, room_log_filename, scan_mention_spans,
+    resolve_user_audience, room_log_filename, scan_mention_spans, validate_cold_seat_name,
 };
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,

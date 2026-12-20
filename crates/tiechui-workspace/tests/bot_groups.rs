@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use tiechui_protocol::app::{
     BOT_GROUP_CONTEXT_MAX_CHARS, BotGroupAudienceSource, BotGroupAudienceStatus, BotGroupAuthor,
-    BotGroupIntent, BotGroupInvalidMentionReason, BotGroupMember, BotGroupMentionSpan,
-    BotGroupMessage, BotGroupReplyMode, BotGroupRequestStatus as Status, BotGroupRequestStop,
+    BotGroupDerivedSeat, BotGroupIntent, BotGroupInvalidMentionReason, BotGroupMember,
+    BotGroupMentionSpan, BotGroupMessage, BotGroupReleasedSeat, BotGroupReplyMode,
+    BotGroupRequestStatus as Status, BotGroupRequestStop, BotGroupSeatOrigin, BotGroupThread,
     BotGroupTurn, BotGroupTurnStatus,
 };
 use tiechui_protocol::{InputContent, ThreadId, Turn, TurnId, TurnStatus};
@@ -15,7 +16,7 @@ use tiechui_workspace::{
     append_group_message_snapshot, build_member_turn_prompt, compute_message_mention_spans,
     compute_turn_mention_spans, freeze_member_turns_in_room, is_silent_reply,
     mask_non_mention_bytes, read_group_room_messages, read_group_room_page, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans,
+    resolve_updated_reply_mode, resolve_user_audience, scan_mention_spans, validate_cold_seat_name,
 };
 
 #[cfg(unix)]
@@ -30,9 +31,10 @@ fn assert_mode(path: &Path, expected: u32) {
     );
 }
 
-fn member(bot_id: &str, sess: &str) -> BotGroupMember {
+fn member(seat_id: &str, sess: &str) -> BotGroupMember {
     BotGroupMember {
-        bot_id: bot_id.into(),
+        derived: None,
+        seat_id: seat_id.into(),
         session_id: ThreadId(sess.into()),
         session_path: format!("/tmp/{sess}.jsonl"),
         stopped_through_seq: 0,
@@ -40,21 +42,213 @@ fn member(bot_id: &str, sess: &str) -> BotGroupMember {
     }
 }
 
+fn derived_member(id: &str) -> BotGroupMember {
+    BotGroupMember {
+        derived: Some(BotGroupDerivedSeat {
+            name: id.into(),
+            avatar: None,
+            runtime: "chui".into(),
+            model: Some("mock/alpha".into()),
+            thinking: Some(tiechui_protocol::ThinkingLevel::Medium),
+            permission_mode: Some("rules".into()),
+            cwd: PathBuf::from(format!("/tmp/review/seats/{id}")),
+            origin: BotGroupSeatOrigin::Cold,
+            kept: false,
+            opened_at: 10,
+        }),
+        ..member(id, &format!("s-{id}"))
+    }
+}
+
 fn roster() -> Vec<BotGroupNamedMember> {
     vec![
         BotGroupNamedMember {
-            bot_id: "b-arch".into(),
+            seat_id: "b-arch".into(),
             name: "架构师".into(),
         },
         BotGroupNamedMember {
-            bot_id: "b-sec".into(),
+            seat_id: "b-sec".into(),
             name: "安全审计".into(),
         },
         BotGroupNamedMember {
-            bot_id: "b-sql".into(),
+            seat_id: "b-sql".into(),
             name: "SQL Bot".into(),
         },
     ]
+}
+
+#[test]
+fn cold_seat_names_are_bounded_and_unique_in_the_room() {
+    let members = roster();
+    for name in [
+        "",
+        "  ",
+        "all",
+        " AlL ",
+        "架构师",
+        "sql BOT",
+        &"界".repeat(65),
+    ] {
+        assert!(
+            validate_cold_seat_name(name, &members).is_err(),
+            "accepted {name:?}"
+        );
+    }
+    let full = "界".repeat(64);
+    assert_eq!(validate_cold_seat_name(&full, &members).unwrap(), full);
+    assert_eq!(
+        validate_cold_seat_name("  SQL Bot-1  ", &members).unwrap(),
+        "SQL Bot-1"
+    );
+    assert_eq!(validate_cold_seat_name("架构师", &[]).unwrap(), "架构师");
+}
+
+#[test]
+fn group_requires_two_residents_and_a_resident_moderator() {
+    let home = tempfile::tempdir().unwrap();
+    let registry = BotGroupRegistry::new(home.path().to_owned());
+    let mut members = vec![derived_member("guest"), member("a", "s-a")];
+    assert!(
+        registry
+            .create("评审", members.clone(), None, None)
+            .is_err()
+    );
+    members.push(member("b", "s-b"));
+    let guest = BotGroupReplyMode::Seat {
+        seat_id: "guest".into(),
+    };
+    assert!(
+        registry
+            .create("评审", members.clone(), Some(guest.clone()), None)
+            .is_err()
+    );
+    let group = registry.create("评审", members, None, None).unwrap();
+    assert_eq!(
+        group.reply_mode,
+        BotGroupReplyMode::Seat {
+            seat_id: "a".into()
+        }
+    );
+    assert!(resolve_updated_reply_mode(&group.reply_mode, Some(guest), &group.members).is_err());
+    assert!(
+        registry
+            .mutate(&group.id, None, true, |record, _| {
+                record.reply_mode = BotGroupReplyMode::Seat {
+                    seat_id: "guest".into(),
+                };
+                Ok(())
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn room_capacity_counts_residents_and_derived_seats_but_excludes_releases() {
+    let home = tempfile::tempdir().unwrap();
+    let registry = BotGroupRegistry::new(home.path().to_owned());
+    let group = registry
+        .create(
+            "评审",
+            vec![member("a", "s-a"), member("b", "s-b")],
+            None,
+            None,
+        )
+        .unwrap();
+    let released = BotGroupReleasedSeat {
+        seat_id: "former".into(),
+        seat_name: "审校".into(),
+        avatar: Some("mascot:owl".into()),
+        released_at: 15,
+    };
+    let (full, ()) = registry
+        .mutate(&group.id, None, true, |record, _| {
+            record
+                .members
+                .extend((1..=14).map(|n| derived_member(&format!("guest-{n}"))));
+            record.released_seats.push(released.clone());
+            let mut members = vec![member("a", "t-a"), member("b", "t-b")];
+            members.extend((1..=14).map(|n| derived_member(&format!("worker-{n}"))));
+            let fork = members[2].derived.as_mut().unwrap();
+            fork.origin = BotGroupSeatOrigin::Fork {
+                from_seat_id: "b".into(),
+            };
+            fork.kept = true;
+            record.threads.push(BotGroupThread {
+                id: "build".into(),
+                title: None,
+                members,
+                released_seats: vec![BotGroupReleasedSeat {
+                    seat_id: "past".into(),
+                    ..released.clone()
+                }],
+                former_session_ids: vec![],
+                latest: None,
+                live_status: None,
+                created_at: 10,
+                updated_at: 15,
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(registry.get(&group.id).unwrap(), full);
+    let path = group.path.join("group.json");
+    let before = snapshot(&path);
+    for main in [true, false] {
+        assert!(
+            registry
+                .mutate(&group.id, None, true, |record, _| {
+                    let members = if main {
+                        &mut record.members
+                    } else {
+                        &mut record.threads[0].members
+                    };
+                    members.push(derived_member("extra"));
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(snapshot(&path), before);
+    }
+    assert!(
+        registry
+            .mutate(&group.id, None, true, |record, _| {
+                record.released_seats[0].seat_id = "guest-1".into();
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_eq!(snapshot(&path), before);
+}
+
+#[test]
+fn running_seat_limit_defaults_to_four_and_rejects_out_of_range_edits() {
+    let home = tempfile::tempdir().unwrap();
+    let registry = BotGroupRegistry::new(home.path().to_owned());
+    let group = registry
+        .create(
+            "并发",
+            vec![member("a", "s-a"), member("b", "s-b")],
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(group.max_running_seats, 4);
+    let set_limit = |limit| {
+        registry.mutate(&group.id, None, true, |record, _| {
+            record.max_running_seats = limit;
+            Ok(())
+        })
+    };
+    for limit in [1, 16] {
+        set_limit(limit).unwrap();
+        assert_eq!(registry.get(&group.id).unwrap().max_running_seats, limit);
+    }
+    let path = group.path.join("group.json");
+    let before = snapshot(&path);
+    for limit in [0, 17] {
+        assert!(set_limit(limit).is_err(), "accepted {limit}");
+        assert_eq!(snapshot(&path), before);
+    }
 }
 
 #[test]
@@ -82,8 +276,8 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
         .unwrap();
     assert_eq!(
         created.reply_mode,
-        BotGroupReplyMode::Bot {
-            bot_id: "b-arch".into()
+        BotGroupReplyMode::Seat {
+            seat_id: "b-arch".into()
         }
     );
 
@@ -129,8 +323,8 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
-            bot_id: "b-arch".into(),
-            bot_name: "架构师".into(),
+            seat_id: "b-arch".into(),
+            seat_name: "架构师".into(),
             avatar: Some("mascot:owl".into()),
             runtime: "chui".into(),
             model: None,
@@ -192,8 +386,8 @@ fn registry_enforces_private_modes_bounds_moderator_degradation_and_freeze() {
 fn bot_group_audience_validates_only_the_leading_address_list() {
     let mut members = roster();
     members[1].name = "测试".into();
-    let moderator = BotGroupReplyMode::Bot {
-        bot_id: "b-arch".into(),
+    let moderator = BotGroupReplyMode::Seat {
+        seat_id: "b-arch".into(),
     };
     for mode in [&moderator, &BotGroupReplyMode::All] {
         let typo = resolve_user_audience("@测式 验证", mode, &members, |_| false);
@@ -239,8 +433,8 @@ fn bot_group_audience_validates_only_the_leading_address_list() {
 fn bot_group_audience_masks_non_mentions_and_falls_back_to_reply_mode() {
     let mut members = roster();
     members[1].name = "测试".into();
-    let moderator = BotGroupReplyMode::Bot {
-        bot_id: "b-arch".into(),
+    let moderator = BotGroupReplyMode::Seat {
+        seat_id: "b-arch".into(),
     };
     for text in [
         "麻烦 @老王 也看看",
@@ -290,12 +484,12 @@ fn bot_group_pasted_text_masks_only_complete_envelopes() {
     ] {
         let handoffs = resolve_reply_handoffs(text, "b-arch", &members);
         assert_eq!(handoffs.len(), 1, "{text}");
-        assert_eq!(handoffs[0].bot_id, "b-sec");
+        assert_eq!(handoffs[0].seat_id, "b-sec");
     }
     let code = format!("```\n{envelope}\n@测试\n```\n@SQL Bot");
     let handoffs = resolve_reply_handoffs(&code, "b-arch", &members);
     assert_eq!(handoffs.len(), 1);
-    assert_eq!(handoffs[0].bot_id, "b-sql");
+    assert_eq!(handoffs[0].seat_id, "b-sql");
 }
 
 #[test]
@@ -317,7 +511,7 @@ fn bot_group_pasted_text_preserves_leading_addresses_and_full_text_offsets() {
         [BotGroupMentionSpan::Member {
             start,
             end: start + 3,
-            bot_id: "b-sec".into(),
+            seat_id: "b-sec".into(),
         }]
     );
     for body in [
@@ -365,7 +559,7 @@ fn bot_group_audience_distinguishes_broadcast_from_member_and_handoff() {
         assert_eq!(slice_utf16(text, bad.start, bad.end), "@ALL");
     }
     assert_eq!(
-        resolve_reply_handoffs("@all", "b-arch", &members)[0].bot_id,
+        resolve_reply_handoffs("@all", "b-arch", &members)[0].seat_id,
         "b-sec"
     );
     members[2].name = "All Hands".into();
@@ -377,8 +571,8 @@ fn bot_group_audience_distinguishes_broadcast_from_member_and_handoff() {
 #[test]
 fn mention_parser_masks_code_quotes_paths_and_resolves_handoffs() {
     let members = roster();
-    let mode_mod = BotGroupReplyMode::Bot {
-        bot_id: "b-arch".into(),
+    let mode_mod = BotGroupReplyMode::Seat {
+        seat_id: "b-arch".into(),
     };
 
     assert_eq!(
@@ -432,7 +626,7 @@ fn mention_parser_masks_code_quotes_paths_and_resolves_handoffs() {
 
     let bot_reply = "我已确认架构（`@安全审计` 在代码里不算），现请 @安全审计 与 @SQL Bot 复核，再次提 @安全审计 去重，忽略 @架构师 与 @all。";
     let handoffs = resolve_reply_handoffs(bot_reply, "b-arch", &members);
-    let ids: Vec<_> = handoffs.iter().map(|h| h.bot_id.as_str()).collect();
+    let ids: Vec<_> = handoffs.iter().map(|h| h.seat_id.as_str()).collect();
     assert_eq!(ids, vec!["b-sec", "b-sql"]);
 
     assert!(is_silent_reply("  NO_REPLY \n"));
@@ -476,8 +670,8 @@ fn quoted_history_escapes_delimiters_and_limits_unread_excerpts() {
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op1".into(),
-            bot_id: "b-arch".into(),
-            bot_name: "架构师".into(),
+            seat_id: "b-arch".into(),
+            seat_name: "架构师".into(),
             avatar: None,
             runtime: "chui".into(),
             model: None,
@@ -529,8 +723,8 @@ fn quoted_history_escapes_delimiters_and_limits_unread_excerpts() {
     let prompt = build_member_turn_prompt(&MemberTurnPromptInput {
         group_name: "核心评审组",
         thread_title: None,
-        bot_id: "b-sec",
-        bot_name: "安全审计",
+        seat_id: "b-sec",
+        seat_name: "安全审计",
         cursor_event_seq: 0,
         room_messages: &[m1, m2.clone()],
         trigger_message: &m2,
@@ -584,8 +778,12 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
     let spans = scan_mention_spans(text, &members, true, None);
     assert_eq!(spans.len(), 2, "spans={spans:?}");
     match &spans[0] {
-        BotGroupMentionSpan::Member { start, end, bot_id } => {
-            assert_eq!(bot_id, "b-arch");
+        BotGroupMentionSpan::Member {
+            start,
+            end,
+            seat_id,
+        } => {
+            assert_eq!(seat_id, "b-arch");
             assert_eq!(slice_utf16(text, *start, *end), "@架构师");
         }
         other => panic!("expected member span, got {other:?}"),
@@ -603,7 +801,7 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
         "🚀 我是架构师：自引用 @架构师 和 @all 不接力，请 @安全审计、@SQL Bot 复核！"
     );
     let handoffs = resolve_reply_handoffs(reply, "b-arch", &members);
-    let handoff_ids: Vec<&str> = handoffs.iter().map(|h| h.bot_id.as_str()).collect();
+    let handoff_ids: Vec<&str> = handoffs.iter().map(|h| h.seat_id.as_str()).collect();
     assert_eq!(handoff_ids, vec!["b-sec", "b-sql"]);
 
     let reply_spans = scan_mention_spans(reply, &members, false, Some("b-arch"));
@@ -611,9 +809,11 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
     let sliced: Vec<(&str, String)> = reply_spans
         .iter()
         .map(|span| match span {
-            BotGroupMentionSpan::Member { start, end, bot_id } => {
-                (bot_id.as_str(), slice_utf16(reply, *start, *end))
-            }
+            BotGroupMentionSpan::Member {
+                start,
+                end,
+                seat_id,
+            } => (seat_id.as_str(), slice_utf16(reply, *start, *end)),
             BotGroupMentionSpan::All { .. } => panic!("@all must not appear in member replies"),
         })
         .collect();
@@ -648,8 +848,8 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
         notice: None,
         turns: vec![BotGroupTurn {
             operation_id: "op-1".into(),
-            bot_id: "b-arch".into(),
-            bot_name: "架构师".into(),
+            seat_id: "b-arch".into(),
+            seat_name: "架构师".into(),
             avatar: None,
             runtime: "chui".into(),
             model: None,
@@ -680,9 +880,9 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
     );
 
     let bot_msg = BotGroupMessage {
-        author: BotGroupAuthor::Bot {
-            bot_id: "b-arch".into(),
-            bot_name: "架构师".into(),
+        author: BotGroupAuthor::Seat {
+            seat_id: "b-arch".into(),
+            seat_name: "架构师".into(),
             avatar: None,
         },
         text: reply.into(),
@@ -700,16 +900,199 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
 const OLD_ROOM: &[u8] = include_bytes!("fixtures/bot-groups/messages.jsonl");
 const OLD_THREAD: &[u8] = include_bytes!("fixtures/bot-groups/thread-build.jsonl");
 const OLD_GROUP: &[u8] = include_bytes!("fixtures/bot-groups/group.json");
+const PRE_SEATS_GROUP: &[u8] = include_bytes!("fixtures/bot-groups/pre-seats/group.json");
+const PRE_SEATS_ROOM: &[u8] = include_bytes!("fixtures/bot-groups/pre-seats/messages.jsonl");
+const PRE_SEATS_THREAD: &[u8] = include_bytes!("fixtures/bot-groups/pre-seats/thread-build.jsonl");
 
-fn old_group(logs: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+fn group_files(files: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("bot-groups/review");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("group.json"), OLD_GROUP).unwrap();
-    for (name, bytes) in logs {
+    for (name, bytes) in files {
         fs::write(dir.join(name), bytes).unwrap();
     }
     (home, dir)
+}
+
+fn old_group(logs: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+    let (home, dir) = group_files(logs);
+    fs::write(dir.join("group.json"), OLD_GROUP).unwrap();
+    (home, dir)
+}
+
+fn snapshot(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+    (
+        fs::read(path).unwrap(),
+        fs::metadata(path).unwrap().modified().unwrap(),
+    )
+}
+
+#[test]
+fn seats_upgrade_waits_for_the_graph_upgrade_and_preserves_existing_backups() {
+    let (home, dir) = old_group(&[
+        ("messages.jsonl", OLD_ROOM),
+        ("messages.jsonl.pre-graph.bak", b"existing backup"),
+    ]);
+    let error = BotGroupRegistry::new(home.path().to_owned())
+        .get("bg-old")
+        .unwrap_err();
+    assert_eq!(error.kind, tiechui_workspace::BotErrorKind::Conflict);
+    assert_eq!(
+        fs::read(dir.join("messages.jsonl.pre-graph.bak")).unwrap(),
+        b"existing backup"
+    );
+    assert_eq!(fs::read(dir.join("messages.jsonl")).unwrap(), OLD_ROOM);
+    assert!(!dir.join("group.json.pre-seats.bak").exists());
+    assert_eq!(fs::read(dir.join("group.json")).unwrap(), OLD_GROUP);
+}
+
+#[test]
+fn seats_upgrade_skips_invalid_sibling_directories() {
+    let (home, dir) = old_group(&[]);
+    let sibling = home.path().join("bot-groups/incomplete");
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("group.json"), b"{").unwrap();
+    fs::write(sibling.join("messages.jsonl"), OLD_ROOM).unwrap();
+    let groups = BotGroupRegistry::new(home.path().to_owned())
+        .list()
+        .unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].path, dir);
+    assert_eq!(fs::read(sibling.join("messages.jsonl")).unwrap(), OLD_ROOM);
+    assert!(!sibling.join("group.json.pre-seats.bak").exists());
+}
+
+#[test]
+fn seats_upgrade() {
+    let files = [
+        ("group.json", PRE_SEATS_GROUP),
+        ("messages.jsonl", PRE_SEATS_ROOM),
+        ("thread-build.jsonl", PRE_SEATS_THREAD),
+    ];
+    let (home, dir) = group_files(&files);
+    let open = || {
+        BotGroupRegistry::new(home.path().to_owned())
+            .get("bg-old")
+            .unwrap()
+    };
+    let group = open();
+    let disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("group.json")).unwrap()).unwrap();
+    assert_eq!(disk["members"][0]["seat_id"], "a");
+    assert_eq!(
+        disk["reply_mode"],
+        serde_json::json!({"kind":"seat","seat_id":"a"})
+    );
+    assert_eq!(disk["max_running_seats"], 4);
+    for members in [&group.members, &group.threads[0].members] {
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| m.seat_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(members.iter().all(|m| m.derived.is_none()));
+    }
+    assert_eq!(group.members[0].cursor_event_seq, 5);
+    assert_eq!(group.members[1].stopped_through_seq, 9);
+    assert_eq!(group.threads[0].members[0].session_id.0, "build-a");
+    assert_eq!(
+        (group.revision, group.event_seq, group.updated_at),
+        (4, 13, 1013)
+    );
+    let read =
+        |thread| read_group_room_messages(&dir, thread, |_| BotGroupRequestContext::Turn).unwrap();
+    let main = read(None);
+    let build = read(Some("build"));
+    assert_eq!(main[0].text, "检查 bot_id");
+    assert_eq!(main[0].turns[0].seq, Some(6));
+    assert_eq!(main[0].turns[0].refs, [1]);
+    let turns: Vec<_> = main
+        .iter()
+        .chain(&build)
+        .flat_map(|row| &row.turns)
+        .map(|t| {
+            (
+                t.operation_id.as_str(),
+                t.seat_id.as_str(),
+                t.seat_name.as_str(),
+                t.status,
+            )
+        })
+        .collect();
+    use BotGroupTurnStatus::{Completed, Running, Silent};
+    assert_eq!(
+        turns,
+        [
+            ("op-a", "a", "甲", Completed),
+            ("op-b", "b", "乙", Completed),
+            ("op-quiet", "b", "乙", Silent),
+            ("op-t", "a", "甲", Running),
+        ]
+    );
+    assert_eq!(
+        main[1].author,
+        BotGroupAuthor::Seat {
+            seat_id: "a".into(),
+            seat_name: "甲".into(),
+            avatar: Some("mascot:owl".into())
+        }
+    );
+    let relay = main[4].handoff_from.as_ref().unwrap();
+    assert_eq!(relay.seat_id, "a");
+    assert_eq!(relay.target_seat_id, "b");
+    assert_eq!(relay.target_seat_name, "乙");
+    let requests: Vec<_> = main
+        .iter()
+        .chain(&build)
+        .filter_map(|row| {
+            let view = row.request_view.as_ref()?;
+            Some((
+                row.id.as_str(),
+                row.to.as_deref()?,
+                view.status,
+                view.result.as_deref(),
+                view.late,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("ask", "b", Status::Answered, Some("可行"), false),
+            ("task", "b", Status::Done, Some("通过"), false),
+            ("quiet", "b", Status::Unanswered, None, false),
+            ("stop", "b", Status::Canceled, None, false),
+            ("build", "b", Status::Blocked, Some("缺少权限"), false),
+            ("pending", "a", Status::Open, None, false),
+        ]
+    );
+    let mut first_open = Vec::new();
+    for (name, original) in files {
+        let path = dir.join(name);
+        let backup = dir.join(format!("{name}.pre-seats.bak"));
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        let upgraded = fs::read_to_string(&path).unwrap();
+        if name.ends_with(".jsonl") {
+            assert_eq!(
+                upgraded.lines().count(),
+                std::str::from_utf8(original).unwrap().lines().count()
+            );
+        }
+        assert!(!upgraded.contains("\"bot_id\""));
+        assert!(!upgraded.contains("\"bot_name\""));
+        assert!(!dir.join(format!("{name}.pre-graph.bak")).exists());
+        #[cfg(unix)]
+        assert_mode(&path, 0o600);
+        for file in [path, backup] {
+            first_open.push((snapshot(&file), file));
+        }
+    }
+    assert_eq!(open(), group);
+    for (before, file) in first_open {
+        assert_eq!(snapshot(&file), before, "{}", file.display());
+    }
 }
 
 fn read_old_room() -> Vec<BotGroupMessage> {
@@ -824,7 +1207,9 @@ fn upgrade_numbers_turns_and_reports_in_completion_order_and_links_the_summary()
     ]) {
         assert_eq!(report.seq, seq);
         assert_eq!(report.intent, Some(intent));
-        assert!(matches!(&report.author, BotGroupAuthor::Bot { bot_id, .. } if bot_id == target));
+        assert!(
+            matches!(&report.author, BotGroupAuthor::Seat { seat_id, .. } if seat_id == target)
+        );
         assert_eq!(report.refs, [request]);
         assert_eq!(report.text, result);
         assert_eq!(report.root_seq, rows[request as usize - 1].root_seq);
@@ -845,12 +1230,6 @@ fn upgrade_on_open_backs_up_each_legacy_room_once_and_leaves_other_logs_untouche
         include_bytes!("fixtures/bot-groups/thread-plain.jsonl"),
     )
     .unwrap();
-    let snapshot = |path: &Path| {
-        (
-            fs::read(path).unwrap(),
-            fs::metadata(path).unwrap().modified().unwrap(),
-        )
-    };
     let untouched = snapshot(&plain);
     let open = || {
         BotGroupRegistry::new(home.path().to_owned())
@@ -863,7 +1242,12 @@ fn upgrade_on_open_backs_up_each_legacy_room_once_and_leaves_other_logs_untouche
         let path = dir.join(name);
         let backup = dir.join(format!("{name}.pre-graph.bak"));
         assert_eq!(fs::read(&backup).unwrap(), original);
+        let graph_backup = dir.join(format!("{name}.pre-seats.bak"));
+        let graph = fs::read_to_string(&graph_backup).unwrap();
+        assert!(graph.contains("\"bot_id\""));
+        assert!(!graph.contains("\"peer_request\""));
         let upgraded = fs::read_to_string(&path).unwrap();
+        assert!(upgraded.contains("\"seat_id\""));
         for line in upgraded.lines() {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
             assert!(row.get("peer_request").is_none());
@@ -871,7 +1255,7 @@ fn upgrade_on_open_backs_up_each_legacy_room_once_and_leaves_other_logs_untouche
         }
         #[cfg(unix)]
         assert_mode(&path, 0o600);
-        for file in [path, backup] {
+        for file in [path, backup, graph_backup] {
             first_open.push((snapshot(&file), file));
         }
     }
@@ -881,7 +1265,11 @@ fn upgrade_on_open_backs_up_each_legacy_room_once_and_leaves_other_logs_untouche
     }
     assert_eq!(snapshot(&plain), untouched);
     assert!(!dir.join("thread-plain.jsonl.pre-graph.bak").exists());
-    assert_eq!(fs::read(dir.join("group.json")).unwrap(), OLD_GROUP);
+    assert!(!dir.join("thread-plain.jsonl.pre-seats.bak").exists());
+    assert_eq!(
+        fs::read(dir.join("group.json.pre-seats.bak")).unwrap(),
+        OLD_GROUP
+    );
 }
 
 #[test]
@@ -916,14 +1304,20 @@ fn upgrade_uses_the_completed_worktree_turn_and_retires_its_pending_link() {
 
 #[test]
 fn upgrade_resumes_an_interrupted_rename_before_the_first_group_edit() {
+    let edit = |home: &Path| {
+        let registry = BotGroupRegistry::new(home.to_owned());
+        registry
+            .mutate("bg-old", None, false, |group, _| {
+                read_group_room_messages(&group.path, Some("build"), |_| {
+                    BotGroupRequestContext::Turn
+                })
+            })
+            .unwrap()
+            .1
+    };
     let backup = "thread-build.jsonl.pre-graph.bak";
     let (home, dir) = old_group(&[(backup, OLD_THREAD)]);
-    let registry = BotGroupRegistry::new(home.path().to_owned());
-    let (_, rows) = registry
-        .mutate("bg-old", None, false, |group, _| {
-            read_group_room_messages(&group.path, Some("build"), |_| BotGroupRequestContext::Turn)
-        })
-        .unwrap();
+    let rows = edit(home.path());
     assert!(rows.iter().any(|row| {
         row.id == "rq-build"
             && row
@@ -933,6 +1327,22 @@ fn upgrade_resumes_an_interrupted_rename_before_the_first_group_edit() {
     }));
     assert!(dir.join("thread-build.jsonl").is_file());
     assert_eq!(fs::read(dir.join(backup)).unwrap(), OLD_THREAD);
+
+    let backups = [
+        ("group.json.pre-seats.bak", PRE_SEATS_GROUP),
+        ("thread-build.jsonl.pre-graph.bak", OLD_THREAD),
+        ("thread-build.jsonl.pre-seats.bak", PRE_SEATS_THREAD),
+    ];
+    let (home, dir) = group_files(&backups);
+    let rows = edit(home.path());
+    assert_eq!(rows[1].id, "build");
+    assert_eq!(
+        rows[1].request_view.as_ref().unwrap().status,
+        Status::Blocked
+    );
+    for (name, original) in backups {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), original);
+    }
 }
 
 #[test]
@@ -962,4 +1372,5 @@ fn read_group_room_messages_tolerates_legacy_item_event_lines() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].id, "gm-legacy-1");
     assert_eq!(messages[0].text, "[事项 #1] 历史评论");
+    assert!(!dir.path().join("messages.jsonl.pre-seats.bak").exists());
 }

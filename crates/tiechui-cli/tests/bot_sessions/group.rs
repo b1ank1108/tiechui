@@ -92,7 +92,7 @@ impl Room {
         let group = client
             .ok(
                 "bots/groups/create",
-                json!({"name":"登录重构","member_bot_ids":ids}),
+                json!({"name":"登录重构","resident_seat_ids":ids}),
             )
             .await;
         let params = json!({"group_id":group["id"]});
@@ -334,7 +334,7 @@ async fn bot_group_requests_join_after_creator_and_silent_ask() {
     for m in requests(&rows) {
         let r = &m["request_view"];
         assert_eq!(m["refs"], json!([root["seq"]]));
-        assert_eq!(m["author"]["bot_id"], room.members[0]["bot_id"]);
+        assert_eq!(m["author"]["seat_id"], room.members[0]["seat_id"]);
         assert_eq!(m["root_message_id"], root["id"]);
         assert_eq!(m["root_seq"], root["seq"]);
         assert!(m["mention_spans"].is_null());
@@ -351,7 +351,7 @@ async fn bot_group_requests_join_after_creator_and_silent_ask() {
                 .contains(&m["turns"][0]["seq"])
         );
         assert_eq!(m["turns"][0]["refs"], json!([m["seq"]]));
-        assert_eq!(m["turns"][0]["bot_id"], m["to"]);
+        assert_eq!(m["turns"][0]["seat_id"], m["to"]);
         let (status, result) = if m["intent"] == "ask" {
             ("answered", "方案可行")
         } else {
@@ -509,7 +509,7 @@ async fn bot_group_blocked_via_native_cli_and_member_stop() {
             );
         }
         let mut stop = room.params.clone();
-        stop["bot_id"] = room.members[2]["bot_id"].clone();
+        stop["seat_id"] = room.members[2]["seat_id"].clone();
         room.client.ok("bots/groups/stop", stop).await;
         let rows = room.settled().await;
         assert!(
@@ -574,7 +574,7 @@ async fn bot_group_explicit_results_outlive_turn_replies_and_subsequent_stops() 
             json!({"status":status,"result":text})
         );
         let report = rows.iter().find(|r| r["intent"] == status).unwrap();
-        assert_eq!(report["author"]["bot_id"], request["to"]);
+        assert_eq!(report["author"]["seat_id"], request["to"]);
         assert_eq!(report["refs"], json!([request["seq"]]));
         assert!(summary["refs"].as_array().unwrap().contains(&report["seq"]));
         assert!(report["turns"].as_array().unwrap().is_empty());
@@ -685,7 +685,7 @@ async fn bot_group_cli_ask_by_id_and_report_after_initiator_stop() {
     room.send("核查").await;
     room.wait(|rows| rows[0]["turns"][0]["status"] == "running")
         .await;
-    let target = room.members[1]["bot_id"].as_str().unwrap();
+    let target = room.members[1]["seat_id"].as_str().unwrap();
     let request = room
         .cli(0, &["post", "能否发布", "--intent", "ask", "--to", target])
         .await
@@ -694,7 +694,7 @@ async fn bot_group_cli_ask_by_id_and_report_after_initiator_stop() {
     room.wait(|rows| rows[1]["turns"][0]["status"] == "running")
         .await;
     let mut stop = room.params.clone();
-    stop["bot_id"] = room.members[0]["bot_id"].clone();
+    stop["seat_id"] = room.members[0]["seat_id"].clone();
     room.client.ok("bots/groups/stop", stop).await;
     let reported = room
         .cli(
@@ -904,7 +904,7 @@ async fn bot_group_worktree_waiting_completion_cancel_and_deleted_thread() {
             .client
             .ok(
                 "bots/reset_home",
-                json!({"bot_id":room.members[1]["bot_id"]}),
+                json!({"bot_id":room.members[1]["seat_id"]}),
             )
             .await;
         let main_id = main["session"]["thread_id"].as_str().unwrap();

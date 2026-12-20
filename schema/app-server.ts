@@ -110,7 +110,7 @@ export type BotGroupAudienceSource = "mention" | "reply_mode";
 
 export type BotGroupAudienceStatus = "ok" | "invalid";
 
-export type BotGroupAuthor = { "kind": "user" } | { "kind": "system" } | { "kind": "bot", bot_id: string, bot_name: string, avatar?: string | null, };
+export type BotGroupAuthor = { "kind": "user" } | { "kind": "system" } | { "kind": "seat", seat_id: string, seat_name: string, avatar?: string | null, };
 
 export type BotGroupBudgetState = "paused" | "continued" | "stopped";
 
@@ -118,7 +118,7 @@ export type BotGroupContinueParams = { group_id: string, thread_id?: string | nu
 
 export type BotGroupContinueResult = { group: BotGroupRecord, resumed: number, };
 
-export type BotGroupCreateParams = { name: string, member_bot_ids: Array<string>, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
+export type BotGroupCreateParams = { name: string, resident_seat_ids: Array<string>, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
 
 export type BotGroupCreateThreadParams = { group_id: string, title?: string | null, };
 
@@ -130,11 +130,13 @@ export type BotGroupDeleteResult = { group_id: string, path: string, };
 
 export type BotGroupDeleteThreadParams = { group_id: string, thread_id: string, };
 
+export type BotGroupDerivedSeat = { name: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, permission_mode: string | null, cwd: string, origin: BotGroupSeatOrigin, kept: boolean, opened_at: number, };
+
 export type BotGroupEvent = { group_id: string, thread_id?: string | null, event: BotGroupEventKind, };
 
 export type BotGroupEventKind = { "kind": "message_upserted", group: BotGroupRecord, message: BotGroupMessage, } | { "kind": "group_updated", group: BotGroupRecord, } | { "kind": "group_deleted", group_id: string, };
 
-export type BotGroupHandoffSource = { mention_offset?: number | null, bot_id: string, bot_name: string, target_bot_id: string, target_bot_name: string, };
+export type BotGroupHandoffSource = { mention_offset?: number | null, seat_id: string, seat_name: string, target_seat_id: string, target_seat_name: string, };
 
 export type BotGroupIntent = "ask" | "handoff" | "done" | "blocked";
 
@@ -146,11 +148,11 @@ export type BotGroupLatest = { author_name?: string | null, text: string, at: nu
 
 export type BotGroupListParams = Record<string, never>;
 
-export type BotGroupMember = { bot_id: string, session_id: ThreadId, session_path: string, stopped_through_seq: number, cursor_event_seq: number, };
+export type BotGroupMember = { seat_id: string, derived?: BotGroupDerivedSeat, session_id: ThreadId, session_path: string, stopped_through_seq: number, cursor_event_seq: number, };
 
-export type BotGroupMemberLive = { thread_id?: string | null, bot_id: string, status: LiveState, };
+export type BotGroupMemberLive = { thread_id?: string | null, seat_id: string, status: LiveState, };
 
-export type BotGroupMentionSpan = { "kind": "member", start: number, end: number, bot_id: string, } | { "kind": "all", start: number, end: number, };
+export type BotGroupMentionSpan = { "kind": "member", start: number, end: number, seat_id: string, } | { "kind": "all", start: number, end: number, };
 
 export type BotGroupMessage = { id: string, group_id: string, thread_id?: string | null, seq: number, event_seq: number, author: BotGroupAuthor, content: Array<InputContent>, text: string, created_at: number, root_message_id?: string | null, root_seq?: number | null, handoff_from?: BotGroupHandoffSource | null, turns: Array<BotGroupTurn>, 
 /**
@@ -158,7 +160,7 @@ export type BotGroupMessage = { id: string, group_id: string, thread_id?: string
  */
 mention_spans?: Array<BotGroupMentionSpan>, refs?: Array<number>, intent?: BotGroupIntent | null, to?: string | null, ref_spans?: Array<BotGroupRefSpan>, request_view?: BotGroupRequestView | null, request_stop?: BotGroupRequestStop | null, worktree_session_ids?: Array<ThreadId>, notice?: BotGroupNotice | null, };
 
-export type BotGroupNotice = { "kind": "peer_results", bot_id: string, bot_name: string, request_ids: Array<string>, } | { "kind": "worktree", bot_id: string, bot_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
+export type BotGroupNotice = { "kind": "peer_results", seat_id: string, seat_name: string, request_ids: Array<string>, } | { "kind": "worktree", seat_id: string, seat_name: string, worker_session_id: ThreadId, branch: string, event: BotGroupWorktreeEvent, status: string, request_id?: string | null, } | { "kind": "budget_paused", limit: number, state: BotGroupBudgetState, };
 
 export type BotGroupPreviewAudienceParams = { group_id: string, thread_id?: string | null, text: string, };
 
@@ -170,13 +172,15 @@ export type BotGroupRecord = { id: string, name: string, slug: string,
 /**
  * Computed dynamically from `$TIECHUI_HOME/bot-groups/<slug>`.
  */
-path: string, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, member_live: Array<BotGroupMemberLive>, created_at: number, updated_at: number, };
+path: string, members: Array<BotGroupMember>, released_seats: Array<BotGroupReleasedSeat>, former_session_ids?: Array<ThreadId>, threads: Array<BotGroupThread>, reply_mode: BotGroupReplyMode, max_running_seats: number, sidebar_order: number, revision: number, event_seq: number, latest?: BotGroupLatest | null, live_status?: LiveState | null, waiting_members?: Array<BotGroupWaitingMember>, member_live: Array<BotGroupMemberLive>, created_at: number, updated_at: number, };
 
 export type BotGroupRefSpan = { start: number, end: number, seq: number, };
 
+export type BotGroupReleasedSeat = { seat_id: string, seat_name: string, avatar: string | null, released_at: number, };
+
 export type BotGroupRenameThreadParams = { group_id: string, thread_id: string, title?: string | null, };
 
-export type BotGroupReplyMode = { "kind": "bot", bot_id: string, } | { "kind": "all" } | { "kind": "mentions" };
+export type BotGroupReplyMode = { "kind": "seat", seat_id: string, } | { "kind": "all" } | { "kind": "mentions" };
 
 export type BotGroupRequestStatus = "open" | "answered" | "done" | "blocked" | "unanswered" | "canceled";
 
@@ -188,15 +192,17 @@ export type BotGroupRetryTurnParams = { group_id: string, thread_id?: string | n
 
 export type BotGroupRetryTurnResult = { group: BotGroupRecord, message: BotGroupMessage, turn: BotGroupTurn, };
 
+export type BotGroupSeatOrigin = { "kind": "fork", from_seat_id: string, } | { "kind": "cold" };
+
 export type BotGroupSendParams = { group_id: string, thread_id?: string | null, message_id?: string | null, expected_wake?: Array<string> | null, content: Array<InputContent>, };
 
 export type BotGroupSendResult = { group: BotGroupRecord, message: BotGroupMessage, };
 
-export type BotGroupStopParams = { group_id: string, thread_id?: string | null, bot_id?: string | null, };
+export type BotGroupStopParams = { group_id: string, thread_id?: string | null, seat_id?: string | null, };
 
-export type BotGroupThread = { id: string, title?: string | null, members: Array<BotGroupMember>, former_session_ids?: Array<ThreadId>, latest?: BotGroupLatest | null, live_status?: LiveState | null, created_at: number, updated_at: number, };
+export type BotGroupThread = { id: string, title?: string | null, members: Array<BotGroupMember>, released_seats: Array<BotGroupReleasedSeat>, former_session_ids?: Array<ThreadId>, latest?: BotGroupLatest | null, live_status?: LiveState | null, created_at: number, updated_at: number, };
 
-export type BotGroupTurn = { operation_id: string, bot_id: string, bot_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, completed_at?: number | null, frozen_turn?: Turn | null, 
+export type BotGroupTurn = { operation_id: string, seat_id: string, seat_name: string, avatar?: string | null, runtime: string, model?: string | null, session_id: ThreadId, session_path: string, session_turn_id?: TurnId | null, submission_id?: SubmissionId | null, status: BotGroupTurnStatus, reply?: string | null, error?: string | null, handed_off?: Array<string>, revoked?: boolean, snapshot_event_seq: number, completed_event_seq?: number | null, completed_at?: number | null, frozen_turn?: Turn | null, 
 /**
  * Computed on read/event for `reply` (never persisted to disk).
  */
@@ -204,9 +210,9 @@ mention_spans?: Array<BotGroupMentionSpan>, seq?: number | null, refs?: Array<nu
 
 export type BotGroupTurnStatus = "queued" | "held" | "running" | "waiting" | "completed" | "silent" | "interrupted" | "failed";
 
-export type BotGroupUpdateParams = { group_id: string, revision?: number | null, name?: string | null, member_bot_ids?: Array<string> | null, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
+export type BotGroupUpdateParams = { group_id: string, revision?: number | null, name?: string | null, resident_seat_ids?: Array<string> | null, reply_mode?: BotGroupReplyMode | null, sidebar_order?: number | null, };
 
-export type BotGroupWaitingMember = { thread_id?: string | null, bot_id: string, bot_name: string, avatar?: string | null, session_id: ThreadId, session_path: string, };
+export type BotGroupWaitingMember = { thread_id?: string | null, seat_id: string, seat_name: string, avatar?: string | null, session_id: ThreadId, session_path: string, };
 
 export type BotGroupWorktreeEvent = "completed" | "waiting";
 

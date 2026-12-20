@@ -619,7 +619,7 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
             "bots/groups/create",
             json!({
                 "name": "P0 测试群",
-                "member_bot_ids": [alpha.id, beta.id]
+                "resident_seat_ids": [alpha.id, beta.id]
             }),
         )
         .await;
@@ -660,7 +660,7 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
         ),
         (
             "bots/groups/create",
-            json!({ "name": "新群", "member_bot_ids": [alpha.id, beta.id] }),
+            json!({ "name": "新群", "resident_seat_ids": [alpha.id, beta.id] }),
         ),
         (
             "bots/groups/send",
@@ -721,7 +721,7 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
         )
         .await;
     assert_eq!(sent.message.turns.len(), 1);
-    assert_eq!(sent.message.turns[0].bot_id, alpha.id);
+    assert_eq!(sent.message.turns[0].seat_id, alpha.id);
 
     client.close().await;
 }

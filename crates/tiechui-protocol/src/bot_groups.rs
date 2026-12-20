@@ -5,11 +5,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{LiveState, is_valid_bot_slug, validate_bot_name_str};
-use crate::{InputContent, SubmissionId, ThreadId, Turn, TurnId};
+use crate::{InputContent, SubmissionId, ThinkingLevel, ThreadId, Turn, TurnId};
 
-pub const BOT_GROUP_MIN_MEMBERS: usize = 2;
-pub const BOT_GROUP_MAX_MEMBERS: usize = 16;
+pub const BOT_GROUP_MIN_RESIDENT_SEATS: usize = 2;
+pub const BOT_GROUP_MAX_SEATS: usize = 16;
 pub const BOT_GROUP_CONTEXT_MAX_CHARS: usize = 24_000;
+
+pub fn default_max_running_seats() -> usize {
+    4
+}
 
 pub fn is_valid_bot_group_slug(slug: &str) -> bool {
     is_valid_bot_slug(slug)
@@ -23,15 +27,63 @@ pub fn validate_bot_group_name_str(raw: &str) -> Result<String, String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BotGroupReplyMode {
-    Bot { bot_id: String },
+    Seat { seat_id: String },
     All,
     Mentions,
+}
+
+impl BotGroupReplyMode {
+    pub fn validate(&self, members: &[BotGroupMember]) -> Result<(), String> {
+        if let Self::Seat { seat_id } = self
+            && !members
+                .iter()
+                .any(|m| m.derived.is_none() && &m.seat_id == seat_id)
+        {
+            return Err(format!("reply_mode seat {seat_id} must be a resident"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotGroupSeatOrigin {
+    Fork { from_seat_id: String },
+    Cold,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupDerivedSeat {
+    pub name: String,
+    pub avatar: Option<String>,
+    pub runtime: String,
+    pub model: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+    pub permission_mode: Option<String>,
+    pub cwd: PathBuf,
+    pub origin: BotGroupSeatOrigin,
+    pub kept: bool,
+    pub opened_at: u64,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotGroupReleasedSeat {
+    pub seat_id: String,
+    pub seat_name: String,
+    pub avatar: Option<String>,
+    pub released_at: u64,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupMember {
-    pub bot_id: String,
+    pub seat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub derived: Option<BotGroupDerivedSeat>,
     pub session_id: ThreadId,
     pub session_path: String,
     #[serde(default)]
@@ -54,7 +106,7 @@ pub struct BotGroupLatest {
 pub struct BotGroupMemberLive {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    pub bot_id: String,
+    pub seat_id: String,
     pub status: LiveState,
 }
 
@@ -63,8 +115,8 @@ pub struct BotGroupMemberLive {
 pub struct BotGroupWaitingMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    pub bot_id: String,
-    pub bot_name: String,
+    pub seat_id: String,
+    pub seat_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     pub session_id: ThreadId,
@@ -78,6 +130,8 @@ pub struct BotGroupThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub members: Vec<BotGroupMember>,
+    #[serde(default)]
+    pub released_seats: Vec<BotGroupReleasedSeat>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_session_ids: Vec<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,11 +151,15 @@ pub struct BotGroupRecord {
     /// Computed dynamically from `$TIECHUI_HOME/bot-groups/<slug>`.
     pub path: PathBuf,
     pub members: Vec<BotGroupMember>,
+    #[serde(default)]
+    pub released_seats: Vec<BotGroupReleasedSeat>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_session_ids: Vec<ThreadId>,
     #[serde(default)]
     pub threads: Vec<BotGroupThread>,
     pub reply_mode: BotGroupReplyMode,
+    #[serde(default = "default_max_running_seats")]
+    pub max_running_seats: usize,
     #[serde(default)]
     pub sidebar_order: i64,
     pub revision: u64,
@@ -126,6 +184,8 @@ pub struct BotGroupDiskThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub members: Vec<BotGroupMember>,
+    #[serde(default)]
+    pub released_seats: Vec<BotGroupReleasedSeat>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_session_ids: Vec<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +200,7 @@ impl BotGroupDiskThread {
             id: thread.id.clone(),
             title: thread.title.clone(),
             members: thread.members.clone(),
+            released_seats: thread.released_seats.clone(),
             former_session_ids: thread.former_session_ids.clone(),
             latest: thread.latest.clone(),
             created_at: thread.created_at,
@@ -152,6 +213,7 @@ impl BotGroupDiskThread {
             id: self.id,
             title: self.title,
             members: self.members,
+            released_seats: self.released_seats,
             former_session_ids: self.former_session_ids,
             latest: self.latest,
             live_status: None,
@@ -169,11 +231,15 @@ pub struct BotGroupDiskRecord {
     pub name: String,
     pub slug: String,
     pub members: Vec<BotGroupMember>,
+    #[serde(default)]
+    pub released_seats: Vec<BotGroupReleasedSeat>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_session_ids: Vec<ThreadId>,
     #[serde(default)]
     pub threads: Vec<BotGroupDiskThread>,
     pub reply_mode: BotGroupReplyMode,
+    #[serde(default = "default_max_running_seats")]
+    pub max_running_seats: usize,
     #[serde(default)]
     pub sidebar_order: i64,
     pub revision: u64,
@@ -192,6 +258,7 @@ impl BotGroupDiskRecord {
             name: record.name.clone(),
             slug: record.slug.clone(),
             members: record.members.clone(),
+            released_seats: record.released_seats.clone(),
             former_session_ids: record.former_session_ids.clone(),
             threads: record
                 .threads
@@ -199,6 +266,7 @@ impl BotGroupDiskRecord {
                 .map(BotGroupDiskThread::from_thread)
                 .collect(),
             reply_mode: record.reply_mode.clone(),
+            max_running_seats: record.max_running_seats,
             sidebar_order: record.sidebar_order,
             revision: record.revision,
             event_seq: record.event_seq,
@@ -215,6 +283,7 @@ impl BotGroupDiskRecord {
             slug: self.slug,
             path,
             members: self.members,
+            released_seats: self.released_seats,
             former_session_ids: self.former_session_ids,
             threads: self
                 .threads
@@ -222,6 +291,7 @@ impl BotGroupDiskRecord {
                 .map(BotGroupDiskThread::into_thread)
                 .collect(),
             reply_mode: self.reply_mode,
+            max_running_seats: self.max_running_seats,
             sidebar_order: self.sidebar_order,
             revision: self.revision,
             event_seq: self.event_seq,
@@ -240,12 +310,20 @@ impl BotGroupDiskRecord {
         if self.revision == 0 {
             return Err("bot group revision must be positive".into());
         }
-        let member_ids = validate_group_members(&self.members, true)?;
-        if let BotGroupReplyMode::Bot { bot_id } = &self.reply_mode
-            && !member_ids.contains(bot_id.as_str())
-        {
-            return Err(format!("reply_mode bot {bot_id} is not a group member"));
+        if !(1..=BOT_GROUP_MAX_SEATS).contains(&self.max_running_seats) {
+            return Err(format!(
+                "max_running_seats must be between 1 and {BOT_GROUP_MAX_SEATS}"
+            ));
         }
+        if self.members.iter().filter(|m| m.derived.is_none()).count()
+            < BOT_GROUP_MIN_RESIDENT_SEATS
+        {
+            return Err(format!(
+                "bot group requires at least {BOT_GROUP_MIN_RESIDENT_SEATS} resident seats"
+            ));
+        }
+        validate_room_seats(&self.members, &self.released_seats)?;
+        self.reply_mode.validate(&self.members)?;
         validate_group_threads(&self.threads)?;
         Ok(())
     }
@@ -261,33 +339,35 @@ fn validate_group_id_and_slug(id: &str, slug: &str, expected_slug: &str) -> Resu
     Ok(())
 }
 
-fn validate_group_members(
+fn validate_room_seats(
     members: &[BotGroupMember],
-    enforce_min: bool,
-) -> Result<HashSet<&str>, String> {
-    if enforce_min && members.len() < BOT_GROUP_MIN_MEMBERS {
+    released: &[BotGroupReleasedSeat],
+) -> Result<(), String> {
+    if members.len() > BOT_GROUP_MAX_SEATS {
         return Err(format!(
-            "bot group requires at least {BOT_GROUP_MIN_MEMBERS} members"
+            "bot group room supports at most {BOT_GROUP_MAX_SEATS} seats"
         ));
     }
-    if members.len() > BOT_GROUP_MAX_MEMBERS {
-        return Err(format!(
-            "bot group supports at most {BOT_GROUP_MAX_MEMBERS} members"
-        ));
+    if members
+        .iter()
+        .any(|m| m.session_id.0.trim().is_empty() || m.session_path.trim().is_empty())
+    {
+        return Err("invalid bot group member session".into());
     }
-    let mut seen = HashSet::with_capacity(members.len());
-    for member in members {
-        if member.bot_id.trim().is_empty()
-            || member.session_id.0.trim().is_empty()
-            || member.session_path.trim().is_empty()
-        {
-            return Err("invalid bot group member entry".into());
+    let mut seen = HashSet::with_capacity(members.len() + released.len());
+    for id in members
+        .iter()
+        .map(|m| &m.seat_id)
+        .chain(released.iter().map(|s| &s.seat_id))
+    {
+        if id.trim().is_empty() {
+            return Err("invalid bot group seat id".into());
         }
-        if !seen.insert(member.bot_id.as_str()) {
-            return Err(format!("duplicate bot group member {}", member.bot_id));
+        if !seen.insert(id) {
+            return Err(format!("duplicate bot group seat {id}"));
         }
     }
-    Ok(seen)
+    Ok(())
 }
 
 fn validate_group_threads(threads: &[BotGroupDiskThread]) -> Result<(), String> {
@@ -303,7 +383,7 @@ fn validate_group_threads(threads: &[BotGroupDiskThread]) -> Result<(), String> 
         if !seen.insert(thread.id.as_str()) {
             return Err(format!("duplicate bot group thread {}", thread.id));
         }
-        validate_group_members(&thread.members, false)?;
+        validate_room_seats(&thread.members, &thread.released_seats)?;
     }
     Ok(())
 }
@@ -314,9 +394,9 @@ fn validate_group_threads(threads: &[BotGroupDiskThread]) -> Result<(), String> 
 pub enum BotGroupAuthor {
     User,
     System,
-    Bot {
-        bot_id: String,
-        bot_name: String,
+    Seat {
+        seat_id: String,
+        seat_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         avatar: Option<String>,
     },
@@ -345,7 +425,7 @@ pub enum BotGroupMentionSpan {
     Member {
         start: usize,
         end: usize,
-        bot_id: String,
+        seat_id: String,
     },
     All {
         start: usize,
@@ -367,8 +447,8 @@ pub struct BotGroupRefSpan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupTurn {
     pub operation_id: String,
-    pub bot_id: String,
-    pub bot_name: String,
+    pub seat_id: String,
+    pub seat_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     pub runtime: String,
@@ -413,10 +493,10 @@ pub struct BotGroupTurn {
 pub struct BotGroupHandoffSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mention_offset: Option<usize>,
-    pub bot_id: String,
-    pub bot_name: String,
-    pub target_bot_id: String,
-    pub target_bot_name: String,
+    pub seat_id: String,
+    pub seat_name: String,
+    pub target_seat_id: String,
+    pub target_seat_name: String,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -489,13 +569,13 @@ pub enum BotGroupBudgetState {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BotGroupNotice {
     PeerResults {
-        bot_id: String,
-        bot_name: String,
+        seat_id: String,
+        seat_name: String,
         request_ids: Vec<String>,
     },
     Worktree {
-        bot_id: String,
-        bot_name: String,
+        seat_id: String,
+        seat_name: String,
         worker_session_id: ThreadId,
         branch: String,
         event: BotGroupWorktreeEvent,
@@ -509,7 +589,7 @@ pub enum BotGroupNotice {
     },
 }
 
-/// For ask and handoff messages, `to` is the target bot ID.
+/// For ask and handoff messages, `to` is the target seat ID.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupMessage {
@@ -562,7 +642,7 @@ pub struct BotGroupListParams {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotGroupCreateParams {
     pub name: String,
-    pub member_bot_ids: Vec<String>,
+    pub resident_seat_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_mode: Option<BotGroupReplyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,7 +678,7 @@ pub struct BotGroupUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_bot_ids: Option<Vec<String>>,
+    pub resident_seat_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_mode: Option<BotGroupReplyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,7 +799,7 @@ pub struct BotGroupStopParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<String>,
+    pub seat_id: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -810,9 +890,10 @@ mod tests {
 
     use super::*;
 
-    fn sample_member(bot_id: &str, sess: &str) -> BotGroupMember {
+    fn sample_member(seat_id: &str, sess: &str) -> BotGroupMember {
         BotGroupMember {
-            bot_id: bot_id.into(),
+            derived: None,
+            seat_id: seat_id.into(),
             session_id: ThreadId(sess.into()),
             session_path: format!("/tmp/sessions/{sess}.jsonl"),
             stopped_through_seq: 0,
@@ -827,20 +908,23 @@ mod tests {
             slug: "core-arch".into(),
             path: PathBuf::from("/tmp/bot-groups/core-arch"),
             members: vec![sample_member("b-1", "s-1"), sample_member("b-2", "s-2")],
+            released_seats: Vec::new(),
             former_session_ids: vec![],
             threads: vec![BotGroupThread {
                 id: "gt-1".into(),
                 title: Some("排查泄漏".into()),
                 members: vec![sample_member("b-1", "s-3"), sample_member("b-2", "s-4")],
+                released_seats: Vec::new(),
                 former_session_ids: vec![],
                 latest: None,
                 live_status: Some(LiveState::Running),
                 created_at: 100,
                 updated_at: 120,
             }],
-            reply_mode: BotGroupReplyMode::Bot {
-                bot_id: "b-1".into(),
+            reply_mode: BotGroupReplyMode::Seat {
+                seat_id: "b-1".into(),
             },
+            max_running_seats: 4,
             sidebar_order: 2,
             revision: 1,
             event_seq: 3,
@@ -852,15 +936,15 @@ mod tests {
             live_status: Some(LiveState::Waiting),
             waiting_members: vec![BotGroupWaitingMember {
                 thread_id: None,
-                bot_id: "b-1".into(),
-                bot_name: "架构师".into(),
+                seat_id: "b-1".into(),
+                seat_name: "架构师".into(),
                 avatar: Some("mascot:owl".into()),
                 session_id: ThreadId("s-1".into()),
                 session_path: "/tmp/sessions/s-1.jsonl".into(),
             }],
             member_live: vec![BotGroupMemberLive {
                 thread_id: None,
-                bot_id: "b-1".into(),
+                seat_id: "b-1".into(),
                 status: LiveState::Waiting,
             }],
             created_at: 100,
@@ -872,10 +956,10 @@ mod tests {
     fn reply_mode_serde_roundtrip() {
         for (mode, expected) in [
             (
-                BotGroupReplyMode::Bot {
-                    bot_id: "b-1".into(),
+                BotGroupReplyMode::Seat {
+                    seat_id: "b-1".into(),
                 },
-                json!({ "kind": "bot", "bot_id": "b-1" }),
+                json!({ "kind": "seat", "seat_id": "b-1" }),
             ),
             (BotGroupReplyMode::All, json!({ "kind": "all" })),
             (BotGroupReplyMode::Mentions, json!({ "kind": "mentions" })),
@@ -910,8 +994,8 @@ mod tests {
         assert!(dup.validate("core-arch").is_err());
 
         let mut bad_mod = disk.clone();
-        bad_mod.reply_mode = BotGroupReplyMode::Bot {
-            bot_id: "b-missing".into(),
+        bad_mod.reply_mode = BotGroupReplyMode::Seat {
+            seat_id: "b-missing".into(),
         };
         assert!(bad_mod.validate("core-arch").is_err());
 
@@ -931,9 +1015,9 @@ mod tests {
             thread_id: None,
             seq: 2,
             event_seq: 4,
-            author: BotGroupAuthor::Bot {
-                bot_id: "b-2".into(),
-                bot_name: "审计员".into(),
+            author: BotGroupAuthor::Seat {
+                seat_id: "b-2".into(),
+                seat_name: "审计员".into(),
                 avatar: Some("mascot:fox".into()),
             },
             content: vec![InputContent::Text {
@@ -953,15 +1037,15 @@ mod tests {
             notice: None,
             handoff_from: Some(BotGroupHandoffSource {
                 mention_offset: None,
-                bot_id: "b-2".into(),
-                bot_name: "审计员".into(),
-                target_bot_id: "b-1".into(),
-                target_bot_name: "架构师".into(),
+                seat_id: "b-2".into(),
+                seat_name: "审计员".into(),
+                target_seat_id: "b-1".into(),
+                target_seat_name: "架构师".into(),
             }),
             turns: vec![BotGroupTurn {
                 operation_id: "op-1".into(),
-                bot_id: "b-1".into(),
-                bot_name: "架构师".into(),
+                seat_id: "b-1".into(),
+                seat_name: "架构师".into(),
                 avatar: Some("mascot:owl".into()),
                 runtime: "chui".into(),
                 model: Some("local/mock-model".into()),
@@ -1033,7 +1117,7 @@ mod tests {
             BotGroupMentionSpan::Member {
                 start: 0,
                 end: 4,
-                bot_id: "b-1".into(),
+                seat_id: "b-1".into(),
             },
             BotGroupMentionSpan::All { start: 5, end: 9 },
         ];
@@ -1041,7 +1125,7 @@ mod tests {
         assert_eq!(
             span_val,
             json!([
-                { "kind": "member", "start": 0, "end": 4, "bot_id": "b-1" },
+                { "kind": "member", "start": 0, "end": 4, "seat_id": "b-1" },
                 { "kind": "all", "start": 5, "end": 9 }
             ])
         );
@@ -1051,7 +1135,7 @@ mod tests {
         let mut legacy_with_item_event = serde_json::to_value(&with_spans).unwrap();
         legacy_with_item_event.as_object_mut().unwrap().insert(
             "item_event".into(),
-            json!({ "bot_id": "b-1", "item_id": "i-1", "number": 1, "kind": "comment" }),
+            json!({ "seat_id": "b-1", "item_id": "i-1", "number": 1, "kind": "comment" }),
         );
         let parsed_legacy_msg: BotGroupMessage =
             serde_json::from_value(legacy_with_item_event).unwrap();

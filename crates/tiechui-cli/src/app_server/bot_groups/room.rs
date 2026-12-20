@@ -53,7 +53,7 @@ impl QueuedTurnJob {
             message_id: row.id.clone(),
             operation_id: turn.operation_id.clone(),
             turn_snapshot_seq: turn.snapshot_event_seq,
-            bot_id: turn.bot_id.clone(),
+            seat_id: turn.seat_id.clone(),
             session_id: turn.session_id.clone(),
             root_seq: row.root_seq.unwrap_or(row.seq),
             request_id,
@@ -184,21 +184,21 @@ impl RoomEdit<'_> {
     }
 
     fn author(&self, id: &str, name: &str) -> BotGroupAuthor {
-        BotGroupAuthor::Bot {
-            bot_id: id.to_owned(),
-            bot_name: name.to_owned(),
+        BotGroupAuthor::Seat {
+            seat_id: id.to_owned(),
+            seat_name: name.to_owned(),
             avatar: self.bots.get(id).and_then(|b| b.avatar.clone()),
         }
     }
 
-    fn member(&self, bot_id: &str) -> Option<&BotGroupMember> {
-        self.members.iter().find(|m| m.bot_id == bot_id)
+    fn member(&self, seat_id: &str) -> Option<&BotGroupMember> {
+        self.members.iter().find(|m| m.seat_id == seat_id)
     }
 
-    fn available(&self, bot_id: &str, root: u64) -> bool {
-        self.member(bot_id)
+    fn available(&self, seat_id: &str, root: u64) -> bool {
+        self.member(seat_id)
             .is_some_and(|m| m.stopped_through_seq < root)
-            && self.bots.get(bot_id).is_some_and(|b| !b.paused)
+            && self.bots.get(seat_id).is_some_and(|b| !b.paused)
     }
 
     fn row(&self, root: Option<u64>, text: String) -> BotResult<BotGroupMessage> {
@@ -336,9 +336,9 @@ impl RoomEdit<'_> {
         }) else {
             return Err(BotError::invalid("未找到要重试的回复"));
         };
-        let (revoked, status, bot_id) = {
+        let (revoked, status, seat_id) = {
             let turn = &self.rows[row_index].turns[turn_index];
-            (turn.revoked, turn.status, turn.bot_id.clone())
+            (turn.revoked, turn.status, turn.seat_id.clone())
         };
         if revoked {
             return Err(BotError::invalid("该成员已移出群聊，无法重试"));
@@ -350,12 +350,12 @@ impl RoomEdit<'_> {
             return Err(BotError::invalid("只能重试失败或已中断的回复"));
         }
         let member = self
-            .member(&bot_id)
+            .member(&seat_id)
             .cloned()
             .ok_or_else(|| BotError::invalid("该 Bot 已不在当前群聊中，无法重试"))?;
         let bot = self
             .bots
-            .get(bot_id.as_str())
+            .get(seat_id.as_str())
             .copied()
             .ok_or_else(|| BotError::invalid("该 Bot 不存在，无法重试"))?;
         if bot.paused {
@@ -366,11 +366,11 @@ impl RoomEdit<'_> {
         let retry_stop_gen =
             self.server
                 .bot_groups
-                .stop_generation(&self.group.id, self.thread, &bot_id);
+                .stop_generation(&self.group.id, self.thread, &seat_id);
         let row = &mut self.rows[row_index];
         {
             let turn = &mut row.turns[turn_index];
-            turn.bot_name = bot.name.clone();
+            turn.seat_name = bot.name.clone();
             turn.avatar = bot.avatar.clone();
             turn.runtime = bot.runtime.clone();
             turn.model = bot.model.clone();
@@ -477,10 +477,10 @@ pub(in crate::app_server) struct WorktreeWake {
 pub(in crate::app_server) async fn worktree_wake(
     server: &Arc<Server>,
     origin: TaskGroupOrigin,
-    bot_id: String,
+    seat_id: String,
     wake: WorktreeWake,
 ) -> Result<bool, String> {
-    let target = bot_id.clone();
+    let target = seat_id.clone();
     let result = edit_room(
         server,
         origin.group_id.clone(),
@@ -516,8 +516,8 @@ pub(in crate::app_server) async fn worktree_wake(
                 return Ok(false);
             };
             let notice = Notice::Worktree {
-                bot_id: target.clone(),
-                bot_name: bot.name.clone(),
+                seat_id: target.clone(),
+                seat_name: bot.name.clone(),
                 worker_session_id: wake.worker,
                 branch: wake.branch,
                 status: wake.status.into(),
@@ -561,7 +561,7 @@ pub(in crate::app_server) async fn worktree_wake(
                     groups,
                     &origin.group_id,
                     origin.thread_id.as_deref(),
-                    &bot_id,
+                    &seat_id,
                 )
             })
             .await
@@ -583,24 +583,24 @@ impl RoomEdit<'_> {
         });
         let mut recipients = HashSet::new();
         if let Some(job) = finished {
-            recipients.insert((job.root_seq, job.bot_id.clone()));
+            recipients.insert((job.root_seq, job.seat_id.clone()));
         }
         for (i, before) in previous.into_iter().enumerate() {
             let row = &self.rows[i];
             if row.request_view == before {
                 continue;
             }
-            if let BotGroupAuthor::Bot { bot_id, .. } = &row.author
+            if let BotGroupAuthor::Seat { seat_id, .. } = &row.author
                 && row.request_view.as_ref().is_some_and(|view| {
                     !view.late && !matches!(view.status, Status::Open | Status::Canceled)
                 })
             {
-                recipients.insert((row.root_seq.unwrap_or(row.seq), bot_id.clone()));
+                recipients.insert((row.root_seq.unwrap_or(row.seq), seat_id.clone()));
             }
             self.save(i);
         }
-        for (root, bot_id) in recipients {
-            self.deliver_results(root, &bot_id, &result_refs)?;
+        for (root, seat_id) in recipients {
+            self.deliver_results(root, &seat_id, &result_refs)?;
         }
         Ok(())
     }
@@ -616,7 +616,7 @@ impl RoomEdit<'_> {
                 j.group_id == self.group.id
                     && j.thread_id.as_deref() == self.thread
                     && j.root_seq == root
-                    && j.bot_id == from
+                    && j.seat_id == from
             })
         {
             return Ok(());
@@ -630,7 +630,7 @@ impl RoomEdit<'_> {
             .filter(|m| m.root_seq.unwrap_or(m.seq) == root)
         {
             if row.turns.iter().any(|t| {
-                t.bot_id == from
+                t.seat_id == from
                     && matches!(
                         t.status,
                         BotGroupTurnStatus::Running | BotGroupTurnStatus::Waiting
@@ -639,11 +639,11 @@ impl RoomEdit<'_> {
                 return Ok(());
             }
             if let Some(Notice::PeerResults {
-                bot_id,
+                seat_id,
                 request_ids,
                 ..
             }) = &row.notice
-                && bot_id == from
+                && seat_id == from
             {
                 for id in request_ids {
                     delivered.entry(id).or_insert(
@@ -656,7 +656,7 @@ impl RoomEdit<'_> {
             let Some(view) = &row.request_view else {
                 continue;
             };
-            if !matches!(&row.author, BotGroupAuthor::Bot { bot_id, .. } if bot_id == from)
+            if !matches!(&row.author, BotGroupAuthor::Seat { seat_id, .. } if seat_id == from)
                 || view.status == Status::Canceled
                 || delivered.get(&row.id).is_some_and(|&event| {
                     row.turns
@@ -695,7 +695,7 @@ impl RoomEdit<'_> {
             let name = request
                 .turns
                 .first()
-                .map(|t| t.bot_name.as_str())
+                .map(|t| t.seat_name.as_str())
                 .or(request.to.as_deref())
                 .unwrap_or_default();
             text.push_str(&format!("\n- {kind} · {name} · {label}：{result}"));
@@ -708,8 +708,8 @@ impl RoomEdit<'_> {
         let mut row = self.row(Some(root), text)?;
         row.refs = refs;
         row.notice = Some(Notice::PeerResults {
-            bot_id: from.to_owned(),
-            bot_name: self.bots[from].name.clone(),
+            seat_id: from.to_owned(),
+            seat_name: self.bots[from].name.clone(),
             request_ids,
         });
         self.wake(from, row)
@@ -717,7 +717,7 @@ impl RoomEdit<'_> {
 
     fn group_action(&mut self, job: &QueuedTurnJob, action: GroupAction) -> BotResult<Value> {
         if self
-            .member(&job.bot_id)
+            .member(&job.seat_id)
             .is_none_or(|m| m.session_id != job.session_id)
             || lock(&self.server.bot_groups.active)
                 .get(&job.session_id)
@@ -727,7 +727,7 @@ impl RoomEdit<'_> {
                 })
             || self
                 .bots
-                .get(job.bot_id.as_str())
+                .get(job.seat_id.as_str())
                 .is_none_or(|bot| bot.paused)
         {
             return Err(BotError::invalid(NOT_IN_TURN));
@@ -763,12 +763,12 @@ impl RoomEdit<'_> {
         let mut refs = resolve_group_refs(&self.rows, &post.text, &post.refs);
         let (root, reported) = self.post_origin(job, post.intent, &mut refs)?;
         let mut row = self.row(Some(root), post.text)?;
-        row.author = self.author(&job.bot_id, &self.bots[job.bot_id.as_str()].name);
+        row.author = self.author(&job.seat_id, &self.bots[job.seat_id.as_str()].name);
         row.intent = post.intent;
         row.refs = refs;
         let index = self.rows.len();
         if let Some(to) = post.to {
-            self.post_request(&job.bot_id, &to, root, row)?;
+            self.post_request(&job.seat_id, &to, root, row)?;
         } else {
             self.append(row);
         }
@@ -788,7 +788,7 @@ impl RoomEdit<'_> {
         refs: &mut Vec<u64>,
     ) -> BotResult<(u64, Option<usize>)> {
         if matches!(intent, Some(Intent::Done | Intent::Blocked)) {
-            let index = self.reported_request(&job.bot_id, refs)?;
+            let index = self.reported_request(&job.seat_id, refs)?;
             let request = &self.rows[index];
             return Ok((request.root_seq.unwrap_or(request.seq), Some(index)));
         }
@@ -800,7 +800,7 @@ impl RoomEdit<'_> {
         Ok((job.root_seq, None))
     }
 
-    fn reported_request(&self, bot_id: &str, refs: &[u64]) -> BotResult<usize> {
+    fn reported_request(&self, seat_id: &str, refs: &[u64]) -> BotResult<usize> {
         let mut reported = None;
         for (i, row) in self
             .rows
@@ -811,7 +811,7 @@ impl RoomEdit<'_> {
             let Some(view) = &row.request_view else {
                 continue;
             };
-            if row.to.as_deref() != Some(bot_id) {
+            if row.to.as_deref() != Some(seat_id) {
                 return Err(BotError::invalid("只能回报交给你的请求"));
             }
             if view.status != Status::Open && row.request_stop.is_none() {
@@ -824,7 +824,7 @@ impl RoomEdit<'_> {
 
     fn post_request(
         &mut self,
-        bot_id: &str,
+        seat_id: &str,
         to: &str,
         root: u64,
         mut row: BotGroupMessage,
@@ -833,10 +833,10 @@ impl RoomEdit<'_> {
         let target = self
             .members
             .iter()
-            .filter_map(|m| self.bots.get(m.bot_id.as_str()).copied())
+            .filter_map(|m| self.bots.get(m.seat_id.as_str()).copied())
             .find(|b| b.id == to || b.name == to)
             .ok_or_else(|| BotError::invalid("对方不在本房间"))?;
-        if target.id == bot_id {
+        if target.id == seat_id {
             return Err(BotError::invalid("不能向自己提问或交办"));
         }
         if !self.available(&target.id, root) {
@@ -898,7 +898,7 @@ impl RoomEdit<'_> {
 pub(super) async fn stop(server: &Arc<Server>, params: Value) -> Reply {
     let p: BotGroupStopParams = parse(params)?;
     let (group, ()) = edit_room(server, p.group_id, p.thread_id, true, move |room| {
-        room.stop(p.bot_id.as_deref())
+        room.stop(p.seat_id.as_deref())
     })
     .await?;
     value(group)
@@ -944,7 +944,7 @@ impl RoomEdit<'_> {
     fn record_late_result(
         &mut self,
         job: &QueuedTurnJob,
-        bot_name: &str,
+        seat_name: &str,
         intent: Intent,
         text: String,
     ) -> BotResult<()> {
@@ -955,7 +955,7 @@ impl RoomEdit<'_> {
             .find(|m| &m.id == id && m.request_stop.is_some())
         {
             let mut row = self.row(Some(job.root_seq), text)?;
-            row.author = self.author(&job.bot_id, bot_name);
+            row.author = self.author(&job.seat_id, seat_name);
             row.intent = Some(intent);
             row.refs.push(request.seq);
             self.append(row);
@@ -983,7 +983,7 @@ impl RoomEdit<'_> {
         let handoffs = resolve_allowed_handoffs(
             status == BotGroupTurnStatus::Completed,
             &reply,
-            &job.bot_id,
+            &job.seat_id,
             job.root_seq,
             &self.members,
             &self.bots,
@@ -995,7 +995,7 @@ impl RoomEdit<'_> {
             turn,
             status,
             &reply,
-            handoffs.iter().map(|h| h.bot_id.clone()).collect(),
+            handoffs.iter().map(|h| h.seat_id.clone()).collect(),
             self.group.event_seq + 1,
         ) else {
             return Ok(());
@@ -1003,7 +1003,7 @@ impl RoomEdit<'_> {
         assign_group_turn_seq(&mut self.rows, i, turn_index)?;
         self.save(i);
         let row = &self.rows[i];
-        let name = row.turns[turn_index].bot_name.clone();
+        let name = row.turns[turn_index].seat_name.clone();
         let source_seq = row.turns[turn_index].seq;
         let show_latest = row.intent.is_none() && row.notice.is_none();
         sync_member_cursor_and_room_latest(
@@ -1024,16 +1024,16 @@ impl RoomEdit<'_> {
             return Ok(());
         };
         for target in handoffs {
-            let bot = self.bots[target.bot_id.as_str()];
+            let bot = self.bots[target.seat_id.as_str()];
             let mut relay = self.row(Some(job.root_seq), format!("{name} 点名 {}", bot.name))?;
             relay.id = format!("handoff:{}:{}", job.operation_id, bot.id);
-            relay.author = self.author(&job.bot_id, &name);
+            relay.author = self.author(&job.seat_id, &name);
             relay.refs.push(source_seq);
             relay.handoff_from = Some(BotGroupHandoffSource {
-                bot_id: job.bot_id.clone(),
-                bot_name: name.clone(),
-                target_bot_id: bot.id.clone(),
-                target_bot_name: bot.name.clone(),
+                seat_id: job.seat_id.clone(),
+                seat_name: name.clone(),
+                target_seat_id: bot.id.clone(),
+                target_seat_name: bot.name.clone(),
                 mention_offset: Some(target.mention_byte_offset),
             });
             self.wake(&bot.id, relay)?;
@@ -1117,7 +1117,7 @@ pub(super) async fn end_job(
                 turn.completed_at = Some(tiechui_session::now_ms());
                 room.save(i);
             } else if let Some(text) = error {
-                let name = turn.bot_name.clone();
+                let name = turn.seat_name.clone();
                 room.record_late_result(&job, &name, Intent::Blocked, text)?;
             }
             room.reconcile_requests(Some(&job))

@@ -147,7 +147,7 @@ async fn task_group(client: &mut TestClient) -> (BotRecord, BotGroupRecord) {
         .call_ok(
             "bots/groups/create",
             json!({
-                "name": "发布群", "member_bot_ids": [bots[0].id, bots[1].id, bots[2].id]
+                "name": "发布群", "resident_seat_ids": [bots[0].id, bots[1].id, bots[2].id]
             }),
         )
         .await;
@@ -338,7 +338,7 @@ async fn audience_group(client: &mut TestClient) -> (BotGroupRecord, BotRecord, 
     let group = client
         .call_ok(
             "bots/groups/create",
-            json!({ "name": "评审", "member_bot_ids": [dev.id, qa.id] }),
+            json!({ "name": "评审", "resident_seat_ids": [dev.id, qa.id] }),
         )
         .await;
     (group, dev, qa)
@@ -377,7 +377,7 @@ async fn bot_groups_pasted_text_preview_send_and_reply_handoffs() {
         .await;
     assert_eq!(sent.message.text, text);
     assert_eq!(sent.message.turns.len(), 1);
-    assert_eq!(sent.message.turns[0].bot_id, dev.id);
+    assert_eq!(sent.message.turns[0].seat_id, dev.id);
     assert!(sent.message.mention_spans.is_empty());
     assert_eq!(sent.group.latest.unwrap().text, "看下日志");
     wait_group_settled(&mut client, &group.id, None).await;
@@ -413,7 +413,7 @@ async fn bot_groups_pasted_text_preview_send_and_reply_handoffs() {
         )
         .await;
     assert_eq!(sent.message.turns.len(), 1);
-    assert_eq!(sent.message.turns[0].bot_id, qa.id);
+    assert_eq!(sent.message.turns[0].seat_id, qa.id);
     assert_eq!(sent.message.mention_spans.len(), 1);
     wait_group_settled(&mut client, &group.id, None).await;
     client.close().await;
@@ -533,7 +533,7 @@ models = [
     let group: BotGroupRecord = client
         .call_ok(
             "bots/groups/create",
-            json!({ "name": "评审", "member_bot_ids": ids }),
+            json!({ "name": "评审", "resident_seat_ids": ids }),
         )
         .await;
     let sent: BotGroupSendResult = client
@@ -557,11 +557,11 @@ models = [
     let root = &read.messages[0];
     let relay = &read.messages[1];
     assert_eq!(root.turns.len(), 2);
-    assert_eq!(root.turns[0].bot_name, "开发");
-    assert_eq!(root.turns[1].bot_name, "产品");
+    assert_eq!(root.turns[0].seat_name, "开发");
+    assert_eq!(root.turns[1].seat_name, "产品");
     assert_eq!(relay.root_message_id.as_ref(), Some(&sent.message.id));
     assert_eq!(relay.turns.len(), 1);
-    assert_eq!(relay.turns[0].bot_name, "测试");
+    assert_eq!(relay.turns[0].seat_name, "测试");
     for turn in root.turns.iter().chain(&relay.turns) {
         let items = &turn.frozen_turn.as_ref().unwrap().items;
         let content = items
@@ -783,7 +783,12 @@ async fn bot_groups_send_rejects_invalid_then_changed_audience_without_writes() 
             "content": [{ "kind": "text", "text": "帮看下" }]
         }))
         .await;
-    let woken: Vec<_> = sent.message.turns.iter().map(|turn| &turn.bot_id).collect();
+    let woken: Vec<_> = sent
+        .message
+        .turns
+        .iter()
+        .map(|turn| &turn.seat_id)
+        .collect();
     assert_eq!(woken, [&dev.id, &qa.id]);
     wait_group_settled(&mut client, &group.id, None).await;
     assert_eq!(mock.received_requests().await.unwrap().len(), 2);
@@ -810,7 +815,7 @@ async fn bot_groups_send_replays_before_validation_and_accepts_legacy_senders() 
         )
         .await;
     assert_eq!(sent.message.turns.len(), 1);
-    assert_eq!(sent.message.turns[0].bot_id, qa.id);
+    assert_eq!(sent.message.turns[0].seat_id, qa.id);
     wait_group_settled(&mut client, &group.id, None).await;
     let original: BotGroupReadResult = client
         .call_ok("bots/groups/read", json!({ "group_id": group.id }))
@@ -916,14 +921,14 @@ async fn bot_groups_handoff_chain_silent_history_threads_revocation_and_doctor()
             "bots/groups/create",
             json!({
                 "name": "核心架构群",
-                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_obs.id]
+                "resident_seat_ids": [bot_arch.id, bot_sec.id, bot_obs.id]
             }),
         )
         .await;
     assert_eq!(
         group.reply_mode,
-        BotGroupReplyMode::Bot {
-            bot_id: bot_arch.id.clone()
+        BotGroupReplyMode::Seat {
+            seat_id: bot_arch.id.clone()
         }
     );
 
@@ -949,7 +954,7 @@ async fn bot_groups_handoff_chain_silent_history_threads_revocation_and_doctor()
         )
         .await;
     assert_eq!(sent1.message.turns.len(), 1);
-    assert_eq!(sent1.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(sent1.message.turns[0].seat_id, bot_arch.id);
 
     wait_group_settled(&mut client, &group.id, None).await;
 
@@ -1066,7 +1071,7 @@ async fn bot_groups_handoff_chain_silent_history_threads_revocation_and_doctor()
             "bots/groups/update",
             json!({
                 "group_id": group.id,
-                "member_bot_ids": [bot_sec.id, bot_obs.id]
+                "resident_seat_ids": [bot_sec.id, bot_obs.id]
             }),
         )
         .await;
@@ -1189,14 +1194,14 @@ async fn bot_groups_follow_default_permission_mode_and_external_model_normalizat
             "bots/groups/create",
             json!({
                 "name": "默认权限验证群",
-                "member_bot_ids": [bot_default.id, bot_peer.id]
+                "resident_seat_ids": [bot_default.id, bot_peer.id]
             }),
         )
         .await;
     let initial_peer_sid = group
         .members
         .iter()
-        .find(|m| m.bot_id == bot_peer.id)
+        .find(|m| m.seat_id == bot_peer.id)
         .unwrap()
         .session_id
         .clone();
@@ -1300,7 +1305,7 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
             "bots/groups/create",
             json!({
                 "name": "双人审批群",
-                "member_bot_ids": [bot_a.id, bot_b.id],
+                "resident_seat_ids": [bot_a.id, bot_b.id],
                 "reply_mode": { "kind": "all" }
             }),
         )
@@ -1336,7 +1341,7 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
                 .member_live
                 .iter()
                 .any(|member| member.thread_id.is_none()
-                    && member.bot_id == bot.id
+                    && member.seat_id == bot.id
                     && member.status == LiveState::Waiting)
         );
     }
@@ -1344,7 +1349,7 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
     let wm_a = waiting_group
         .waiting_members
         .iter()
-        .find(|w| w.bot_id == bot_a.id)
+        .find(|w| w.seat_id == bot_a.id)
         .unwrap();
     let snap_a: Snapshot = client
         .call_ok("session/open", json!({ "path": wm_a.session_path }))
@@ -1365,7 +1370,7 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
             "bots/groups/stop",
             json!({
                 "group_id": group.id,
-                "bot_id": bot_b.id
+                "seat_id": bot_b.id
             }),
         )
         .await;
@@ -1394,12 +1399,12 @@ async fn bot_groups_concurrent_approvals_and_atomic_stop() {
     let turn_a = final_read.messages[0]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_a.id)
+        .find(|t| t.seat_id == bot_a.id)
         .unwrap();
     let turn_b = final_read.messages[0]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_b.id)
+        .find(|t| t.seat_id == bot_b.id)
         .unwrap();
     assert_eq!(turn_a.status, BotGroupTurnStatus::Completed);
     assert_eq!(turn_b.status, BotGroupTurnStatus::Interrupted);
@@ -1477,7 +1482,7 @@ async fn bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload() {
             "bots/groups/create",
             json!({
                 "name": "点名边界测试群",
-                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_obs.id],
+                "resident_seat_ids": [bot_arch.id, bot_sec.id, bot_obs.id],
                 "reply_mode": { "kind": "mentions" }
             }),
         )
@@ -1509,7 +1514,7 @@ async fn bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload() {
     let sent_spans = send_val["message"]["mention_spans"].as_array().unwrap();
     assert_eq!(sent_spans.len(), 1, "send_val={send_val}");
     assert_eq!(sent_spans[0]["kind"], "member");
-    assert_eq!(sent_spans[0]["bot_id"], bot_arch.id);
+    assert_eq!(sent_spans[0]["seat_id"], bot_arch.id);
     let s0 = sent_spans[0]["start"].as_u64().unwrap() as usize;
     let e0 = sent_spans[0]["end"].as_u64().unwrap() as usize;
     assert_eq!(slice_utf16(boundary_text, s0, e0), "@架构师");
@@ -1564,7 +1569,7 @@ async fn bot_groups_mention_spans_utf16_boundaries_relay_and_history_reload() {
     let reply_spans = arch_turn["mention_spans"].as_array().unwrap();
     assert_eq!(reply_spans.len(), 1, "arch_turn={arch_turn}");
     assert_eq!(reply_spans[0]["kind"], "member");
-    assert_eq!(reply_spans[0]["bot_id"], bot_sec.id);
+    assert_eq!(reply_spans[0]["seat_id"], bot_sec.id);
     let rs = reply_spans[0]["start"].as_u64().unwrap() as usize;
     let re = reply_spans[0]["end"].as_u64().unwrap() as usize;
     assert_eq!(slice_utf16(reply_text, rs, re), "@安全审计");
@@ -1621,7 +1626,7 @@ async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members(
             "bots/groups/create",
             json!({
                 "name": "点名不变量验证群",
-                "member_bot_ids": [bot_arch.id, bot_sec.id, bot_paused.id],
+                "resident_seat_ids": [bot_arch.id, bot_sec.id, bot_paused.id],
                 "reply_mode": { "kind": "mentions" }
             }),
         )
@@ -1657,7 +1662,7 @@ async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members(
         )
         .await;
     assert_eq!(arch_send.message.turns.len(), 1);
-    assert_eq!(arch_send.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(arch_send.message.turns[0].seat_id, bot_arch.id);
     assert_eq!(arch_send.message.mention_spans.len(), 1);
     wait_group_settled(&mut client, &group.id, None).await;
 
@@ -1672,7 +1677,7 @@ async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members(
         )
         .await;
     assert_eq!(mixed_send.message.turns.len(), 1);
-    assert_eq!(mixed_send.message.turns[0].bot_id, bot_arch.id);
+    assert_eq!(mixed_send.message.turns[0].seat_id, bot_arch.id);
     assert_eq!(mixed_send.message.mention_spans.len(), 1);
     wait_group_settled(&mut client, &group.id, None).await;
 
@@ -1715,8 +1720,12 @@ async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members(
     let m1 = &reread.messages[1];
     assert_eq!(m1.mention_spans.len(), 1);
     match &m1.mention_spans[0] {
-        tiechui_protocol::app::BotGroupMentionSpan::Member { start, end, bot_id } => {
-            assert_eq!(bot_id, &bot_arch.id);
+        tiechui_protocol::app::BotGroupMentionSpan::Member {
+            start,
+            end,
+            seat_id,
+        } => {
+            assert_eq!(seat_id, &bot_arch.id);
             assert_eq!(slice_utf16(msg_old_name_text, *start, *end), "@旧架构");
         }
         other => panic!("expected member span, got {other:?}"),
@@ -1727,8 +1736,12 @@ async fn bot_groups_mention_spans_align_with_paused_stopped_and_renamed_members(
     let m2 = &reread.messages[2];
     assert_eq!(m2.mention_spans.len(), 1);
     match &m2.mention_spans[0] {
-        tiechui_protocol::app::BotGroupMentionSpan::Member { start, end, bot_id } => {
-            assert_eq!(bot_id, &bot_arch.id);
+        tiechui_protocol::app::BotGroupMentionSpan::Member {
+            start,
+            end,
+            seat_id,
+        } => {
+            assert_eq!(seat_id, &bot_arch.id);
             assert_eq!(slice_utf16(mixed_text, *start, *end), "@旧架构");
         }
         other => panic!("expected member span, got {other:?}"),
@@ -1835,7 +1848,7 @@ async fn wait_waiting_member(
         if let Some(wm) = listed
             .into_iter()
             .find(|g| g.id == group_id)
-            .and_then(|g| g.waiting_members.into_iter().find(|w| w.bot_id == bot_id))
+            .and_then(|g| g.waiting_members.into_iter().find(|w| w.seat_id == bot_id))
         {
             return wm;
         }
@@ -1882,7 +1895,7 @@ async fn bot_groups_stop_publishes_the_cancellation_and_interruption_together() 
     let _: Value = client
         .call_ok(
             "bots/update",
-            json!({"bot_id":group.members[0].bot_id,"permission_mode":"yolo"}),
+            json!({"bot_id":group.members[0].seat_id,"permission_mode":"yolo"}),
         )
         .await;
     let _: Value = client
@@ -1945,7 +1958,7 @@ async fn bot_groups_builtin_mcp_posts_and_reads_only_in_the_member_turn() {
     let _: Value = client
         .call_ok(
             "bots/update",
-            json!({"bot_id":group.members[0].bot_id,"paused":true}),
+            json!({"bot_id":group.members[0].seat_id,"paused":true}),
         )
         .await;
     let params = json!({"group_id":group.id});
@@ -1960,7 +1973,7 @@ async fn bot_groups_builtin_mcp_posts_and_reads_only_in_the_member_turn() {
     let session_id = client
         .wait_matching("waiting member turn", |msg| {
             let turn = &msg["params"]["event"]["message"]["turns"][0];
-            (turn["bot_id"] == bot.id && turn["status"] == "waiting")
+            (turn["seat_id"] == bot.id && turn["status"] == "waiting")
                 .then(|| turn["session_id"].as_str().unwrap().to_owned())
         })
         .await;
@@ -2036,9 +2049,9 @@ async fn bot_groups_builtin_mcp_posts_and_reads_only_in_the_member_turn() {
     assert_eq!(read.messages[1].refs, [1]);
     assert_eq!(
         read.messages[1].author,
-        tiechui_protocol::app::BotGroupAuthor::Bot {
-            bot_id: bot.id,
-            bot_name: bot.name,
+        tiechui_protocol::app::BotGroupAuthor::Seat {
+            seat_id: bot.id,
+            seat_name: bot.name,
             avatar: bot.avatar,
         }
     );
@@ -2092,7 +2105,7 @@ async fn bot_groups_retry_failed_turn_in_place_after_model_fix_and_clear_to_defa
             "bots/groups/create",
             json!({
                 "name": "失败重试验证群",
-                "member_bot_ids": [bot_a.id, bot_b.id, bot_c.id],
+                "resident_seat_ids": [bot_a.id, bot_b.id, bot_c.id],
                 "reply_mode": { "kind": "all" }
             }),
         )
@@ -2115,9 +2128,9 @@ async fn bot_groups_retry_failed_turn_in_place_after_model_fix_and_clear_to_defa
         .await;
     assert_eq!(after_fail.messages.len(), 1);
     let msg0 = &after_fail.messages[0];
-    let fail_a = msg0.turns.iter().find(|t| t.bot_id == bot_a.id).unwrap();
-    let ok_b = msg0.turns.iter().find(|t| t.bot_id == bot_b.id).unwrap();
-    let fail_c = msg0.turns.iter().find(|t| t.bot_id == bot_c.id).unwrap();
+    let fail_a = msg0.turns.iter().find(|t| t.seat_id == bot_a.id).unwrap();
+    let ok_b = msg0.turns.iter().find(|t| t.seat_id == bot_b.id).unwrap();
+    let fail_c = msg0.turns.iter().find(|t| t.seat_id == bot_c.id).unwrap();
 
     assert_eq!(ok_b.status, BotGroupTurnStatus::Completed);
     assert_eq!(ok_b.reply.as_deref(), Some("乙已完成核对"));
@@ -2166,7 +2179,7 @@ async fn bot_groups_retry_failed_turn_in_place_after_model_fix_and_clear_to_defa
         .await;
     assert_eq!(retry_a.turn.operation_id, fail_a.operation_id);
     assert_eq!(retry_a.turn.status, BotGroupTurnStatus::Queued);
-    assert_eq!(retry_a.turn.bot_name, "修复后甲");
+    assert_eq!(retry_a.turn.seat_name, "修复后甲");
     assert_eq!(retry_a.turn.model.as_deref(), Some("fixture/m1"));
     assert!(retry_a.turn.error.is_none());
     assert!(retry_a.turn.reply.is_none());
@@ -2406,7 +2419,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
             "bots/groups/create",
             json!({
                 "name": "中断重试验证群",
-                "member_bot_ids": [bot_a.id, bot_b.id],
+                "resident_seat_ids": [bot_a.id, bot_b.id],
                 "reply_mode": { "kind": "all" }
             }),
         )
@@ -2431,7 +2444,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
         if r.messages[0]
             .turns
             .iter()
-            .any(|t| t.bot_id == bot_b.id && t.status == BotGroupTurnStatus::Completed)
+            .any(|t| t.seat_id == bot_b.id && t.status == BotGroupTurnStatus::Completed)
         {
             break;
         }
@@ -2447,7 +2460,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
     let member_a = stopped_group
         .members
         .iter()
-        .find(|m| m.bot_id == bot_a.id)
+        .find(|m| m.seat_id == bot_a.id)
         .unwrap();
     assert!(member_a.stopped_through_seq >= 1);
 
@@ -2457,7 +2470,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
     let turn_a = after_stop.messages[0]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_a.id)
+        .find(|t| t.seat_id == bot_a.id)
         .unwrap();
     assert_eq!(turn_a.status, BotGroupTurnStatus::Interrupted);
     assert!(turn_a.completed_at.is_some());
@@ -2474,7 +2487,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
     let _: BotGroupRecord = client
         .call_ok(
             "bots/groups/stop",
-            json!({ "group_id": group.id, "bot_id": bot_a.id }),
+            json!({ "group_id": group.id, "seat_id": bot_a.id }),
         )
         .await;
     wait_group_settled(&mut client, &group.id, None).await;
@@ -2533,7 +2546,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
     let op_a_m2 = read_m2.messages[1]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_a.id)
+        .find(|t| t.seat_id == bot_a.id)
         .unwrap()
         .operation_id
         .clone();
@@ -2549,7 +2562,7 @@ async fn bot_groups_retry_interrupted_turn_and_stop_again_after_retry() {
     let _: BotGroupRecord = client
         .call_ok(
             "bots/groups/stop",
-            json!({ "group_id": group.id, "bot_id": bot_b.id }),
+            json!({ "group_id": group.id, "seat_id": bot_b.id }),
         )
         .await;
 
@@ -2646,7 +2659,7 @@ async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
             "bots/groups/create",
             json!({
                 "name": "重试校验群",
-                "member_bot_ids": [bot_a.id, bot_b.id, bot_c.id],
+                "resident_seat_ids": [bot_a.id, bot_b.id, bot_c.id],
                 "reply_mode": { "kind": "all" }
             }),
         )
@@ -2671,11 +2684,11 @@ async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
         let a_failed = r.messages[0]
             .turns
             .iter()
-            .any(|t| t.bot_id == bot_a.id && t.status == BotGroupTurnStatus::Failed);
+            .any(|t| t.seat_id == bot_a.id && t.status == BotGroupTurnStatus::Failed);
         let b_done = r.messages[0]
             .turns
             .iter()
-            .any(|t| t.bot_id == bot_b.id && t.status == BotGroupTurnStatus::Completed);
+            .any(|t| t.seat_id == bot_b.id && t.status == BotGroupTurnStatus::Completed);
         if a_failed && b_done {
             break r;
         }
@@ -2686,21 +2699,21 @@ async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
     let op_a = mid_read.messages[0]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_a.id)
+        .find(|t| t.seat_id == bot_a.id)
         .unwrap()
         .operation_id
         .clone();
     let op_b = mid_read.messages[0]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_b.id)
+        .find(|t| t.seat_id == bot_b.id)
         .unwrap()
         .operation_id
         .clone();
     let op_c = mid_read.messages[0]
         .turns
         .iter()
-        .find(|t| t.bot_id == bot_c.id)
+        .find(|t| t.seat_id == bot_c.id)
         .unwrap()
         .operation_id
         .clone();
@@ -2768,7 +2781,7 @@ async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
     let _: BotGroupRecord = client
         .call_ok(
             "bots/groups/stop",
-            json!({ "group_id": group.id, "bot_id": bot_c.id }),
+            json!({ "group_id": group.id, "seat_id": bot_c.id }),
         )
         .await;
     wait_group_settled(&mut client, &group.id, None).await;
@@ -2802,7 +2815,7 @@ async fn bot_groups_retry_turn_rejects_invalid_states_and_disabled_bots() {
             "bots/groups/update",
             json!({
                 "group_id": group.id,
-                "member_bot_ids": [bot_a.id, bot_b.id]
+                "resident_seat_ids": [bot_a.id, bot_b.id]
             }),
         )
         .await;
@@ -2886,8 +2899,8 @@ async fn bot_groups_retry_failed_ask_reopens_and_delivers_result() {
             "bots/groups/create",
             json!({
                 "name": "请求重试验证群",
-                "member_bot_ids": [bot_a.id, bot_b.id],
-                "reply_mode": { "kind": "bot", "bot_id": bot_a.id }
+                "resident_seat_ids": [bot_a.id, bot_b.id],
+                "reply_mode": { "kind": "seat", "seat_id": bot_a.id }
             }),
         )
         .await;
@@ -2916,7 +2929,7 @@ async fn bot_groups_retry_failed_ask_reopens_and_delivers_result() {
         BotGroupRequestStatus::Blocked
     );
     let fail_turn = &req_msg.turns[0];
-    assert_eq!(fail_turn.bot_id, bot_b.id);
+    assert_eq!(fail_turn.seat_id, bot_b.id);
     assert_eq!(fail_turn.status, BotGroupTurnStatus::Failed);
     assert!(fail_turn.completed_at.is_some());
 
@@ -2965,7 +2978,7 @@ async fn bot_groups_retry_failed_ask_reopens_and_delivers_result() {
                 && m.refs == [updated_req_msg.turns[0].seq.unwrap()]
                 && m.text.contains("端口确认为 8443")
                 && m.turns.iter().any(|t| {
-                    t.bot_id == bot_a.id
+                    t.seat_id == bot_a.id
                         && t.status == BotGroupTurnStatus::Completed
                         && t.reply.as_deref() == Some("汇总：乙确认端口为 8443。")
                 })

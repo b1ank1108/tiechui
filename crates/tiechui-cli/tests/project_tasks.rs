@@ -669,7 +669,7 @@ async fn task_credential_external_project_and_bot_sessions_loopback_cli_scope_gu
         client
             .ok(
                 "bots/groups/create",
-                json!({ "name": "外部群聊", "member_bot_ids": [bot.id, peer_bot.id] }),
+                json!({ "name": "外部群聊", "resident_seat_ids": [bot.id, peer_bot.id] }),
             )
             .await,
     )
