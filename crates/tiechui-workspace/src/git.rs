@@ -677,6 +677,31 @@ pub fn run_with_env(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> 
     run_with_checkout_check(root, op, env, |_| Ok(()))
 }
 
+fn acquire_git_op_guard<'a>(
+    mutex: &'a std::sync::Mutex<()>,
+    checkout: &Path,
+    op: &GitOp,
+    env: &BTreeMap<String, String>,
+    check_sessions: impl FnOnce(&Path) -> Result<()>,
+) -> Result<std::sync::MutexGuard<'a, ()>> {
+    if matches!(op, GitOp::Checkout { .. } | GitOp::CheckoutCommit { .. }) {
+        let guard = match mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return fail("另一个 Git 操作正在进行，无法切换分支"),
+        };
+        let create = matches!(op, GitOp::Checkout { create: true, .. });
+        check_checkout_status(checkout, create, env)?;
+        check_sessions(checkout)?;
+        return Ok(guard);
+    }
+    let guard = lock(mutex);
+    if matches!(op, GitOp::CherryPick { .. } | GitOp::Revert { .. }) {
+        check_sessions(checkout)?;
+    }
+    Ok(guard)
+}
+
 /// Checks live sessions at the checkout root under the same lock as the switch.
 pub fn run_with_checkout_check(
     root: &Path,
@@ -693,19 +718,7 @@ pub fn run_with_checkout_check(
     let top = git(root, &["rev-parse", "--show-toplevel"], env)?;
     let checkout = Path::new(top.trim_end_matches(['\r', '\n'])).canonicalize()?;
     let mutex = worktree::process_mutex(&win_path::path_key(&checkout));
-    let _guard = if matches!(op, GitOp::Checkout { .. } | GitOp::CheckoutCommit { .. }) {
-        let guard = match mutex.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return fail("另一个 Git 操作正在进行，无法切换分支"),
-        };
-        let create = matches!(op, GitOp::Checkout { create: true, .. });
-        check_checkout_status(&checkout, create, env)?;
-        check_sessions(&checkout)?;
-        guard
-    } else {
-        lock(&mutex)
-    };
+    let _guard = acquire_git_op_guard(&mutex, &checkout, op, env, check_sessions)?;
     run(root, op, env)
 }
 

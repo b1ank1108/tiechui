@@ -337,44 +337,53 @@ pub fn directories(home: &Path, cwd: &Path) -> Vec<(PathBuf, bool)> {
     directories
 }
 
+fn split_quoted_yaml_key(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let quote = bytes[0];
+    let mut escaped = false;
+    let mut idx = 1;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if quote == b'"' {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                break;
+            }
+        } else if b == b'\'' {
+            if bytes.get(idx + 1) == Some(&b'\'') {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        idx += 1;
+    }
+    if idx >= bytes.len() {
+        return None;
+    }
+    let end_quote = idx + 1;
+    let rest = &bytes[end_quote..];
+    let ws = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    (rest.get(ws) == Some(&b':')).then_some(&line[..end_quote])
+}
+
 fn split_yaml_mapping_key(line: &str) -> Option<&str> {
     if line.is_empty() || line.starts_with([' ', '\t', '-', '#']) {
         return None;
     }
     let bytes = line.as_bytes();
+    if bytes[0] == b'?' && bytes.get(1).is_none_or(|next| next.is_ascii_whitespace()) {
+        let key = line[1..].trim();
+        return (!key.is_empty()).then_some(key);
+    }
     if matches!(bytes[0], b'"' | b'\'') {
-        let quote = bytes[0];
-        let mut escaped = false;
-        let mut idx = 1;
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if quote == b'"' {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    break;
-                }
-            } else if b == b'\'' {
-                if bytes.get(idx + 1) == Some(&b'\'') {
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            idx += 1;
-        }
-        if idx >= bytes.len() {
-            return None;
-        }
-        let end_quote = idx + 1;
-        let rest = &bytes[end_quote..];
-        let ws = rest
-            .iter()
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        return (rest.get(ws) == Some(&b':')).then_some(&line[..end_quote]);
+        return split_quoted_yaml_key(line);
     }
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b':'
@@ -389,14 +398,83 @@ fn split_yaml_mapping_key(line: &str) -> Option<&str> {
     None
 }
 
-fn top_level_frontmatter_key(line: &str) -> Option<String> {
-    let raw = split_yaml_mapping_key(line)?;
+fn is_explicit_key_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.first() == Some(&b'?') && bytes.get(1).is_none_or(|next| next.is_ascii_whitespace())
+}
+
+fn is_explicit_value_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.first() == Some(&b':') && bytes.get(1).is_none_or(|next| next.is_ascii_whitespace())
+}
+
+fn decode_yaml_key(raw: &str) -> String {
     if let Ok(docs) = YamlOwned::load_from_str(raw)
         && let Some(key) = docs.first().and_then(YamlOwned::as_str)
     {
-        return Some(key.to_owned());
+        return key.to_owned();
     }
-    Some(raw.to_owned())
+    raw.to_owned()
+}
+
+fn top_level_frontmatter_key(line: &str) -> Option<String> {
+    split_yaml_mapping_key(line).map(decode_yaml_key)
+}
+
+#[derive(Default)]
+struct FrontmatterRetainer<'a> {
+    out: String,
+    kept: bool,
+    pending_explicit: Vec<&'a str>,
+}
+
+impl<'a> FrontmatterRetainer<'a> {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            kept: true,
+            pending_explicit: Vec::new(),
+        }
+    }
+
+    fn push_line(&mut self, line: &'a str) {
+        if !self.pending_explicit.is_empty() {
+            self.finish_pending_explicit(line);
+            return;
+        }
+        if is_explicit_key_line(line) && line[1..].trim().is_empty() {
+            self.pending_explicit.push(line);
+            return;
+        }
+        if let Some(key) = top_level_frontmatter_key(line) {
+            self.kept = !MANAGED_KEYS.contains(&key.as_str());
+        } else if is_explicit_value_line(line) {
+            // Continuation of the preceding explicit key entry; preserve `self.kept`.
+        }
+        if self.kept || line.starts_with('#') {
+            self.out.push_str(line);
+            self.out.push('\n');
+        }
+    }
+
+    fn finish_pending_explicit(&mut self, line: &'a str) {
+        if line.starts_with('#') || line.trim().is_empty() {
+            self.pending_explicit.push(line);
+            return;
+        }
+        let key = decode_yaml_key(line.trim());
+        self.kept = !MANAGED_KEYS.contains(&key.as_str());
+        if self.kept {
+            for saved in self.pending_explicit.drain(..) {
+                self.out.push_str(saved);
+                self.out.push('\n');
+            }
+            self.out.push_str(line);
+            self.out.push('\n');
+        } else {
+            self.pending_explicit.clear();
+        }
+    }
 }
 
 fn retained_frontmatter(existing: &str) -> String {
@@ -407,19 +485,11 @@ fn retained_frontmatter(existing: &str) -> String {
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---"))
         .map_or("", |(header, _)| header);
-    let mut out = String::new();
-    let mut kept = true;
+    let mut retainer = FrontmatterRetainer::new();
     for line in header.lines() {
-        let is_comment = line.starts_with('#');
-        if let Some(key) = top_level_frontmatter_key(line) {
-            kept = !MANAGED_KEYS.contains(&key.as_str());
-        }
-        if kept || is_comment {
-            out.push_str(line);
-            out.push('\n');
-        }
+        retainer.push_line(line);
     }
-    out
+    retainer.out
 }
 
 /// A definition file with these fields; frontmatter keys other than `name`, `description`,

@@ -147,6 +147,79 @@ struct TrackedSubmission {
     error: Option<String>,
 }
 
+#[derive(Clone)]
+struct DeferredToolCacheEntry {
+    preview: Value,
+    total_bytes: u64,
+}
+
+#[derive(Clone)]
+struct ImageMetaCacheEntry {
+    byte_len: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+pub(super) struct DeferredPayloadBatch {
+    tool_outputs: Vec<(ItemId, Value, bool)>,
+    images: Vec<(ItemId, u32, String)>,
+}
+
+impl DeferredPayloadBatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.tool_outputs.is_empty() && self.images.is_empty()
+    }
+
+    pub(super) fn compute(self) -> ComputedDeferredPayloads {
+        let mut deferred_tool_outputs = Vec::new();
+        for (call_id, output, is_error) in self.tool_outputs {
+            let serialized_len = serde_json::to_vec(&output).map_or(0, |bytes| bytes.len());
+            if serialized_len > DEFER_OUTPUT_THRESHOLD_BYTES {
+                let preview = build_deferred_tool_output_preview(&output, is_error, serialized_len);
+                deferred_tool_outputs.push((
+                    call_id,
+                    Some(DeferredToolCacheEntry {
+                        preview,
+                        total_bytes: serialized_len as u64,
+                    }),
+                ));
+            } else {
+                deferred_tool_outputs.push((call_id, None));
+            }
+        }
+        let image_meta = self
+            .images
+            .into_iter()
+            .map(|(item_id, image_idx, data)| {
+                let (byte_len, width, height) = tiechui_tools::image::inspect_base64_image(&data);
+                (
+                    (item_id, image_idx),
+                    ImageMetaCacheEntry {
+                        byte_len,
+                        width,
+                        height,
+                    },
+                )
+            })
+            .collect();
+        ComputedDeferredPayloads {
+            deferred_tool_outputs,
+            image_meta,
+        }
+    }
+}
+
+pub(super) struct ComputedDeferredPayloads {
+    deferred_tool_outputs: Vec<(ItemId, Option<DeferredToolCacheEntry>)>,
+    image_meta: Vec<((ItemId, u32), ImageMetaCacheEntry)>,
+}
+
+#[derive(Default)]
+struct PayloadCache {
+    deferred_tool_outputs: HashMap<ItemId, Option<DeferredToolCacheEntry>>,
+    image_meta: HashMap<(ItemId, u32), ImageMetaCacheEntry>,
+}
+
 pub(super) struct Projection {
     pub seq: u64,
     pub items_revision: u64,
@@ -158,6 +231,7 @@ pub(super) struct Projection {
     instance_seq: u64,
     resume_gen: u64,
     replay: ReplayBuffer,
+    payload_cache: PayloadCache,
     #[cfg(feature = "workspace")]
     pub(super) github: Vec<Event>,
 }
@@ -181,6 +255,7 @@ impl Projection {
             instance_seq,
             resume_gen: 1,
             replay: ReplayBuffer::default(),
+            payload_cache: PayloadCache::default(),
             #[cfg(feature = "workspace")]
             github: Vec::new(),
         }
@@ -257,33 +332,11 @@ impl Projection {
             return true;
         }
         let mut external_states: HashMap<String, tiechui_protocol::SubagentState> = HashMap::new();
-        for ev in self.core.snapshot() {
-            match &ev.event {
-                EventKind::ThreadStarted { thread, .. } => {
-                    for turn in &thread.turns {
-                        for item in &turn.items {
-                            if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item)
-                            {
-                                external_states.insert(status.agent_id, status.state);
-                            }
-                        }
-                    }
-                }
-                EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
-                    for item in &turn.items {
-                        if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
-                            external_states.insert(status.agent_id, status.state);
-                        }
-                    }
-                }
-                EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
-                    if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
-                        external_states.insert(status.agent_id, status.state);
-                    }
-                }
-                _ => {}
+        self.core.visit_items(&mut |item| {
+            if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
+                external_states.insert(status.agent_id, status.state);
             }
-        }
+        });
         external_states.values().any(|state| {
             matches!(
                 state,
@@ -363,6 +416,7 @@ impl Projection {
         self.bump_tracked(event);
         if matches!(&event.event, EventKind::ThreadStarted { .. }) {
             self.pending_ready = Some(event.epoch);
+            self.payload_cache = PayloadCache::default();
         }
         self.core.apply(event);
         self.record_event(event, now)
@@ -386,6 +440,7 @@ impl Projection {
         self.seq += 1;
         self.items_revision = self.items_revision.saturating_add(1);
         self.core = core;
+        self.payload_cache = PayloadCache::default();
         self.invalidate_resume();
         for tracked in self.tracked_submissions.values_mut() {
             tracked.rebuilt = true;
@@ -418,50 +473,75 @@ impl Projection {
         self.core.runtime_options()
     }
 
-    pub fn snapshot_with_options(&self, opts: SnapshotOptions) -> Vec<Event> {
+    pub(super) fn collect_uncached_deferred_payloads(
+        &self,
+        opts: SnapshotOptions,
+    ) -> DeferredPayloadBatch {
+        let mut batch = DeferredPayloadBatch {
+            tool_outputs: Vec::new(),
+            images: Vec::new(),
+        };
+        if !opts.defer_outputs && !opts.defer_images {
+            return batch;
+        }
+        self.core.visit_items(&mut |item| {
+            visit_item(item, &mut |known| {
+                collect_uncached_known_item(known, opts, &self.payload_cache, &mut batch);
+            });
+        });
+        batch
+    }
+
+    pub(super) fn install_deferred_payloads(&mut self, computed: ComputedDeferredPayloads) {
+        for (call_id, entry) in computed.deferred_tool_outputs {
+            self.payload_cache
+                .deferred_tool_outputs
+                .insert(call_id, entry);
+        }
+        for (key, meta) in computed.image_meta {
+            self.payload_cache.image_meta.insert(key, meta);
+        }
+    }
+
+    pub fn snapshot_with_options(&mut self, opts: SnapshotOptions) -> Vec<Event> {
         let mut events = self.snapshot();
         if !opts.defer_outputs && !opts.defer_images {
             return events;
         }
         for event in &mut events {
-            defer_event_payloads(event, opts);
+            defer_event_payloads(event, opts, &mut self.payload_cache);
         }
         events
     }
 
-    pub fn read_tool_output(&self, target_call_id: &ItemId) -> Option<ReadToolOutputResult> {
-        let events = self.core.snapshot();
+    pub(super) fn find_tool_output(&self, target_call_id: &ItemId) -> Option<(Value, bool)> {
         let mut found: Option<(Value, bool)> = None;
-        for event in &events {
-            visit_event_items(event, &mut |item| {
+        self.core.visit_items(&mut |item| {
+            visit_item(item, &mut |known| {
                 if let KnownItem::ToolResult {
                     call_id,
                     output,
                     is_error,
                     ..
-                } = item
+                } = known
                     && call_id == target_call_id
                 {
                     found = Some((output.clone(), *is_error));
                 }
             });
-        }
-        let (output, is_error) = found?;
-        let total_bytes = serde_json::to_vec(&output).map_or(0, |bytes| bytes.len() as u64);
-        Some(ReadToolOutputResult {
-            call_id: target_call_id.clone(),
-            output,
-            is_error,
-            total_bytes,
-        })
+        });
+        found
     }
 
-    pub fn read_image(&self, target_item_id: &ItemId, index: u32) -> Option<ReadImageResult> {
-        let events = self.core.snapshot();
+    pub(super) fn find_image(
+        &self,
+        target_item_id: &ItemId,
+        index: u32,
+    ) -> Option<(String, String)> {
         let mut found: Option<(String, String)> = None;
-        for event in &events {
-            visit_event_items(event, &mut |item| {
-                if let KnownItem::UserMessage { id, content, .. } = item
+        self.core.visit_items(&mut |item| {
+            visit_item(item, &mut |known| {
+                if let KnownItem::UserMessage { id, content, .. } = known
                     && id == target_item_id
                     && let Some((mime_type, data)) = content
                         .iter()
@@ -476,18 +556,29 @@ impl Projection {
                     found = Some((mime_type, data));
                 }
             });
-        }
-        let (mime_type, data) = found?;
-        let (byte_len, width, height) = tiechui_tools::image::inspect_base64_image(&data);
-        Some(ReadImageResult {
-            item_id: target_item_id.clone(),
+        });
+        found
+    }
+
+    #[cfg(test)]
+    pub fn read_tool_output(&self, target_call_id: &ItemId) -> Option<ReadToolOutputResult> {
+        let (output, is_error) = self.find_tool_output(target_call_id)?;
+        Some(build_read_tool_output_result(
+            target_call_id.clone(),
+            output,
+            is_error,
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn read_image(&self, target_item_id: &ItemId, index: u32) -> Option<ReadImageResult> {
+        let (mime_type, data) = self.find_image(target_item_id, index)?;
+        Some(build_read_image_result(
+            target_item_id.clone(),
             index,
             mime_type,
             data,
-            byte_len,
-            width,
-            height,
-        })
+        ))
     }
 
     pub(super) fn take_initial_title_trigger(&mut self, event: &Event) -> Option<(String, String)> {
@@ -495,36 +586,68 @@ impl Projection {
     }
 }
 
-fn defer_event_payloads(event: &mut Event, opts: SnapshotOptions) {
+pub(super) fn build_read_tool_output_result(
+    call_id: ItemId,
+    output: Value,
+    is_error: bool,
+) -> ReadToolOutputResult {
+    let total_bytes = serde_json::to_vec(&output).map_or(0, |bytes| bytes.len() as u64);
+    ReadToolOutputResult {
+        call_id,
+        output,
+        is_error,
+        total_bytes,
+    }
+}
+
+pub(super) fn build_read_image_result(
+    item_id: ItemId,
+    index: u32,
+    mime_type: String,
+    data: String,
+) -> ReadImageResult {
+    let (byte_len, width, height) = tiechui_tools::image::inspect_base64_image(&data);
+    ReadImageResult {
+        item_id,
+        index,
+        mime_type,
+        data,
+        byte_len,
+        width,
+        height,
+    }
+}
+
+fn defer_event_payloads(event: &mut Event, opts: SnapshotOptions, cache: &mut PayloadCache) {
     match &mut event.event {
         EventKind::ThreadStarted { thread, .. } => {
             for turn in &mut thread.turns {
                 for item in &mut turn.items {
-                    defer_item_payload(item, opts);
+                    defer_item_payload(item, opts, cache);
                 }
             }
         }
         EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
             for item in &mut turn.items {
-                defer_item_payload(item, opts);
+                defer_item_payload(item, opts, cache);
             }
         }
         EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
-            defer_item_payload(item, opts);
+            defer_item_payload(item, opts, cache);
         }
         _ => {}
     }
 }
 
-fn defer_item_payload(item: &mut Item, opts: SnapshotOptions) {
+fn defer_item_payload(item: &mut Item, opts: SnapshotOptions, cache: &mut PayloadCache) {
     match item {
-        Item::Known(known) => defer_known_item(known, opts),
+        Item::Known(known) => defer_known_item(known, opts, cache),
         Item::Custom { kind, payload } if kind == SUBAGENT_ITEM_KIND => {
             if let Some(raw_nested) = payload.get("item").cloned()
                 && let Ok(mut nested) = serde_json::from_value::<KnownItem>(raw_nested)
             {
                 let before = nested.clone();
-                defer_known_item(&mut nested, opts);
+                defer_known_item(&mut nested, opts, cache);
                 if nested != before
                     && let Ok(updated) = serde_json::to_value(nested)
                 {
@@ -536,56 +659,127 @@ fn defer_item_payload(item: &mut Item, opts: SnapshotOptions) {
     }
 }
 
-fn defer_known_item(item: &mut KnownItem, opts: SnapshotOptions) {
+fn collect_uncached_user_images(
+    id: &ItemId,
+    content: &[InputContent],
+    cache: &PayloadCache,
+    batch: &mut DeferredPayloadBatch,
+) {
+    let mut image_idx = 0_u32;
+    for part in content {
+        if let InputContent::Image { data, .. } = part {
+            if !cache.image_meta.contains_key(&(id.clone(), image_idx)) {
+                batch.images.push((id.clone(), image_idx, data.clone()));
+            }
+            image_idx += 1;
+        }
+    }
+}
+
+fn collect_uncached_known_item(
+    item: &KnownItem,
+    opts: SnapshotOptions,
+    cache: &PayloadCache,
+    batch: &mut DeferredPayloadBatch,
+) {
     match item {
         KnownItem::ToolResult {
+            call_id,
+            output,
+            is_error,
+            deferred,
+            ..
+        } if opts.defer_outputs
+            && !*deferred
+            && !cache.deferred_tool_outputs.contains_key(call_id) =>
+        {
+            batch
+                .tool_outputs
+                .push((call_id.clone(), output.clone(), *is_error));
+        }
+        KnownItem::UserMessage { id, content, .. } if opts.defer_images => {
+            collect_uncached_user_images(id, content, cache, batch);
+        }
+        _ => {}
+    }
+}
+
+fn defer_tool_result(
+    call_id: &ItemId,
+    output: &mut Value,
+    is_error: bool,
+    deferred: &mut bool,
+    total_bytes: &mut Option<u64>,
+    cache: &mut PayloadCache,
+) {
+    if let Some(entry) = cache.deferred_tool_outputs.get(call_id) {
+        if let Some(cached) = entry {
+            *output = cached.preview.clone();
+            *deferred = true;
+            *total_bytes = Some(cached.total_bytes);
+        }
+        return;
+    }
+    let serialized_len = serde_json::to_vec(&*output).map_or(0, |bytes| bytes.len());
+    if serialized_len > DEFER_OUTPUT_THRESHOLD_BYTES {
+        let preview = build_deferred_tool_output_preview(output, is_error, serialized_len);
+        let total = serialized_len as u64;
+        cache.deferred_tool_outputs.insert(
+            call_id.clone(),
+            Some(DeferredToolCacheEntry {
+                preview: preview.clone(),
+                total_bytes: total,
+            }),
+        );
+        *output = preview;
+        *deferred = true;
+        *total_bytes = Some(total);
+    } else {
+        cache.deferred_tool_outputs.insert(call_id.clone(), None);
+    }
+}
+
+fn defer_user_images(id: &ItemId, content: &mut [InputContent], cache: &mut PayloadCache) {
+    let mut image_idx = 0_u32;
+    for part in content.iter_mut() {
+        if let InputContent::Image { mime_type, data } = part {
+            let meta = cache
+                .image_meta
+                .entry((id.clone(), image_idx))
+                .or_insert_with(|| {
+                    let (byte_len, width, height) =
+                        tiechui_tools::image::inspect_base64_image(data);
+                    ImageMetaCacheEntry {
+                        byte_len,
+                        width,
+                        height,
+                    }
+                });
+            *part = InputContent::ImageRef {
+                mime_type: mime_type.clone(),
+                byte_len: meta.byte_len,
+                width: meta.width,
+                height: meta.height,
+            };
+            image_idx += 1;
+        }
+    }
+}
+
+fn defer_known_item(item: &mut KnownItem, opts: SnapshotOptions, cache: &mut PayloadCache) {
+    match item {
+        KnownItem::ToolResult {
+            call_id,
             output,
             is_error,
             deferred,
             total_bytes,
             ..
         } if opts.defer_outputs && !*deferred => {
-            let serialized_len = serde_json::to_vec(&*output).map_or(0, |bytes| bytes.len());
-            if serialized_len > DEFER_OUTPUT_THRESHOLD_BYTES {
-                *output = build_deferred_tool_output_preview(output, *is_error, serialized_len);
-                *deferred = true;
-                *total_bytes = Some(serialized_len as u64);
-            }
+            defer_tool_result(call_id, output, *is_error, deferred, total_bytes, cache);
         }
-        KnownItem::UserMessage { content, .. } if opts.defer_images => {
-            for part in content.iter_mut() {
-                if let InputContent::Image { mime_type, data } = part {
-                    let (byte_len, width, height) =
-                        tiechui_tools::image::inspect_base64_image(data);
-                    *part = InputContent::ImageRef {
-                        mime_type: mime_type.clone(),
-                        byte_len,
-                        width,
-                        height,
-                    };
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn visit_event_items(event: &Event, visit: &mut impl FnMut(&KnownItem)) {
-    match &event.event {
-        EventKind::ThreadStarted { thread, .. } => {
-            for turn in &thread.turns {
-                for item in &turn.items {
-                    visit_item(item, visit);
-                }
-            }
-        }
-        EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
-            for item in &turn.items {
-                visit_item(item, visit);
-            }
-        }
-        EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
-            visit_item(item, visit);
+        KnownItem::UserMessage { id, content, .. } if opts.defer_images => {
+            defer_user_images(id, content, cache);
         }
         _ => {}
     }
@@ -1650,5 +1844,30 @@ mod tests {
         assert_eq!(read_img.height, Some(3));
         assert!(p.read_image(&ItemId("u-img".into()), 1).is_none());
         assert!(p.read_tool_output(&ItemId("missing".into())).is_none());
+
+        // Pre-warming deferred payloads off-lock produces the exact same deferred snapshot
+        // and empties subsequent uncached batches.
+        let mut prewarmed = Projection::default();
+        prewarmed.apply(&full_events[0]);
+        let batch = prewarmed.collect_uncached_deferred_payloads(SnapshotOptions {
+            defer_outputs: true,
+            defer_images: true,
+        });
+        assert!(!batch.is_empty());
+        let computed = batch.compute();
+        prewarmed.install_deferred_payloads(computed);
+        assert!(
+            prewarmed
+                .collect_uncached_deferred_payloads(SnapshotOptions {
+                    defer_outputs: true,
+                    defer_images: true,
+                })
+                .is_empty()
+        );
+        let prewarmed_events = prewarmed.snapshot_with_options(SnapshotOptions {
+            defer_outputs: true,
+            defer_images: true,
+        });
+        assert_eq!(deferred_events, prewarmed_events);
     }
 }

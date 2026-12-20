@@ -152,6 +152,9 @@ pub(super) async fn dispatch(
         notify_bot_file_written(server, &bot_root, &bot_path);
         return Ok(reply);
     }
+    if method == "git/run" {
+        return dispatch_git_run(server, params).await;
+    }
     let worker = server.clone();
     let method_owned = method.to_owned();
     let reply =
@@ -162,6 +165,33 @@ pub(super) async fn dispatch(
         server.prune_worktree_cleanup_cache();
     }
     Ok(reply)
+}
+
+async fn dispatch_git_run(server: &Arc<Server>, params: Value) -> Reply {
+    let p: GitRunParams = parse(params)?;
+    let needs_gate = matches!(
+        p.op,
+        GitOp::Checkout { .. }
+            | GitOp::CheckoutCommit { .. }
+            | GitOp::CherryPick { .. }
+            | GitOp::Revert { .. }
+    );
+    let _gate = if needs_gate {
+        Some(server.checkout_gate.write().await)
+    } else {
+        None
+    };
+    let worker = server.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let env = git_env(&worker.home);
+        ws::run_with_checkout_check(&ws::root(&p.root)?, &p.op, &env, |root| {
+            check_checkout_sessions(&worker, root)
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| internal(error.0))?;
+    value(GitRunResult { output })
 }
 
 async fn dispatch_search(
@@ -328,12 +358,16 @@ pub(super) fn git_env(home: &Path) -> BTreeMap<String, String> {
 
 fn check_checkout_sessions(server: &Server, root: &Path) -> ws::Result<()> {
     let sessions: Vec<_> = lock(&server.sessions).values().cloned().collect();
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let worktrees = ws::WorktreeRegistrySnapshot::load(&server.home);
     for live in sessions {
         if !ws::is_path_within(&live.cwd, root) {
             continue;
         }
-        if let Some(wt) = ws::session_worktree(&server.home, &live.cwd)
-            && !ws::is_path_within(root, Path::new(&wt.path))
+        if let Some(wt_path) = worktrees.worktree_path_for_cwd(&live.cwd)
+            && !ws::is_path_within(root, wt_path)
         {
             continue;
         }
@@ -401,12 +435,6 @@ fn handle(server: &Server, client_id: u64, method: &str, params: Value) -> Reply
         }),
         "git/pr" => call(params, |p: RootParams| {
             ws::pull_request_with_env(&ws::root(&p.root)?, &git_env(home))
-        }),
-        "git/run" => call(params, |p: GitRunParams| {
-            ws::run_with_checkout_check(&ws::root(&p.root)?, &p.op, &git_env(home), |root| {
-                check_checkout_sessions(server, root)
-            })
-            .map(|output| GitRunResult { output })
         }),
         _ if method.starts_with("worktree/") => handle_worktree(home, method, params),
         "terminal/shells" => value(workspace.terminal_shells()),

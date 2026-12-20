@@ -579,6 +579,29 @@ pub fn project_worktree_paths(home: &Path, project_root: &Path) -> Vec<PathBuf> 
         .collect()
 }
 
+pub struct WorktreeRegistrySnapshot {
+    paths: Vec<PathBuf>,
+}
+
+impl WorktreeRegistrySnapshot {
+    pub fn load(home: &Path) -> Self {
+        let paths = read_registry_unlocked(home)
+            .into_iter()
+            .map(|item| resolve_existing_prefix(Path::new(&item.path)))
+            .collect();
+        Self { paths }
+    }
+
+    /// Returns the registered worktree path that contains `cwd`, if any.
+    pub fn worktree_path_for_cwd(&self, cwd: &Path) -> Option<&Path> {
+        let expected = resolve_existing_prefix(&clean_path(cwd));
+        self.paths
+            .iter()
+            .find(|wt| crate::win_path::path_starts_with(&expected, wt))
+            .map(PathBuf::as_path)
+    }
+}
+
 pub fn session_worktree(home: &Path, cwd: &Path) -> Option<SessionWorktree> {
     session_worktree_with_origin(home, cwd).map(|(wt, _)| wt)
 }

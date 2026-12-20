@@ -382,3 +382,23 @@ async fn late_interrupt_for_previous_side_answer_does_not_cancel_next_answer() {
     assert!(!view.busy);
     assert!(view.messages.last().unwrap().interrupted);
 }
+
+#[test]
+fn clamp_searches_upward_before_downward_like_protocol() {
+    let mut high_only = model("high-only");
+    high_only.thinking_levels = vec![
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+    ];
+    assert_eq!(clamp(ThinkingLevel::Off, &high_only), ThinkingLevel::Low);
+    assert_eq!(clamp(ThinkingLevel::Max, &high_only), ThinkingLevel::High);
+    assert_eq!(
+        clamp(ThinkingLevel::Medium, &high_only),
+        ThinkingLevel::Medium
+    );
+
+    let mut none = model("none");
+    none.thinking_levels = vec![];
+    assert_eq!(clamp(ThinkingLevel::High, &none), ThinkingLevel::Off);
+}

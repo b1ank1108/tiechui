@@ -257,6 +257,18 @@ struct DetachedSessions {
     to_sync: Vec<(ThreadId, Arc<Live>)>,
 }
 
+struct RpcInFlightGuard {
+    server: Arc<Server>,
+    client_id: u64,
+    rpc_id: Id,
+}
+
+impl Drop for RpcInFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.server.cancels).end_rpc(self.client_id, &self.rpc_id);
+    }
+}
+
 struct Live {
     thread_id: ThreadId,
     visuals: Option<tiechui_session::SessionVisuals>,
@@ -474,6 +486,8 @@ struct Server {
     cleanup_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(feature = "workspace")]
     workspace: Arc<tiechui_workspace::Workspace>,
+    #[cfg(feature = "workspace")]
+    checkout_gate: tokio::sync::RwLock<()>,
 }
 
 pub(crate) async fn run(args: &clap::ArgMatches) -> i32 {
@@ -968,7 +982,7 @@ fn build_delta_reply_line(
 
 fn build_snapshot_reply(
     live: &Live,
-    projection: &Projection,
+    projection: &mut Projection,
     worktree: Option<SessionWorktree>,
     options: projection::SnapshotOptions,
 ) -> Reply {
@@ -1160,6 +1174,8 @@ impl Server {
                 cleanup_task: Mutex::default(),
                 #[cfg(feature = "workspace")]
                 workspace,
+                #[cfg(feature = "workspace")]
+                checkout_gate: tokio::sync::RwLock::new(()),
             }
         });
         server.spawn_retention_sweep();
@@ -1435,11 +1451,17 @@ impl Server {
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         let inbound_seq = out.next_inbound_seq();
+        lock(&self.cancels).begin_rpc(client_id, &request.id);
         let server = self.clone();
         let out = out.clone();
         let params = request.params.map_or(Value::Null, |params| json!(params));
         tokio::spawn(async move {
             let _permit = permit;
+            let cancel_guard = RpcInFlightGuard {
+                server: server.clone(),
+                client_id,
+                rpc_id: request.id.clone(),
+            };
             server
                 .dispatch(
                     client_id,
@@ -1450,6 +1472,7 @@ impl Server {
                     params,
                 )
                 .await;
+            drop(cancel_guard);
             server.touch();
         });
     }
@@ -1481,7 +1504,8 @@ impl Server {
                 defer_images: parsed.defer_images,
             };
             let opened = self.open_session_snapshot(client_id, parsed).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, resume, options);
+            self.respond_opened_snapshot(client_id, out, id, opened, resume, options)
+                .await;
             return;
         }
         if matches!(
@@ -1489,7 +1513,8 @@ impl Server {
             "session/fork" | "session/reload" | "session/snapshot"
         ) {
             let (opened, options) = self.open_snapshot(client_id, method, params).await;
-            self.respond_opened_snapshot(client_id, out, id, opened, None, options);
+            self.respond_opened_snapshot(client_id, out, id, opened, None, options)
+                .await;
             return;
         }
         #[cfg(feature = "workspace")]
@@ -1524,7 +1549,7 @@ impl Server {
         }
     }
 
-    fn respond_opened_snapshot(
+    async fn respond_opened_snapshot(
         self: &Arc<Self>,
         client_id: u64,
         out: &ClientOut,
@@ -1535,11 +1560,25 @@ impl Server {
     ) {
         match opened {
             Ok((live, changed)) => {
+                self.prewarm_deferred_payloads(&live, options).await;
                 if self.snapshot(client_id, out, id, &live, resume, options) && changed {
                     self.notify("sessions/changed", Value::Null);
                 }
             }
             Err(error) => self.respond(client_id, out, id, Err(error)),
+        }
+    }
+
+    async fn prewarm_deferred_payloads(&self, live: &Live, options: projection::SnapshotOptions) {
+        if !options.defer_outputs && !options.defer_images {
+            return;
+        }
+        let batch = lock(&live.projection).collect_uncached_deferred_payloads(options);
+        if batch.is_empty() {
+            return;
+        }
+        if let Ok(computed) = tokio::task::spawn_blocking(move || batch.compute()).await {
+            lock(&live.projection).install_deferred_payloads(computed);
         }
     }
 
@@ -1655,19 +1694,30 @@ impl Server {
             "session/read_tool_output" => {
                 let p: ReadToolOutputParams = parse(params)?;
                 let live = self.live(&p.thread_id)?;
-                let projection = lock(&live.projection);
-                let result = projection
-                    .read_tool_output(&p.call_id)
+                let found = lock(&live.projection).find_tool_output(&p.call_id);
+                let (output, is_error) = found
                     .ok_or_else(|| invalid(format!("tool output {} not found", p.call_id.0)))?;
+                let call_id = p.call_id;
+                let result = tokio::task::spawn_blocking(move || {
+                    projection::build_read_tool_output_result(call_id, output, is_error)
+                })
+                .await
+                .map_err(internal)?;
                 value(result)
             }
             "session/read_image" => {
                 let p: ReadImageParams = parse(params)?;
                 let live = self.live(&p.thread_id)?;
-                let projection = lock(&live.projection);
-                let result = projection.read_image(&p.item_id, p.index).ok_or_else(|| {
+                let found = lock(&live.projection).find_image(&p.item_id, p.index);
+                let (mime_type, data) = found.ok_or_else(|| {
                     invalid(format!("image {}[{}] not found", p.item_id.0, p.index))
                 })?;
+                let (item_id, index) = (p.item_id, p.index);
+                let result = tokio::task::spawn_blocking(move || {
+                    projection::build_read_image_result(item_id, index, mime_type, data)
+                })
+                .await
+                .map_err(internal)?;
                 value(result)
             }
             "session/close" => {
@@ -2101,7 +2151,7 @@ impl Server {
                         }
                     }
                     None => {
-                        let reply = build_snapshot_reply(live, &projection, worktree, options);
+                        let reply = build_snapshot_reply(live, &mut projection, worktree, options);
                         enqueue_reply(out, id, reply)
                     }
                 };
@@ -3590,6 +3640,14 @@ impl Server {
         track: bool,
     ) -> Result<SubmissionId, rpc::Error> {
         let id = self.next_submission_id();
+        #[cfg(feature = "workspace")]
+        let starts_turn = matches!(op, Op::UserInput { .. } | Op::Retry | Op::RunCommand { .. });
+        #[cfg(feature = "workspace")]
+        let _checkout_gate = if starts_turn {
+            Some(self.checkout_gate.read().await)
+        } else {
+            None
+        };
         let (epoch, receipt) = if let Some(expected) = expected_epoch {
             let sessions = lock(&self.sessions);
             let same_live = sessions
@@ -3637,6 +3695,8 @@ impl Server {
             }
             return Err(internal("session ended"));
         }
+        #[cfg(feature = "workspace")]
+        drop(_checkout_gate);
         if let Some(receipt) = receipt {
             let outcome = tokio::select! {
                 biased;
@@ -4524,21 +4584,29 @@ enum SwitchTarget {
 
 fn check_switch_safety(live: &Live, target: SwitchTarget) -> Result<(), &'static str> {
     let projection = lock(&live.projection);
-    let (core_live, _) = live.state.resync();
-    if projection.has_pending_approval() || core_live.has_pending_approval() {
+    let (core_approval, core_state, core_side_busy, core_busy) =
+        live.state.read_projection(|core| {
+            (
+                core.has_pending_approval(),
+                core.state(),
+                core.side_busy(),
+                core.busy(),
+            )
+        });
+    if projection.has_pending_approval() || core_approval {
         return Err("存在待决审批");
     }
-    if projection.state() == LiveState::Running || core_live.state() == LiveState::Running {
+    if projection.state() == LiveState::Running || core_state == LiveState::Running {
         return Err("回合运行中");
     }
     if projection.has_active_subagent() || live.has_background_work() {
         return Err("后台子代理仍在运行");
     }
     if matches!(target, SwitchTarget::Runtime) {
-        if projection.side_busy() || core_live.side_busy() {
+        if projection.side_busy() || core_side_busy {
             return Err("旁路对话运行中");
         }
-        if projection.busy() || core_live.busy() {
+        if projection.busy() || core_busy {
             return Err("当前会话忙");
         }
     }
@@ -5145,6 +5213,10 @@ pub(super) mod tests {
         #[cfg(feature = "workspace")]
         pub(in crate::app_server) fn server_clone(&self) -> Arc<Server> {
             self.server.clone()
+        }
+
+        pub(in crate::app_server) fn client_id(&self) -> u64 {
+            self.client_id
         }
 
         pub(in crate::app_server) async fn call(

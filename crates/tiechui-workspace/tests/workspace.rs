@@ -791,6 +791,28 @@ fn git_checkout_commit_checks_worktree_and_sessions_before_detaching() {
     ws::run_with_env(root, &op, &env).unwrap();
     assert_eq!(oid(root, "HEAD"), hash);
     assert!(git(root, &["branch", "--show-current"]).is_empty());
+
+    // CherryPick and Revert also invoke the session safety hook before mutating the worktree.
+    git(root, &["switch", "-c", "cp-src"]);
+    write(root, "picked.txt", "picked\n");
+    git(root, &["add", "picked.txt"]);
+    git(root, &["commit", "-q", "-m", "picked"]);
+    let pick_hash = oid(root, "HEAD");
+    git(root, &["switch", "main"]);
+    let main_before = oid(root, "HEAD");
+    for op in [
+        GitOp::CherryPick {
+            hash: pick_hash.clone(),
+        },
+        GitOp::Revert { hash: pick_hash },
+    ] {
+        let err = ws::run_with_checkout_check(root, &op, &env, |_| {
+            Err(ws::Error("有会话正在运行".into()))
+        })
+        .unwrap_err();
+        assert_eq!(err.0, "有会话正在运行");
+        assert_eq!(oid(root, "HEAD"), main_before);
+    }
 }
 
 #[test]

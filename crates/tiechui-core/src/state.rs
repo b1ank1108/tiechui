@@ -95,6 +95,34 @@ impl SessionProjection {
         self.side_busy_id.is_some()
     }
 
+    /// Visits every committed and in-flight item in chronological order without cloning history.
+    pub fn visit_items(&self, visit: &mut impl FnMut(&Item)) {
+        if let Some(Event {
+            event: EventKind::ThreadStarted { thread, .. },
+            ..
+        }) = &self.thread
+        {
+            for turn in &thread.turns {
+                for item in &turn.items {
+                    visit(item);
+                }
+            }
+        }
+        for event in &self.turn {
+            match &event.event {
+                EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn } => {
+                    for item in &turn.items {
+                        visit(item);
+                    }
+                }
+                EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. } => {
+                    visit(item);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn has_started(&self) -> bool {
         self.thread.is_some()
     }
@@ -516,6 +544,10 @@ impl SessionState {
 
     pub fn watermark(&self) -> (u64, u64) {
         self.lock().projection.watermark()
+    }
+
+    pub fn read_projection<R>(&self, f: impl FnOnce(&SessionProjection) -> R) -> R {
+        f(&self.lock().projection)
     }
 
     /// Registers a submission receipt if this session actor tracks submission acknowledgements.
