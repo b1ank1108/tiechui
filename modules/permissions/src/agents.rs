@@ -1,7 +1,7 @@
 //! Agent policy sources are fixed by the parent, never by the child's execution cwd.
 use super::*;
 use saphyr::{LoadableYamlNode, YamlOwned};
-use tiechui_plugin_api::PermissionRule;
+use tiechui_module_api::PermissionRule;
 
 fn frontmatter_doc(text: &str) -> Result<Option<YamlOwned>, ()> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");

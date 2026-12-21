@@ -527,11 +527,11 @@ the workspace version:
 | `crates/tiechui-config`, `tiechui-session` | Typed config, JSONL session store |
 | `crates/tiechui-exec`, `tiechui-tools` | Process execution, built-in tools |
 | `crates/tiechui-tui`, `tiechui-cli` | Terminal UI (protocol only), CLI |
-| `crates/tiechui-plugin-api` | Module API |
+| `crates/tiechui-module-api` | Module API |
 | `modules/` | editing, exec, permissions, ask, hooks, context-files, skills, prompts, mcp, context, rewind, btw, goal, loop, compaction, subagents, tool-search, ptc |
 | `xtask/`, `scripts/`, `tests/` | Maintenance tasks, packaging, PTY tests |
 
-Features live in modules behind `tiechui-plugin-api`. The kernel carries no
+Features live in modules behind `tiechui-module-api`. The kernel carries no
 feature policy and the TUI depends only on the protocol. The session actor is
 described in [crates/tiechui-core](crates/tiechui-core/README.md).
 

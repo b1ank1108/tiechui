@@ -165,7 +165,7 @@ async fn exec_injects_catalog_rediscovers_on_resume_and_respects_trust_and_activ
     let sessions = tiechui_session::list(
         &user.join(".tiechui"),
         &cwd,
-        &tiechui_plugin_api::CancellationToken::new(),
+        &tiechui_module_api::CancellationToken::new(),
     )
     .unwrap();
     let id = sessions.sessions[0].header.id.clone();

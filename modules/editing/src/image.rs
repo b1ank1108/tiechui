@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
-use tiechui_plugin_api::model::Content;
-use tiechui_plugin_api::tools::{ToolError, ToolOutput};
+use tiechui_module_api::model::Content;
+use tiechui_module_api::tools::{ToolError, ToolOutput};
 use tiechui_tools::image::{
     ImageError, ProcessOptions, ProcessedImage, default_decode_gate, process_image_bytes,
     sniff_mime,

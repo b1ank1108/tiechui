@@ -104,6 +104,7 @@ impl AcpRig {
         let (started, _) = backend
             .start(StartParams {
                 cwd: self.cwd.clone(),
+                home: self.cwd.clone(),
                 visuals: None,
                 model: None,
                 mode: None,

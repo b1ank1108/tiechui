@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tiechui_plugin_api::{CancellationToken, ToolError, model::*};
+use tiechui_module_api::{CancellationToken, ToolError, model::*};
 
 #[derive(Clone, Debug)]
 pub struct Part {

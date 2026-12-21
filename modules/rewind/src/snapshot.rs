@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, LifecycleContext, ToolError, model, protocol::BranchEntry, serde_json::Value,
 };
 
@@ -173,7 +173,7 @@ fn read_transcript_branch(
         return Err(ToolError("Incomplete session header".into()));
     }
     let header: TranscriptHeader =
-        tiechui_plugin_api::serde_json::from_slice(&buf).map_err(|e| ToolError(e.to_string()))?;
+        tiechui_module_api::serde_json::from_slice(&buf).map_err(|e| ToolError(e.to_string()))?;
     let entries = read_transcript_entries(&mut reader, cancel)?;
     Ok((header.parent_session, active_branch(entries)))
 }
@@ -190,7 +190,7 @@ fn read_transcript_entries(
         if reader.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
-        match tiechui_plugin_api::serde_json::from_slice::<TranscriptLine>(&buf) {
+        match tiechui_module_api::serde_json::from_slice::<TranscriptLine>(&buf) {
             Ok(line) => entries.push(to_branch_entry(line)),
             Err(_) if !buf.ends_with(b"\n") => break,
             Err(err) => return Err(ToolError(err.to_string())),

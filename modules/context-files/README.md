@@ -1,8 +1,8 @@
 # Context files
 
-The only runtime contribution is a plugin-api `ContextProvider`. The only
-runtime dependency is `tiechui-plugin-api`; test dependencies are `tempfile` and
-`tokio`. JSON types and the async trait come through plugin-api reexports.
+The only runtime contribution is a module-api `ContextProvider`. The only
+runtime dependency is `tiechui-module-api`; test dependencies are `tempfile` and
+`tokio`. JSON types and the async trait come through module-api reexports.
 
 Discovery loads one global file under the config home, then ancestors from the
 filesystem root to cwd, including directories above Git roots. Each directory

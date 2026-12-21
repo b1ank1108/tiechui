@@ -6,11 +6,11 @@ use std::time::Duration;
 use tiechui_config::{ConfigPaths, IgnoredReason, LoadedConfig, TrustStore};
 use tiechui_core::{BoundedRetry, Inbox, Interactions, SessionActor, SessionConfig};
 use tiechui_model::ReasoningLevel;
+use tiechui_module_api::{Module, PermissionMode, Registry, StaticContext};
 use tiechui_module_context_files::ContextFilesModule;
 use tiechui_module_mcp::{DeclineElicitation, McpModule};
 use tiechui_module_permissions::PermissionsModule;
 use tiechui_module_prompts::PromptsModule;
-use tiechui_plugin_api::{Module, PermissionMode, Registry, StaticContext};
 use tiechui_protocol::SessionEpoch;
 use tiechui_providers::{ErrorKind, ModelProvider};
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
@@ -967,9 +967,9 @@ struct BotContextProvider {
 }
 
 #[cfg(feature = "workspace")]
-#[tiechui_plugin_api::async_trait]
-impl tiechui_plugin_api::ContextProvider for BotContextProvider {
-    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+#[tiechui_module_api::async_trait]
+impl tiechui_module_api::ContextProvider for BotContextProvider {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_module_api::PromptFragment> {
         fragments
             .iter()
             .map(|text| describe_bot_fragment(&self.ctx, text))
@@ -978,11 +978,11 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
 
     async fn fragments(
         &self,
-        _: &tiechui_plugin_api::TurnInput,
+        _: &tiechui_module_api::TurnInput,
         cancel: CancellationToken,
-    ) -> Result<Vec<String>, tiechui_plugin_api::ToolError> {
+    ) -> Result<Vec<String>, tiechui_module_api::ToolError> {
         if cancel.is_cancelled() {
-            return Err(tiechui_plugin_api::ToolError("Operation aborted".into()));
+            return Err(tiechui_module_api::ToolError("Operation aborted".into()));
         }
         let home = self.home.clone();
         let cwd = self.cwd.clone();
@@ -1015,9 +1015,9 @@ impl tiechui_plugin_api::ContextProvider for BotContextProvider {
 fn describe_bot_fragment(
     ctx: &tiechui_workspace::BotPromptContext,
     text: &str,
-) -> tiechui_plugin_api::PromptFragment {
+) -> tiechui_module_api::PromptFragment {
     if text.starts_with("<bot_first_run") {
-        return tiechui_plugin_api::PromptFragment {
+        return tiechui_module_api::PromptFragment {
             label: "bot_first_run".into(),
             category: "Instructions".into(),
             source: "bot-context".into(),
@@ -1026,7 +1026,7 @@ fn describe_bot_fragment(
         };
     }
     if text.starts_with("<bot_memory_guidelines") {
-        return tiechui_plugin_api::PromptFragment {
+        return tiechui_module_api::PromptFragment {
             label: "bot_memory_guidelines".into(),
             category: "Instructions".into(),
             source: "bot-context".into(),
@@ -1040,7 +1040,7 @@ fn describe_bot_fragment(
             .as_ref()
             .map(|s| vec![(ctx.soul_path.display().to_string(), s.clone())])
             .unwrap_or_default();
-        return tiechui_plugin_api::PromptFragment {
+        return tiechui_module_api::PromptFragment {
             label: "bot_soul".into(),
             category: "Instructions".into(),
             source: "bot-context".into(),
@@ -1049,7 +1049,7 @@ fn describe_bot_fragment(
         };
     }
     if text.starts_with("<bot_projects") {
-        return tiechui_plugin_api::PromptFragment {
+        return tiechui_module_api::PromptFragment {
             label: "bot_projects".into(),
             category: "Instructions".into(),
             source: "bot-context".into(),
@@ -1062,7 +1062,7 @@ fn describe_bot_fragment(
         .as_ref()
         .map(|m| vec![(ctx.memory_path.display().to_string(), m.clone())])
         .unwrap_or_default();
-    tiechui_plugin_api::PromptFragment {
+    tiechui_module_api::PromptFragment {
         label: "bot_memory".into(),
         category: "Instructions".into(),
         source: "bot-context".into(),
@@ -1655,14 +1655,14 @@ time.sleep(60)
         write_executable(&fast_script, MCP_SCRIPT);
         write_executable(&lazy_script, MCP_SCRIPT);
 
-        let lazy_def = tiechui_plugin_api::McpServerDefinition {
+        let lazy_def = tiechui_module_api::McpServerDefinition {
             name: "lazy_mcp".into(),
-            config: tiechui_plugin_api::McpServerConfig {
+            config: tiechui_module_api::McpServerConfig {
                 command: Some(lazy_script.display().to_string()),
                 args: vec![lazy_pid_file.display().to_string(), "after".into()],
                 ..Default::default()
             },
-            origin: tiechui_plugin_api::McpOrigin::User(home.join("config.toml")),
+            origin: tiechui_module_api::McpOrigin::User(home.join("config.toml")),
         };
         let seed_cancel = CancellationToken::new();
         let seed = McpModule::start_with_profile(
@@ -1683,14 +1683,14 @@ time.sleep(60)
         fs::remove_file(&lazy_pid_file).unwrap();
         write_executable(&lazy_script, SLOW_MCP_SCRIPT);
 
-        let fast_def = tiechui_plugin_api::McpServerDefinition {
+        let fast_def = tiechui_module_api::McpServerDefinition {
             name: "fast_mcp".into(),
-            config: tiechui_plugin_api::McpServerConfig {
+            config: tiechui_module_api::McpServerConfig {
                 command: Some(fast_script.display().to_string()),
                 args: vec![fast_pid_file.display().to_string(), "after".into()],
                 ..Default::default()
             },
-            origin: tiechui_plugin_api::McpOrigin::User(home.join("config.toml")),
+            origin: tiechui_module_api::McpOrigin::User(home.join("config.toml")),
         };
         let mut guard = StartupGuard::new(CancellationToken::new());
         let mcp = McpModule::start_with_profile(

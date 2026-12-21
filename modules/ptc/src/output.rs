@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     ToolError, ToolOutput,
     model::Content,
     protocol::{ProgramCallState, ProgramRun},

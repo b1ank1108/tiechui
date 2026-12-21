@@ -323,10 +323,10 @@ async fn denied_restricted_invalid_and_control_calls_never_execute() {
         fixture.register(&mut registry);
         register(&mut registry);
         let mut config = ModuleConfig::default();
-        config.permissions.rules = Some(vec![tiechui_plugin_api::PermissionRule {
+        config.permissions.rules = Some(vec![tiechui_module_api::PermissionRule {
             surface: "mcp".into(),
             pattern: "mcp__fixture__tool_0000".into(),
-            action: tiechui_plugin_api::PermissionAction::Deny,
+            action: tiechui_module_api::PermissionAction::Deny,
             reason: None,
         }]);
         tiechui_module_permissions::PermissionsModule::with_requester(

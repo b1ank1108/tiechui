@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
-use tiechui_plugin_api::{CancellationToken, ToolError, model::ToolSpec, serde_json::Value};
+use tiechui_module_api::{CancellationToken, ToolError, model::ToolSpec, serde_json::Value};
 
 fn cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af | 0x3040..=0x30ff | 0xac00..=0xd7af)

@@ -1,6 +1,6 @@
 use crate::{messages::*, state::*};
 use std::collections::{BTreeMap, BTreeSet};
-use tiechui_plugin_api::{model::*, *};
+use tiechui_module_api::{model::*, *};
 
 /// Tools whose historical calls carry the summaries they created.
 pub fn carrier(tool: &str) -> bool {

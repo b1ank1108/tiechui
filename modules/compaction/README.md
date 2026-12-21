@@ -2,7 +2,7 @@
 
 Enabled by default through `[modules] compaction = true`. The module contributes
 `context_status`, `compact_history`, `search_history`, and `read_history`
-exclusively through `tiechui-plugin-api`. Native `/compact` and capacity recovery
+exclusively through `tiechui-module-api`. Native `/compact` and capacity recovery
 remain available. Without `read_history` in the active tool list, compaction,
 summary projection and output references pause; raw history remains visible and
 saved blocks remain intact.

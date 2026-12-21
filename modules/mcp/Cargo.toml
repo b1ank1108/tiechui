@@ -16,7 +16,7 @@ sse-stream.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tiechui-plugin-api.workspace = true
+tiechui-module-api.workspace = true
 tokio.workspace = true
 toml.workspace = true
 

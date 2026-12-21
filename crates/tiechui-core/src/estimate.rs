@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use tiechui_model::{Message, Role, StopReason, ToolSpec, Usage};
-use tiechui_plugin_api::RequestProjection;
+use tiechui_module_api::RequestProjection;
 use tiechui_providers::estimate;
 use tiechui_session::{Entry, EntryKind, ModelRef, SessionStore};
 

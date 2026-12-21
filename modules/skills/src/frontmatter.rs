@@ -4,7 +4,7 @@ use std::path::Path;
 
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned as Value};
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::{CancellationToken, ToolError};
 
 use crate::{Diagnostic, Root, Skill, check};
 

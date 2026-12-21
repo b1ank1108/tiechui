@@ -5,11 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use tiechui_module_api::parse_child_thinking;
 use tiechui_module_subagents::definitions::{
     Definition, RESERVED_DEFAULT_ERROR, directories, discover, existing_max_tool_steps,
     existing_runtime, is_reserved_name, render,
 };
-use tiechui_plugin_api::parse_child_thinking;
 use tiechui_protocol::app::*;
 
 use super::prompts::{file_name, project, replace};
@@ -407,7 +407,7 @@ mod tests {
                 &home,
                 &work,
                 "user",
-                &tiechui_plugin_api::CancellationToken::new(),
+                &tiechui_module_api::CancellationToken::new(),
             )
             .unwrap();
             assert_eq!(agents[name].max_tool_steps, Some(expected_steps));

@@ -2,9 +2,9 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tiechui_core::{
     ChildProgress, deliver_child_event, drain_child_steers, next_child_steer, send_child_input,
 };
+use tiechui_module_api::{protocol::*, *};
 use tiechui_module_permissions::PermissionsModule;
 use tiechui_module_subagents::{ExternalChildRequest, ExternalRuntimes};
-use tiechui_plugin_api::{protocol::*, *};
 use tokio::sync::{broadcast, mpsc};
 
 pub(crate) struct Children {

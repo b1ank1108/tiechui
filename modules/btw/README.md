@@ -2,7 +2,7 @@
 
 `/btw [question]` opens an in-memory side conversation with tools while the main
 turn continues. The module registers its command and lifecycle observers through
-`tiechui-plugin-api`. Its command host reuses configured providers and credentials,
+`tiechui-module-api`. Its command host reuses configured providers and credentials,
 with an independent cancellation token. Available local and MCP tools use the
 host's existing validation, permissions, hooks and scheduler. Tool calls and results
 stay in side history; module audit entries still use the host's normal persistence.

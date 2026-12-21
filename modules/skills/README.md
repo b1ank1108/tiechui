@@ -2,7 +2,7 @@
 
 The host loads `SkillsModule` on a blocking worker, passing its project trust
 decision, user home and config home (`TIECHUI_HOME` or `~/.tiechui`). The module depends on no Tiechui runtime crate except
-`tiechui-plugin-api` and registers its catalog through `ContextProvider`.
+`tiechui-module-api` and registers its catalog through `ContextProvider`.
 
 Roots, in discovery order:
 

@@ -4,7 +4,7 @@ mod state;
 
 use state::{ENTRY, STATUS, Service, State, Status, VIEW};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::*,
     protocol::*,
     serde_json::{Value, json},

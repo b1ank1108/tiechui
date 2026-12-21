@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{ChildRegistry, Module, ModuleConfig};
+use tiechui_module_api::{ChildRegistry, Module, ModuleConfig};
 
 struct Children(PathBuf);
 impl ChildRegistry for Children {
@@ -510,18 +510,18 @@ impl ModelProvider for CatalogProvider {
 
 #[derive(Default)]
 struct ChildProbe {
-    runner: Mutex<Option<Arc<dyn tiechui_plugin_api::ChildRunner>>>,
+    runner: Mutex<Option<Arc<dyn tiechui_module_api::ChildRunner>>>,
     spawned_events: AtomicUsize,
 }
 
-impl tiechui_plugin_api::ActorClient for ChildProbe {
-    fn bind(&self, runner: Arc<dyn tiechui_plugin_api::ChildRunner>) {
+impl tiechui_module_api::ActorClient for ChildProbe {
+    fn bind(&self, runner: Arc<dyn tiechui_module_api::ChildRunner>) {
         *self.runner.lock().unwrap() = Some(runner);
     }
 }
 
 #[async_trait]
-impl tiechui_plugin_api::ContextProvider for ChildProbe {
+impl tiechui_module_api::ContextProvider for ChildProbe {
     async fn fragments(
         &self,
         _: &TurnInput,
@@ -583,11 +583,11 @@ impl Tool for SpawnChildTool {
             .map(str::to_owned);
         let thinking = match call.arguments["thinking"]
             .as_str()
-            .map(tiechui_plugin_api::parse_child_thinking)
+            .map(tiechui_module_api::parse_child_thinking)
             .transpose()?
         {
-            Some(tiechui_plugin_api::ChildThinking::Level(level)) => Some(level),
-            None | Some(tiechui_plugin_api::ChildThinking::Inherit) => None,
+            Some(tiechui_module_api::ChildThinking::Level(level)) => Some(level),
+            None | Some(tiechui_module_api::ChildThinking::Inherit) => None,
         };
         let seen_model = Arc::new(Mutex::new(String::new()));
         let seen_text = Arc::new(Mutex::new(String::new()));
@@ -596,7 +596,7 @@ impl Tool for SpawnChildTool {
         let probe = self.probe.clone();
         runner
             .run(
-                tiechui_plugin_api::ChildRequest {
+                tiechui_module_api::ChildRequest {
                     cwd: ctx.cwd.clone(),
                     task: call.arguments["task"]
                         .as_str()
@@ -607,7 +607,7 @@ impl Tool for SpawnChildTool {
                     thinking,
                     tools: None,
                     max_tool_steps: None,
-                    mode: tiechui_plugin_api::ChildMode::Standard,
+                    mode: tiechui_module_api::ChildMode::Standard,
                     store_path: None,
                     steer: None,
                 },
@@ -673,7 +673,7 @@ impl MultiProviderFixture {
         let handle = SessionActor::spawn(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -1456,7 +1456,7 @@ async fn child_store_path_creates_private_file_and_resumes_prior_turns() {
         async move {
             runner
                 .run(
-                    tiechui_plugin_api::ChildRequest {
+                    tiechui_module_api::ChildRequest {
                         cwd,
                         task,
                         system,
@@ -1464,7 +1464,7 @@ async fn child_store_path_creates_private_file_and_resumes_prior_turns() {
                         thinking: Some(thinking),
                         tools: Some(vec!["read".into()]),
                         max_tool_steps: None,
-                        mode: tiechui_plugin_api::ChildMode::Standard,
+                        mode: tiechui_module_api::ChildMode::Standard,
                         store_path,
                         steer: None,
                     },
@@ -1532,7 +1532,7 @@ async fn child_store_path_creates_private_file_and_resumes_prior_turns() {
         std::os::unix::fs::symlink(&child_store, &symlink_path).unwrap();
         let err = runner
             .run(
-                tiechui_plugin_api::ChildRequest {
+                tiechui_module_api::ChildRequest {
                     cwd: f._root.path().to_path_buf(),
                     task: "reject symlink".into(),
                     system: String::new(),
@@ -1540,7 +1540,7 @@ async fn child_store_path_creates_private_file_and_resumes_prior_turns() {
                     thinking: None,
                     tools: None,
                     max_tool_steps: None,
-                    mode: tiechui_plugin_api::ChildMode::Standard,
+                    mode: tiechui_module_api::ChildMode::Standard,
                     store_path: Some(symlink_path),
                     steer: None,
                 },
@@ -1586,7 +1586,7 @@ async fn probe_parent(
     root: &std::path::Path,
 ) -> (
     SessionHandle,
-    Arc<dyn tiechui_plugin_api::ChildRunner>,
+    Arc<dyn tiechui_module_api::ChildRunner>,
     mpsc::UnboundedReceiver<ModelRequest>,
     CancellationToken,
 ) {
@@ -1672,7 +1672,7 @@ async fn live_steer_injects_at_child_tool_boundary_and_drains_queued_steers_befo
     let child_task = tokio::spawn(async move {
         runner
             .run(
-                tiechui_plugin_api::ChildRequest {
+                tiechui_module_api::ChildRequest {
                     cwd,
                     task: "initial task".into(),
                     system: String::new(),
@@ -1680,7 +1680,7 @@ async fn live_steer_injects_at_child_tool_boundary_and_drains_queued_steers_befo
                     thinking: None,
                     tools: None,
                     max_tool_steps: None,
-                    mode: tiechui_plugin_api::ChildMode::Standard,
+                    mode: tiechui_module_api::ChildMode::Standard,
                     store_path: None,
                     steer: Some(steer_rx),
                 },
@@ -1748,7 +1748,7 @@ async fn steer_after_child_settles_is_rejected_instead_of_dropped() {
     let late_clone = late_send.clone();
     runner
         .run(
-            tiechui_plugin_api::ChildRequest {
+            tiechui_module_api::ChildRequest {
                 cwd: root.path().to_path_buf(),
                 task: "single turn".into(),
                 system: String::new(),
@@ -1756,7 +1756,7 @@ async fn steer_after_child_settles_is_rejected_instead_of_dropped() {
                 thinking: None,
                 tools: None,
                 max_tool_steps: None,
-                mode: tiechui_plugin_api::ChildMode::Standard,
+                mode: tiechui_module_api::ChildMode::Standard,
                 store_path: None,
                 steer: Some(steer_rx),
             },
@@ -1812,7 +1812,7 @@ impl Tool for ForkProbeTool {
         let slot_text = final_text.clone();
         runner
             .run(
-                tiechui_plugin_api::ChildRequest {
+                tiechui_module_api::ChildRequest {
                     cwd: ctx.cwd.clone(),
                     task,
                     system: "ignored-in-fork".into(),
@@ -1820,7 +1820,7 @@ impl Tool for ForkProbeTool {
                     thinking: None,
                     tools: None,
                     max_tool_steps: None,
-                    mode: tiechui_plugin_api::ChildMode::Fork,
+                    mode: tiechui_module_api::ChildMode::Fork,
                     store_path,
                     steer: None,
                 },
@@ -1931,7 +1931,7 @@ async fn spawn_anthropic_parent(
     let mut parent = SessionActor::spawn(
         parent_store,
         SessionConfig {
-            compaction: tiechui_plugin_api::CompactionConfig {
+            compaction: tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -2327,7 +2327,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
     let resumed_slot = resumed_reply.clone();
     fresh_runner
         .run(
-            tiechui_plugin_api::ChildRequest {
+            tiechui_module_api::ChildRequest {
                 cwd: root.path().to_path_buf(),
                 task: "Resume Fork A".into(),
                 system: "must-not-override-persisted-fork-system".into(),
@@ -2335,7 +2335,7 @@ async fn fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoi
                 thinking: None,
                 tools: None,
                 max_tool_steps: None,
-                mode: tiechui_plugin_api::ChildMode::Fork,
+                mode: tiechui_module_api::ChildMode::Fork,
                 store_path: Some(f1_store.clone()),
                 steer: None,
             },
@@ -2469,7 +2469,7 @@ async fn respawn_split_actor_with(
     h.handle = SessionActor::spawn(
         store,
         SessionConfig {
-            compaction: tiechui_plugin_api::CompactionConfig {
+            compaction: tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -3564,10 +3564,10 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
 
     let register_rules = |registry: &mut Registry| {
         let mut perm_cfg = ModuleConfig::default();
-        perm_cfg.permissions.project_rules = vec![tiechui_plugin_api::PermissionRule {
+        perm_cfg.permissions.project_rules = vec![tiechui_module_api::PermissionRule {
             surface: "subagent".into(),
             pattern: "*".into(),
-            action: tiechui_plugin_api::PermissionAction::Allow,
+            action: tiechui_module_api::PermissionAction::Allow,
             reason: None,
         }];
         PermissionsModule::headless(cwd.clone(), cwd.clone(), HeadlessPolicy::Unavailable)
@@ -3681,8 +3681,8 @@ async fn subagent_result_is_approval_exempt_in_rules_mode_and_works_after_resume
 #[tokio::test]
 async fn fork_snapshot_uses_arc_sharing_and_skips_when_disabled_or_in_child() {
     struct NoopClient;
-    impl tiechui_plugin_api::ActorClient for NoopClient {
-        fn bind(&self, _: Arc<dyn tiechui_plugin_api::ChildRunner>) {}
+    impl tiechui_module_api::ActorClient for NoopClient {
+        fn bind(&self, _: Arc<dyn tiechui_module_api::ChildRunner>) {}
     }
 
     let make_actor = |with_client: bool, is_child: bool| {
@@ -3786,8 +3786,8 @@ async fn fork_snapshot_uses_arc_sharing_and_skips_when_disabled_or_in_child() {
 #[tokio::test]
 async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_compact() {
     struct NoopClient;
-    impl tiechui_plugin_api::ActorClient for NoopClient {
-        fn bind(&self, _: Arc<dyn tiechui_plugin_api::ChildRunner>) {}
+    impl tiechui_module_api::ActorClient for NoopClient {
+        fn bind(&self, _: Arc<dyn tiechui_module_api::ChildRunner>) {}
     }
 
     struct SimpleNoopTool(ToolSpec);
@@ -3856,7 +3856,7 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
     let (mut actor, _tx, _rx, _state) = SessionActor::new(
         store,
         SessionConfig {
-            compaction: tiechui_plugin_api::CompactionConfig {
+            compaction: tiechui_module_api::CompactionConfig {
                 enabled: true,
                 keep_recent_tokens: 1,
                 ..Default::default()
@@ -3970,12 +3970,12 @@ async fn fork_snapshot_truncates_ephemeral_tail_and_clears_after_execute_and_com
 async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_cache() {
     struct ForkLauncher {
         spec: ToolSpec,
-        runner: Mutex<Option<Arc<dyn tiechui_plugin_api::ChildRunner>>>,
+        runner: Mutex<Option<Arc<dyn tiechui_module_api::ChildRunner>>>,
         child_store_path: std::path::PathBuf,
     }
 
-    impl tiechui_plugin_api::ActorClient for ForkLauncher {
-        fn bind(&self, runner: Arc<dyn tiechui_plugin_api::ChildRunner>) {
+    impl tiechui_module_api::ActorClient for ForkLauncher {
+        fn bind(&self, runner: Arc<dyn tiechui_module_api::ChildRunner>) {
             *self.runner.lock().unwrap() = Some(runner);
         }
     }
@@ -3997,8 +3997,8 @@ async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_c
                 .unwrap()
                 .clone()
                 .expect("runner must be bound");
-            let req = tiechui_plugin_api::ChildRequest {
-                mode: tiechui_plugin_api::ChildMode::Fork,
+            let req = tiechui_module_api::ChildRequest {
+                mode: tiechui_module_api::ChildMode::Fork,
                 task: "inspect history in child".into(),
                 cwd: ctx.cwd,
                 model: None,
@@ -4128,7 +4128,7 @@ async fn fork_child_jsonl_preserves_original_image_while_outbound_degrades_via_c
 async fn subagent_budget_harness(
     scripts: Vec<Script>,
     home: &std::path::Path,
-    session: tiechui_plugin_api::SessionBudgetConfig,
+    session: tiechui_module_api::SessionBudgetConfig,
 ) -> Harness {
     Harness::with_session_budget(
         scripts,
@@ -4166,7 +4166,7 @@ async fn subagent_inherits_parent_max_tool_steps_for_default_and_fork_children()
             answer("PARENT_DONE"),
         ],
         root.path(),
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(2),
             max_turn_duration_sec: None,
         },
@@ -4203,7 +4203,7 @@ async fn subagent_inherits_parent_max_tool_steps_for_default_and_fork_children()
             answer("FORK_PARENT_DONE"),
         ],
         fork_root.path(),
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(2),
             max_turn_duration_sec: None,
         },
@@ -4260,7 +4260,7 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
             answer("PARENT_AFTER_TIGHT"),
         ],
         root.path(),
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(5),
             max_turn_duration_sec: None,
         },
@@ -4308,7 +4308,7 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
             answer("PARENT_AFTER_WIDER"),
         ],
         root.path(),
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(2),
             max_turn_duration_sec: None,
         },
@@ -4336,7 +4336,7 @@ async fn subagent_frontmatter_max_tool_steps_overrides_parent_budget() {
 
 #[tokio::test]
 async fn child_request_with_zero_max_tool_steps_settles_without_executing_tools() {
-    use tiechui_plugin_api::{ChildMode, ChildRequest, ChildRunner};
+    use tiechui_module_api::{ChildMode, ChildRequest, ChildRunner};
 
     let root = tempfile::tempdir().unwrap();
     let (req_tx, mut req_rx) = mpsc::unbounded_channel();
@@ -4356,7 +4356,7 @@ async fn child_request_with_zero_max_tool_steps_settles_without_executing_tools(
             model: ModelId("fake/a".into()),
         },
         thinking: None,
-        session: tiechui_plugin_api::SessionBudgetConfig {
+        session: tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(5),
             max_turn_duration_sec: None,
         },

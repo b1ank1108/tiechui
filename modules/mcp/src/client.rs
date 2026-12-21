@@ -13,11 +13,11 @@ use rmcp::transport::{
     StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
 };
 use rmcp::{ClientHandler, Peer};
-use tiechui_plugin_api::model::{ToolCall, ToolSpec};
-use tiechui_plugin_api::process::{ProcessGroup, deadline, seconds};
-use tiechui_plugin_api::protocol::TurnId;
-use tiechui_plugin_api::serde_json::{self, Value, json};
-use tiechui_plugin_api::{
+use tiechui_module_api::model::{ToolCall, ToolSpec};
+use tiechui_module_api::process::{ProcessGroup, deadline, seconds};
+use tiechui_module_api::protocol::TurnId;
+use tiechui_module_api::serde_json::{self, Value, json};
+use tiechui_module_api::{
     CancellationToken, Concurrency, McpServerDefinition, Tool, ToolContext, ToolError, ToolOutput,
     async_trait,
 };
@@ -87,7 +87,7 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
-fn filter_tools(tools: &mut Vec<rmcp::model::Tool>, config: &tiechui_plugin_api::McpServerConfig) {
+fn filter_tools(tools: &mut Vec<rmcp::model::Tool>, config: &tiechui_module_api::McpServerConfig) {
     tools.retain(|tool| {
         let tool = tool.name.as_ref();
         !config.disabled_tools.iter().any(|name| name == tool)
@@ -988,7 +988,7 @@ pub(super) async fn ensure_connected(
 }
 
 fn error(error: impl std::fmt::Display) -> ToolError {
-    ToolError(tiechui_plugin_api::redact_proxy_secrets(&error.to_string()))
+    ToolError(tiechui_module_api::redact_proxy_secrets(&error.to_string()))
 }
 
 pub(super) async fn request(
@@ -1001,7 +1001,7 @@ pub(super) async fn request(
 ) -> Result<Value, ToolError> {
     let request: ClientRequest =
         serde_json::from_value(json!({"method":method,"params":params})).map_err(error)?;
-    tiechui_plugin_api::process::request(peer, request, timeout, cancel, session, None).await
+    tiechui_module_api::process::request(peer, request, timeout, cancel, session, None).await
 }
 
 pub(super) struct McpTool {

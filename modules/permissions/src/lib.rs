@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, BranchView, CancellationToken, Module, ModuleConfig,
     PermissionAction as Action, PermissionMode, Registry, RuntimeEvent, RuntimeExtension,
     RuntimeOutput, SharedPermissionMode, ToolContext, ToolError, ToolInterceptor, async_trait,
@@ -321,7 +321,7 @@ struct Permissions {
     home: PathBuf,
     tiechui_homes: Vec<protected::NormalizedPath>,
     requester: Arc<dyn ApprovalRequester>,
-    approvals: Vec<Arc<dyn tiechui_plugin_api::ApprovalInterceptor>>,
+    approvals: Vec<Arc<dyn tiechui_module_api::ApprovalInterceptor>>,
     headless: Option<HeadlessPolicy>,
     mode: SharedPermissionMode,
     denials: Arc<Mutex<classifier::Denials>>,
@@ -721,7 +721,7 @@ impl Permissions {
         gate: &Gate,
         call: &ToolCall,
         ctx: &ToolContext,
-        resolved_tool: Option<&Arc<dyn tiechui_plugin_api::Tool>>,
+        resolved_tool: Option<&Arc<dyn tiechui_module_api::Tool>>,
     ) -> Result<Option<String>, ToolError> {
         if gate.surface != call.name || gate.rule.origin == "fail-closed" {
             return Ok(None);
@@ -749,12 +749,12 @@ impl Permissions {
         &self,
         call: &ToolCall,
         ctx: &ToolContext,
-    ) -> Result<Option<tiechui_plugin_api::ApprovalVerdict>, ToolError> {
+    ) -> Result<Option<tiechui_module_api::ApprovalVerdict>, ToolError> {
         let mut verdict = None;
         for reviewer in &self.approvals {
             check(&ctx.cancel)?;
             if let Some(review) = reviewer.review(call, ctx.clone()).await? {
-                let denied = matches!(review, tiechui_plugin_api::ApprovalVerdict::Deny(_));
+                let denied = matches!(review, tiechui_module_api::ApprovalVerdict::Deny(_));
                 verdict = Some(review);
                 if denied {
                     break;
@@ -927,8 +927,8 @@ impl Permissions {
             let mut source = "approval";
             let decision = if let Some(verdict) = verdict {
                 match verdict {
-                    tiechui_plugin_api::ApprovalVerdict::Allow => ApprovalDecision::AllowOnce,
-                    tiechui_plugin_api::ApprovalVerdict::Deny(reason) => ApprovalDecision::Deny {
+                    tiechui_module_api::ApprovalVerdict::Allow => ApprovalDecision::AllowOnce,
+                    tiechui_module_api::ApprovalVerdict::Deny(reason) => ApprovalDecision::Deny {
                         reason: Some(reason),
                     },
                 }
@@ -1084,8 +1084,8 @@ impl Permissions {
 
 #[async_trait]
 impl ToolInterceptor for Permissions {
-    fn stage(&self) -> tiechui_plugin_api::InterceptorStage {
-        tiechui_plugin_api::InterceptorStage::Policy
+    fn stage(&self) -> tiechui_module_api::InterceptorStage {
+        tiechui_module_api::InterceptorStage::Policy
     }
     async fn before(&self, call: &ToolCall, ctx: ToolContext) -> Result<BeforeToolCall, ToolError> {
         let mut audit = Audit {
@@ -1105,9 +1105,9 @@ impl ToolInterceptor for Permissions {
     async fn after(
         &self,
         call: &ToolCall,
-        output: &tiechui_plugin_api::ToolOutput,
+        output: &tiechui_module_api::ToolOutput,
         ctx: ToolContext,
-    ) -> Result<Option<tiechui_plugin_api::ToolOutput>, ToolError> {
+    ) -> Result<Option<tiechui_module_api::ToolOutput>, ToolError> {
         self.actions
             .lock()
             .map_err(|_| ToolError("Permission classifier unavailable".into()))?
@@ -1361,8 +1361,8 @@ fn check(cancel: &CancellationToken) -> Result<(), ToolError> {
     }
 }
 
-impl tiechui_plugin_api::SessionObserver for Permissions {
-    fn observe(&self, _: &tiechui_plugin_api::SessionEvent) {
+impl tiechui_module_api::SessionObserver for Permissions {
+    fn observe(&self, _: &tiechui_module_api::SessionEvent) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.identity = None;
         sessions.rules.clear();
@@ -1374,7 +1374,7 @@ impl tiechui_plugin_api::SessionObserver for Permissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiechui_plugin_api::{
+    use tiechui_module_api::{
         PermissionRule,
         protocol::{SessionEpoch, ThreadId, TurnId},
         serde_json::json,
@@ -1580,21 +1580,21 @@ mod tests {
     }
 
     struct MockMcpTool {
-        spec: tiechui_plugin_api::model::ToolSpec,
+        spec: tiechui_module_api::model::ToolSpec,
         server: String,
         tool: String,
     }
 
     #[async_trait]
-    impl tiechui_plugin_api::Tool for MockMcpTool {
-        fn spec(&self) -> &tiechui_plugin_api::model::ToolSpec {
+    impl tiechui_module_api::Tool for MockMcpTool {
+        fn spec(&self) -> &tiechui_module_api::model::ToolSpec {
             &self.spec
         }
         fn concurrency(
             &self,
-            _: &tiechui_plugin_api::serde_json::Value,
-        ) -> tiechui_plugin_api::tools::Concurrency {
-            tiechui_plugin_api::tools::Concurrency::Exclusive
+            _: &tiechui_module_api::serde_json::Value,
+        ) -> tiechui_module_api::tools::Concurrency {
+            tiechui_module_api::tools::Concurrency::Exclusive
         }
         fn remote_identity(&self) -> Option<(String, String)> {
             Some((self.server.clone(), self.tool.clone()))
@@ -1603,19 +1603,19 @@ mod tests {
             &self,
             _: ToolCall,
             _: ToolContext,
-        ) -> Result<tiechui_plugin_api::ToolOutput, ToolError> {
-            Ok(tiechui_plugin_api::ToolOutput::text("ok"))
+        ) -> Result<tiechui_module_api::ToolOutput, ToolError> {
+            Ok(tiechui_module_api::ToolOutput::text("ok"))
         }
     }
 
-    struct MapInvoker(std::collections::HashMap<String, Arc<dyn tiechui_plugin_api::Tool>>);
+    struct MapInvoker(std::collections::HashMap<String, Arc<dyn tiechui_module_api::Tool>>);
 
     #[async_trait]
-    impl tiechui_plugin_api::tools::ToolInvoker for MapInvoker {
-        async fn invoke(&self, _: ToolCall, _: ToolContext) -> tiechui_plugin_api::ToolOutput {
-            tiechui_plugin_api::ToolOutput::text("ok")
+    impl tiechui_module_api::tools::ToolInvoker for MapInvoker {
+        async fn invoke(&self, _: ToolCall, _: ToolContext) -> tiechui_module_api::ToolOutput {
+            tiechui_module_api::ToolOutput::text("ok")
         }
-        fn get(&self, name: &str) -> Option<Arc<dyn tiechui_plugin_api::Tool>> {
+        fn get(&self, name: &str) -> Option<Arc<dyn tiechui_module_api::Tool>> {
             self.0.get(name).cloned()
         }
     }
@@ -1630,9 +1630,9 @@ mod tests {
         let cwd = cwd.canonicalize().unwrap();
 
         let make_tool =
-            |public: &str, server: &str, tool: &str| -> Arc<dyn tiechui_plugin_api::Tool> {
+            |public: &str, server: &str, tool: &str| -> Arc<dyn tiechui_module_api::Tool> {
                 Arc::new(MockMcpTool {
-                    spec: tiechui_plugin_api::model::ToolSpec {
+                    spec: tiechui_module_api::model::ToolSpec {
                         name: public.into(),
                         description: "mock".into(),
                         input_schema: json!({"type": "object"}),
@@ -1656,7 +1656,7 @@ mod tests {
             "mcp__srv_star__op_x".into(),
             make_tool("mcp__srv_star__op_x", "srv*", "opX"),
         );
-        let invoker: Arc<dyn tiechui_plugin_api::tools::ToolInvoker> = Arc::new(MapInvoker(map));
+        let invoker: Arc<dyn tiechui_module_api::tools::ToolInvoker> = Arc::new(MapInvoker(map));
 
         let requester = Arc::new(CapturingRequester {
             requests: Mutex::new(vec![]),

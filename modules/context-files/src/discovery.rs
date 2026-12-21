@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::{CancellationToken, ToolError};
 
 use super::{ContextFile, Diagnostic, FILENAMES, LoadedContext, MAX_BYTES, check};
 

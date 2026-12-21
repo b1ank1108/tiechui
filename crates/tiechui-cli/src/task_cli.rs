@@ -4,7 +4,7 @@ use std::sync::Arc;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     ApprovalInterceptor, ApprovalVerdict, Concurrency, ContextProvider, PromptFragment, Registry,
     Tool, ToolContext, ToolError, ToolOutput, TurnInput, async_trait,
     model::{ToolCall, ToolSpec},

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::{CancellationToken, ToolError};
 
 use crate::bash::{Program, ReadOnlyVerdict, Unit};
 use crate::path::Access;

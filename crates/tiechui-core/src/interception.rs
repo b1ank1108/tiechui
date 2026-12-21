@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use tiechui_model::{ModelId, ModelRequest, ToolCall};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, CancellationToken, InterceptorStage, RegisteredInterceptor, Registry,
     async_trait,
 };
@@ -271,7 +271,7 @@ pub(crate) async fn execute_call_with_override(
     };
     for registration in registry.interceptors() {
         let mut settlement = ctx.clone();
-        settlement.cancel = tiechui_plugin_api::CancellationToken::new();
+        settlement.cancel = tiechui_module_api::CancellationToken::new();
         if let Err(error) = bounded(registration, &settlement, |ctx| {
             registration.interceptor.settled(&call, ctx)
         })

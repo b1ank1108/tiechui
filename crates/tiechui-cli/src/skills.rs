@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use tiechui_config::{ConfigPaths, LoadedConfig};
+use tiechui_module_api::CancellationToken;
 use tiechui_module_skills::SkillsModule;
-use tiechui_plugin_api::CancellationToken;
 
 pub(crate) fn load(
     cwd: &Path,

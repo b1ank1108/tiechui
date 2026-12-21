@@ -1,7 +1,7 @@
-use tiechui_module_context::snapshot;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, MeasuredMessage, ResponseUsage, SessionView, model::Role, protocol::*,
 };
+use tiechui_module_context::snapshot;
 
 fn response(input: u64, cached: u64, model: &str, reset: bool) -> ResponseUsage {
     ResponseUsage {
@@ -112,7 +112,7 @@ fn rolling_window_keeps_a_preceding_baseline_and_cancellation_is_prompt() {
 fn compaction_attribution_reconciles_and_expires_after_four_cold_responses() {
     let mut responses = vec![response(1000, 0, "model", false)];
     let mut first = response(600, 0, "model", false);
-    first.fold = Some(tiechui_plugin_api::ContextFold {
+    first.fold = Some(tiechui_module_api::ContextFold {
         before: 1000,
         after: 500,
         prefix: 100,
@@ -159,7 +159,7 @@ fn compaction_attribution_reconciles_and_expires_after_four_cold_responses() {
             .contains("1 over cache cooldown for capacity")
     );
     let mut cold = response(600, 0, "model", false);
-    cold.fold = Some(tiechui_plugin_api::ContextFold {
+    cold.fold = Some(tiechui_module_api::ContextFold {
         before: 1000,
         after: 500,
         prefix: 100,

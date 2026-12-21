@@ -1,6 +1,6 @@
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
-use tiechui_plugin_api::ToolError;
+use tiechui_module_api::ToolError;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalId, BotWorktreeApproveParams, BotWorktreeApproveResult,
     BotWorktreeItem, BotWorktreeListParams, BotWorktreeListResult, BotWorktreeSendParams,

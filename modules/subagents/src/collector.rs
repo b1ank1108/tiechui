@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, path::Path, time::Instant};
-use tiechui_plugin_api::{model::Usage, protocol::*, serde_json, *};
+use tiechui_module_api::{model::Usage, protocol::*, serde_json, *};
 
 use crate::output;
 

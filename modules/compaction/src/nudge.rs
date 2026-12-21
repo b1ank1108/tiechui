@@ -3,7 +3,7 @@ use crate::{
     messages::tokens,
 };
 use crate::{messages::maintenance, state::State};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CompactionConfig, PressureBenefit,
     model::{Content, Message, Role},
 };

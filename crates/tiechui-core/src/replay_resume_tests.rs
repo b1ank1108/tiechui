@@ -13,7 +13,7 @@ const ENCODERS: [Wire; 4] = [
 
 #[tokio::test]
 async fn context_inspection_preserves_http_request_bodies_on_both_wires() {
-    use tiechui_plugin_api::{Module, ModuleConfig};
+    use tiechui_module_api::{Module, ModuleConfig};
     for wire in WIRES {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1592,7 +1592,7 @@ async fn both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish
 
 #[tokio::test]
 async fn edit_and_write_details_survive_resume_but_never_enter_requests() {
-    use tiechui_plugin_api::Module;
+    use tiechui_module_api::Module;
     let tool = |id: &str, name: &str, arguments| {
         reply(vec![Content::ToolCall(ToolCall {
             id: id.into(),
@@ -1870,7 +1870,7 @@ async fn stream_errors_and_unsuccessful_finishes_emit_last_usage_once() {
 
 #[tokio::test]
 async fn range_projection_without_state_preserves_http_request_bodies_on_both_wires() {
-    use tiechui_plugin_api::{Module, ModuleConfig};
+    use tiechui_module_api::{Module, ModuleConfig};
     for wire in WIRES {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2386,7 +2386,7 @@ async fn turn_total_stays_exact_across_mid_turn_session_updated_branch_and_faile
         Arc::new(BoundedRetry::default()),
         json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
         |_| {},
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: false,
             keep_recent_tokens: 1,
             ..Default::default()

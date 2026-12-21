@@ -7,7 +7,7 @@ pub use rpc::{BtwRpcError, BtwRpcOp, BtwRpcOutcome, BtwRpcTicket, prepare_rpc};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     async_trait,
     futures::StreamExt,
     model::*,

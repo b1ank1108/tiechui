@@ -48,7 +48,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "workspace")]
-use super::{Live, failure, internal, invalid, lock, parse, value};
+use super::{
+    Live, blocking, failure, internal, invalid, lock, move_session_to_trash, parse, value,
+};
 use super::{Reply, Server};
 
 #[cfg(feature = "workspace")]
@@ -419,6 +421,36 @@ impl BotGroupEngine {
             }
             queue.pending.extend(jobs);
         });
+    }
+
+    async fn stop_sessions(&self, group_id: &str, sessions: &[ThreadId]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut aborted = Vec::new();
+        self.update_queue(group_id, |queue| {
+            queue.pending.retain(|j| !sessions.contains(&j.session_id));
+            if queue
+                .starting
+                .as_ref()
+                .is_some_and(|id| sessions.contains(id))
+            {
+                queue.starting = None;
+            }
+            for id in sessions {
+                if let Some(handle) = queue.workers.remove(id) {
+                    handle.abort();
+                    aborted.push(handle);
+                }
+            }
+        });
+        for handle in aborted {
+            let _ = handle.await;
+        }
+        let mut active = lock(&self.active);
+        for id in sessions {
+            active.remove(id);
+        }
     }
 
     fn update_queue(&self, group_id: &str, edit: impl FnOnce(&mut GroupQueue)) {
@@ -1369,6 +1401,170 @@ async fn create_thread(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
+struct RemovedThreadSessions {
+    session_ids: Vec<ThreadId>,
+    member_paths: Vec<PathBuf>,
+    former_ids: Vec<ThreadId>,
+}
+
+#[cfg(feature = "workspace")]
+fn collect_removed_thread_sessions(
+    group: &BotGroupRecord,
+    removed: BotGroupThread,
+) -> RemovedThreadSessions {
+    let mut retained: HashSet<ThreadId> = HashSet::new();
+    for member in &group.members {
+        retained.insert(member.session_id.clone());
+    }
+    retained.extend(group.former_session_ids.iter().cloned());
+    for thread in &group.threads {
+        for member in &thread.members {
+            retained.insert(member.session_id.clone());
+        }
+        retained.extend(thread.former_session_ids.iter().cloned());
+    }
+
+    let mut seen = HashSet::new();
+    let mut session_ids = Vec::new();
+    let mut member_paths = Vec::new();
+    for member in removed.members {
+        if retained.contains(&member.session_id) {
+            continue;
+        }
+        if seen.insert(member.session_id.clone()) {
+            session_ids.push(member.session_id);
+        }
+        member_paths.push(PathBuf::from(member.session_path));
+    }
+    let mut former_ids = Vec::new();
+    for id in removed.former_session_ids {
+        if retained.contains(&id) {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            session_ids.push(id.clone());
+            former_ids.push(id);
+        }
+    }
+    RemovedThreadSessions {
+        session_ids,
+        member_paths,
+        former_ids,
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn find_session_paths_by_id(home: &Path, ids: &[ThreadId]) -> Vec<PathBuf> {
+    let valid_names: Vec<String> = ids
+        .iter()
+        .filter(|id| crate::loopback::validate_session_filename_id(&id.0).is_ok())
+        .map(|id| format!("{}.jsonl", id.0))
+        .collect();
+    if valid_names.is_empty() {
+        return Vec::new();
+    }
+    let sessions_root = home.join("sessions");
+    let Ok(entries) = std::fs::read_dir(&sessions_root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        for name in &valid_names {
+            let candidate = dir.join(name);
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                found.push(candidate);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(feature = "workspace")]
+fn remove_session_visuals_dir(home: &Path, session_path: &Path) -> Result<(), String> {
+    if session_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return Ok(());
+    }
+    let sessions_root = home.join("sessions");
+    let canonical_root =
+        std::fs::canonicalize(&sessions_root).unwrap_or_else(|_| sessions_root.clone());
+    let Some(group_dir) = session_path.parent() else {
+        return Ok(());
+    };
+    let matches_root = group_dir
+        .parent()
+        .is_some_and(|parent| parent == sessions_root || parent == canonical_root);
+    if !matches_root {
+        return Ok(());
+    }
+    let visuals_root = session_path.with_extension("");
+    match std::fs::symlink_metadata(&visuals_root) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+            std::fs::remove_dir_all(&visuals_root)
+                .map_err(|e| format!("{}: {e}", visuals_root.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{}: {err}", visuals_root.display())),
+    }
+}
+
+#[cfg(feature = "workspace")]
+async fn trash_removed_thread_sessions(
+    home: PathBuf,
+    known_paths: Vec<PathBuf>,
+    unresolved_ids: Vec<ThreadId>,
+) -> Result<(), rpc::Error> {
+    blocking(move |cancel| {
+        let mut paths = known_paths;
+        paths.extend(find_session_paths_by_id(&home, &unresolved_ids));
+        let mut seen = HashSet::new();
+        let mut first_error: Option<String> = None;
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let result: Result<(), String> = match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    move_session_to_trash(&home, &path, cancel)?;
+                    remove_session_visuals_dir(&home, &path)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let meta = path.with_extension("meta.json");
+                    if std::fs::symlink_metadata(&meta)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    {
+                        let _ = std::fs::remove_file(&meta);
+                    }
+                    remove_session_visuals_dir(&home, &path)
+                }
+                Err(err) => Err(format!("{}: {err}", path.display())),
+            };
+            if let Err(err) = result {
+                eprintln!(
+                    "chui app-server: failed to delete group thread session {}: {err}",
+                    path.display()
+                );
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
+    .await
+}
+
+#[cfg(feature = "workspace")]
 async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
     let params: BotGroupDeleteThreadParams = parse(params)?;
     let group_mutex = server.bot_groups.group_mutex(&params.group_id);
@@ -1376,7 +1572,7 @@ async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
     let group_id = params.group_id.clone();
     let thread_id = params.thread_id.clone();
     let thread_id_emit = params.thread_id.clone();
-    let ((mut updated, closed_sessions), all_bots) = run_group_op(server, move |groups, bots| {
+    let ((mut updated, removed), all_bots) = run_group_op(server, move |groups, bots| {
         let all_bots = bots.list()?;
         let (updated, removed) = groups.mutate(&group_id, None, true, |group, _| {
             let pos = group
@@ -1385,10 +1581,7 @@ async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
                 .position(|t| t.id == thread_id)
                 .ok_or_else(|| BotError::invalid(format!("群子话题 {thread_id} 不存在")))?;
             let removed = group.threads.remove(pos);
-            let mut sessions: Vec<ThreadId> =
-                removed.members.into_iter().map(|m| m.session_id).collect();
-            sessions.extend(removed.former_session_ids);
-            Ok(sessions)
+            Ok(collect_removed_thread_sessions(group, removed))
         })?;
         groups.remove_thread_log(&updated.path, &params.thread_id)?;
         Ok(((updated, removed), all_bots))
@@ -1396,10 +1589,22 @@ async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
     .await?;
     server
         .bot_groups
-        .schedule(&updated, Vec::new(), &closed_sessions);
-    for session_id in closed_sessions {
-        server.force_close(&session_id).await;
+        .stop_sessions(&updated.id, &removed.session_ids)
+        .await;
+    let mut known_paths = removed.member_paths;
+    let mut unresolved_ids = Vec::new();
+    for id in removed.former_ids {
+        if let Ok(live) = server.live(&id) {
+            known_paths.push(live.path.clone());
+        } else {
+            unresolved_ids.push(id);
+        }
     }
+    for session_id in &removed.session_ids {
+        server.force_close(session_id).await;
+    }
+    let trash_result =
+        trash_removed_thread_sessions(server.home.clone(), known_paths, unresolved_ids).await;
     server
         .bot_groups
         .clear_thread_stop_generations(&params.group_id, &thread_id_emit);
@@ -1413,6 +1618,8 @@ async fn delete_thread(server: &Arc<Server>, params: Value) -> Reply {
         },
     );
     let _ = broadcast_groups_changed(server).await?;
+    server.notify("sessions/changed", Value::Null);
+    trash_result?;
     value(updated)
 }
 

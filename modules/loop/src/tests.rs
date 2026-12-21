@@ -1,6 +1,6 @@
 use super::*;
 use cron::{Local, days_from_civil, utc};
-use tiechui_plugin_api::protocol::TurnStatus;
+use tiechui_module_api::protocol::TurnStatus;
 
 const DAY: i64 = 1440 * cron::MINUTE;
 
@@ -442,7 +442,7 @@ async fn durable_tasks_are_locked_counted_and_never_overwrite_a_bad_file() {
         .await
         .unwrap();
     let saved: Value =
-        tiechui_plugin_api::serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        tiechui_module_api::serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved["version"], 1);
     assert_eq!(saved["tasks"][0]["id"], created.task.id.as_str());
     assert!(inner.lock().unwrap().owner.is_some());

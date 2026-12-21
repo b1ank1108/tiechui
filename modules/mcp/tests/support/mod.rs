@@ -7,7 +7,7 @@ use std::time::Duration;
 use rmcp::model::*;
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
-use tiechui_plugin_api::serde_json::{self, json};
+use tiechui_module_api::serde_json::{self, json};
 
 #[derive(Clone, Default)]
 pub struct TestServer {

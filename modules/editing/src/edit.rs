@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
-use tiechui_plugin_api::tools::ToolError;
+use tiechui_module_api::tools::ToolError;
 use unicode_normalization::UnicodeNormalization;
 
 pub(crate) fn lf(text: &str) -> String {

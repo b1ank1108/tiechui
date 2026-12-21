@@ -7,7 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ToolError,
     private::{EntryKind, FileIdentity, PrivateDir},
 };
@@ -510,7 +510,7 @@ impl Output {
         self.bytes = 0;
     }
     fn open_archive(&mut self) -> Result<(), ToolError> {
-        tiechui_plugin_api::private::create_dir_all(&self.directory)?;
+        tiechui_module_api::private::create_dir_all(&self.directory)?;
         let temp = tempfile::Builder::new()
             .prefix(ARCHIVE_PREFIX)
             .suffix(ARCHIVE_SUFFIX)

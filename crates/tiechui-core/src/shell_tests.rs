@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{Module, protocol::SHELLS_EVENT};
+use tiechui_module_api::{Module, protocol::SHELLS_EVENT};
 
 async fn shells(scripts: Vec<Script>) -> Harness {
     Harness::with_contributions(

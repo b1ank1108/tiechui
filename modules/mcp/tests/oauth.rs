@@ -21,14 +21,14 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tiechui_module_mcp::{
-    DeclineElicitation, McpModule, ServerState,
-    oauth::{CallbackError, Login, MAX_CALLBACK_URL_BYTES, OAuthStore},
-};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition, Module, ModuleConfig,
     Registry,
     serde_json::{self, Value, json},
+};
+use tiechui_module_mcp::{
+    DeclineElicitation, McpModule, ServerState,
+    oauth::{CallbackError, Login, MAX_CALLBACK_URL_BYTES, OAuthStore},
 };
 
 #[derive(Clone)]
@@ -228,7 +228,7 @@ async fn login_refresh_rotation_permissions_status_transport_and_logout() {
             0o600
         );
     }
-    tiechui_plugin_api::private::open_read(&f.token_path()).unwrap();
+    tiechui_module_api::private::open_read(&f.token_path()).unwrap();
     f.expire(true);
     assert_eq!(f.store().status(), "expired");
     let store = f.store();
@@ -512,7 +512,7 @@ async fn manual_callback_rejects_invalid_inputs_recoverably_then_succeeds_with_0
             0o600
         );
     }
-    tiechui_plugin_api::private::open_read(&f.token_path()).unwrap();
+    tiechui_module_api::private::open_read(&f.token_path()).unwrap();
 }
 
 #[tokio::test]
@@ -726,7 +726,7 @@ async fn manual_callback_binds_registered_endpoint_rejects_userinfo_fragment_and
     handle.submit_callback_url(many_keys.as_str()).unwrap();
     waiter.await.unwrap().unwrap();
     assert_eq!(f.server.exchanges.load(Ordering::SeqCst), 1);
-    tiechui_plugin_api::private::open_read(&f.token_path()).unwrap();
+    tiechui_module_api::private::open_read(&f.token_path()).unwrap();
 }
 
 #[tokio::test]

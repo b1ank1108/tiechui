@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::TempDir;
-use tiechui_module_context_files::{ContextFilesModule, MAX_BYTES};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ContextProvider, Module, ModuleConfig, Registry, TurnInput, serde_json,
 };
+use tiechui_module_context_files::{ContextFilesModule, MAX_BYTES};
 
 fn write(root: &Path, name: &str, content: impl AsRef<[u8]>) {
     let path = root.join(name);

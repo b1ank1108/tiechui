@@ -1,5 +1,5 @@
 [workspace]
-members = ["modules/ptc", "modules/tool-search", "modules/subagents", "modules/compaction", "modules/goal", "modules/loop", "modules/btw", "modules/rewind", "modules/context", "crates/tiechui-protocol", "crates/tiechui-model", "crates/tiechui-config", "crates/tiechui-providers", "crates/tiechui-session", "crates/tiechui-runtime", "crates/tiechui-exec", "crates/tiechui-tools", "crates/tiechui-plugin-api", "modules/exec", "modules/ask", "crates/tiechui-core", "crates/tiechui-cli", "crates/tiechui-tui", "crates/tiechui-workspace", "modules/editing", "modules/context-files", "modules/skills", "modules/prompts", "modules/mcp", "modules/permissions", "modules/hooks", "xtask"]
+members = ["modules/ptc", "modules/tool-search", "modules/subagents", "modules/compaction", "modules/goal", "modules/loop", "modules/btw", "modules/rewind", "modules/context", "crates/tiechui-protocol", "crates/tiechui-model", "crates/tiechui-config", "crates/tiechui-providers", "crates/tiechui-session", "crates/tiechui-runtime", "crates/tiechui-exec", "crates/tiechui-tools", "crates/tiechui-module-api", "modules/exec", "modules/ask", "crates/tiechui-core", "crates/tiechui-cli", "crates/tiechui-tui", "crates/tiechui-workspace", "modules/editing", "modules/context-files", "modules/skills", "modules/prompts", "modules/mcp", "modules/permissions", "modules/hooks", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -35,6 +35,7 @@ globset = "0.4.21"
 nucleo = "0.5.0"
 notify = "8.2"
 portable-pty = "0.9"
+proptest = { version = "1", default-features = false, features = ["std"] }
 insta = { version = "1.46.3", features = ["json"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui-core = { version = "0.1.2", features = ["std"] }
@@ -57,7 +58,7 @@ syntect = { version = "5.3", default-features = false, features = ["parsing", "p
 tempfile = "3.23.0"
 tiechui-config = { version = "0.7.0", path = "crates/tiechui-config" }
 tiechui-core = { version = "0.7.0", path = "crates/tiechui-core" }
-tiechui-plugin-api = { version = "0.7.0", path = "crates/tiechui-plugin-api" }
+tiechui-module-api = { version = "0.7.0", path = "crates/tiechui-module-api" }
 ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }
 tiechui-module-ask = { version = "0.7.0", path = "modules/ask" }
 tiechui-module-exec = { version = "0.7.0", path = "modules/exec" }

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cron::{Cron, System, Zone};
 use store::{Store, Task};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::*,
     protocol::CommandInfo,
     serde_json::{Value, json},
@@ -894,7 +894,7 @@ impl Tool for CronTool {
                     ..ToolOutput::text(if listed.is_empty() {
                         "No scheduled tasks.".into()
                     } else {
-                        tiechui_plugin_api::serde_json::to_string_pretty(&tasks).unwrap_or_default()
+                        tiechui_module_api::serde_json::to_string_pretty(&tasks).unwrap_or_default()
                     })
                 })
             }

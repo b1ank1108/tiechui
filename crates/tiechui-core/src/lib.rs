@@ -45,7 +45,7 @@ use tiechui_model::{
     Content, Message, ModelRequest, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall,
     ToolResult, Usage,
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     LifecycleContext, LifecycleEvent, LifecycleOutcome, Registry, SessionEvent, TurnInput,
 };
 use tiechui_protocol::*;
@@ -79,8 +79,8 @@ fn extract_selected_skill_blocks(system: &str) -> Vec<String> {
 }
 
 pub struct SessionConfig {
-    pub compaction: tiechui_plugin_api::CompactionConfig,
-    pub session: tiechui_plugin_api::SessionBudgetConfig,
+    pub compaction: tiechui_module_api::CompactionConfig,
+    pub session: tiechui_module_api::SessionBudgetConfig,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
@@ -111,7 +111,7 @@ enum TurnRequest {
 struct CachedBranchView {
     epoch: SessionEpoch,
     leaf: String,
-    view: tiechui_plugin_api::BranchView,
+    view: tiechui_module_api::BranchView,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -176,13 +176,13 @@ pub struct SessionActor {
     context: Option<Usage>,
     excluded: HashSet<String>,
     system: String,
-    system_fragments: Vec<tiechui_plugin_api::PromptFragment>,
+    system_fragments: Vec<tiechui_module_api::PromptFragment>,
     system_stale: bool,
     last_turn_input: Option<TurnInput>,
     preserved_retry_selected_skills: Vec<String>,
     staged_prefix: Option<CommittedRequestPrefix>,
     last_committed_prefix: Option<CommittedRequestPrefix>,
-    last_request: Option<tiechui_plugin_api::RequestObservation>,
+    last_request: Option<tiechui_module_api::RequestObservation>,
     request_meta: estimate::UsageAnchorMeta,
     usage_prefixes: VecDeque<(String, estimate::UsageAnchorMeta)>,
     /// Per-model monotonic time of the latest response that read or wrote the prompt cache.
@@ -216,7 +216,7 @@ pub struct SessionActor {
     commands_rx: mpsc::UnboundedReceiver<commands::Request>,
     command_cancel: CancellationToken,
     input_blocked: bool,
-    automatic_input: Option<tiechui_plugin_api::Continuation>,
+    automatic_input: Option<tiechui_module_api::Continuation>,
     /// Runtime extension asked first for idle work, so one cannot starve the others.
     next_extension: usize,
     settled: Option<TurnStatus>,
@@ -545,7 +545,7 @@ impl SessionActor {
         if self.registry.actor_clients().is_empty() {
             return;
         }
-        let runner: Arc<dyn tiechui_plugin_api::ChildRunner> = Arc::new(actors::Runner {
+        let runner: Arc<dyn tiechui_module_api::ChildRunner> = Arc::new(actors::Runner {
             providers: self.config.providers.clone(),
             model: self.model.clone(),
             thinking: self.requested,
@@ -931,7 +931,7 @@ impl SessionActor {
             self.fail_turn(error.clone()).await;
         }
         self.quiesce().await;
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Shutdown)
+        self.runtime(tiechui_module_api::RuntimeEvent::Shutdown)
             .await?;
         self.command_cancel.cancel();
         self.observe_session(SessionEvent::Ended {
@@ -1004,7 +1004,7 @@ impl SessionActor {
         self.restore()?;
         self.ensure_settings().await?;
         self.publish_thread(false);
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: false })
+        self.runtime(tiechui_module_api::RuntimeEvent::Restore { navigation: false })
             .await?;
         self.sync_prefix_window(false).await?;
         self.inherit_runtime().await?;
@@ -1049,7 +1049,7 @@ impl SessionActor {
                     message = interactions::next(&mut self.inbox) => { self.interaction(message); continue; }
                     Some(request) = self.commands_rx.recv() => { self.command_request(request).await; continue; }
                     op = self.ops.recv() => op.map(|submission| *submission),
-                    _ = resources_tick.tick() => { self.publish_resources(); self.runtime(tiechui_plugin_api::RuntimeEvent::Tick).await?; continue; }
+                    _ = resources_tick.tick() => { self.publish_resources(); self.runtime(tiechui_module_api::RuntimeEvent::Tick).await?; continue; }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if !self.registry.runtime_extensions().is_empty() => { self.continue_idle().await?; continue; }
                     update = self.updates.recv() => { if let Some(update) = update { self.tool_update(update); } continue; }
                 }
@@ -1209,7 +1209,7 @@ impl SessionActor {
         match submission.op {
             Op::InputState { blocked } => self.input_blocked = blocked,
             Op::InterruptIdle => {
-                self.runtime(tiechui_plugin_api::RuntimeEvent::Interrupt)
+                self.runtime(tiechui_module_api::RuntimeEvent::Interrupt)
                     .await?
             }
             Op::Retry => {
@@ -1268,7 +1268,7 @@ impl SessionActor {
                 self.publish_session();
             }
             Op::Branch { entry_id } => {
-                self.runtime(tiechui_plugin_api::RuntimeEvent::BeforeNavigate)
+                self.runtime(tiechui_module_api::RuntimeEvent::BeforeNavigate)
                     .await?;
                 match self.storage(move |store| store.branch_to(&entry_id)).await {
                     Ok(()) => {
@@ -1340,7 +1340,7 @@ impl SessionActor {
         if self.turn.as_ref().is_some_and(|turn| &turn.id == turn_id) {
             self.cancel.cancel();
         } else {
-            self.runtime(tiechui_plugin_api::RuntimeEvent::InterruptTurn(
+            self.runtime(tiechui_module_api::RuntimeEvent::InterruptTurn(
                 turn_id.clone(),
             ))
             .await?;
@@ -1420,7 +1420,7 @@ impl SessionActor {
         self.restore()?;
         self.ensure_settings().await?;
         self.publish_thread(replay);
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Restore { navigation: replay })
+        self.runtime(tiechui_module_api::RuntimeEvent::Restore { navigation: replay })
             .await?;
         self.sync_prefix_window(replay).await?;
         self.emit(EventKind::RetryAvailable {
@@ -1513,7 +1513,7 @@ impl SessionActor {
                 result = &mut work => return match failure { Some(error) => Err(error), None => Ok(result) },
                 _ = ticker.tick() => {
                     self.publish_resources();
-                    if let Err(error) = self.runtime(tiechui_plugin_api::RuntimeEvent::Tick).await { self.cancel.cancel(); failure.get_or_insert(error); }
+                    if let Err(error) = self.runtime(tiechui_module_api::RuntimeEvent::Tick).await { self.cancel.cancel(); failure.get_or_insert(error); }
                 },
             }
         }
@@ -1632,7 +1632,7 @@ impl SessionActor {
 
     async fn automatic_user(
         &mut self,
-        input: tiechui_plugin_api::Continuation,
+        input: tiechui_module_api::Continuation,
         content: Vec<InputContent>,
     ) -> Result<(), String> {
         let mut details = serde_json::json!({
@@ -2015,7 +2015,7 @@ impl SessionActor {
         system: String,
         window: u64,
         cache_cold: bool,
-    ) -> Result<tiechui_plugin_api::ProjectionContext, String> {
+    ) -> Result<tiechui_module_api::ProjectionContext, String> {
         let branch = self.branch_view()?;
         let path = self
             .store()?
@@ -2048,7 +2048,7 @@ impl SessionActor {
                 _ => vec![],
             })
             .collect();
-        Ok(tiechui_plugin_api::ProjectionContext {
+        Ok(tiechui_module_api::ProjectionContext {
             tool_details,
             estimate_message: |message| tiechui_providers::estimate::messages([message]),
             estimate_tools: |tools| tiechui_providers::estimate::input(&[], tools),
@@ -2085,7 +2085,7 @@ impl SessionActor {
                 });
                 return Ok(false);
             }
-            self.runtime(tiechui_plugin_api::RuntimeEvent::Extension { name: kind, data })
+            self.runtime(tiechui_module_api::RuntimeEvent::Extension { name: kind, data })
                 .await?;
         }
         Ok(true)
@@ -2093,7 +2093,7 @@ impl SessionActor {
 
     fn map_projected_messages(
         history: &[HistoryEntry],
-        projected: Vec<tiechui_plugin_api::ProjectedMessage>,
+        projected: Vec<tiechui_module_api::ProjectedMessage>,
     ) -> Vec<HistoryEntry> {
         projected
             .into_iter()
@@ -2110,8 +2110,8 @@ impl SessionActor {
 
     async fn apply_projection(
         &mut self,
-        projection: Arc<dyn tiechui_plugin_api::RequestProjection>,
-        context: tiechui_plugin_api::ProjectionContext,
+        projection: Arc<dyn tiechui_module_api::RequestProjection>,
+        context: tiechui_module_api::ProjectionContext,
         history: &mut Vec<HistoryEntry>,
         temporary: &mut Vec<Message>,
         projected: &mut bool,
@@ -3019,7 +3019,7 @@ impl SessionActor {
                 data: data.clone(),
             });
         }
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension { name: kind, data })
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension { name: kind, data })
             .await
     }
 
@@ -3120,7 +3120,7 @@ impl SessionActor {
             self.last_committed_prefix = None;
         }
         let data = self.prefix_window_payload(Some(reason), None)?;
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_reset".into(),
             data,
         })
@@ -3142,7 +3142,7 @@ impl SessionActor {
             }
         }
         let data = self.prefix_window_payload(None, None)?;
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_stage".into(),
             data,
         })
@@ -3153,7 +3153,7 @@ impl SessionActor {
     async fn commit_staged_prefix_windows(&mut self) -> Result<(), String> {
         self.tool_window.commit_staged(self.registry.presentation());
         let data = self.prefix_window_payload(None, None)?;
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_commit".into(),
             data,
         })
@@ -3168,7 +3168,7 @@ impl SessionActor {
         self.tool_window.discard_staged();
         self.staged_prefix = None;
         let data = self.prefix_window_payload(None, None)?;
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_discard".into(),
             data,
         })
@@ -3201,7 +3201,7 @@ impl SessionActor {
             self.tool_window.on_sync(navigation, anchor);
         }
         let data = self.prefix_window_payload(None, Some(navigation))?;
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension {
             name: "runtime.prefix_window_sync".into(),
             data,
         })
@@ -3444,7 +3444,7 @@ impl SessionActor {
     /// User bash: the registered `bash` tool runs the command outside the permission
     /// path, shown as a tool call, and the transcript enters the context as a user message.
     async fn shell(&mut self, submission: Submission) -> Result<(), String> {
-        self.runtime(tiechui_plugin_api::RuntimeEvent::Shell)
+        self.runtime(tiechui_module_api::RuntimeEvent::Shell)
             .await?;
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });
@@ -3581,13 +3581,13 @@ impl SessionActor {
                 }
             }
         } else {
-            tiechui_plugin_api::SessionView::default()
+            tiechui_module_api::SessionView::default()
         };
         match command.inspect(&arguments, session, cancel).await {
-            Ok(tiechui_plugin_api::CommandResult::Text(text)) => {
+            Ok(tiechui_module_api::CommandResult::Text(text)) => {
                 self.emit(EventKind::CommandOutput { name, text })
             }
-            Ok(tiechui_plugin_api::CommandResult::Panel {
+            Ok(tiechui_module_api::CommandResult::Panel {
                 snapshot,
                 view,
                 text,

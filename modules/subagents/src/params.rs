@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::ToolSpec,
     protocol::{DEFAULT_RUNTIME, RuntimeOptions, ThinkingLevel},
     serde_json::{self, Value, json},

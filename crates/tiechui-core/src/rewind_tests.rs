@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{Module, ModuleConfig};
+use tiechui_module_api::{Module, ModuleConfig};
 
 async fn restart(h: &mut Harness, directory: PathBuf) {
     h.shutdown.cancel();
@@ -49,7 +49,7 @@ impl Tool for PartialWrite {
         Concurrency::Exclusive
     }
     async fn run(&self, call: ToolCall, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
-        let path = tiechui_plugin_api::resolve_tool_path(
+        let path = tiechui_module_api::resolve_tool_path(
             call.arguments["path"].as_str().unwrap(),
             &ctx.cwd,
         )?;

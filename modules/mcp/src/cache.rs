@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::serde_json::{self, json};
-use tiechui_plugin_api::{McpOrigin, McpServerConfig, McpServerDefinition, NetworkConfig};
+use tiechui_module_api::serde_json::{self, json};
+use tiechui_module_api::{McpOrigin, McpServerConfig, McpServerDefinition, NetworkConfig};
 
 pub(crate) const CACHE_VERSION: u32 = 1;
 pub(crate) const MAX_CACHED_SERVERS: usize = 64;
@@ -215,7 +215,7 @@ fn persist_cache(target: &Path, cache: &ToolCache) -> bool {
             return false;
         }
     };
-    if let Err(err) = tiechui_plugin_api::private::write_atomic(target, &bytes) {
+    if let Err(err) = tiechui_module_api::private::write_atomic(target, &bytes) {
         eprintln!(
             "chui mcp: failed to save tool cache {}: {err}",
             target.display()
@@ -241,7 +241,7 @@ pub(crate) fn save_entry_guarded_with_limit(
     let Some(dir) = target.parent() else {
         return false;
     };
-    if tiechui_plugin_api::private::create_dir_all(dir).is_err() {
+    if tiechui_module_api::private::create_dir_all(dir).is_err() {
         return false;
     }
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

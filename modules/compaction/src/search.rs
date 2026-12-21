@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
-use tiechui_plugin_api::{CancellationToken, ToolError, model::Role};
+use tiechui_module_api::{CancellationToken, ToolError, model::Role};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 

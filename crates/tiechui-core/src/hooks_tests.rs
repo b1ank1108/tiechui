@@ -3,9 +3,9 @@ use super::*;
 #[path = "../../../tests/support/shell.rs"]
 mod shell_support;
 use serde_json::json;
+use tiechui_module_api::{Module, ModuleConfig};
 use tiechui_module_hooks::HooksModule;
 use tiechui_module_permissions::{HeadlessPolicy, PermissionsModule};
-use tiechui_plugin_api::{Module, ModuleConfig};
 
 #[tokio::test]
 async fn permission_request_hooks_resolve_only_calls_requiring_approval() {
@@ -72,7 +72,7 @@ async fn permission_request_hooks_resolve_only_calls_requiring_approval() {
             .unwrap();
         assert_eq!(capture.exists(), action == "ask");
         assert_eq!(
-            matches!(verdict, tiechui_plugin_api::BeforeToolCall::Allow),
+            matches!(verdict, tiechui_module_api::BeforeToolCall::Allow),
             action != "deny"
         );
         if capture.exists() {
@@ -165,7 +165,7 @@ async fn rewritten_arguments_are_checked_by_mandatory_permissions() {
         serde_json::from_value(json!([{"surface":"probe","pattern":"*","action":"deny"}])).unwrap(),
     );
     let permissions = PermissionsModule::headless(cwd.clone(), cwd, HeadlessPolicy::Unavailable)
-        .with_mode(tiechui_plugin_api::PermissionMode::Yolo);
+        .with_mode(tiechui_module_api::PermissionMode::Yolo);
     let mut h = Harness::with_contributions(
         vec![reply(vec![call("hooked")]), answer("done")],
         Arc::new(BoundedRetry::default()),
@@ -395,7 +395,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
     let mut handle = SessionActor::spawn(
         store,
         SessionConfig {
-            compaction: tiechui_plugin_api::CompactionConfig {
+            compaction: tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -467,7 +467,7 @@ async fn dynamic_turn_context_stays_in_ephemeral_tail_and_preserves_anthropic_pr
 async fn child_actor_skips_session_end_while_parent_actor_fires_it() {
     struct RecordSessionEnd(Arc<AtomicUsize>);
     #[async_trait]
-    impl tiechui_plugin_api::LifecycleInterceptor for RecordSessionEnd {
+    impl tiechui_module_api::LifecycleInterceptor for RecordSessionEnd {
         async fn on_event(
             &self,
             event: &LifecycleEvent,
@@ -647,7 +647,7 @@ async fn post_tool_use_pending_stop_does_not_leak_into_next_turn_after_budget_st
         vec![reply(vec![call("step1")]), answer("turn-two-ok")],
         Arc::new(BoundedRetry::default()),
         |registry| module.register(registry, &ModuleConfig::default()).unwrap(),
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(1),
             ..Default::default()
         },
@@ -734,7 +734,7 @@ async fn threshold_compaction_harness(
         }),
         json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}),
         configure,
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: true,
             reserve_tokens: 1000,
             keep_recent_tokens: 30,
@@ -829,13 +829,13 @@ async fn pre_compact_ignore_and_cancel_continue_turn_during_threshold_auto_compa
 
     struct CancelCompactor;
     #[async_trait]
-    impl tiechui_plugin_api::Compactor for CancelCompactor {
+    impl tiechui_module_api::Compactor for CancelCompactor {
         async fn before_compact(
             &self,
-            _: &tiechui_plugin_api::CompactionContext,
+            _: &tiechui_module_api::CompactionContext,
             _: CancellationToken,
-        ) -> Result<tiechui_plugin_api::CompactionOutcome, ToolError> {
-            Ok(tiechui_plugin_api::CompactionOutcome::Cancel)
+        ) -> Result<tiechui_module_api::CompactionOutcome, ToolError> {
+            Ok(tiechui_module_api::CompactionOutcome::Cancel)
         }
     }
     let mut cancelled = threshold_compaction_harness(

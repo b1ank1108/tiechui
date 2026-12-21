@@ -2,7 +2,7 @@ use super::{BotSessionAction, ToolKind, json_flag, required_arg};
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiechui_plugin_api::ToolError;
+use tiechui_module_api::ToolError;
 use tiechui_protocol::app::{BotGroupHistoryQuery, BotGroupIntent};
 
 const INTENTS: [&str; 4] = ["ask", "handoff", "done", "blocked"];

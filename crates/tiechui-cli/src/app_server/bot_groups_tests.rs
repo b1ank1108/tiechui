@@ -5643,3 +5643,343 @@ async fn bot_groups_preview_audience_does_not_block_on_group_mutex() {
     drop(_held_guard);
     client.close().await;
 }
+
+#[tokio::test]
+async fn bot_groups_delete_thread_removes_member_sessions_and_preserves_main_and_sibling_threads() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_DELETE_THREAD_HOME",
+        "app_server::bot_groups_tests::bot_groups_delete_thread_removes_member_sessions_and_preserves_main_and_sibling_threads",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("收到，已记录处理。"); 16]).await;
+
+    let bot_a: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "架构师" }))
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "安全审计" }))
+        .await;
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "子话题清理验证群",
+                "resident_seat_ids": [bot_a.id, bot_b.id],
+                "reply_mode": { "kind": "all" }
+            }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "主房间同步背景" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let sub_del: BotGroupCreateThreadResult = client
+        .call_ok(
+            "bots/groups/create_thread",
+            json!({ "group_id": group.id, "title": "待删除子话题" }),
+        )
+        .await;
+    let sub_keep: BotGroupCreateThreadResult = client
+        .call_ok(
+            "bots/groups/create_thread",
+            json!({ "group_id": group.id, "title": "保留子话题" }),
+        )
+        .await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "thread_id": sub_del.thread.id,
+                "content": [{ "kind": "text", "text": "排查待删子话题问题" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, Some(&sub_del.thread.id)).await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "thread_id": sub_keep.thread.id,
+                "content": [{ "kind": "text", "text": "保留子话题持续跟进" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, Some(&sub_keep.thread.id)).await;
+
+    let opened_seat: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({
+                "group_id": group.id,
+                "thread_id": sub_del.thread.id,
+                "kind": "fork",
+                "from_seat_id": bot_a.id,
+                "brief": "子话题专项核验"
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, Some(&sub_del.thread.id)).await;
+    let derived_seat_id = opened_seat.seat_ids[0].clone();
+    let derived_seat = opened_seat
+        .group
+        .threads
+        .iter()
+        .find(|t| t.id == sub_del.thread.id)
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.seat_id == derived_seat_id)
+        .unwrap()
+        .clone();
+    let derived_session_path = std::path::PathBuf::from(&derived_seat.session_path);
+    assert!(derived_session_path.is_file());
+
+    let after_seat: BotGroupReadResult = client
+        .call_ok(
+            "bots/groups/read",
+            json!({
+                "group_id": group.id,
+                "thread_id": sub_del.thread.id
+            }),
+        )
+        .await;
+    let del_thread_before = after_seat
+        .group
+        .threads
+        .iter()
+        .find(|t| t.id == sub_del.thread.id)
+        .unwrap();
+    assert!(
+        del_thread_before
+            .former_session_ids
+            .contains(&derived_seat.session_id),
+        "auto-released derived seat should be tracked in former_session_ids: {del_thread_before:?}"
+    );
+
+    let main_paths: Vec<std::path::PathBuf> = group
+        .members
+        .iter()
+        .map(|m| std::path::PathBuf::from(&m.session_path))
+        .collect();
+    let del_member_paths: Vec<std::path::PathBuf> = sub_del
+        .thread
+        .members
+        .iter()
+        .map(|m| std::path::PathBuf::from(&m.session_path))
+        .collect();
+    let keep_member_paths: Vec<std::path::PathBuf> = sub_keep
+        .thread
+        .members
+        .iter()
+        .map(|m| std::path::PathBuf::from(&m.session_path))
+        .collect();
+
+    let visuals_dir = del_member_paths[0].with_extension("");
+    let visuals_pages = visuals_dir.join("visuals");
+    tiechui_config::private::create_dir_all(&visuals_pages).unwrap();
+    std::fs::write(visuals_pages.join("card.html"), "<p>demo</p>").unwrap();
+    set_mode_0600(&visuals_pages.join("card.html"));
+
+    for p in main_paths
+        .iter()
+        .chain(del_member_paths.iter())
+        .chain(keep_member_paths.iter())
+    {
+        assert!(p.is_file(), "missing session file {}", p.display());
+        assert!(
+            p.with_extension("meta.json").is_file(),
+            "missing meta file for {}",
+            p.display()
+        );
+    }
+
+    client.drain_notices();
+    let updated: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/delete_thread",
+            json!({ "group_id": group.id, "thread_id": sub_del.thread.id }),
+        )
+        .await;
+    client.wait_sessions_changed().await;
+
+    assert!(updated.threads.iter().all(|t| t.id != sub_del.thread.id));
+    assert!(updated.threads.iter().any(|t| t.id == sub_keep.thread.id));
+    assert!(
+        !group
+            .path
+            .join(format!("thread-{}.jsonl", sub_del.thread.id))
+            .exists()
+    );
+
+    for p in del_member_paths
+        .iter()
+        .chain(std::iter::once(&derived_session_path))
+    {
+        assert!(
+            !p.exists(),
+            "deleted thread session file must be removed: {}",
+            p.display()
+        );
+        assert!(
+            !p.with_extension("meta.json").exists(),
+            "deleted thread session meta file must be removed: {}",
+            p.with_extension("meta.json").display()
+        );
+    }
+    assert!(
+        !visuals_dir.exists(),
+        "deleted thread session visuals dir must be removed: {}",
+        visuals_dir.display()
+    );
+
+    for bot in [&bot_a, &bot_b] {
+        for archived in [false, true] {
+            let listed: Vec<SessionSummary> = client
+                .call_ok(
+                    "session/list",
+                    json!({ "cwd": bot.path, "archived": archived }),
+                )
+                .await;
+            assert!(
+                listed.is_empty(),
+                "deleted thread sessions leaked into session/list for {} (archived={archived}): {listed:?}",
+                bot.name
+            );
+        }
+    }
+
+    let (all_persisted, _) = tiechui_session::summaries_without_text(
+        &home,
+        None,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    let deleted_ids: Vec<_> = sub_del
+        .thread
+        .members
+        .iter()
+        .map(|m| m.session_id.0.as_str())
+        .chain(std::iter::once(derived_seat.session_id.0.as_str()))
+        .collect();
+    assert!(
+        all_persisted
+            .iter()
+            .all(|s| !deleted_ids.contains(&s.header.id.as_str())),
+        "deleted thread session remained under sessions/: {all_persisted:?}"
+    );
+
+    for p in main_paths.iter().chain(keep_member_paths.iter()) {
+        assert!(
+            p.is_file(),
+            "main or sibling thread session must remain intact: {}",
+            p.display()
+        );
+        assert!(
+            p.with_extension("meta.json").is_file(),
+            "main or sibling thread meta must remain intact: {}",
+            p.with_extension("meta.json").display()
+        );
+    }
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "content": [{ "kind": "text", "text": "主房间继续推进" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, None).await;
+
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({
+                "group_id": group.id,
+                "thread_id": sub_keep.thread.id,
+                "content": [{ "kind": "text", "text": "保留子话题继续推进" }]
+            }),
+        )
+        .await;
+    wait_group_settled(&mut client, &group.id, Some(&sub_keep.thread.id)).await;
+
+    set_mode_0600(&home.join("providers.toml"));
+    assert_doctor_ok(&home).await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_groups_delete_thread_tolerates_already_missing_session_file() {
+    let Some(home) = isolated_home_child(
+        "TC_BOT_GROUPS_DELETE_THREAD_MISSING_HOME",
+        "app_server::bot_groups_tests::bot_groups_delete_thread_tolerates_already_missing_session_file",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let server = super::Server::new(home.clone());
+    let mut client = TestClient::new(server);
+
+    let bot_a: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "前端" }))
+        .await;
+    let bot_b: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "后端" }))
+        .await;
+    let group: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/create",
+            json!({
+                "name": "容错删话题群",
+                "resident_seat_ids": [bot_a.id, bot_b.id]
+            }),
+        )
+        .await;
+    let sub: BotGroupCreateThreadResult = client
+        .call_ok(
+            "bots/groups/create_thread",
+            json!({ "group_id": group.id, "title": "半缺失话题" }),
+        )
+        .await;
+
+    let missing_path = std::path::PathBuf::from(&sub.thread.members[0].session_path);
+    let intact_path = std::path::PathBuf::from(&sub.thread.members[1].session_path);
+    std::fs::remove_file(&missing_path).unwrap();
+    assert!(missing_path.with_extension("meta.json").is_file());
+    assert!(intact_path.is_file());
+
+    let updated: BotGroupRecord = client
+        .call_ok(
+            "bots/groups/delete_thread",
+            json!({ "group_id": group.id, "thread_id": sub.thread.id }),
+        )
+        .await;
+    assert!(updated.threads.is_empty());
+    assert!(!missing_path.with_extension("meta.json").exists());
+    assert!(!intact_path.exists());
+    assert!(!intact_path.with_extension("meta.json").exists());
+
+    for bot in [&bot_a, &bot_b] {
+        let listed: Vec<SessionSummary> = client
+            .call_ok("session/list", json!({ "cwd": bot.path }))
+            .await;
+        assert!(listed.is_empty(), "{listed:?}");
+    }
+    client.close().await;
+}

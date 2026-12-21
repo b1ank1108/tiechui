@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::{CancellationToken, ToolError};
 use tree_sitter::{Node, ParseOptions, Parser};
 
 use crate::path::Access;

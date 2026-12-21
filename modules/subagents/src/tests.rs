@@ -102,7 +102,7 @@ impl ChildRunner for Runner {
             && !path.exists()
         {
             if let Some(parent) = path.parent() {
-                tiechui_plugin_api::private::create_dir_all(parent)?;
+                tiechui_module_api::private::create_dir_all(parent)?;
             }
             let header = json!({
                 "format_version": 1,

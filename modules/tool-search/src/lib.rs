@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, Concurrency, Module, ModuleConfig, PresentationContext, PresentationSync,
     Registry, Tool, ToolContext, ToolError, ToolOutput, ToolPresentation, async_trait,
     model::{Content, ToolCall, ToolSpec},

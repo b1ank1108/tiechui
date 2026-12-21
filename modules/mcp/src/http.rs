@@ -20,7 +20,7 @@ const DEFAULT_EVENT_LIMIT: usize = 16 * 1024 * 1024;
 pub(super) struct HttpClient {
     pub client: reqwest::Client,
     pub oauth: Option<crate::oauth::OAuthStore>,
-    pub cancel: tiechui_plugin_api::CancellationToken,
+    pub cancel: tiechui_module_api::CancellationToken,
     pub retryable: Option<Arc<AtomicBool>>,
 }
 
@@ -191,7 +191,7 @@ impl StreamableHttpClient for HttpClient {
                     self.record_retryable(err.is_timeout() || err.is_connect());
                     Error::Client(err)
                 })?;
-                match tiechui_plugin_api::serde_json::from_slice(&bytes) {
+                match tiechui_module_api::serde_json::from_slice(&bytes) {
                     Ok(message) => Ok(StreamableHttpPostResponse::Json(message, session)),
                     Err(_) if !expects_reply => Ok(StreamableHttpPostResponse::Accepted),
                     Err(error) => Err(Error::Deserialize(error)),
