@@ -1,7 +1,7 @@
 //! Serialized interactive commands. Modules decide what a panel and its actions mean.
 
 use super::*;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BranchView, CommandHost, CommandSession, SessionEffect, ToolError, async_trait,
 };
 use tokio::sync::oneshot;
@@ -24,7 +24,7 @@ struct Host {
     tx: mpsc::UnboundedSender<Request>,
     current: std::sync::Mutex<Option<ApprovalId>>,
     epoch: Option<SessionEpoch>,
-    model: Option<tiechui_plugin_api::ModelContext>,
+    model: Option<tiechui_module_api::ModelContext>,
     providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     registry: Arc<Registry>,
     scheduler: Arc<ToolScheduler>,
@@ -90,7 +90,7 @@ impl CommandHost for Host {
         );
         let enabled = tool_window::has_gateways(&specs);
         let isolated_search = self.registry.presentation().and_then(|presentation| {
-            presentation.isolated_search_tool(tiechui_plugin_api::PresentationSync {
+            presentation.isolated_search_tool(tiechui_module_api::PresentationSync {
                 tools: callable.clone(),
                 visible: specs.clone(),
                 enabled,
@@ -198,7 +198,7 @@ impl CommandHost for Host {
             output = &mut execution => Ok(output),
         }
     }
-    fn model_context(&self) -> Result<tiechui_plugin_api::ModelContext, ToolError> {
+    fn model_context(&self) -> Result<tiechui_module_api::ModelContext, ToolError> {
         self.model
             .clone()
             .ok_or_else(|| ToolError("Model context is unavailable".into()))
@@ -207,7 +207,7 @@ impl CommandHost for Host {
         &self,
         request: ModelRequest,
         cancel: CancellationToken,
-    ) -> Result<tiechui_plugin_api::ModelStream, ToolError> {
+    ) -> Result<tiechui_module_api::ModelStream, ToolError> {
         let side_known = self
             .side_tools
             .lock()
@@ -253,11 +253,11 @@ impl CommandHost for Host {
         &self,
         scope: &str,
         cancel: CancellationToken,
-    ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
+    ) -> Result<tiechui_module_api::LifecycleOutcome, ToolError> {
         if self.is_aborted(&cancel) {
             return Err(ToolError("Operation aborted".into()));
         }
-        let ctx = tiechui_plugin_api::LifecycleContext {
+        let ctx = tiechui_module_api::LifecycleContext {
             session_id: self.branch.session_id.clone(),
             turn_id: scope_turn_id(scope),
             cwd: self.branch.cwd.clone(),
@@ -268,7 +268,7 @@ impl CommandHost for Host {
                 .map(|m| m.model.id.clone())
                 .unwrap_or_default(),
         };
-        let mut merged = tiechui_plugin_api::LifecycleOutcome::default();
+        let mut merged = tiechui_module_api::LifecycleOutcome::default();
         for interceptor in self.registry.lifecycle_interceptors() {
             if self.is_aborted(&cancel) {
                 return Err(ToolError("Operation aborted".into()));
@@ -465,7 +465,7 @@ impl SessionActor {
                 self.append(EntryKind::Custom { kind, data }).await?;
             }
             SessionEffect::Emit { kind, data } => {
-                self.runtime(tiechui_plugin_api::RuntimeEvent::Extension {
+                self.runtime(tiechui_module_api::RuntimeEvent::Extension {
                     name: kind.clone(),
                     data: data.clone(),
                 })
@@ -510,7 +510,7 @@ impl SessionActor {
 
     pub(super) async fn background_command(
         &mut self,
-        command: Arc<dyn tiechui_plugin_api::Command>,
+        command: Arc<dyn tiechui_module_api::Command>,
         arguments: String,
         input: Option<serde_json::Value>,
     ) -> Result<(), ToolError> {
@@ -550,7 +550,7 @@ impl SessionActor {
             }
             system = assemble_system_prompt(&fragments);
         }
-        let model = tiechui_plugin_api::ModelContext {
+        let model = tiechui_module_api::ModelContext {
             model: self.model_info(&self.model),
             thinking: protocol_thinking(self.thinking),
             system,
@@ -609,7 +609,7 @@ impl SessionActor {
 
     pub(super) async fn interactive_command(
         &mut self,
-        command: Arc<dyn tiechui_plugin_api::Command>,
+        command: Arc<dyn tiechui_module_api::Command>,
         arguments: &str,
     ) -> Result<String, ToolError> {
         if self.inbox.is_none() {

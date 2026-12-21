@@ -3107,6 +3107,7 @@ dependencies = [
  "tiechui-config",
  "tiechui-core",
  "tiechui-model",
+ "tiechui-module-api",
  "tiechui-module-ask",
  "tiechui-module-btw",
  "tiechui-module-compaction",
@@ -3125,7 +3126,6 @@ dependencies = [
  "tiechui-module-skills",
  "tiechui-module-subagents",
  "tiechui-module-tool-search",
- "tiechui-plugin-api",
  "tiechui-protocol",
  "tiechui-providers",
  "tiechui-runtime",
@@ -3173,6 +3173,7 @@ dependencies = [
  "tempfile",
  "tiechui-config",
  "tiechui-model",
+ "tiechui-module-api",
  "tiechui-module-btw",
  "tiechui-module-compaction",
  "tiechui-module-context",
@@ -3187,7 +3188,6 @@ dependencies = [
  "tiechui-module-skills",
  "tiechui-module-subagents",
  "tiechui-module-tool-search",
- "tiechui-plugin-api",
  "tiechui-protocol",
  "tiechui-providers",
  "tiechui-session",
@@ -3220,10 +3220,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiechui-module-api"
+version = "0.7.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "rmcp",
+ "serde_json",
+ "tempfile",
+ "tiechui-config",
+ "tiechui-model",
+ "tiechui-protocol",
+ "tiechui-tools",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "url",
+]
+
+[[package]]
 name = "tiechui-module-ask"
 version = "0.7.0"
 dependencies = [
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3231,7 +3251,7 @@ dependencies = [
 name = "tiechui-module-btw"
 version = "0.7.0"
 dependencies = [
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3242,7 +3262,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
  "unicode-normalization",
  "unicode-segmentation",
@@ -3252,7 +3272,7 @@ dependencies = [
 name = "tiechui-module-context"
 version = "0.7.0"
 dependencies = [
- "tiechui-plugin-api",
+ "tiechui-module-api",
 ]
 
 [[package]]
@@ -3260,7 +3280,7 @@ name = "tiechui-module-context-files"
 version = "0.7.0"
 dependencies = [
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3278,7 +3298,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tiechui-model",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tiechui-protocol",
  "tiechui-tools",
  "tokio",
@@ -3291,7 +3311,7 @@ name = "tiechui-module-exec"
 version = "0.7.0"
 dependencies = [
  "serde",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3301,7 +3321,7 @@ version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3315,7 +3335,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3326,7 +3346,7 @@ dependencies = [
  "libc",
  "serde",
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3346,7 +3366,7 @@ dependencies = [
  "sse-stream",
  "tempfile",
  "tiechui-config",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
  "toml",
  "windows-sys 0.61.2",
@@ -3359,7 +3379,7 @@ dependencies = [
  "proptest",
  "saphyr",
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
  "toml",
  "tree-sitter",
@@ -3373,7 +3393,7 @@ name = "tiechui-module-prompts"
 version = "0.7.0"
 dependencies = [
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3382,7 +3402,7 @@ name = "tiechui-module-ptc"
 version = "0.7.0"
 dependencies = [
  "rquickjs",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3396,7 +3416,7 @@ dependencies = [
  "sha2 0.10.9",
  "similar",
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tiechui-workspace",
  "tokio",
 ]
@@ -3409,7 +3429,7 @@ dependencies = [
  "saphyr",
  "sha2 0.10.9",
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
 ]
 
@@ -3421,7 +3441,7 @@ dependencies = [
  "saphyr",
  "serde",
  "tempfile",
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
  "unicode-segmentation",
 ]
@@ -3430,28 +3450,8 @@ dependencies = [
 name = "tiechui-module-tool-search"
 version = "0.7.0"
 dependencies = [
- "tiechui-plugin-api",
+ "tiechui-module-api",
  "tokio",
-]
-
-[[package]]
-name = "tiechui-plugin-api"
-version = "0.7.0"
-dependencies = [
- "async-trait",
- "futures",
- "libc",
- "rmcp",
- "serde_json",
- "tempfile",
- "tiechui-config",
- "tiechui-model",
- "tiechui-protocol",
- "tiechui-tools",
- "tokio",
- "tokio-util",
- "toml",
- "url",
 ]
 
 [[package]]

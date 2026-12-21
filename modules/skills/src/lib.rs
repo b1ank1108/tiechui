@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::model::{Content, Message, Role};
-use tiechui_plugin_api::protocol::{
+use tiechui_module_api::model::{Content, Message, Role};
+use tiechui_module_api::protocol::{
     CommandInfo, InputContent, RESOURCE_PICKER_EVENT, ResourceKind, ResourcePickerRequest,
     literal_dollar, reference_start,
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BranchView, CancellationToken, Command, CommandSession, Compactor, ContextProvider, Module,
     ModuleConfig, Registry, RestoreContext, RestoredContext, RuntimeEvent, RuntimeExtension,
     RuntimeOutput, SessionEffect, ToolError, TurnInput, async_trait, resolve_tool_path, serde_json,
@@ -253,7 +253,7 @@ fn restore_skills(
 
 /// Tool results as call ID, error flag and text.
 fn results(
-    messages: &[tiechui_plugin_api::model::Message],
+    messages: &[tiechui_module_api::model::Message],
 ) -> impl Iterator<Item = (&String, bool, String)> {
     messages
         .iter()
@@ -388,7 +388,7 @@ impl Command for ListCommand {
 
 #[async_trait]
 impl ContextProvider for SkillsModule {
-    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_module_api::PromptFragment> {
         describe_fragments(fragments)
     }
 
@@ -449,10 +449,10 @@ fn render_catalog(skills: &[Skill], omit_descriptions: bool) -> String {
     catalog
 }
 
-fn describe_fragments(fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+fn describe_fragments(fragments: &[String]) -> Vec<tiechui_module_api::PromptFragment> {
     fragments
         .iter()
-        .map(|text| tiechui_plugin_api::PromptFragment {
+        .map(|text| tiechui_module_api::PromptFragment {
             label: "skills".into(),
             category: "Skills".into(),
             source: if text.starts_with("<selected_skill ") {
@@ -751,7 +751,7 @@ struct SkillWindowContext(Arc<SkillWindowController>);
 
 #[async_trait]
 impl ContextProvider for SkillWindowContext {
-    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_module_api::PromptFragment> {
         describe_fragments(fragments)
     }
 
@@ -814,18 +814,18 @@ impl Compactor for SkillWindowCompactor {
 
 struct SkillResources(Arc<SkillWindowController>);
 
-impl tiechui_plugin_api::ResourceProvider for SkillResources {
+impl tiechui_module_api::ResourceProvider for SkillResources {
     fn resources(
         &self,
         _: &[String],
-        _: &[tiechui_plugin_api::protocol::Resource],
-    ) -> Vec<tiechui_plugin_api::protocol::Resource> {
+        _: &[tiechui_module_api::protocol::Resource],
+    ) -> Vec<tiechui_module_api::protocol::Resource> {
         self.0
             .latest_skills()
             .iter()
             .map(|skill| {
                 let path = skill.path.to_string_lossy().into_owned();
-                tiechui_plugin_api::protocol::Resource {
+                tiechui_module_api::protocol::Resource {
                     id: format!("skill:{path}"),
                     kind: ResourceKind::Skill,
                     name: skill.name.clone(),
@@ -1457,7 +1457,7 @@ mod tests {
         assert!(err.0.contains("escapes approved skill roots"), "{err}");
 
         let restore_ctx = RestoreContext {
-            lifecycle: tiechui_plugin_api::LifecycleContext {
+            lifecycle: tiechui_module_api::LifecycleContext {
                 session_id: "s1".into(),
                 turn_id: "t1".into(),
                 cwd: cwd.clone(),

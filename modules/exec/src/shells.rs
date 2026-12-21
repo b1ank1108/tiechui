@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     protocol::{
         NotificationDetail, NotificationItem, NotificationOutcome, NotificationSource, ShellDetail,
         ShellMode, ShellState, ShellTask, ShellsView,

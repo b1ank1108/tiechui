@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, CommandSession, ToolError,
     protocol::{BtwEvent, BtwView, InputContent, ModelInfo, ThinkingLevel},
     serde_json::{Value, json},

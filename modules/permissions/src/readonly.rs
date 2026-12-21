@@ -316,7 +316,7 @@ mod tests {
     fn read_only_unit_uses_powershell_inspection_verdict() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let cancel = tiechui_plugin_api::CancellationToken::new();
+        let cancel = tiechui_module_api::CancellationToken::new();
         let inspect_ro = |command: &str| {
             let program = crate::bash::inspect(command, &root, &root, &cancel).unwrap();
             !program.units.is_empty() && program.units.iter().all(super::read_only_unit)

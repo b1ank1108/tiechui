@@ -1,6 +1,6 @@
 use super::*;
 use std::time::Duration;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, CatalogModel, ChildMode, ChildRequest, ChildRunner, InterceptorStage,
     ModelCatalog, StaticContext, ToolError, ToolInterceptor, async_trait,
 };
@@ -95,16 +95,16 @@ impl ChildProgress {
 }
 
 struct UsageEvents;
-impl tiechui_plugin_api::RuntimeExtension for UsageEvents {
+impl tiechui_module_api::RuntimeExtension for UsageEvents {
     fn event(
         &self,
-        event: &tiechui_plugin_api::RuntimeEvent,
-        _: &tiechui_plugin_api::BranchView,
-    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
-        let mut output = tiechui_plugin_api::RuntimeOutput::default();
-        if let tiechui_plugin_api::RuntimeEvent::Assistant { usage, .. } = event {
+        event: &tiechui_module_api::RuntimeEvent,
+        _: &tiechui_module_api::BranchView,
+    ) -> Result<tiechui_module_api::RuntimeOutput, ToolError> {
+        let mut output = tiechui_module_api::RuntimeOutput::default();
+        if let tiechui_module_api::RuntimeEvent::Assistant { usage, .. } = event {
             output.events.push((
-                tiechui_plugin_api::ACTOR_USAGE_EVENT.into(),
+                tiechui_module_api::ACTOR_USAGE_EVENT.into(),
                 serde_json::json!(usage),
             ));
         }
@@ -136,7 +136,7 @@ pub(super) struct Runner {
     pub providers: BTreeMap<String, Arc<dyn ModelProvider>>,
     pub model: ModelRef,
     pub thinking: Option<ReasoningLevel>,
-    pub session: tiechui_plugin_api::SessionBudgetConfig,
+    pub session: tiechui_module_api::SessionBudgetConfig,
     pub retry: Arc<dyn RetryPolicy>,
     pub fork_snapshot: Arc<std::sync::Mutex<Option<Arc<ForkSnapshot>>>>,
     pub media_cache: Arc<media_retry::RejectedMediaCache>,
@@ -814,7 +814,7 @@ impl ChildRunner for Runner {
             prepared.store,
             SessionConfig {
                 compaction: Default::default(),
-                session: tiechui_plugin_api::SessionBudgetConfig {
+                session: tiechui_module_api::SessionBudgetConfig {
                     max_tool_steps: request.max_tool_steps.or(self.session.max_tool_steps),
                     ..Default::default()
                 },

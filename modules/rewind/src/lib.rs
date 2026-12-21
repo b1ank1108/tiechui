@@ -1,4 +1,4 @@
-//! File checkpoints and rewind policy, registered only through plugin-api.
+//! File checkpoints and rewind policy, registered only through module-api.
 
 mod snapshot;
 pub mod store;
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use store::{Plan, SnapshotRecord, Store};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::ToolCall,
     protocol::*,
     serde_json::{Value, json},

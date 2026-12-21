@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-tiechui-plugin-api.workspace = true
+tiechui-module-api.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

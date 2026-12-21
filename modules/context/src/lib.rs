@@ -1,7 +1,7 @@
 //! Passive context inspection: no model calls, session writes, or replay mutations.
 
 use std::sync::Arc;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, Command, CommandResult, Module, ModuleConfig, Registry, SessionView,
     ToolError, async_trait, model::Role, protocol::*,
 };
@@ -144,7 +144,7 @@ pub fn snapshot(
     snapshot.cache.folds = session.folds as u64;
     snapshot.cache.reclaimed = session.reclaimed;
     snapshot.cache.forced = session.forced_folds as u64;
-    let mut active: Option<tiechui_plugin_api::ContextFold> = None;
+    let mut active: Option<tiechui_module_api::ContextFold> = None;
     let mut cold = 0;
     let mut previous: Option<(String, u64)> = None;
     for response in session.responses {

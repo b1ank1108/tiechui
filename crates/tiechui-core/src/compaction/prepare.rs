@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use tiechui_model::{Content, Message, Role, StopReason};
-use tiechui_plugin_api::{CompactionPreparation, RestoredContext, serde_json::Value};
+use tiechui_module_api::{CompactionPreparation, RestoredContext, serde_json::Value};
 use tiechui_providers::estimate;
 use tiechui_session::{EntryKind, SessionStore};
 
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn threshold_is_strict_with_zero_and_oversized_reserves() {
-        let mut config = tiechui_plugin_api::CompactionConfig {
+        let mut config = tiechui_module_api::CompactionConfig {
             enabled: true,
             reserve_tokens: 100,
             keep_recent_tokens: 0,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::tools::ToolError;
+use tiechui_module_api::tools::ToolError;
 
 use crate::edit::lf;
 

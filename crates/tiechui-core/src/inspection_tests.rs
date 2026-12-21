@@ -1,9 +1,9 @@
 use super::*;
-use tiechui_plugin_api::{Module, ModuleConfig};
+use tiechui_module_api::{Module, ModuleConfig};
 
 struct ChangingPrompt(AtomicUsize);
 #[async_trait]
-impl tiechui_plugin_api::LifecycleInterceptor for ChangingPrompt {
+impl tiechui_module_api::LifecycleInterceptor for ChangingPrompt {
     async fn on_event(
         &self,
         event: &LifecycleEvent,
@@ -97,7 +97,7 @@ async fn request_time_context_stays_in_ephemeral_tail_and_preserves_prefix_cache
 
 struct ChangingSystem(AtomicUsize);
 #[async_trait]
-impl tiechui_plugin_api::ContextProvider for ChangingSystem {
+impl tiechui_module_api::ContextProvider for ChangingSystem {
     async fn fragments(
         &self,
         _: &TurnInput,
@@ -205,7 +205,7 @@ async fn ordinary_turn_has_no_request_or_projection_only_messages() {
 
 struct MismatchedPrompt;
 #[async_trait]
-impl tiechui_plugin_api::ContextProvider for MismatchedPrompt {
+impl tiechui_module_api::ContextProvider for MismatchedPrompt {
     async fn fragments(
         &self,
         _: &TurnInput,
@@ -214,8 +214,8 @@ impl tiechui_plugin_api::ContextProvider for MismatchedPrompt {
         Ok(vec!["sent system text".into()])
     }
 
-    fn describe(&self, _: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
-        vec![tiechui_plugin_api::PromptFragment {
+    fn describe(&self, _: &[String]) -> Vec<tiechui_module_api::PromptFragment> {
+        vec![tiechui_module_api::PromptFragment {
             label: "System prompt".into(),
             category: "System prompt".into(),
             source: "Test contribution".into(),

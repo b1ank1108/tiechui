@@ -3,17 +3,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use proptest::prelude::*;
-use tiechui_module_permissions::{
-    ApprovalDecision, ApprovalRequest, ApprovalRequester, PermissionsModule,
-    is_safe_for_session_allow,
-};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, CancellationToken, ModuleConfig, PermissionAction, PermissionRule, Registry,
     ToolContext, ToolError, async_trait,
     model::ToolCall,
     protocol::{SessionEpoch, ThreadId, TurnId},
     serde_json::json,
     tools::ExecutionScope,
+};
+use tiechui_module_permissions::{
+    ApprovalDecision, ApprovalRequest, ApprovalRequester, PermissionsModule,
+    is_safe_for_session_allow,
 };
 
 fn fast_config() -> ProptestConfig {

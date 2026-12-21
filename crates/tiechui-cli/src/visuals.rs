@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     Concurrency, Tool, ToolContext, ToolError, ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
 };

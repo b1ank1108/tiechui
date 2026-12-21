@@ -1,7 +1,7 @@
 mod prepare;
 
 use super::*;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CompactionConfig, CompactionContext, CompactionOutcome, CompactionPreparation,
     CompactionResult, RestoreContext, RestoredContext, ToolError,
 };

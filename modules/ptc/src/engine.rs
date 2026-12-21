@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rquickjs::{
     Coerced, Context, Ctx, Exception, FromJs, Function, Object, Promise, Runtime, Value,
 };
-use tiechui_plugin_api::{CancellationToken, serde_json};
+use tiechui_module_api::{CancellationToken, serde_json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
@@ -78,7 +78,7 @@ fn check_budget(ctx: &Ctx<'_>, budget: &Budget) -> rquickjs::Result<()> {
 fn run_store_op<T>(
     ctx: &Ctx<'_>,
     budget: &Budget,
-    op: impl FnOnce(&StoreWait) -> std::result::Result<T, tiechui_plugin_api::ToolError>,
+    op: impl FnOnce(&StoreWait) -> std::result::Result<T, tiechui_module_api::ToolError>,
 ) -> rquickjs::Result<T> {
     check_budget(ctx, budget)?;
     let wait = StoreWait {

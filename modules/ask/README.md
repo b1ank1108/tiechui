@@ -1,7 +1,7 @@
 # Ask
 
 Enabled by default, `request_user_input` asks one to three questions with two or
-three choices or free text. The module registers through `tiechui-plugin-api`;
+three choices or free text. The module registers through `tiechui-module-api`;
 the CLI supplies a `QuestionRequester` that shares the actor's interaction queue
 with permissions and MCP elicitation. Headless calls return
 `request_user_input requires interactive TUI mode.`

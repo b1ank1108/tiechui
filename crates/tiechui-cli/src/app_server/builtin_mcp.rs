@@ -20,8 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tiechui_module_api::Tool;
 use tiechui_module_subagents::child_session_path;
-use tiechui_plugin_api::Tool;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
     DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,

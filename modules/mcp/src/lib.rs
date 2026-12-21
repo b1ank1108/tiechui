@@ -19,11 +19,11 @@ use rmcp::{Peer, RoleClient};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::model::ToolSpec;
-use tiechui_plugin_api::process::{KillHandle, ProcessGroup};
-use tiechui_plugin_api::protocol::{CommandInfo, TurnId};
-use tiechui_plugin_api::tools::ToolSource;
-use tiechui_plugin_api::{
+use tiechui_module_api::model::ToolSpec;
+use tiechui_module_api::process::{KillHandle, ProcessGroup};
+use tiechui_module_api::protocol::{CommandInfo, TurnId};
+use tiechui_module_api::tools::ToolSource;
+use tiechui_module_api::{
     BranchView, CancellationToken, Command, LifecycleContext, LifecycleEvent, LifecycleInterceptor,
     LifecycleOutcome, McpOrigin, McpServerDefinition, Module, ModuleConfig, NetworkConfig,
     Registry, RuntimeEvent, RuntimeExtension, RuntimeOutput, Tool, ToolError, async_trait,
@@ -944,7 +944,7 @@ fn register_server(
         replaced_cancel = Some(existing.cancel.clone());
     }
     let diagnostics = server_diagnostics(&definition, trusted);
-    let timeout = tiechui_plugin_api::process::seconds(definition.config.tool_timeout_sec, 60.0)
+    let timeout = tiechui_module_api::process::seconds(definition.config.tool_timeout_sec, 60.0)
         .unwrap_or(Duration::from_secs(60));
     let (state, tools, resources, lazy) = initial_server_state(
         &definition,
@@ -1024,13 +1024,13 @@ pub fn tool_name(server: &str, tool: &str, collision: bool) -> String {
     format!("{}_{}", &name[..name.len().min(55)], &hash[..8])
 }
 
-impl tiechui_plugin_api::ResourceProvider for McpModule {
+impl tiechui_module_api::ResourceProvider for McpModule {
     fn resources(
         &self,
         active: &[String],
-        _: &[tiechui_plugin_api::protocol::Resource],
-    ) -> Vec<tiechui_plugin_api::protocol::Resource> {
-        use tiechui_plugin_api::protocol::{Resource, ResourceKind};
+        _: &[tiechui_module_api::protocol::Resource],
+    ) -> Vec<tiechui_module_api::protocol::Resource> {
+        use tiechui_module_api::protocol::{Resource, ResourceKind};
         self.statuses()
             .into_iter()
             .filter_map(|server| {

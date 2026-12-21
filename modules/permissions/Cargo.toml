@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 saphyr.workspace = true
-tiechui-plugin-api.workspace = true
+tiechui-module-api.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
 tokio.workspace = true

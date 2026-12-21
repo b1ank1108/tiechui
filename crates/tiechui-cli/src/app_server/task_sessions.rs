@@ -107,7 +107,7 @@ impl Drop for TaskSessionHub {
     }
 }
 
-#[tiechui_plugin_api::async_trait]
+#[tiechui_module_api::async_trait]
 impl TaskSessionHost for TaskSessionHub {
     fn issue_session_file(
         &self,

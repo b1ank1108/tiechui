@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
+use tiechui_module_api::CancellationToken;
 use tiechui_module_rewind::store::Store;
-use tiechui_plugin_api::CancellationToken;
 
 #[test]
 fn tracked_edit_can_be_restored_and_settled() {

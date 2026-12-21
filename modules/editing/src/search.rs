@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use tiechui_plugin_api::tools::{
+use tiechui_module_api::tools::{
     ToolContext, ToolError, ToolOutput, exec,
     output::{DEFAULT_MAX_BYTES, TextHead, format_size},
 };
@@ -24,7 +24,7 @@ async fn ripgrep(cancel: &CancellationToken) -> Result<PathBuf, ToolError> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            tiechui_plugin_api::user_home()
+            tiechui_module_api::user_home()
                 .unwrap_or_default()
                 .join(".tiechui")
         });
@@ -90,7 +90,7 @@ async fn scan_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for name in tiechui_plugin_api::scrubbed_secret_env_vars() {
+    for name in tiechui_module_api::scrubbed_secret_env_vars() {
         command.env_remove(name);
     }
     let (mut child, tree) = exec::Tree::spawn(command)?;
@@ -797,7 +797,7 @@ mod tests {
         let page = find_paths(dir.path(), "*.rs", 2, &cancel).unwrap();
         assert_eq!(page.details.unwrap()["resultLimitReached"], 2);
         assert!(
-            matches!(&page.content[0], tiechui_plugin_api::model::Content::Text { text, .. } if text.starts_with(".hidden.rs\na.rs\n"))
+            matches!(&page.content[0], tiechui_module_api::model::Content::Text { text, .. } if text.starts_with(".hidden.rs\na.rs\n"))
         );
         assert!(
             find_paths(dir.path(), "*.rs", 3, &cancel)

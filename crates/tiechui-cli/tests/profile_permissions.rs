@@ -11,8 +11,8 @@ use std::{
     process::Command,
 };
 use tiechui_config::TrustStore;
+use tiechui_module_api::CancellationToken;
 use tiechui_module_mcp::oauth::OAuthStore;
-use tiechui_plugin_api::CancellationToken;
 
 fn mode(path: &Path, expected: u32) {
     assert_eq!(

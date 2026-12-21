@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard},
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::*,
     serde_json::{Value, json},
     *,

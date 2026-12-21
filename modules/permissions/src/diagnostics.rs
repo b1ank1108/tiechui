@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{Command, CommandSession, protocol};
+use tiechui_module_api::{Command, CommandSession, protocol};
 
 pub(super) struct Diagnostics(pub Arc<Permissions>);
 
@@ -122,7 +122,7 @@ impl Command for Diagnostics {
             let value = serde_json::json!(mode);
             session
                 .host
-                .apply(tiechui_plugin_api::SessionEffect::Custom {
+                .apply(tiechui_module_api::SessionEffect::Custom {
                     kind: PERMISSION_MODE_ENTRY.into(),
                     data: value.clone(),
                 })
@@ -130,7 +130,7 @@ impl Command for Diagnostics {
             self.0.mode.set(mode);
             session
                 .host
-                .apply(tiechui_plugin_api::SessionEffect::Emit {
+                .apply(tiechui_module_api::SessionEffect::Emit {
                     kind: PERMISSION_MODE_EVENT.into(),
                     data: value,
                 })

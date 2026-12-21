@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
-tiechui-plugin-api.workspace = true
+tiechui-module-api.workspace = true
 tokio.workspace = true
 serde.workspace = true
 saphyr.workspace = true

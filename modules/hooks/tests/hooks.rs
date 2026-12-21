@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tiechui_module_hooks::{Event, Handler, HooksModule, OnFailure, approve, edit, trust};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     ApprovalVerdict, BeforeToolCall, BranchView, CancellationToken, CompactionContext,
     CompactionOutcome, CompactionPreparation, LifecycleContext, LifecycleEvent, Module,
     ModuleConfig, Registry, ToolContext,
@@ -17,6 +16,7 @@ use tiechui_plugin_api::{
     serde_json::{self, Value, json},
     tools::ExecutionScope,
 };
+use tiechui_module_hooks::{Event, Handler, HooksModule, OnFailure, approve, edit, trust};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -194,7 +194,7 @@ event_test!(session_end, SessionEnd, LifecycleEvent::SessionEnd);
 async fn permission_mode_is_read_when_a_hook_runs() {
     let f = Fixture::new();
     f.hook(Event::UserPromptSubmit, "", "", 0);
-    let mode = tiechui_plugin_api::SharedPermissionMode::default();
+    let mode = tiechui_module_api::SharedPermissionMode::default();
     let hooks = HooksModule::load(
         &f.cwd,
         &f.home,
@@ -208,10 +208,10 @@ async fn permission_mode_is_read_when_a_hook_runs() {
         .register(&mut registry, &ModuleConfig::default())
         .unwrap();
     for (set, wire) in [
-        (tiechui_plugin_api::PermissionMode::Rules, "default"),
-        (tiechui_plugin_api::PermissionMode::Auto, "auto"),
+        (tiechui_module_api::PermissionMode::Rules, "default"),
+        (tiechui_module_api::PermissionMode::Auto, "auto"),
         (
-            tiechui_plugin_api::PermissionMode::Yolo,
+            tiechui_module_api::PermissionMode::Yolo,
             "bypassPermissions",
         ),
     ] {
@@ -303,7 +303,7 @@ async fn post_tool_use_injects_feedback_after_success() {
         .interceptor
         .after(
             &call(),
-            &tiechui_plugin_api::ToolOutput::text("done"),
+            &tiechui_module_api::ToolOutput::text("done"),
             f.ctx(),
         )
         .await
@@ -1156,7 +1156,7 @@ async fn post_tool_use_on_failure_block_stops_via_before_request_and_preserves_f
     first_call.id = "first-stop".into();
     let mut second_call = call();
     second_call.id = "second-stop".into();
-    let tool_out = tiechui_plugin_api::ToolOutput::text("ok");
+    let tool_out = tiechui_module_api::ToolOutput::text("ok");
     assert!(
         registry.interceptors()[0]
             .interceptor
@@ -1347,7 +1347,7 @@ async fn pending_tool_outcomes_are_scoped_to_turn_and_cleared_on_lifecycle_bound
         .unwrap();
     let tool = &registry.interceptors()[0].interceptor;
     let lifecycle = &registry.lifecycle_interceptors()[0];
-    let tool_out = tiechui_plugin_api::ToolOutput::text("ok");
+    let tool_out = tiechui_module_api::ToolOutput::text("ok");
 
     let ctx_for = |turn_id: &str| {
         let mut ctx = f.ctx();
@@ -1663,7 +1663,7 @@ async fn unmatched_tool_events_short_circuit_without_audit_while_matched_and_asy
         arguments: json!({"pattern": "*.rs"}),
         opaque: None,
     };
-    let output = tiechui_plugin_api::ToolOutput::text("large output".repeat(100));
+    let output = tiechui_module_api::ToolOutput::text("large output".repeat(100));
     assert!(matches!(
         tool.before(&unmatched_call, make_ctx()).await.unwrap(),
         BeforeToolCall::Allow

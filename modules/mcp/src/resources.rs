@@ -3,9 +3,9 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rmcp::{Peer, RoleClient};
-use tiechui_plugin_api::model::{ToolCall, ToolSpec};
-use tiechui_plugin_api::serde_json::{Value, json};
-use tiechui_plugin_api::{Concurrency, Tool, ToolContext, ToolError, ToolOutput, async_trait};
+use tiechui_module_api::model::{ToolCall, ToolSpec};
+use tiechui_module_api::serde_json::{Value, json};
+use tiechui_module_api::{Concurrency, Tool, ToolContext, ToolError, ToolOutput, async_trait};
 
 use crate::Inner;
 

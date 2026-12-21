@@ -7,9 +7,9 @@ use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::{ErrorData, Peer, RoleServer, ServerHandler};
-use tiechui_plugin_api::serde_json::{self, json};
-use tiechui_plugin_api::tools::ToolSource;
-use tiechui_plugin_api::{CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition};
+use tiechui_module_api::serde_json::{self, json};
+use tiechui_module_api::tools::ToolSource;
+use tiechui_module_api::{CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition};
 
 use crate::{DeclineElicitation, McpModule, ServerState, ServerStatus};
 
@@ -680,7 +680,7 @@ for line in sys.stdin:
             ..Default::default()
         },
     };
-    let network = tiechui_plugin_api::NetworkConfig::default();
+    let network = tiechui_module_api::NetworkConfig::default();
     let fp = crate::cache::fingerprint(&def, &cwd, &network);
     let cached_tool = make_rmcp_tool_annotated("op", "Same description", true);
     assert!(crate::cache::save_entry_guarded(
@@ -711,7 +711,7 @@ for line in sys.stdin:
         .expect("lazy cached tool should be exposed before connecting");
     assert!(cached_lazy_tool.read_only());
 
-    let ctx = tiechui_plugin_api::tools::ToolContext {
+    let ctx = tiechui_module_api::tools::ToolContext {
         invoker: None,
         cwd: cwd.clone(),
         branch: Arc::new(vec![]),
@@ -719,16 +719,16 @@ for line in sys.stdin:
         cancel: CancellationToken::new(),
         updates: Arc::new(|_| {}),
         append_entry: Arc::new(|_| Ok(())),
-        epoch: tiechui_plugin_api::protocol::SessionEpoch(0),
-        scope: tiechui_plugin_api::tools::ExecutionScope {
-            thread_id: tiechui_plugin_api::protocol::ThreadId("t-lazy".into()),
-            turn_id: tiechui_plugin_api::protocol::TurnId("turn-1".into()),
+        epoch: tiechui_module_api::protocol::SessionEpoch(0),
+        scope: tiechui_module_api::tools::ExecutionScope {
+            thread_id: tiechui_module_api::protocol::ThreadId("t-lazy".into()),
+            turn_id: tiechui_module_api::protocol::TurnId("turn-1".into()),
         },
         origin: Default::default(),
     };
     let err = cached_lazy_tool
         .run(
-            tiechui_plugin_api::model::ToolCall {
+            tiechui_module_api::model::ToolCall {
                 id: "c1".into(),
                 name: "mcp__lazy_srv__op".into(),
                 arguments: json!({}),

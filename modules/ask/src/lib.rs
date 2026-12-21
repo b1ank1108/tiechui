@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, Concurrency, Module, ModuleConfig, Registry, Tool, ToolContext, ToolError,
     ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
@@ -212,7 +212,7 @@ impl Tool for Ask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiechui_plugin_api::{
+    use tiechui_module_api::{
         protocol::{SessionEpoch, ThreadId, TurnId},
         tools::ExecutionScope,
     };

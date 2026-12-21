@@ -1,6 +1,6 @@
 use super::*;
 use std::time::Duration;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::Content,
     protocol::{
         NotificationOutcome, NotificationSource, SessionEpoch, ShellState, ShellsView, ThreadId,

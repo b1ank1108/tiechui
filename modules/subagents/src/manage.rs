@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::{ToolCall, ToolSpec},
     protocol::*,
     serde_json::{Value, json},

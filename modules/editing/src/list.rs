@@ -1,6 +1,6 @@
 //! The native directory tool exposed by child agent allowlists.
 use super::*;
-use tiechui_plugin_api::model::ToolSpec;
+use tiechui_module_api::model::ToolSpec;
 
 pub(super) struct ListTool(pub ToolSpec);
 #[async_trait]
@@ -35,7 +35,7 @@ impl Tool for ListTool {
                     names.pop_last();
                 }
             }
-            let mut output = tiechui_plugin_api::tools::output::TextHead::new(limit);
+            let mut output = tiechui_module_api::tools::output::TextHead::new(limit);
             for name in names {
                 output.append(&format!("{name}\n"));
             }

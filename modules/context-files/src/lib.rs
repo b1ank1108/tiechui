@@ -5,7 +5,7 @@ mod discovery;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ContextProvider, Module, ModuleConfig, Registry, ToolError, TurnInput,
     async_trait, serde_json,
 };
@@ -77,12 +77,12 @@ impl Module for ContextFilesModule {
 
 #[async_trait]
 impl ContextProvider for ContextFilesModule {
-    fn describe(&self, fragments: &[String]) -> Vec<tiechui_plugin_api::PromptFragment> {
+    fn describe(&self, fragments: &[String]) -> Vec<tiechui_module_api::PromptFragment> {
         fragments
             .iter()
             .map(|text| {
                 let instructions = text.starts_with("<project_context>");
-                tiechui_plugin_api::PromptFragment {
+                tiechui_module_api::PromptFragment {
                     label: if instructions {
                         "project_context"
                     } else {

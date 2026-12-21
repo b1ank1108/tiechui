@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tiechui_plugin_api::{ToolError, model::Usage};
+use tiechui_module_api::{ToolError, model::Usage};
 
 pub const ENTRY: &str = "tiechui.goal.state";
 pub const STATUS: &str = "tiechui.goal.status";
@@ -259,7 +259,7 @@ impl Service {
     }
     pub fn finish(
         &mut self,
-        status: tiechui_plugin_api::protocol::TurnStatus,
+        status: tiechui_module_api::protocol::TurnStatus,
     ) -> Result<(), ToolError> {
         self.flush();
         let bound = self.run.as_ref().is_some_and(|run| {
@@ -269,7 +269,7 @@ impl Service {
                 .is_some_and(|g| run.goal_id.as_ref() == Some(&g.id))
         });
         if bound && self.active() {
-            use tiechui_plugin_api::protocol::TurnStatus;
+            use tiechui_module_api::protocol::TurnStatus;
             match status {
                 TurnStatus::Interrupted => self.status(Status::Paused)?,
                 TurnStatus::Failed => {

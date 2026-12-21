@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tiechui_module_mcp::{
-    DeclineElicitation, ElicitationHandler, McpModule, ServerState, tool_name,
-};
-use tiechui_plugin_api::model::{Content, ToolCall};
-use tiechui_plugin_api::protocol::{SessionEpoch, ThreadId, TurnId};
-use tiechui_plugin_api::serde_json::{Value, json};
-use tiechui_plugin_api::tools::ExecutionScope;
-use tiechui_plugin_api::{
+use tiechui_module_api::model::{Content, ToolCall};
+use tiechui_module_api::protocol::{SessionEpoch, ThreadId, TurnId};
+use tiechui_module_api::serde_json::{Value, json};
+use tiechui_module_api::tools::ExecutionScope;
+use tiechui_module_api::{
     CancellationToken, McpOrigin, McpServerConfig, McpServerDefinition, Module, ModuleConfig,
     Registry, ToolContext, ToolError, async_trait,
+};
+use tiechui_module_mcp::{
+    DeclineElicitation, ElicitationHandler, McpModule, ServerState, tool_name,
 };
 
 fn definition(name: &str, delay: u64) -> McpServerDefinition {
@@ -144,7 +144,7 @@ async fn call(
     name: &str,
     arguments: Value,
     cancel: CancellationToken,
-) -> Result<tiechui_plugin_api::ToolOutput, tiechui_plugin_api::ToolError> {
+) -> Result<tiechui_module_api::ToolOutput, tiechui_module_api::ToolError> {
     registry
         .tools()
         .get(name)
@@ -173,7 +173,7 @@ async fn ready(module: &McpModule) {
 #[test]
 fn tool_names_match_fixtures() {
     let cases: Value =
-        tiechui_plugin_api::serde_json::from_str(include_str!("fixtures/tool-names.json")).unwrap();
+        tiechui_module_api::serde_json::from_str(include_str!("fixtures/tool-names.json")).unwrap();
     for case in cases.as_array().unwrap() {
         assert_eq!(
             tool_name(
@@ -500,7 +500,7 @@ async fn definitions_preserve_environment_cwd_and_trust() {
     let Content::Text { text, .. } = &result.content[0] else {
         panic!("expected text");
     };
-    let environment: Value = tiechui_plugin_api::serde_json::from_str(text).unwrap();
+    let environment: Value = tiechui_module_api::serde_json::from_str(text).unwrap();
     assert_eq!(
         std::path::Path::new(environment["cwd"].as_str().unwrap())
             .canonicalize()
@@ -525,7 +525,7 @@ async fn definitions_preserve_environment_cwd_and_trust() {
 fn start_with_network(
     def: McpServerDefinition,
     cwd: &std::path::Path,
-    network: tiechui_plugin_api::NetworkConfig,
+    network: tiechui_module_api::NetworkConfig,
 ) -> (McpModule, Registry, CancellationToken) {
     let cfg = ModuleConfig {
         network,
@@ -557,7 +557,7 @@ async fn assert_http_mcp_fails_closed(
     let (failed_mod, _, failed_cancel) = start_with_network(
         def,
         cwd,
-        tiechui_plugin_api::NetworkConfig {
+        tiechui_module_api::NetworkConfig {
             proxy: Some(proxy_url),
             no_proxy: None,
             ca_cert: None,
@@ -577,7 +577,7 @@ async fn assert_http_mcp_echo_via_proxy(def: McpServerDefinition, proxy_url: Str
     let (module, registry, cancel) = start_with_network(
         def,
         cwd,
-        tiechui_plugin_api::NetworkConfig {
+        tiechui_module_api::NetworkConfig {
             proxy: Some(proxy_url),
             no_proxy: None,
             ca_cert: None,
@@ -626,7 +626,7 @@ async fn streamable_http_mcp_routes_through_socks5_fails_closed_and_redacts_pass
         let (bypass_mod, _, bypass_cancel) = start_with_network(
             def,
             cwd,
-            tiechui_plugin_api::NetworkConfig {
+            tiechui_module_api::NetworkConfig {
                 proxy: Some(proxy_url),
                 no_proxy: Some("127.0.0.1".into()),
                 ca_cert: None,
@@ -643,7 +643,7 @@ async fn streamable_http_mcp_routes_through_socks5_fails_closed_and_redacts_pass
 
 async fn fetch_stdio_mcp_env(
     cwd: &std::path::Path,
-    network: tiechui_plugin_api::NetworkConfig,
+    network: tiechui_module_api::NetworkConfig,
 ) -> Value {
     let mut def = definition("stdioenv", 0);
     def.config.env_vars = vec!["PATH".into()];
@@ -664,7 +664,7 @@ async fn fetch_stdio_mcp_env(
     let Content::Text { text, .. } = &out.content[0] else {
         panic!("expected text");
     };
-    let parsed: Value = tiechui_plugin_api::serde_json::from_str(text).unwrap();
+    let parsed: Value = tiechui_module_api::serde_json::from_str(text).unwrap();
     parsed["vars"].clone()
 }
 
@@ -679,7 +679,7 @@ async fn stdio_mcp_injects_proxy_and_ca_env_and_preserves_unconfigured_env() {
 
         let vars = fetch_stdio_mcp_env(
             temp.path(),
-            tiechui_plugin_api::NetworkConfig {
+            tiechui_module_api::NetworkConfig {
                 proxy: Some("http://127.0.0.1:7890".into()),
                 no_proxy: None,
                 ca_cert: Some(ca_path.clone()),
@@ -718,7 +718,7 @@ async fn stdio_mcp_injects_proxy_and_ca_env_and_preserves_unconfigured_env() {
         }
 
         let unconfigured =
-            fetch_stdio_mcp_env(temp.path(), tiechui_plugin_api::NetworkConfig::default()).await;
+            fetch_stdio_mcp_env(temp.path(), tiechui_module_api::NetworkConfig::default()).await;
         assert_eq!(unconfigured["NO_PROXY"], Value::Null);
         assert_eq!(unconfigured["HTTP_PROXY"], Value::Null);
         assert_eq!(unconfigured["SSL_CERT_FILE"], Value::Null);
@@ -748,7 +748,7 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
         cancel1.clone(),
         Arc::new(DeclineElicitation),
         Some(&home),
-        tiechui_plugin_api::NetworkConfig::default(),
+        tiechui_module_api::NetworkConfig::default(),
     );
     assert!(mod1.has_starting());
     ready(&mod1).await;
@@ -787,7 +787,7 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
         cancel2.clone(),
         Arc::new(DeclineElicitation),
         Some(&home),
-        tiechui_plugin_api::NetworkConfig::default(),
+        tiechui_module_api::NetworkConfig::default(),
     )
     .await;
     assert!(!mod2.has_starting());
@@ -817,7 +817,7 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
     let _ = std::fs::remove_file(&pid_file);
 
     let mut cached_json: Value =
-        tiechui_plugin_api::serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+        tiechui_module_api::serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
     let servers_map = cached_json["servers"].as_object_mut().unwrap();
     let entry = servers_map.values_mut().next().unwrap();
     entry["tools"] = json!([{
@@ -827,7 +827,7 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
     }]);
     std::fs::write(
         &cache_file,
-        tiechui_plugin_api::serde_json::to_vec(&cached_json).unwrap(),
+        tiechui_module_api::serde_json::to_vec(&cached_json).unwrap(),
     )
     .unwrap();
 
@@ -839,7 +839,7 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
         cancel3.clone(),
         Arc::new(DeclineElicitation),
         Some(&home),
-        tiechui_plugin_api::NetworkConfig::default(),
+        tiechui_module_api::NetworkConfig::default(),
     );
     let mut reg3 = Registry::default();
     mod3.register(&mut reg3, &ModuleConfig::default()).unwrap();
@@ -858,7 +858,7 @@ async fn stdio_mcp_disk_cache_lazy_startup_and_drift_refresh() {
         err.0
     );
     let refreshed: Value =
-        tiechui_plugin_api::serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+        tiechui_module_api::serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
     let refreshed_text = refreshed.to_string();
     assert!(!refreshed_text.contains("removed_tool"));
     assert!(refreshed_text.contains("\"echo\""));
@@ -971,15 +971,15 @@ fn http_def(name: &str, addr: std::net::SocketAddr) -> McpServerDefinition {
 }
 
 async fn user_input(registry: &Registry) {
-    let context = tiechui_plugin_api::LifecycleContext {
+    let context = tiechui_module_api::LifecycleContext {
         session_id: "sess-1".into(),
         turn_id: "turn-2".into(),
         cwd: env!("CARGO_MANIFEST_DIR").into(),
         transcript_path: None,
         model: "test".into(),
     };
-    let event = tiechui_plugin_api::LifecycleEvent::UserInput {
-        content: vec![tiechui_plugin_api::protocol::InputContent::Text {
+    let event = tiechui_module_api::LifecycleEvent::UserInput {
+        content: vec![tiechui_module_api::protocol::InputContent::Text {
             text: "next turn".into(),
         }],
     };

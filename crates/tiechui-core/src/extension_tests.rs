@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tiechui_model::ToolSpec;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, ContextProvider, Module, ModuleConfig, SessionObserver, StaticContext,
     ToolInterceptor, TurnObserver,
 };
@@ -14,8 +14,8 @@ use tiechui_tools::{Concurrency, Tool, ToolError};
 #[tokio::test]
 async fn live_mcp_tools_use_interceptors() {
     use rmcp::{ServerHandler, model::*, service::RequestContext};
+    use tiechui_module_api::{McpOrigin, McpServerConfig, McpServerDefinition};
     use tiechui_module_mcp::{DeclineElicitation, McpModule};
-    use tiechui_plugin_api::{McpOrigin, McpServerConfig, McpServerDefinition};
 
     struct Server;
     impl ServerHandler for Server {
@@ -126,7 +126,7 @@ async fn live_mcp_tools_use_interceptors() {
         std::env::current_dir().unwrap(),
         tiechui_module_permissions::HeadlessPolicy::Unavailable,
     )
-    .with_mode(tiechui_plugin_api::PermissionMode::Yolo);
+    .with_mode(tiechui_module_api::PermissionMode::Yolo);
     let mut config = ModuleConfig::default();
     config.permissions.rules = Some(
         serde_json::from_value(
@@ -454,15 +454,15 @@ async fn context_order_bytes_input_and_observers_survive_repeated_turns() {
     );
 }
 
-struct QueuedContinuation(Mutex<Option<tiechui_plugin_api::Continuation>>);
+struct QueuedContinuation(Mutex<Option<tiechui_module_api::Continuation>>);
 
-impl tiechui_plugin_api::RuntimeExtension for QueuedContinuation {
+impl tiechui_module_api::RuntimeExtension for QueuedContinuation {
     fn event(
         &self,
-        event: &tiechui_plugin_api::RuntimeEvent,
-        _: &tiechui_plugin_api::BranchView,
-    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
-        if let tiechui_plugin_api::RuntimeEvent::Input {
+        event: &tiechui_module_api::RuntimeEvent,
+        _: &tiechui_module_api::BranchView,
+    ) -> Result<tiechui_module_api::RuntimeOutput, ToolError> {
+        if let tiechui_module_api::RuntimeEvent::Input {
             continuation: Some(next),
             ..
         } = event
@@ -478,11 +478,11 @@ impl tiechui_plugin_api::RuntimeExtension for QueuedContinuation {
         Ok(Default::default())
     }
 
-    fn continuation(&self) -> Option<tiechui_plugin_api::Continuation> {
+    fn continuation(&self) -> Option<tiechui_module_api::Continuation> {
         self.0.lock().unwrap().clone()
     }
 
-    fn accepts(&self, next: &tiechui_plugin_api::Continuation) -> bool {
+    fn accepts(&self, next: &tiechui_module_api::Continuation) -> bool {
         self.0
             .lock()
             .unwrap()
@@ -570,8 +570,8 @@ async fn notification_harness(scripts: Vec<Script>) -> (Harness, Arc<QueuedConti
 
 fn sample_notification_continuation(
     notifications: Vec<NotificationItem>,
-) -> tiechui_plugin_api::Continuation {
-    tiechui_plugin_api::Continuation {
+) -> tiechui_module_api::Continuation {
+    tiechui_module_api::Continuation {
         kind: "test.notification".into(),
         generation: 1,
         identity: "ag1,sh1".into(),
@@ -668,7 +668,7 @@ async fn plain_text_continuation_preserves_legacy_behavior() {
     h.request().await;
     h.end(TurnStatus::Completed).await;
 
-    let mut plain = tiechui_plugin_api::Continuation {
+    let mut plain = tiechui_module_api::Continuation {
         kind: "test.plain".into(),
         generation: 1,
         identity: "plain-1".into(),
@@ -695,7 +695,7 @@ async fn plain_text_continuation_preserves_legacy_behavior() {
     assert_eq!(hidden_turn.items.len(), 1);
     assert!(BackgroundNotification::from_item(&hidden_turn.items[0]).is_none());
 
-    *ext.0.lock().unwrap() = Some(tiechui_plugin_api::Continuation {
+    *ext.0.lock().unwrap() = Some(tiechui_module_api::Continuation {
         kind: "test.plain".into(),
         generation: 2,
         identity: "plain-2".into(),

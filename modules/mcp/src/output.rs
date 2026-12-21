@@ -1,9 +1,9 @@
 use std::io::Write;
 
 use base64::Engine;
-use tiechui_plugin_api::model::Content;
-use tiechui_plugin_api::serde_json::{self, Value, json};
-use tiechui_plugin_api::{ToolError, ToolOutput};
+use tiechui_module_api::model::Content;
+use tiechui_module_api::serde_json::{self, Value, json};
+use tiechui_module_api::{ToolError, ToolOutput};
 
 fn text(value: impl Into<String>) -> Content {
     Content::Text {
@@ -40,7 +40,7 @@ fn block(server: &str, block: &Value, readable: bool) -> Result<Content, ToolErr
                 details.push(mime.to_owned());
             }
             if let Some(size) = block["size"].as_u64() {
-                details.push(tiechui_plugin_api::tools::output::format_size(
+                details.push(tiechui_module_api::tools::output::format_size(
                     size as usize,
                 ));
             }
@@ -115,7 +115,7 @@ fn block(server: &str, block: &Value, readable: bool) -> Result<Content, ToolErr
                             } else {
                                 &mime
                             },
-                            tiechui_plugin_api::tools::output::format_size(bytes.len())
+                            tiechui_module_api::tools::output::format_size(bytes.len())
                         ))
                     }
                 }
@@ -237,7 +237,7 @@ fn deduplicate_fallback_content(result: &mut Value) {
         .get("structuredContent")
         .zip(object.get("content"))
         .is_some_and(|(structured, content)| {
-            tiechui_plugin_api::tools::output::is_equivalent_text_fallback(structured, content)
+            tiechui_module_api::tools::output::is_equivalent_text_fallback(structured, content)
         });
     if equivalent {
         object.remove("content");

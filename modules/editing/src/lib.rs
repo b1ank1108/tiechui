@@ -12,12 +12,12 @@ mod state;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tiechui_plugin_api::resolve_tool_path as resolve;
+use tiechui_module_api::resolve_tool_path as resolve;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tiechui_plugin_api::model::{ToolCall, ToolSpec};
-use tiechui_plugin_api::tools::{
+use tiechui_module_api::model::{ToolCall, ToolSpec};
+use tiechui_module_api::tools::{
     Concurrency, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry,
 };
 use tokio_util::sync::CancellationToken;
@@ -29,10 +29,10 @@ pub struct EditingModule;
 impl EditingModule {
     pub fn register_child(
         &self,
-        registry: &mut tiechui_plugin_api::Registry,
-        config: &tiechui_plugin_api::ModuleConfig,
+        registry: &mut tiechui_module_api::Registry,
+        config: &tiechui_module_api::ModuleConfig,
     ) -> Result<(), ToolError> {
-        tiechui_plugin_api::Module::register(self, registry, config)?;
+        tiechui_module_api::Module::register(self, registry, config)?;
         registry.register_tool(Arc::new(list::ListTool(serde_json::from_value(serde_json::json!({
             "name":"ls", "description":"List directory contents, including hidden entries. Directories end in /. Results are sorted by name.",
             "input_schema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1}}}
@@ -40,15 +40,15 @@ impl EditingModule {
     }
 }
 
-impl tiechui_plugin_api::Module for EditingModule {
+impl tiechui_module_api::Module for EditingModule {
     fn id(&self) -> &'static str {
         "editing"
     }
 
     fn register(
         &self,
-        registry: &mut tiechui_plugin_api::Registry,
-        _: &tiechui_plugin_api::ModuleConfig,
+        registry: &mut tiechui_module_api::Registry,
+        _: &tiechui_module_api::ModuleConfig,
     ) -> Result<(), ToolError> {
         let state = register_tools(|tool| registry.register_tool(tool), true)?;
         registry.register_turn_observer(state.clone());
@@ -241,16 +241,16 @@ pub fn preview(call: &ToolCall, cwd: &Path) -> Option<(String, String)> {
     ))
 }
 
-impl tiechui_plugin_api::TurnObserver for EditingState {
-    fn observe(&self, event: &tiechui_plugin_api::protocol::Event) {
-        if matches!(&event.event, tiechui_plugin_api::protocol::EventKind::Extension { name, .. } if name == "workspace.files_changed")
+impl tiechui_module_api::TurnObserver for EditingState {
+    fn observe(&self, event: &tiechui_module_api::protocol::Event) {
+        if matches!(&event.event, tiechui_module_api::protocol::EventKind::Extension { name, .. } if name == "workspace.files_changed")
         {
             self.clear();
         }
     }
 }
-impl tiechui_plugin_api::SessionObserver for EditingState {
-    fn observe(&self, _: &tiechui_plugin_api::SessionEvent) {
+impl tiechui_module_api::SessionObserver for EditingState {
+    fn observe(&self, _: &tiechui_module_api::SessionEvent) {
         self.clear();
     }
 }

@@ -473,11 +473,11 @@ just pty resume approval                    # 选定的 PTY 用例
 | `crates/tiechui-config`、`tiechui-session` | 类型化配置、JSONL 会话存储 |
 | `crates/tiechui-exec`、`tiechui-tools` | 进程执行、内置工具 |
 | `crates/tiechui-tui`、`tiechui-cli` | 终端界面（只依赖协议）、CLI |
-| `crates/tiechui-plugin-api` | 模块 API |
+| `crates/tiechui-module-api` | 模块 API |
 | `modules/` | editing、exec、permissions、ask、hooks、context-files、skills、prompts、mcp、context、rewind、btw、goal、loop、compaction、subagents、tool-search、ptc |
 | `xtask/`、`scripts/`、`tests/` | 维护任务、打包、PTY 测试 |
 
-功能都以模块形式放在 `tiechui-plugin-api` 之后。内核不携带功能策略，TUI 只依赖协议。
+功能都以模块形式放在 `tiechui-module-api` 之后。内核不携带功能策略，TUI 只依赖协议。
 会话 actor 见 [crates/tiechui-core](crates/tiechui-core/README.md)。
 
 ## 状态

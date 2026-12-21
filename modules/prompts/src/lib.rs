@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tiechui_plugin_api::protocol::{CommandInfo, InputContent};
-use tiechui_plugin_api::{
+use tiechui_module_api::protocol::{CommandInfo, InputContent};
+use tiechui_module_api::{
     CancellationToken, Command, CommandSession, Module, ModuleConfig, Registry, SessionEffect,
     ToolError, async_trait, serde_json,
 };

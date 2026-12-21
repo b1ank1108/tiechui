@@ -3,8 +3,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tiechui_plugin_api::tools::exec;
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::tools::exec;
+use tiechui_module_api::{CancellationToken, ToolError};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 

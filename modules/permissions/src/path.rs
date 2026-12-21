@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use tiechui_plugin_api::ToolError;
+use tiechui_module_api::ToolError;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::policy::expand_home;
