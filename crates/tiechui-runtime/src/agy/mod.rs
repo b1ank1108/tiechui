@@ -443,6 +443,7 @@ mod tests {
                 &Launch::default(),
                 &StartParams {
                     cwd: dir.path().to_path_buf(),
+                    home: dir.path().to_path_buf(),
                     visuals: None,
                     model: None,
                     mode: None,

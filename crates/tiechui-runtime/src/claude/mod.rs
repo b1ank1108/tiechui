@@ -8,7 +8,8 @@ mod run;
 mod translate;
 mod wire;
 
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +23,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::backend::{
-    Backend, BackendEvent, CommandAction, NativeOutcome, StartParams, Started, Steered, TurnStart,
+    Backend, BackendEvent, BuiltinMcpConfig, CommandAction, NativeOutcome, StartParams, Started,
+    Steered, TurnStart,
 };
 use crate::history::NativeTurn;
 use crate::process::{self, Process, StderrTail, overridable, seconds};
@@ -131,10 +133,75 @@ impl Driver for ClaudeDriver {
     }
 }
 
+static MCP_CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct McpConfigFile {
+    path: PathBuf,
+}
+
+impl McpConfigFile {
+    fn create(home: &Path, session_id: &str, cfg: &BuiltinMcpConfig) -> Result<Self, String> {
+        if home.as_os_str().is_empty() {
+            return Err("claude builtin MCP requires a non-empty home directory".into());
+        }
+        let run_dir = home.join("run");
+        let safe_id = sanitize_mcp_filename_segment(session_id);
+        let pid = std::process::id();
+        let seq = MCP_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("claude-mcp-{safe_id}-{pid}-{seq}.json");
+        let mut bytes = serde_json::to_vec(&json!({
+            "mcpServers": {
+                &cfg.name: {
+                    "type": "http",
+                    "url": &cfg.url,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", cfg.bearer_token),
+                    }
+                }
+            }
+        }))
+        .map_err(|error| format!("cannot serialize claude MCP config: {error}"))?;
+        bytes.push(b'\n');
+        let path = tiechui_session::write_private_file(&run_dir, &file_name, &bytes)
+            .map_err(|error| format!("cannot write claude MCP config: {error}"))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn sanitize_mcp_filename_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .take(64)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.bytes().all(|b| b == b'_') {
+        "session".into()
+    } else {
+        cleaned
+    }
+}
+
 struct Run {
     writer: Writer,
     shared: Arc<Shared>,
     tasks: Vec<JoinHandle<()>>,
+    _mcp_config: Option<McpConfigFile>,
 }
 
 impl Run {
@@ -239,7 +306,12 @@ struct ClaudeBackend {
 }
 
 impl ClaudeBackend {
-    fn args(&self, params: &StartParams, start: SessionStart<'_>) -> Vec<String> {
+    fn args(
+        &self,
+        params: &StartParams,
+        start: SessionStart<'_>,
+        mcp_config: Option<&Path>,
+    ) -> Vec<String> {
         let mut args: Vec<String> = [
             "-p",
             "--input-format",
@@ -276,20 +348,8 @@ impl ClaudeBackend {
         if let Some(model) = &params.model {
             args.extend(["--model".to_owned(), model.clone()]);
         }
-        if let Some(cfg) = &params.builtin_mcp {
-            let mcp_json = json!({
-                "mcpServers": {
-                    &cfg.name: {
-                        "type": "http",
-                        "url": &cfg.url,
-                        "headers": {
-                            "Authorization": format!("Bearer {}", cfg.bearer_token),
-                        }
-                    }
-                }
-            })
-            .to_string();
-            args.extend(["--mcp-config".to_owned(), mcp_json]);
+        if let Some(path) = mcp_config {
+            args.extend(["--mcp-config".to_owned(), path.display().to_string()]);
         }
         args
     }
@@ -382,7 +442,20 @@ impl ClaudeBackend {
         };
         let binary = resolve_in_path("claude", self.launch.path.as_deref())
             .ok_or_else(|| SpawnFailure::Other("claude is not on PATH".into()))?;
-        let mut args = self.args(params, start);
+        let mcp_config = if let Some(cfg) = params.builtin_mcp.clone() {
+            let home = params.home.clone();
+            let session_id = self.session_id.clone();
+            let file = tokio::task::spawn_blocking(move || {
+                McpConfigFile::create(&home, &session_id, &cfg)
+            })
+            .await
+            .map_err(|error| SpawnFailure::Other(error.to_string()))?
+            .map_err(SpawnFailure::Other)?;
+            Some(file)
+        } else {
+            None
+        };
+        let mut args = self.args(params, start, mcp_config.as_ref().map(McpConfigFile::path));
         if let Some(visuals) = &params.visuals {
             let plugin = crate::visuals::install_plugin(visuals)
                 .await
@@ -440,6 +513,7 @@ impl ClaudeBackend {
             writer,
             shared,
             tasks,
+            _mcp_config: mcp_config,
         })
     }
 
@@ -1056,11 +1130,10 @@ fn model_refused(model: &str, refusal: Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BuiltinMcpConfig;
-    use std::path::PathBuf;
 
     #[test]
-    fn builtin_mcp_adds_non_strict_mcp_config_arg_to_claude() {
+    fn builtin_mcp_writes_private_config_file_and_keeps_token_out_of_argv() {
+        let home = tempfile::tempdir().unwrap();
         let backend = ClaudeBackend {
             launch: Launch::default(),
             timeouts: Timeouts::current(),
@@ -1075,30 +1148,60 @@ mod tests {
             run: None,
             requests: 0,
         };
+        let cfg = BuiltinMcpConfig {
+            name: "tiechui".into(),
+            url: "http://127.0.0.1:45678/mcp".into(),
+            bearer_token: "claude-secret-tok".into(),
+        };
+        let config_file = McpConfigFile::create(home.path(), &backend.session_id, &cfg).unwrap();
+        let path = config_file.path().to_path_buf();
+        assert_eq!(path.parent(), Some(home.path().join("run").as_path()));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("claude-mcp-sess-1-") && name.ends_with(".json"),
+            "unexpected filename: {name}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run_mode = std::fs::metadata(home.path().join("run"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(run_mode, 0o700);
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(file_mode, 0o600);
+        }
+
         let params = StartParams {
             cwd: PathBuf::from("/tmp"),
+            home: home.path().to_path_buf(),
             visuals: None,
             model: None,
             mode: Some("auto".into()),
             resume: None,
             resume_at: None,
             env: Vec::new(),
-            builtin_mcp: Some(BuiltinMcpConfig {
-                name: "tiechui".into(),
-                url: "http://127.0.0.1:45678/mcp".into(),
-                bearer_token: "claude-tok".into(),
-            }),
+            builtin_mcp: Some(cfg),
         };
-        let args = backend.args(&params, SessionStart::New);
+        let args = backend.args(&params, SessionStart::New, Some(config_file.path()));
         assert!(
             !args.iter().any(|a| a == "--strict-mcp-config"),
             "must preserve user MCP configs"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("claude-secret-tok")),
+            "bearer token must not appear in argv: {args:?}"
         );
         let idx = args
             .iter()
             .position(|a| a == "--mcp-config")
             .expect("missing --mcp-config");
-        let parsed: Value = serde_json::from_str(&args[idx + 1]).expect("valid JSON");
+        assert_eq!(PathBuf::from(&args[idx + 1]), path);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON");
         assert_eq!(parsed["mcpServers"]["tiechui"]["type"], "http");
         assert_eq!(
             parsed["mcpServers"]["tiechui"]["url"],
@@ -1106,7 +1209,42 @@ mod tests {
         );
         assert_eq!(
             parsed["mcpServers"]["tiechui"]["headers"]["Authorization"],
-            "Bearer claude-tok"
+            "Bearer claude-secret-tok"
         );
+
+        drop(config_file);
+        assert!(
+            !path.exists(),
+            "MCP config file must be deleted on Drop: {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn mcp_config_file_sanitizes_session_id_and_allocates_unique_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = BuiltinMcpConfig {
+            name: "tiechui".into(),
+            url: "http://127.0.0.1:45678/mcp".into(),
+            bearer_token: "tok".into(),
+        };
+        let first = McpConfigFile::create(home.path(), "../evil/session", &cfg).unwrap();
+        let second = McpConfigFile::create(home.path(), "../evil/session", &cfg).unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(
+            first.path().parent(),
+            Some(home.path().join("run").as_path())
+        );
+        assert_eq!(
+            second.path().parent(),
+            Some(home.path().join("run").as_path())
+        );
+        let p1 = first.path().to_path_buf();
+        let p2 = second.path().to_path_buf();
+        drop(first);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        drop(second);
+        assert!(!p2.exists());
     }
 }

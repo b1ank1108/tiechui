@@ -453,6 +453,18 @@ fn is_task_session_credential(relative: &Path) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+fn is_claude_mcp_config(relative: &Path) -> bool {
+    if relative.parent() != Some(Path::new("run")) {
+        return false;
+    }
+    relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("claude-mcp-"))
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|id| !id.is_empty())
+}
+
 fn is_private_metadata_only(relative: &Path) -> bool {
     relative == Path::new("secrets.env")
         || relative == Path::new("bots/.lock")
@@ -461,6 +473,7 @@ fn is_private_metadata_only(relative: &Path) -> bool {
         || relative.starts_with("tokens")
         || is_bot_session_credential(relative)
         || is_task_session_credential(relative)
+        || is_claude_mcp_config(relative)
 }
 
 enum PtcDoctorLock {
@@ -1133,6 +1146,36 @@ mod tests {
         assert!(
             !findings.iter().any(|f| f.contains("SECRET_DO_NOT_LEAK")),
             "doctor must not read or print credential content: {findings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_mcp_config_passes_doctor_at_0600_and_fails_on_bad_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = setup_ptc_profile();
+        let run_dir = fixture.profile.join("run");
+        make_dir_0700(&run_dir);
+        let mcp_file = run_dir.join("claude-mcp-sess1-123-1.json");
+        write_file_0600(
+            &mcp_file,
+            r#"{"mcpServers":{"tiechui":{"type":"http","url":"http://127.0.0.1:9/mcp","headers":{"Authorization":"Bearer CLAUDE_SECRET_TOKEN"}}}}"#,
+        );
+
+        let findings = fixture.inspect();
+        assert!(findings.is_empty(), "{findings:?}");
+
+        fs::set_permissions(&mcp_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let findings = fixture.inspect();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("claude-mcp-sess1-123-1.json") && f.contains("0600")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.contains("CLAUDE_SECRET_TOKEN")),
+            "doctor must not read or print MCP bearer token: {findings:?}"
         );
     }
 }

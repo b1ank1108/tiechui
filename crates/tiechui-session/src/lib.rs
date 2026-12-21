@@ -32,6 +32,38 @@ pub use storage::{
     resolve_cwd, session_dir,
 };
 
+/// Creates `dir` privately (`0700` on Unix) and atomically writes `bytes` to `dir/file_name`
+/// (`0600` on Unix), rejecting path separators or an existing symlink at the target.
+pub fn write_private_file(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid private file name {file_name:?}"),
+        ));
+    }
+    tiechui_config::private::create_dir_all(dir)?;
+    let target = dir.join(file_name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite symlink {}", target.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    tiechui_config::private::write_atomic(&target, bytes)?;
+    Ok(target)
+}
+
 #[derive(Debug)]
 pub struct SessionError {
     pub path: PathBuf,
