@@ -1129,6 +1129,13 @@ export type SessionCheckHolderParams = { thread_id: ThreadId, };
 
 export type SessionCheckHolderResult = { held_outside: boolean, process?: string, pid?: number, tty?: string, };
 
+export type SessionCloseParams = { thread_id: ThreadId, 
+/**
+ * Detaches this client without stopping a busy or waiting session; once idle with no holders,
+ * the server closes the live session automatically.
+ */
+keep_running?: boolean, };
+
 export type SessionClosed = { thread_id: ThreadId, error: string | null, };
 
 export type SessionEpoch = number;

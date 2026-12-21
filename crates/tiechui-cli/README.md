@@ -9,6 +9,13 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 `{"cwd":"/project","inline_visuals":true}` 可为新会话开启内嵌可视化，省略开关时默认关闭。
 用 `path` 重开时，服务端沿用会话创建时的选择，忽略请求中的 `inline_visuals`。
 
+`session/close` 接受可选 `keep_running`。传入 `{"thread_id":"...","keep_running":true}`
+且会话仍有运行中回合、待决审批/提问、待发队列或活跃子代理时，服务端仅移除当前客户端
+持有与输入阻塞，会话留在后台继续落盘并向在线客户端广播 `session/event`；当最后一个
+持有者在已有 `close_pending` 状态下断连且会话仍忙时同样推迟关闭。一旦会话回到空闲
+且仍无持有者，服务端自动释放会话并广播 `session/closed` 与 `sessions/changed`；期间
+再次调用 `session/open` 会直接重新附着到当前活会话。
+
 ## 群聊消息与开席
 
 `bots/groups/send` 识别正文中指向当前房间已有消息或发言的 `#序号`。

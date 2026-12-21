@@ -611,6 +611,18 @@ pub struct ThreadParams {
     pub defer_images: bool,
 }
 
+/// Parameters for `session/close`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCloseParams {
+    pub thread_id: ThreadId,
+    /// Detaches this client without stopping a busy or waiting session; once idle with no holders,
+    /// the server closes the live session automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub keep_running: Option<bool>,
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadToolOutputParams {

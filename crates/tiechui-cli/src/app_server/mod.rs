@@ -166,11 +166,11 @@ impl SessionClients {
         }
     }
 
-    fn detach_disconnected(&mut self, id: u64) -> (bool, bool) {
+    fn detach_disconnected(&mut self, id: u64, busy: bool) -> (bool, bool) {
         let removed_holder = self.holders.remove(&id);
         let removed_blocker = self.input_blockers.remove(&id);
         self.input_seqs.remove(&id);
-        let should_close = removed_holder && self.holders.is_empty() && self.close_pending;
+        let should_close = removed_holder && self.holders.is_empty() && self.close_pending && !busy;
         let needs_sync = !should_close && removed_blocker && self.input_state_dirty();
         (should_close, needs_sync)
     }
@@ -199,7 +199,13 @@ impl SessionClients {
         }
     }
 
-    fn close_client(&mut self, client_id: u64, seq: u64) -> (bool, bool) {
+    fn close_client(
+        &mut self,
+        client_id: u64,
+        seq: u64,
+        keep_if_busy: bool,
+        busy: bool,
+    ) -> (bool, bool) {
         self.holders.remove(&client_id);
         let removed_blocker = self.input_blockers.remove(&client_id);
         if seq > 0 {
@@ -208,7 +214,7 @@ impl SessionClients {
                 .and_modify(|cur| *cur = (*cur).max(seq))
                 .or_insert(seq);
         }
-        if self.holders.is_empty() {
+        if self.holders.is_empty() && !(keep_if_busy && busy) {
             return (true, false);
         }
         self.close_pending = true;
@@ -329,6 +335,12 @@ impl Live {
         self.background_work
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn has_in_flight_end_snapshots(&self) -> bool {
+        self.end_snapshots
+            .as_ref()
+            .is_some_and(tiechui_runtime::SnapshotWaiter::is_busy)
     }
 
     fn check_history_idle(&self) -> Result<(), rpc::Error> {
@@ -1274,7 +1286,8 @@ impl Server {
         let mut close_threads = Vec::new();
         let mut to_sync = Vec::new();
         for (thread, live) in sessions.iter() {
-            let (should_close, needs_sync) = lock(&live.clients).detach_disconnected(id);
+            let busy = is_session_busy_or_waiting(live);
+            let (should_close, needs_sync) = lock(&live.clients).detach_disconnected(id, busy);
             if should_close {
                 close_threads.push(thread.clone());
             } else if needs_sync {
@@ -1324,7 +1337,7 @@ impl Server {
     fn busy_sessions(&self) -> usize {
         lock(&self.sessions)
             .values()
-            .filter(|live| lock(&live.projection).busy())
+            .filter(|live| is_session_busy_or_waiting(live))
             .count()
     }
 
@@ -1727,9 +1740,14 @@ impl Server {
                 value(result)
             }
             "session/close" => {
-                let p: ThreadParams = parse(params)?;
-                self.close_for_client(client_id, inbound_seq, &p.thread_id)
-                    .await;
+                let p: SessionCloseParams = parse(params)?;
+                self.close_for_client(
+                    client_id,
+                    inbound_seq,
+                    &p.thread_id,
+                    p.keep_running.unwrap_or(false),
+                )
+                .await;
                 Ok(Value::Null)
             }
             _ => self.dispatch_session_meta(method, params).await,
@@ -2094,6 +2112,7 @@ impl Server {
         if !active {
             return None;
         }
+        let busy = is_session_busy_or_waiting(&lease.live);
         let mut clients = lock(&lease.live.clients);
         if lease.inserted {
             clients.holders.remove(&client_id);
@@ -2102,7 +2121,7 @@ impl Server {
             clients.close_pending = true;
         }
         let should_close =
-            clients.holders.is_empty() && (lease.started_here || clients.close_pending);
+            clients.holders.is_empty() && (lease.started_here || (clients.close_pending && !busy));
         drop(clients);
         should_close
             .then(|| sessions.remove(&lease.thread))
@@ -2294,7 +2313,7 @@ impl Server {
             let Some(live) = sessions.get(thread).cloned() else {
                 return;
             };
-            if !lock(&live.clients).holders.is_empty() || lock(&live.projection).busy() {
+            if is_session_busy_or_waiting(&live) || !lock(&live.clients).holders.is_empty() {
                 return;
             }
             sessions.remove(thread)
@@ -3048,14 +3067,18 @@ impl Server {
         live.revoke_bot_credential();
         self.bot_sessions.unregister_session_context(&thread);
         if !live.shutdown.is_cancelled() {
-            lock(&self.sessions).remove(&thread);
-            self.notify(
-                "session/closed",
-                SessionClosed {
-                    thread_id: thread,
-                    error,
-                },
-            );
+            let removed = lock(&self.sessions)
+                .remove(&thread)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &live));
+            if removed {
+                self.notify(
+                    "session/closed",
+                    SessionClosed {
+                        thread_id: thread,
+                        error,
+                    },
+                );
+            }
         }
         live.applied.notify_waiters();
         self.touch();
@@ -3089,7 +3112,7 @@ impl Server {
     fn apply_resync(
         self: &Arc<Self>,
         thread: &ThreadId,
-        live: &Live,
+        live: &Arc<Live>,
         ready: &watch::Sender<Option<SessionEpoch>>,
         core: SessionProjection,
         dropped: u64,
@@ -3114,7 +3137,7 @@ impl Server {
         self.remove_clients(dropped_clients);
         live.applied.notify_waiters();
         self.touch();
-        self.settle(thread, live);
+        self.finish_forwarded_event(thread, live, true, true);
     }
 
     pub(super) fn emit_synthetic_event(self: &Arc<Self>, thread: &ThreadId, event_kind: EventKind) {
@@ -3146,6 +3169,7 @@ impl Server {
         event: Event,
     ) {
         let settled = is_settled_event(&event.event);
+        let may_idle = may_become_idle_event(&event.event);
         #[cfg(feature = "workspace")]
         let worktree_hook = matches!(
             &event.event,
@@ -3156,7 +3180,7 @@ impl Server {
         );
         #[cfg(not(feature = "workspace"))]
         let worktree_hook = false;
-        let active_live = (settled || worktree_hook)
+        let active_live = (may_idle || worktree_hook)
             .then(|| self.live(thread).ok())
             .flatten();
         #[cfg(feature = "workspace")]
@@ -3187,9 +3211,81 @@ impl Server {
             bot_worktrees::on_session_event(self, thread, live, &ev);
         }
         self.touch();
-        if settled && let Some(live) = active_live {
-            self.settle(thread, &live);
+        if let Some(live) = active_live {
+            self.finish_forwarded_event(thread, &live, settled, may_idle);
         }
+    }
+
+    fn finish_forwarded_event(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        settled: bool,
+        may_idle: bool,
+    ) {
+        if may_idle && self.try_close_idle_pending(thread, live) {
+            return;
+        }
+        if settled {
+            self.settle(thread, live);
+        }
+    }
+
+    fn take_idle_pending_session(&self, thread: &ThreadId, live: &Arc<Live>) -> Option<Arc<Live>> {
+        let mut sessions = lock(&self.sessions);
+        let same = sessions
+            .get(thread)
+            .is_some_and(|cur| Arc::ptr_eq(cur, live));
+        if !same || live.shutdown.is_cancelled() || is_session_busy_or_waiting(live) {
+            return None;
+        }
+        let should_close = {
+            let clients = lock(&live.clients);
+            clients.holders.is_empty() && clients.close_pending
+        };
+        if !should_close {
+            return None;
+        }
+        let removed = sessions.remove(thread)?;
+        if !removed.has_in_flight_end_snapshots() {
+            removed.revoke_bot_credential();
+            removed.shutdown.cancel();
+            removed.applied.notify_waiters();
+        }
+        Some(removed)
+    }
+
+    fn notify_background_closed(self: &Arc<Self>, thread_id: ThreadId) {
+        self.notify(
+            "session/closed",
+            SessionClosed {
+                thread_id,
+                error: None,
+            },
+        );
+        self.notify("sessions/changed", Value::Null);
+        self.touch();
+    }
+
+    fn try_close_idle_pending(self: &Arc<Self>, thread: &ThreadId, live: &Arc<Live>) -> bool {
+        let Some(live) = self.take_idle_pending_session(thread, live) else {
+            return false;
+        };
+        let thread_id = thread.clone();
+        if let Some(rt) = self.runtime_handle() {
+            let server = self.clone();
+            rt.spawn(async move {
+                live.wait_for_end_snapshots().await;
+                shutdown_live(live).await;
+                server.notify_background_closed(thread_id);
+            });
+        } else {
+            live.revoke_bot_credential();
+            live.shutdown.cancel();
+            live.applied.notify_waiters();
+            self.notify_background_closed(thread_id);
+        }
+        true
     }
 
     fn next_submission_id(&self) -> SubmissionId {
@@ -3747,14 +3843,21 @@ impl Server {
         Ok(id)
     }
 
-    async fn close_for_client(&self, client_id: u64, inbound_seq: u64, thread: &ThreadId) {
+    async fn close_for_client(
+        &self,
+        client_id: u64,
+        inbound_seq: u64,
+        thread: &ThreadId,
+        keep_running: bool,
+    ) {
         let (closing, sync_target) = {
             let mut sessions = lock(&self.sessions);
             let Some(live) = sessions.get(thread).cloned() else {
                 return;
             };
+            let busy = keep_running && is_session_busy_or_waiting(&live);
             let (should_close, needs_sync) =
-                lock(&live.clients).close_client(client_id, inbound_seq);
+                lock(&live.clients).close_client(client_id, inbound_seq, keep_running, busy);
             if should_close {
                 (sessions.remove(thread), None)
             } else {
@@ -3870,10 +3973,11 @@ impl Server {
         {
             return (true, false);
         }
+        let busy = is_session_busy_or_waiting(reloaded);
         let connected = lock(&self.clients);
         let mut clients = lock(&reloaded.clients);
         clients.merge_connected(carried, &connected, initiator);
-        if clients.close_pending && clients.holders.is_empty() {
+        if clients.close_pending && clients.holders.is_empty() && !busy {
             drop(clients);
             drop(connected);
             sessions.remove(thread);
@@ -4588,6 +4692,18 @@ enum SwitchTarget {
     Branch,
 }
 
+fn is_session_busy_or_waiting(live: &Live) -> bool {
+    if live.has_background_work() {
+        return true;
+    }
+    let projection = lock(&live.projection);
+    if projection.busy() || projection.has_active_subagent() {
+        return true;
+    }
+    live.state
+        .read_projection(|core| core.busy() || projection::has_active_subagent(core))
+}
+
 fn check_switch_safety(live: &Live, target: SwitchTarget) -> Result<(), &'static str> {
     let projection = lock(&live.projection);
     let (core_approval, core_state, core_side_busy, core_busy) =
@@ -4842,6 +4958,18 @@ fn is_settled_event(kind: &EventKind) -> bool {
         kind,
         EventKind::TurnCompleted { .. } | EventKind::CompactionEnded { .. }
     ) || projection::is_btw_settled(kind)
+}
+
+fn may_become_idle_event(kind: &EventKind) -> bool {
+    is_settled_event(kind)
+        || matches!(
+            kind,
+            EventKind::ApprovalResolved { .. } | EventKind::QueueUpdated { .. }
+        )
+        || matches!(
+            kind,
+            EventKind::Extension { name, .. } if name == tiechui_protocol::SUBAGENTS_EVENT
+        )
 }
 
 fn trash_session_identity(path: &Path, cancel: &CancellationToken) -> Option<(String, PathBuf)> {

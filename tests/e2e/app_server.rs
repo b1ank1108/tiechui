@@ -5585,6 +5585,15 @@ async fn socket_daemon_shared_session_close_refcount_and_multi_client_input_stat
             "session/submit",
             json!({
                 "thread_id": thread,
+                "op": {"kind": "run_command", "name": "goal", "arguments": "clear"}
+            }),
+        )
+        .await;
+    client_b
+        .ok(
+            "session/submit",
+            json!({
+                "thread_id": thread,
                 "op": {"kind": "run_command", "name": "goal", "arguments": "second goal"}
             }),
         )

@@ -3,6 +3,9 @@
 `session/open` 使用 `SessionOpenParams`，`cwd` 和 `path` 必须且只能提供一个。
 `cwd` 新建会话时记录 `inline_visuals`，`path` 重开时读取会话头。
 完整和增量快照都通过 `Snapshot.inline_visuals` 返回创建时的选择。
+`session/close` 使用 `SessionCloseParams`，可选 `keep_running` 省略或为 `false`
+时按原有规则在最后一个持有者关闭时结束会话，为 `true` 且会话正忙或待审批时仅解除
+当前客户端持有并在后台继续运行，待会话空闲且无持有者时自动关闭。
 
 原生模型用 `ModelInfo.thinking_levels` 声明七档中的可选值。
 外部模型用 `ModelInfo.runtime_options` 分别声明 `efforts` 和 `service_tiers`。

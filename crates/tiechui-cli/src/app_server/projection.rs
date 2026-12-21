@@ -321,28 +321,7 @@ impl Projection {
     }
 
     pub(super) fn has_active_subagent(&self) -> bool {
-        if let Some(data) = self.core.extension_data(tiechui_protocol::SUBAGENTS_EVENT)
-            && let Ok(view) =
-                serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone())
-            && view
-                .records
-                .iter()
-                .any(|record| record.tasks.iter().any(|task| task.state.active()))
-        {
-            return true;
-        }
-        let mut external_states: HashMap<String, tiechui_protocol::SubagentState> = HashMap::new();
-        self.core.visit_items(&mut |item| {
-            if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
-                external_states.insert(status.agent_id, status.state);
-            }
-        });
-        external_states.values().any(|state| {
-            matches!(
-                state,
-                tiechui_protocol::SubagentState::Running | tiechui_protocol::SubagentState::Waiting
-            )
-        })
+        has_active_subagent(&self.core)
     }
 
     pub(super) fn side_busy(&self) -> bool {
@@ -584,6 +563,30 @@ impl Projection {
     pub(super) fn take_initial_title_trigger(&mut self, event: &Event) -> Option<(String, String)> {
         self.initial_title.take(event)
     }
+}
+
+pub(super) fn has_active_subagent(core: &SessionProjection) -> bool {
+    if let Some(data) = core.extension_data(tiechui_protocol::SUBAGENTS_EVENT)
+        && let Ok(view) = serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone())
+        && view
+            .records
+            .iter()
+            .any(|record| record.tasks.iter().any(|task| task.state.active()))
+    {
+        return true;
+    }
+    let mut external_states: HashMap<String, tiechui_protocol::SubagentState> = HashMap::new();
+    core.visit_items(&mut |item| {
+        if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
+            external_states.insert(status.agent_id, status.state);
+        }
+    });
+    external_states.values().any(|state| {
+        matches!(
+            state,
+            tiechui_protocol::SubagentState::Running | tiechui_protocol::SubagentState::Waiting
+        )
+    })
 }
 
 pub(super) fn build_read_tool_output_result(
