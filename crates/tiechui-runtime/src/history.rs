@@ -1619,3 +1619,735 @@ mod tests {
         )));
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use tiechui_core::queue::{InputBatch, InputQueue, UserAnchor, queued_input, user_entry};
+    use tiechui_protocol::{InputContent, InputDelivery, MessageId, QueueTarget, SubmissionId};
+    use tiechui_session::FORMAT_VERSION;
+
+    use super::*;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 192,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct GenUsage {
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
+        cache_write_1h: u64,
+        cost_nano_usd: Option<u64>,
+    }
+
+    impl GenUsage {
+        fn to_tokens(&self) -> TokenUsage {
+            TokenUsage {
+                input: self.input,
+                output: self.output,
+                cache_read: self.cache_read,
+                cache_write: self.cache_write,
+                reasoning: self.reasoning,
+                cache_write_1h: self.cache_write_1h,
+                cost_nano_usd: self.cost_nano_usd,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum GenTurnOp {
+        SteerBatch { count: usize },
+        LegacyUnmarkedSteer,
+        AssistantText,
+        RuntimeItem,
+        Usage(GenUsage),
+        ModelChange { model_idx: usize },
+        QueueUpdateNoise,
+    }
+
+    #[derive(Debug, Clone)]
+    enum GenEnd {
+        Completed { with_native: bool },
+        Failed { with_error: bool, with_native: bool },
+        Interrupted,
+        NoTurnEnd,
+    }
+
+    #[derive(Debug, Clone)]
+    enum GenTurnKind {
+        UserBatch { count: usize },
+        Derived,
+        NotificationWakeup,
+    }
+
+    #[derive(Debug, Clone)]
+    struct GenTurn {
+        kind: GenTurnKind,
+        ops: Vec<GenTurnOp>,
+        end: GenEnd,
+        post_end_usage: Option<GenUsage>,
+        late_steer_count: usize,
+    }
+
+    fn arb_usage() -> impl Strategy<Value = GenUsage> {
+        (
+            1u64..5000,
+            1u64..2000,
+            0u64..1000,
+            0u64..1000,
+            0u64..500,
+            0u64..500,
+            prop::option::of(1u64..100_000),
+        )
+            .prop_map(
+                |(
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    reasoning,
+                    cache_write_1h,
+                    cost_nano_usd,
+                )| {
+                    GenUsage {
+                        input,
+                        output,
+                        cache_read,
+                        cache_write,
+                        reasoning,
+                        cache_write_1h,
+                        cost_nano_usd,
+                    }
+                },
+            )
+    }
+
+    fn arb_turn_op(allow_legacy_unmarked_steer: bool) -> impl Strategy<Value = GenTurnOp> {
+        if allow_legacy_unmarked_steer {
+            prop_oneof![
+                3 => (1usize..=3).prop_map(|count| GenTurnOp::SteerBatch { count }),
+                1 => Just(GenTurnOp::LegacyUnmarkedSteer),
+                3 => Just(GenTurnOp::AssistantText),
+                2 => Just(GenTurnOp::RuntimeItem),
+                4 => arb_usage().prop_map(GenTurnOp::Usage),
+                1 => (0usize..3).prop_map(|model_idx| GenTurnOp::ModelChange { model_idx }),
+                1 => Just(GenTurnOp::QueueUpdateNoise),
+            ]
+            .boxed()
+        } else {
+            prop_oneof![
+                3 => (1usize..=3).prop_map(|count| GenTurnOp::SteerBatch { count }),
+                3 => Just(GenTurnOp::AssistantText),
+                2 => Just(GenTurnOp::RuntimeItem),
+                4 => arb_usage().prop_map(GenTurnOp::Usage),
+                1 => (0usize..3).prop_map(|model_idx| GenTurnOp::ModelChange { model_idx }),
+                1 => Just(GenTurnOp::QueueUpdateNoise),
+            ]
+            .boxed()
+        }
+    }
+
+    fn arb_end() -> impl Strategy<Value = GenEnd> {
+        prop_oneof![
+            4 => any::<bool>().prop_map(|with_native| GenEnd::Completed { with_native }),
+            2 => (any::<bool>(), any::<bool>()).prop_map(|(with_error, with_native)| {
+                GenEnd::Failed {
+                    with_error,
+                    with_native,
+                }
+            }),
+            1 => Just(GenEnd::Interrupted),
+            3 => Just(GenEnd::NoTurnEnd),
+        ]
+    }
+
+    fn arb_turn(allow_legacy_unmarked_steer: bool) -> impl Strategy<Value = GenTurn> {
+        let kind = prop_oneof![
+            5 => (1usize..=3).prop_map(|count| GenTurnKind::UserBatch { count }),
+            1 => Just(GenTurnKind::Derived),
+            1 => Just(GenTurnKind::NotificationWakeup),
+        ];
+        (
+            kind,
+            prop::collection::vec(arb_turn_op(allow_legacy_unmarked_steer), 0..7),
+            arb_end(),
+            prop::option::of(arb_usage()),
+            prop_oneof![4 => Just(0usize), 1 => 1usize..=2],
+        )
+            .prop_map(
+                |(kind, ops, end, post_end_usage, late_steer_count)| GenTurn {
+                    kind,
+                    ops,
+                    end,
+                    post_end_usage,
+                    late_steer_count,
+                },
+            )
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ExpectedUser {
+        message_id: MessageId,
+        text: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ExpectedTurn {
+        id: TurnId,
+        is_root_user: bool,
+        status: TurnStatus,
+        error: Option<String>,
+        native_turn: Option<NativeTurn>,
+        users: Vec<ExpectedUser>,
+    }
+
+    struct StreamBuilder {
+        entries: Vec<Entry>,
+        parent: Option<String>,
+        next_id: u64,
+        next_ts: u64,
+        next_user: u64,
+        next_native: u64,
+        target: QueueTarget,
+        models: [tiechui_session::ModelRef; 3],
+    }
+
+    impl StreamBuilder {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+                parent: None,
+                next_id: 1,
+                next_ts: 1_000,
+                next_user: 1,
+                next_native: 1,
+                target: QueueTarget {
+                    runtime: "mock".into(),
+                    provider: "mock".into(),
+                    model: "m0".into(),
+                    runtime_options: RuntimeOptions::default(),
+                    thinking: None,
+                },
+                models: [
+                    tiechui_session::ModelRef {
+                        provider: "mock".into(),
+                        model: tiechui_model::ModelId("m0".into()),
+                    },
+                    tiechui_session::ModelRef {
+                        provider: "mock".into(),
+                        model: tiechui_model::ModelId("m1".into()),
+                    },
+                    tiechui_session::ModelRef {
+                        provider: "mock".into(),
+                        model: tiechui_model::ModelId("m2".into()),
+                    },
+                ],
+            }
+        }
+
+        fn push(&mut self, kind: EntryKind) -> String {
+            let id = format!("e{}", self.next_id);
+            self.next_id += 1;
+            let timestamp = self.next_ts;
+            self.next_ts += 10;
+            let parent_id = self.parent.clone();
+            self.entries.push(Entry {
+                id: id.clone(),
+                parent_id,
+                timestamp,
+                kind,
+            });
+            self.parent = Some(id.clone());
+            id
+        }
+
+        fn make_batch(
+            &mut self,
+            count: usize,
+            delivery: InputDelivery,
+        ) -> (InputBatch, Vec<ExpectedUser>, Vec<EntryKind>) {
+            let mut queue = InputQueue::default();
+            let mut queue_entries = Vec::new();
+            let mut expected = Vec::new();
+            let mut first_id = None;
+            for _ in 0..count {
+                let n = self.next_user;
+                self.next_user += 1;
+                let text = format!("u-{n}");
+                let input = queued_input(
+                    SubmissionId(format!("sub-{n}")),
+                    vec![InputContent::Text { text: text.clone() }],
+                    Some(format!("cid-{n}")),
+                    self.target.clone(),
+                );
+                if first_id.is_none() {
+                    first_id = Some(input.message_id.clone());
+                }
+                expected.push(ExpectedUser {
+                    message_id: input.message_id.clone(),
+                    text,
+                });
+                queue_entries.push(queue.push(input, delivery));
+            }
+            let first = first_id.unwrap();
+            let batch = match delivery {
+                InputDelivery::FollowUp => {
+                    queue.reserve(&first, count);
+                    queue.start_next(&self.target).unwrap()
+                }
+                InputDelivery::Steer => queue.begin_steer(&first, count),
+            };
+            queue_entries.push(queue.dispatch_entry(&batch, delivery));
+            (batch, expected, queue_entries)
+        }
+
+        fn emit_turns(
+            &mut self,
+            spec: &[GenTurn],
+            thread: &str,
+            expected_turns: &mut Vec<ExpectedTurn>,
+            expected_total: &mut TokenUsage,
+            expected_last_usage: &mut Option<TokenUsage>,
+        ) {
+            for turn_spec in spec {
+                let (turn_id, is_root_user, is_notification, mut turn_users) = match turn_spec.kind
+                {
+                    GenTurnKind::Derived if !expected_turns.is_empty() => {
+                        let parent_turn = expected_turns.last().unwrap().id.clone();
+                        let id = self.push(derived_entry(&parent_turn, DerivedReason::Subagent));
+                        (TurnId(id), false, false, Vec::new())
+                    }
+                    GenTurnKind::NotificationWakeup => {
+                        let id = self.push(EntryKind::CustomMessage {
+                            kind: "tiechui.subagents.completed".into(),
+                            text: String::new(),
+                            blocks: vec!["Background subagent finished.".into()],
+                            hidden: true,
+                            details: json!({
+                                "record_turn_end": true,
+                                "notifications": [{
+                                    "source": "subagent",
+                                    "task_id": format!("ag-{}", self.next_id),
+                                    "name": "worker",
+                                    "outcome": "completed",
+                                    "summary": "done",
+                                    "timestamp": self.next_ts
+                                }]
+                            }),
+                        });
+                        (TurnId(id), false, true, Vec::new())
+                    }
+                    GenTurnKind::UserBatch { count } => {
+                        let (batch, users, _) = self.make_batch(count, InputDelivery::FollowUp);
+                        let id = self.push(user_entry(&batch, InputDelivery::FollowUp, None));
+                        (TurnId(id), true, false, users)
+                    }
+                    GenTurnKind::Derived => {
+                        let (batch, users, _) = self.make_batch(1, InputDelivery::FollowUp);
+                        let id = self.push(user_entry(&batch, InputDelivery::FollowUp, None));
+                        (TurnId(id), true, false, users)
+                    }
+                };
+
+                let closes = !matches!(turn_spec.end, GenEnd::NoTurnEnd);
+                for op in &turn_spec.ops {
+                    match op {
+                        GenTurnOp::SteerBatch { count } => {
+                            let anchor = is_notification
+                                .then_some(UserAnchor::Notification(turn_id.0.as_str()));
+                            let (batch, users, _) = self.make_batch(*count, InputDelivery::Steer);
+                            self.push(user_entry(&batch, InputDelivery::Steer, anchor));
+                            turn_users.extend(users);
+                        }
+                        GenTurnOp::LegacyUnmarkedSteer => {
+                            // Unmarked legacy steers fold back into `turn_id` only when closed.
+                            if closes {
+                                let (batch, users, _) = self.make_batch(1, InputDelivery::FollowUp);
+                                self.push(user_entry(&batch, InputDelivery::FollowUp, None));
+                                turn_users.extend(users);
+                            }
+                        }
+                        GenTurnOp::AssistantText => {
+                            let entry = item_message(
+                                &KnownItem::AssistantMessage {
+                                    id: ItemId(format!("asst-{}", self.next_id)),
+                                    text: "reply".into(),
+                                },
+                                &self.models[0],
+                            )
+                            .unwrap();
+                            self.push(entry);
+                        }
+                        GenTurnOp::RuntimeItem => {
+                            let item = Item::Known(KnownItem::Thinking {
+                                id: ItemId(format!("think-{}", self.next_id)),
+                                text: "thought".into(),
+                            });
+                            self.push(item_entry(&item));
+                        }
+                        GenTurnOp::Usage(gen_u) => {
+                            let u = gen_u.to_tokens();
+                            expected_total.accumulate(u);
+                            *expected_last_usage = Some(u);
+                            self.push(usage_entry(&u, self.models[0].clone()));
+                        }
+                        GenTurnOp::ModelChange { model_idx } => {
+                            self.push(EntryKind::ModelChange {
+                                model: self.models[*model_idx].clone(),
+                            });
+                        }
+                        GenTurnOp::QueueUpdateNoise => {
+                            let mut queue = InputQueue::default();
+                            let input = queued_input(
+                                SubmissionId(format!("noise-{}", self.next_id)),
+                                vec![InputContent::Text {
+                                    text: "queued-only".into(),
+                                }],
+                                None,
+                                self.target.clone(),
+                            );
+                            let entry = queue.push(input, InputDelivery::FollowUp);
+                            self.push(entry);
+                        }
+                    }
+                }
+
+                let (status, error, native_turn) = match &turn_spec.end {
+                    GenEnd::Completed { with_native } => {
+                        let native = (!is_notification && *with_native).then(|| {
+                            let n = self.next_native;
+                            self.next_native += 1;
+                            NativeTurn {
+                                thread: thread.into(),
+                                id: format!("nt-{n}"),
+                            }
+                        });
+                        if is_notification {
+                            self.push(EntryKind::Custom {
+                                kind: NOTIFICATION_END_ENTRY.into(),
+                                data: json!({
+                                    "turn": turn_id.0,
+                                    "status": "completed",
+                                    "model": "m0"
+                                }),
+                            });
+                        } else {
+                            self.push(turn_end_entry(
+                                &turn_id,
+                                TurnStatus::Completed,
+                                None,
+                                Some("m0"),
+                                None,
+                                native.clone(),
+                            ));
+                        }
+                        (TurnStatus::Completed, None, native)
+                    }
+                    GenEnd::Failed {
+                        with_error,
+                        with_native,
+                    } => {
+                        let err = with_error.then_some("boom");
+                        let native = (!is_notification && *with_native).then(|| {
+                            let n = self.next_native;
+                            self.next_native += 1;
+                            NativeTurn {
+                                thread: thread.into(),
+                                id: format!("nt-{n}"),
+                            }
+                        });
+                        if is_notification {
+                            let mut data = json!({
+                                "turn": turn_id.0,
+                                "status": "failed"
+                            });
+                            if let Some(err) = err {
+                                data["error"] = Value::String(err.into());
+                            }
+                            self.push(EntryKind::Custom {
+                                kind: NOTIFICATION_END_ENTRY.into(),
+                                data,
+                            });
+                        } else {
+                            self.push(turn_end_entry(
+                                &turn_id,
+                                TurnStatus::Failed,
+                                err,
+                                None,
+                                None,
+                                native.clone(),
+                            ));
+                        }
+                        (TurnStatus::Failed, err.map(str::to_owned), native)
+                    }
+                    GenEnd::Interrupted => {
+                        if is_notification {
+                            self.push(EntryKind::Custom {
+                                kind: NOTIFICATION_END_ENTRY.into(),
+                                data: json!({
+                                    "turn": turn_id.0,
+                                    "status": "interrupted"
+                                }),
+                            });
+                        } else {
+                            self.push(turn_end_entry(
+                                &turn_id,
+                                TurnStatus::Interrupted,
+                                Some("ignored"),
+                                None,
+                                None,
+                                None,
+                            ));
+                        }
+                        (TurnStatus::Interrupted, None, None)
+                    }
+                    GenEnd::NoTurnEnd => (TurnStatus::Interrupted, None, None),
+                };
+
+                if let Some(gen_u) = &turn_spec.post_end_usage {
+                    let u = gen_u.to_tokens();
+                    expected_total.accumulate(u);
+                    *expected_last_usage = Some(u);
+                    self.push(usage_entry(&u, self.models[1].clone()));
+                }
+
+                if turn_spec.late_steer_count > 0 {
+                    let (batch, users, _) =
+                        self.make_batch(turn_spec.late_steer_count, InputDelivery::Steer);
+                    self.push(user_entry(
+                        &batch,
+                        InputDelivery::Steer,
+                        Some(UserAnchor::LateSteer(&turn_id)),
+                    ));
+                    turn_users.extend(users);
+                }
+
+                expected_turns.push(ExpectedTurn {
+                    id: turn_id,
+                    is_root_user,
+                    status,
+                    error,
+                    native_turn,
+                    users: turn_users,
+                });
+            }
+        }
+
+        fn open_store(&self, path: &Path, cwd: &Path) -> SessionStore {
+            let header = Header {
+                format_version: FORMAT_VERSION,
+                id: "sess-prop".into(),
+                cwd: cwd.to_path_buf(),
+                created_at: 100,
+                parent_session: None,
+                runtime: Some("mock".into()),
+                inline_visuals: false,
+            };
+            let mut bytes = serde_json::to_vec(&header).unwrap();
+            bytes.push(b'\n');
+            for entry in &self.entries {
+                serde_json::to_writer(&mut bytes, entry).unwrap();
+                bytes.push(b'\n');
+            }
+            std::fs::write(path, &bytes).unwrap();
+            SessionStore::open_read_only(path, &CancellationToken::new()).unwrap()
+        }
+    }
+
+    fn extract_turn_users(turn: &Turn) -> Vec<ExpectedUser> {
+        turn.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Known(KnownItem::UserMessage {
+                    message_id,
+                    content,
+                    ..
+                }) => {
+                    let text = content
+                        .iter()
+                        .filter_map(|part| match part {
+                            InputContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>();
+                    Some(ExpectedUser {
+                        message_id: message_id.clone().unwrap(),
+                        text,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_replay_conservation(
+        store: &SessionStore,
+        expected_turns: &[ExpectedTurn],
+        expected_total: TokenUsage,
+        expected_last_usage: Option<TokenUsage>,
+    ) -> Result<(), TestCaseError> {
+        let (replayed, turn_usages) = turns_with_usage(store);
+
+        prop_assert_eq!(replayed.len(), expected_turns.len());
+        let mut actual_all_users = Vec::new();
+        let mut expected_all_users = Vec::new();
+        for (actual, expected) in replayed.iter().zip(expected_turns.iter()) {
+            prop_assert_eq!(&actual.id, &expected.id);
+            prop_assert_eq!(actual.status, expected.status);
+            prop_assert_eq!(&actual.error, &expected.error);
+            let actual_native = native_turn_for(store, &actual.id);
+            prop_assert_eq!(actual_native.as_ref(), expected.native_turn.as_ref());
+
+            let turn_users = extract_turn_users(actual);
+            prop_assert_eq!(&turn_users, &expected.users);
+            actual_all_users.extend(turn_users);
+            expected_all_users.extend(expected.users.iter().cloned());
+        }
+        prop_assert_eq!(actual_all_users, expected_all_users);
+
+        let (hist_last, hist_total) = usage(store);
+        prop_assert_eq!(hist_total, expected_total);
+        prop_assert_eq!(hist_last, expected_last_usage);
+
+        let mut sum = TokenUsage::default();
+        let mut prev_pos: Option<usize> = None;
+        for u in &turn_usages {
+            let pos = replayed
+                .iter()
+                .position(|t| t.id == u.turn_id)
+                .expect("TurnUsage references unknown turn");
+            if let Some(prev) = prev_pos {
+                prop_assert!(pos > prev, "TurnUsage duplicate or out of order");
+            }
+            prev_pos = Some(pos);
+            sum.accumulate(u.turn_total);
+            prop_assert_eq!(u.total, sum);
+        }
+        prop_assert_eq!(sum, expected_total);
+        if let Some(last) = turn_usages.last() {
+            prop_assert_eq!(last.total, expected_total);
+            prop_assert_eq!(Some(last.last), expected_last_usage);
+        } else {
+            prop_assert_eq!(expected_last_usage, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn turns_with_usage_conserves_users_usage_status_and_steer_turn_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let strategy = prop::collection::vec(arb_turn(true), 1..=10);
+
+        let mut runner = proptest::test_runner::TestRunner::new(config());
+        runner
+            .run(&strategy, |turns_spec| {
+                let mut builder = StreamBuilder::new();
+                builder.push(thread_entry("mock", "ext-1"));
+                let mut expected_turns = Vec::new();
+                let mut expected_total = TokenUsage::default();
+                let mut expected_last_usage = None;
+                builder.emit_turns(
+                    &turns_spec,
+                    "ext-1",
+                    &mut expected_turns,
+                    &mut expected_total,
+                    &mut expected_last_usage,
+                );
+                let store = builder.open_store(&path, dir.path());
+                assert_replay_conservation(
+                    &store,
+                    &expected_turns,
+                    expected_total,
+                    expected_last_usage,
+                )
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn branch_rewind_conserves_kept_prefix_usage_users_and_pending_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("branch.jsonl");
+        let strategy = (
+            prop::collection::vec(arb_turn(false), 1..=4),
+            prop::collection::vec(arb_turn(false), 1..=3),
+            prop::collection::vec(arb_turn(false), 0..=3),
+        );
+
+        let mut runner = proptest::test_runner::TestRunner::new(config());
+        runner
+            .run(&strategy, |(kept_spec, discarded_spec, new_branch_spec)| {
+                let mut builder = StreamBuilder::new();
+                builder.push(thread_entry("mock", "ext-branch"));
+
+                let mut kept_turns = Vec::new();
+                let mut kept_total = TokenUsage::default();
+                let mut kept_last = None;
+                builder.emit_turns(
+                    &kept_spec,
+                    "ext-branch",
+                    &mut kept_turns,
+                    &mut kept_total,
+                    &mut kept_last,
+                );
+                let checkpoint = builder.parent.clone();
+
+                let mut discarded_turns = kept_turns.clone();
+                let mut discarded_total = kept_total;
+                let mut discarded_last = kept_last;
+                builder.emit_turns(
+                    &discarded_spec,
+                    "ext-branch",
+                    &mut discarded_turns,
+                    &mut discarded_total,
+                    &mut discarded_last,
+                );
+
+                builder.parent = checkpoint;
+                builder.push(EntryKind::Custom {
+                    kind: BRANCH_ENTRY.into(),
+                    data: Value::Null,
+                });
+
+                let mut active_turns = kept_turns.clone();
+                let mut active_total = kept_total;
+                let mut active_last = kept_last;
+                let before_new = active_turns.len();
+                builder.emit_turns(
+                    &new_branch_spec,
+                    "ext-branch",
+                    &mut active_turns,
+                    &mut active_total,
+                    &mut active_last,
+                );
+
+                let store = builder.open_store(&path, dir.path());
+                assert_replay_conservation(&store, &active_turns, active_total, active_last)?;
+
+                let new_completed_root = active_turns[before_new..]
+                    .iter()
+                    .any(|t| t.is_root_user && t.status == TurnStatus::Completed);
+                let expected_pending = if new_completed_root {
+                    None
+                } else {
+                    kept_turns
+                        .iter()
+                        .rev()
+                        .find(|t| t.is_root_user)
+                        .and_then(|t| t.native_turn.clone())
+                };
+                prop_assert_eq!(pending_revert(&store, "ext-branch"), expected_pending);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

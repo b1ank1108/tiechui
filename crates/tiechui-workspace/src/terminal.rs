@@ -1008,3 +1008,370 @@ mod tests {
         terminal.kill();
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    const RAW_BYTE_ATOMS: &[&[u8]] = &[
+        b"a",
+        b"hello ",
+        b"\r\n",
+        "中".as_bytes(),
+        "世界".as_bytes(),
+        "🚀".as_bytes(),
+        b"\x1b[31m",
+        b"\x1b[38;2;255;128;64m",
+        b"\x1b[38;5;196",
+        b"m",
+        b"\x1b[6n",
+        b"\x1b[?2026$p",
+        b"\x1b]8;;https://example.com/\x07",
+        b"\x1b]11;?\x1b\\",
+        b"\x1b]0;\xe6\xa0\x87\xe9\xa2\x98",
+        b"\x07",
+        b"\x1b\\",
+        b"\x1bP1$rpayload\x1b\\",
+        b"\x1bP+q544e\x1b\\",
+        b"\x1bP1$r",
+        b"\x1b(B",
+        b"\x1b(",
+        b"B",
+        b"\x1b",
+        b"\x1bZ",
+        b"\x18",
+        b"\x1a",
+        b"\x08",
+        b"\xff",
+        b"\xfe",
+        b"\x80",
+        b"\xc0\xaf",
+        b"\xe4\xb8",
+        b"\xf0\x9f\x98",
+        b"\xed\xa0\x80",
+    ];
+
+    const MIXED_STR_ATOMS: &[&str] = &[
+        "a",
+        "中",
+        "🚀",
+        "\r\n",
+        "\x1b[31m",
+        "\x1b[38;2;255;128;64m",
+        "\x1b[38;5;196",
+        "m",
+        "\x1b[6n",
+        "\x1b[?2026$p",
+        "\x1b]8;;https://example.com/p\x07",
+        "\x1b]2;标题\x1b\\",
+        "\x1b]8;;https://example.com/",
+        "\x1b]11;?\x07",
+        "\x07",
+        "\x1b\\",
+        "\x1bP1$rpay\x1b\\",
+        "\x1bP+q544e\x1b\\",
+        "\x1bP1$r",
+        "\x1b(B",
+        "\x1b(",
+        "B",
+        "\x1b",
+        "\x1bZ",
+        "\x18",
+        "\x1a",
+        "\x08",
+    ];
+
+    // Atoms whose arbitrary concatenations cannot form CSI/OSC/DCS/ESC-Z device queries.
+    const QUERY_FREE_ATOMS: &[&str] = &[
+        "a",
+        "b",
+        "中",
+        "🚀",
+        "\r\n",
+        "\x1b[31m",
+        "\x1b[38;2;255;128;64m",
+        "\x1b[38;5;196",
+        "m",
+        "\x1b]8;;https://ex/p\x07",
+        "\x1b]2;标题\x1b\\",
+        "\x1b]8;;https://ex/",
+        "\x07",
+        "\x1b\\",
+        "\x1bP1$rpay\x1b\\",
+        "\x1bP1$r",
+        "\x1b(B",
+        "\x1b(",
+        "B",
+        "\x1b",
+        "\x18",
+        "\x1a",
+        "\x08",
+    ];
+
+    fn raw_byte_stream() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(RAW_BYTE_ATOMS), 0..70).prop_map(|parts| {
+            let mut bytes = Vec::new();
+            for part in parts {
+                bytes.extend_from_slice(part);
+            }
+            bytes
+        })
+    }
+
+    fn str_from_atoms(
+        atoms: &'static [&'static str],
+        len: std::ops::Range<usize>,
+    ) -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(atoms), len)
+            .prop_map(|parts| parts.into_iter().collect())
+    }
+
+    fn feed_pty_bytes(bytes: &[u8], cuts: &[usize]) -> (String, Output, usize) {
+        let mut pending = Vec::new();
+        let mut decoded = String::new();
+        let mut out = Output::default();
+        let mut max_held = 0;
+        let mut prev = 0;
+
+        let mut push_chunk = |chunk: &[u8]| {
+            pending.extend_from_slice(chunk);
+            let end = complete(&pending);
+            assert!(end <= pending.len());
+            max_held = max_held.max(pending.len() - end);
+            if end > 0 {
+                let data = String::from_utf8_lossy(&pending[..end]).into_owned();
+                pending.drain(..end);
+                out.append(&data);
+                decoded.push_str(&data);
+            }
+        };
+
+        for &cut in cuts {
+            let clamped = cut.min(bytes.len());
+            if clamped > prev {
+                push_chunk(&bytes[prev..clamped]);
+                prev = clamped;
+            }
+        }
+        if prev < bytes.len() {
+            push_chunk(&bytes[prev..]);
+        }
+        if !pending.is_empty() {
+            let data = String::from_utf8_lossy(&pending).into_owned();
+            out.append(&data);
+            decoded.push_str(&data);
+        }
+        (decoded, out, max_held)
+    }
+
+    fn append_in_chunks(stream: &str, raw_cuts: &[usize]) -> Output {
+        let mut cuts: Vec<usize> = raw_cuts
+            .iter()
+            .map(|c| {
+                let mut pos = c % (stream.len() + 1);
+                while pos > 0 && !stream.is_char_boundary(pos) {
+                    pos -= 1;
+                }
+                pos
+            })
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out = Output::default();
+        let mut prev = 0;
+        for cut in cuts {
+            if cut > prev {
+                out.append(&stream[prev..cut]);
+                prev = cut;
+            }
+        }
+        if prev < stream.len() {
+            out.append(&stream[prev..]);
+        }
+        out
+    }
+
+    fn escape_state_of(bytes: &[u8]) -> EscapeState {
+        bytes
+            .iter()
+            .fold(EscapeState::Ground, |state, &byte| state.step(byte))
+    }
+
+    fn replay_start_in_stream(stream: &str, out: &Output) -> usize {
+        let dropped = stream.len().saturating_sub(KEEP);
+        let kept = &stream.as_bytes()[dropped..];
+        let after_esc = skip_partial_leading_escape(kept, out.head_state);
+        let rel_start = after_esc
+            + kept[after_esc..]
+                .iter()
+                .position(|byte| byte & 0xC0 != 0x80)
+                .unwrap_or(kept.len() - after_esc);
+        dropped + rel_start
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn complete_and_output_are_invariant_to_arbitrary_byte_chunking(
+            mut bytes in raw_byte_stream(),
+            overflow in any::<bool>(),
+            raw_cuts in prop::collection::vec(any::<usize>(), 0..24),
+            probe_offsets in prop::collection::vec(any::<usize>(), 0..16),
+        ) {
+            if overflow {
+                bytes.extend(std::iter::repeat_n(b'x', KEEP));
+            }
+            let mut cuts: Vec<usize> = raw_cuts
+                .into_iter()
+                .map(|c| c % (bytes.len() + 1))
+                .collect();
+            cuts.sort_unstable();
+
+            let (whole_decoded, whole_out, whole_held) = feed_pty_bytes(&bytes, &[]);
+            let (chunked_decoded, chunked_out, chunked_held) = feed_pty_bytes(&bytes, &cuts);
+
+            prop_assert!(whole_held <= 3);
+            prop_assert!(chunked_held <= 3);
+            prop_assert_eq!(&whole_decoded, &String::from_utf8_lossy(&bytes));
+            prop_assert_eq!(&whole_decoded, &chunked_decoded);
+            prop_assert_eq!(whole_out.seq, chunked_out.seq);
+            prop_assert_eq!(whole_out.seq, whole_decoded.len() as u64);
+            prop_assert_eq!(whole_out.full_buffer(), chunked_out.full_buffer());
+
+            prop_assert_eq!(whole_out.slice_delta(whole_out.seq), Some(String::new()));
+            prop_assert_eq!(whole_out.slice_delta(whole_out.seq + 1), None);
+            prop_assert_eq!(
+                whole_out.slice_delta(0),
+                chunked_out.slice_delta(0),
+            );
+
+            let oldest_seq = whole_out.seq.saturating_sub(whole_out.buffer.len() as u64);
+            for raw_off in probe_offsets {
+                let since = (raw_off % (whole_decoded.len() + 3)) as u64;
+                let whole_delta = whole_out.slice_delta(since);
+                let chunked_delta = chunked_out.slice_delta(since);
+                prop_assert_eq!(&whole_delta, &chunked_delta);
+                if since > whole_out.seq || since < oldest_seq {
+                    prop_assert_eq!(whole_delta, None);
+                } else if !whole_decoded.is_char_boundary(since as usize) {
+                    prop_assert_eq!(whole_delta, None);
+                }
+            }
+        }
+
+        #[test]
+        fn full_buffer_starts_outside_partial_escapes_and_on_utf8_boundaries(
+            head in str_from_atoms(MIXED_STR_ATOMS, 1..40),
+            tail in str_from_atoms(MIXED_STR_ATOMS, 0..20),
+            overflow in any::<bool>(),
+            cut_offset_raw in 0usize..512,
+            cuts in prop::collection::vec(any::<usize>(), 0..16),
+        ) {
+            let mut stream = head.clone();
+            if overflow {
+                let cut_offset = cut_offset_raw % (head.len() + 16).max(1);
+                let filler_len = (KEEP + cut_offset).saturating_sub(head.len() + tail.len());
+                stream.extend(std::iter::repeat_n('x', filler_len));
+            }
+            stream.push_str(&tail);
+
+            let mut whole = Output::default();
+            whole.append(&stream);
+            let chunked = append_in_chunks(&stream, &cuts);
+
+            prop_assert_eq!(whole.seq, stream.len() as u64);
+            prop_assert_eq!(whole.seq, chunked.seq);
+            prop_assert!(whole.head_state == chunked.head_state);
+            prop_assert_eq!(whole.full_buffer(), chunked.full_buffer());
+
+            let dropped = stream.len().saturating_sub(KEEP);
+            let expected_head_state = escape_state_of(&stream.as_bytes()[..dropped]);
+            prop_assert!(whole.head_state == expected_head_state);
+
+            let abs_start = replay_start_in_stream(&stream, &whole);
+            prop_assert!(stream.is_char_boundary(abs_start));
+
+            if abs_start < stream.len() {
+                let state_before = escape_state_of(&stream.as_bytes()[..abs_start]);
+                let starts_fresh_esc = stream.as_bytes()[abs_start] == 0x1B
+                    && !(matches!(state_before, EscapeState::Osc | EscapeState::StringSeq)
+                        && (abs_start + 1 >= stream.len()
+                            || stream.as_bytes()[abs_start + 1] == b'\\'));
+                prop_assert!(
+                    state_before == EscapeState::Ground || starts_fresh_esc,
+                    "replay started mid-escape at abs_start={abs_start} (dropped={dropped})"
+                );
+            }
+
+            prop_assert_eq!(
+                whole.full_buffer(),
+                strip_device_queries(&stream[abs_start..]),
+            );
+        }
+
+        #[test]
+        fn full_buffer_plus_slice_delta_reconstructs_stream(
+            head in str_from_atoms(QUERY_FREE_ATOMS, 1..40),
+            overflow_before_snap in any::<bool>(),
+            cut_offset_raw in 0usize..256,
+            suffix1 in str_from_atoms(QUERY_FREE_ATOMS, 0..25),
+            suffix2 in str_from_atoms(QUERY_FREE_ATOMS, 0..25),
+            overflow_after_snap in any::<bool>(),
+            cuts in prop::collection::vec(any::<usize>(), 0..16),
+        ) {
+            let mut prefix = head.clone();
+            if overflow_before_snap {
+                let cut_offset = cut_offset_raw % (head.len() + 16).max(1);
+                let filler_len = (KEEP + cut_offset).saturating_sub(head.len());
+                prefix.extend(std::iter::repeat_n('x', filler_len));
+            }
+            let mut full_suffix2 = suffix2;
+            if overflow_after_snap {
+                full_suffix2.extend(std::iter::repeat_n('y', KEEP + 16));
+            }
+
+            let mut out = append_in_chunks(&prefix, &cuts);
+            let snap_fb = out.full_buffer();
+            let snap_seq = out.seq;
+            let snap_len = prefix.len();
+
+            prop_assert!(prefix.ends_with(&snap_fb));
+            let snap_start = snap_len - snap_fb.len();
+            prop_assert!(prefix.is_char_boundary(snap_start));
+
+            out.append(&suffix1);
+            let mid_seq = out.seq;
+            let delta1 = out.slice_delta(snap_seq);
+            prop_assert_eq!(delta1.as_deref(), Some(suffix1.as_str()));
+
+            out.append(&full_suffix2);
+            let full_stream = format!("{prefix}{suffix1}{full_suffix2}");
+            prop_assert_eq!(out.seq, full_stream.len() as u64);
+
+            let oldest_seq = out.seq.saturating_sub(out.buffer.len() as u64);
+            if snap_seq < oldest_seq {
+                prop_assert_eq!(out.slice_delta(snap_seq), None);
+            } else {
+                let delta2 = out.slice_delta(mid_seq);
+                prop_assert_eq!(delta2.as_deref(), Some(full_suffix2.as_str()));
+                let combined = out.slice_delta(snap_seq);
+                let expected_combined = format!("{suffix1}{full_suffix2}");
+                prop_assert_eq!(combined.as_deref(), Some(expected_combined.as_str()));
+                let reconstructed = format!("{snap_fb}{}{}", delta1.unwrap(), delta2.unwrap());
+                prop_assert!(full_stream.ends_with(&reconstructed));
+                prop_assert_eq!(full_stream.len() - reconstructed.len(), snap_start);
+            }
+        }
+    }
+}
