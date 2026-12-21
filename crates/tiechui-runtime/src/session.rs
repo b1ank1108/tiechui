@@ -10,7 +10,6 @@ pub use idle_compaction::IdleCompactionPolicy;
 use std::collections::{HashMap, HashSet, hash_map};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tiechui_core::queue::{
@@ -255,6 +254,45 @@ impl SnapshotWaiter {
     }
 }
 
+/// Tracks whether an external runtime has active background work (subagents or background tasks)
+/// and wakes watchers when it transitions.
+#[derive(Clone)]
+pub struct BackgroundWork {
+    busy: Arc<watch::Sender<bool>>,
+}
+
+impl Default for BackgroundWork {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl BackgroundWork {
+    pub fn new(initial: bool) -> Self {
+        let (tx, _rx) = watch::channel(initial);
+        Self { busy: Arc::new(tx) }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        *self.busy.borrow()
+    }
+
+    pub fn set(&self, busy: bool) {
+        self.busy.send_if_modified(|current| {
+            if *current == busy {
+                false
+            } else {
+                *current = busy;
+                true
+            }
+        });
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.busy.subscribe()
+    }
+}
+
 /// A started session.
 pub struct Opened {
     pub handle: SessionHandle,
@@ -268,7 +306,7 @@ pub struct Opened {
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub end_snapshots: SnapshotWaiter,
-    pub background_work: Arc<AtomicBool>,
+    pub background_work: BackgroundWork,
 }
 
 async fn open_runtime_store(
@@ -684,7 +722,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         .requested_model
         .is_some_and(|m| launch.is_new || m != started.model.id);
     let end_snapshots = SnapshotWaiter::default();
-    let background_work = Arc::new(AtomicBool::new(false));
+    let background_work = BackgroundWork::default();
     let resume_failed = had_resume && !started.resumed;
     let external_id = started.external_id.clone();
     let session = Session {
@@ -1307,7 +1345,7 @@ struct Session {
     pending_steers: HashMap<u64, PendingSteer>,
     approvals: Vec<(String, Option<TurnId>)>,
     active_subagents: HashSet<String>,
-    background_work: Arc<AtomicBool>,
+    background_work: BackgroundWork,
     context: Option<TokenUsage>,
     total: TokenUsage,
     interrupt_at: Option<Instant>,
@@ -1451,7 +1489,7 @@ impl Session {
 
     fn sync_background_work(&self) {
         let busy = !self.active_subagents.is_empty() || self.backend.has_background_work();
-        self.background_work.store(busy, Ordering::SeqCst);
+        self.background_work.set(busy);
     }
 
     async fn persist_initial_entries(&mut self) -> Result<(), String> {
@@ -1832,11 +1870,12 @@ impl Session {
                 self.schedule_compaction(status);
                 self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
+            self.sync_background_work();
             self.turns.finish_close(closing);
         } else {
             self.turns.set_submission(None);
+            self.sync_background_work();
         }
-        self.sync_background_work();
     }
 
     async fn drain_queue(&mut self) -> Result<(), String> {

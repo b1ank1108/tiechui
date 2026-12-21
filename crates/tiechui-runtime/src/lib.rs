@@ -42,8 +42,9 @@ pub use registry::{
     probe_binary, resolve_in_path,
 };
 pub use session::{
-    EnvHook, INTERRUPT_WINDOW, IdleCompactionPolicy, McpHook, McpPlanRequest, Open, Opened,
-    SessionConfig, SessionHistory, SessionOrigin, SnapshotWaiter, open_session, starts_turn,
+    BackgroundWork, EnvHook, INTERRUPT_WINDOW, IdleCompactionPolicy, McpHook, McpPlanRequest, Open,
+    Opened, SessionConfig, SessionHistory, SessionOrigin, SnapshotWaiter, open_session,
+    starts_turn,
 };
 
 /// A tool result's `output` in the shape native tools use, so every client renders it alike.

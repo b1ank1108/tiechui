@@ -303,7 +303,7 @@ struct Live {
     clients: Mutex<SessionClients>,
     input_sync: tokio::sync::Mutex<()>,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
-    background_work: Option<Arc<AtomicBool>>,
+    background_work: Option<tiechui_runtime::BackgroundWork>,
     bot_lease: Mutex<Option<Arc<dyn crate::bot::BotCredentialHandle>>>,
     task_lease: Mutex<Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>>,
     mcp_lease: Mutex<Option<Arc<builtin_mcp::BuiltinMcpLease>>>,
@@ -334,7 +334,7 @@ impl Live {
     fn has_background_work(&self) -> bool {
         self.background_work
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            .is_some_and(tiechui_runtime::BackgroundWork::is_busy)
     }
 
     fn has_in_flight_end_snapshots(&self) -> bool {
@@ -442,7 +442,7 @@ struct Attached {
     history: Option<SessionHistory>,
     capabilities: RuntimeCapabilities,
     end_snapshots: Option<tiechui_runtime::SnapshotWaiter>,
-    background_work: Option<Arc<AtomicBool>>,
+    background_work: Option<tiechui_runtime::BackgroundWork>,
     bot_lease: Option<Arc<dyn crate::bot::BotCredentialHandle>>,
     task_lease: Option<Arc<dyn crate::task_cli::TaskCredentialHandle>>,
     mcp_lease: Option<Arc<builtin_mcp::BuiltinMcpLease>>,
@@ -1067,6 +1067,21 @@ async fn wait_projection(
             biased;
             _ = live.shutdown.cancelled() => return Err(internal("session ended")),
             () = &mut notified => {}
+        }
+    }
+}
+
+async fn wait_background_work_idle(rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if !*rx.borrow_and_update() {
+            return;
         }
     }
 }
@@ -2060,7 +2075,7 @@ impl Server {
     }
 
     async fn finalize_holder_lease(
-        &self,
+        self: &Arc<Self>,
         client_id: u64,
         lease: HolderLease,
     ) -> Result<Arc<Live>, rpc::Error> {
@@ -2094,13 +2109,17 @@ impl Server {
         }
     }
 
-    async fn rollback_holder_lease(&self, client_id: u64, lease: HolderLease) {
+    async fn rollback_holder_lease(self: &Arc<Self>, client_id: u64, lease: HolderLease) {
+        let notify_bg = lease.prev_close_pending && !lease.started_here;
         let closing = self.detach_failed_lease(client_id, &lease);
         if let Some(live) = closing {
             if let Some(waiter) = &live.end_snapshots {
                 waiter.wait().await;
             }
             shutdown_live(live).await;
+            if notify_bg {
+                self.notify_background_closed(lease.thread);
+            }
         }
     }
 
@@ -3026,6 +3045,10 @@ impl Server {
     ) {
         #[cfg(feature = "workspace")]
         let mut github = github::Tracker::new(&self, &live);
+        let mut bg_work_rx = live
+            .background_work
+            .as_ref()
+            .map(tiechui_runtime::BackgroundWork::subscribe);
         loop {
             #[cfg(feature = "workspace")]
             let next = tokio::select! {
@@ -3034,9 +3057,19 @@ impl Server {
                     github.received(result).await;
                     continue;
                 }
+                () = wait_background_work_idle(&mut bg_work_rx) => {
+                    self.try_close_idle_pending(&thread, &live);
+                    continue;
+                }
             };
             #[cfg(not(feature = "workspace"))]
-            let next = events.recv().await;
+            let next = tokio::select! {
+                event = events.recv() => event,
+                () = wait_background_work_idle(&mut bg_work_rx) => {
+                    self.try_close_idle_pending(&thread, &live);
+                    continue;
+                }
+            };
             match next {
                 Ok(event) => {
                     #[cfg(feature = "workspace")]
@@ -3067,17 +3100,27 @@ impl Server {
         live.revoke_bot_credential();
         self.bot_sessions.unregister_session_context(&thread);
         if !live.shutdown.is_cancelled() {
-            let removed = lock(&self.sessions)
-                .remove(&thread)
-                .is_some_and(|cur| Arc::ptr_eq(&cur, &live));
-            if removed {
-                self.notify(
-                    "session/closed",
-                    SessionClosed {
-                        thread_id: thread,
-                        error,
-                    },
-                );
+            let dropped = {
+                let mut sessions = lock(&self.sessions);
+                let same = sessions
+                    .get(&thread)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &live));
+                if same {
+                    sessions.remove(&thread);
+                    let line = notification_line(
+                        "session/closed",
+                        SessionClosed {
+                            thread_id: thread,
+                            error,
+                        },
+                    );
+                    Some(self.enqueue_broadcast(&line))
+                } else {
+                    None
+                }
+            };
+            if let Some(dropped) = dropped {
+                self.remove_clients(dropped);
             }
         }
         live.applied.notify_waiters();
@@ -3256,13 +3299,24 @@ impl Server {
     }
 
     fn notify_background_closed(self: &Arc<Self>, thread_id: ThreadId) {
-        self.notify(
-            "session/closed",
-            SessionClosed {
-                thread_id,
-                error: None,
-            },
-        );
+        let dropped = {
+            let sessions = lock(&self.sessions);
+            if sessions.contains_key(&thread_id) {
+                None
+            } else {
+                let line = notification_line(
+                    "session/closed",
+                    SessionClosed {
+                        thread_id,
+                        error: None,
+                    },
+                );
+                Some(self.enqueue_broadcast(&line))
+            }
+        };
+        if let Some(dropped) = dropped {
+            self.remove_clients(dropped);
+        }
         self.notify("sessions/changed", Value::Null);
         self.touch();
     }
@@ -5513,6 +5567,17 @@ pub(super) mod tests {
         pub(in crate::app_server) fn drain_notices(&mut self) {
             self.buffered.clear();
             while self.lines.try_recv().is_some() {}
+        }
+
+        pub(in crate::app_server) fn buffered_has_closed(&mut self, thread: &ThreadId) -> bool {
+            while let Some(raw) = self.lines.try_recv() {
+                self.buffered.push(serde_json::from_str(&raw).unwrap());
+            }
+            self.buffered.iter().any(|msg| {
+                msg.get("method") == Some(&json!("session/closed"))
+                    && serde_json::from_value::<SessionClosed>(msg["params"].clone())
+                        .is_ok_and(|closed| &closed.thread_id == thread)
+            })
         }
 
         #[cfg(feature = "workspace")]

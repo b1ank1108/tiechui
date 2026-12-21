@@ -1370,8 +1370,6 @@ mod git_checkout {
 
     #[tokio::test]
     async fn background_work_blocks_branch_creation_until_idle() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let (_dir, repo, mut client) = setup();
         let mut live = make_live(
             repo.join("background.jsonl"),
@@ -1380,14 +1378,14 @@ mod git_checkout {
             SessionState::empty(),
             watch::channel(Some(SessionEpoch(1))).1,
         );
-        let busy = Arc::new(AtomicBool::new(true));
+        let busy = tiechui_runtime::BackgroundWork::new(true);
         Arc::get_mut(&mut live).unwrap().background_work = Some(busy.clone());
         lock(&client.server_clone().sessions).insert(live.thread_id.clone(), live);
         let params =
             json!({"root": repo, "op": {"kind": "checkout", "branch": "new", "create": true}});
         let err = client.call("git/run", params.clone()).await.unwrap_err();
         assert_eq!(err["message"], "后台子代理仍在运行，无法切换分支");
-        busy.store(false, Ordering::SeqCst);
+        busy.set(false);
         client.call_ok::<Value>("git/run", params).await;
     }
 
@@ -1527,8 +1525,10 @@ mod background_keep_alive {
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    Some(ev) = emit_rx.recv() => bus.emit(ev),
-                    else => break,
+                    ev = emit_rx.recv() => match ev {
+                        Some(ev) => bus.emit(ev),
+                        None => break,
+                    },
                 }
             }
             drop(bus);
@@ -2342,6 +2342,258 @@ mod background_keep_alive {
         )));
 
         mock_task.await.unwrap();
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reopen_during_background_close_preserves_new_session_and_suppresses_stale_closed()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(dir.path().join("home"));
+        let mut client = TestClient::new(server.clone());
+
+        // 1. Old pump exiting naturally after live_1 was replaced by live_2 must NOT evict live_2
+        //    or emit session/closed for the thread.
+        let (thread_a, live_a1, emit_a1, _rx_a1) =
+            spawn_bus_actor(&server, dir.path(), "t-reopen-pump");
+        wait_started(&live_a1).await;
+        let _ = lock(&server.sessions).remove(&thread_a);
+        let (_thread_a2, live_a2, _emit_a2, _rx_a2) =
+            spawn_bus_actor(&server, dir.path(), "t-reopen-pump");
+        wait_started(&live_a2).await;
+        let _: Snapshot = client
+            .call_ok("session/open", json!({ "path": live_a2.path }))
+            .await;
+        client.drain_notices();
+
+        let pump_a1 = lock(&live_a1.pump).take().unwrap();
+        drop(emit_a1);
+        tokio::time::timeout(Duration::from_secs(2), pump_a1)
+            .await
+            .expect("live_a1 pump did not exit")
+            .unwrap();
+
+        assert!(
+            lock(&server.sessions)
+                .get(&thread_a)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &live_a2)),
+            "exiting old pump must not evict reopened live_a2"
+        );
+        let snap_a2: Snapshot = client
+            .call_ok("session/snapshot", json!({ "thread_id": thread_a }))
+            .await;
+        assert_eq!(snap_a2.thread_id, thread_a);
+        assert!(
+            !client.buffered_has_closed(&thread_a),
+            "exiting old pump must not emit stale session/closed after reopen"
+        );
+
+        // 2. Stale background shutdown finishing after concurrent reopen must NOT emit session/closed.
+        let thread_b = ThreadId("t-reopen-bg".into());
+        let (bus_b1, rx_b1, state_b1) = EventBus::new(64);
+        let (sub_b1, _sub_rx_b1) = mpsc::channel(16);
+        let (ready_b1, started_b1) = watch::channel(None);
+        let live_b1 = make_live(
+            dir.path().join("t-reopen-bg.jsonl"),
+            dir.path().to_path_buf(),
+            sub_b1,
+            state_b1,
+            started_b1,
+        );
+        lock(&server.sessions).insert(thread_b.clone(), live_b1.clone());
+        let (emit_b1, mut emit_rx_b1) = mpsc::unbounded_channel::<Event>();
+        let actor_gate = Arc::new(tokio::sync::Notify::new());
+        let actor_gate_bg = actor_gate.clone();
+        let shutdown_b1 = live_b1.shutdown.clone();
+        let actor_b1 = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown_b1.cancelled() => break,
+                    ev = emit_rx_b1.recv() => match ev {
+                        Some(ev) => bus_b1.emit(ev),
+                        None => break,
+                    },
+                }
+            }
+            actor_gate_bg.notified().await;
+            drop(bus_b1);
+            Ok::<(), String>(())
+        });
+        let pump_b1 = tokio::spawn(server.clone().pump(
+            thread_b.clone(),
+            rx_b1,
+            actor_b1,
+            live_b1.clone(),
+            ready_b1,
+        ));
+        *lock(&live_b1.pump) = Some(pump_b1);
+        emit_b1.send(thread_started_event(&thread_b, 1)).unwrap();
+        emit_b1
+            .send(make_event(
+                &thread_b,
+                1,
+                EventKind::RetryAvailable { available: false },
+            ))
+            .unwrap();
+        wait_started(&live_b1).await;
+
+        let _: Snapshot = client
+            .call_ok("session/open", json!({ "path": live_b1.path }))
+            .await;
+        emit_b1
+            .send(make_event(
+                &thread_b,
+                1,
+                EventKind::TurnStarted {
+                    turn: make_turn("turn-b1", TurnStatus::InProgress),
+                },
+            ))
+            .unwrap();
+        super::super::wait_projection(&live_b1, |p| p.state() == LiveState::Running)
+            .await
+            .unwrap();
+        let _: Value = client
+            .call_ok(
+                "session/close",
+                json!({ "thread_id": thread_b, "keep_running": true }),
+            )
+            .await;
+
+        emit_b1
+            .send(make_event(
+                &thread_b,
+                1,
+                EventKind::TurnCompleted {
+                    turn: make_turn("turn-b1", TurnStatus::Completed),
+                },
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), live_b1.shutdown.cancelled())
+            .await
+            .expect("live_b1 should begin background auto-close once idle");
+        assert!(!lock(&server.sessions).contains_key(&thread_b));
+
+        let (_thread_b2, live_b2, _emit_b2, _rx_b2) =
+            spawn_bus_actor(&server, dir.path(), "t-reopen-bg");
+        wait_started(&live_b2).await;
+        let _: Snapshot = client
+            .call_ok("session/open", json!({ "path": live_b2.path }))
+            .await;
+        client.drain_notices();
+
+        actor_gate.notify_one();
+        wait_sessions_changed_notice(&mut client).await;
+
+        assert!(
+            lock(&server.sessions)
+                .get(&thread_b)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &live_b2))
+        );
+        assert!(
+            !client.buffered_has_closed(&thread_b),
+            "stale background cleanup must not emit session/closed after concurrent reopen"
+        );
+        let snap_b2: Snapshot = client
+            .call_ok("session/snapshot", json!({ "thread_id": thread_b }))
+            .await;
+        assert_eq!(snap_b2.thread_id, thread_b);
+
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn background_work_clearing_without_event_auto_closes_close_pending_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(dir.path().join("home"));
+        let mut client = TestClient::new(server.clone());
+
+        let thread = ThreadId("t-bg-work-only".into());
+        let (bus, rx, state) = EventBus::new(64);
+        let (submissions, _sub_rx) = mpsc::channel(16);
+        let (ready_tx, started) = watch::channel(None);
+        let bg_work = tiechui_runtime::BackgroundWork::new(true);
+        let mut live = make_live(
+            dir.path().join("t-bg-work-only.jsonl"),
+            dir.path().to_path_buf(),
+            submissions,
+            state,
+            started,
+        );
+        Arc::get_mut(&mut live).unwrap().background_work = Some(bg_work.clone());
+        lock(&server.sessions).insert(thread.clone(), live.clone());
+
+        let (emit_tx, mut emit_rx) = mpsc::unbounded_channel::<Event>();
+        let shutdown = live.shutdown.clone();
+        let actor_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    ev = emit_rx.recv() => match ev {
+                        Some(ev) => bus.emit(ev),
+                        None => break,
+                    },
+                }
+            }
+            drop(bus);
+            Ok::<(), String>(())
+        });
+        let pump = tokio::spawn(server.clone().pump(
+            thread.clone(),
+            rx,
+            actor_task,
+            live.clone(),
+            ready_tx,
+        ));
+        *lock(&live.pump) = Some(pump);
+        emit_tx.send(thread_started_event(&thread, 1)).unwrap();
+        emit_tx
+            .send(make_event(
+                &thread,
+                1,
+                EventKind::RetryAvailable { available: false },
+            ))
+            .unwrap();
+        wait_started(&live).await;
+
+        let _: Snapshot = client
+            .call_ok("session/open", json!({ "path": live.path }))
+            .await;
+        client.drain_notices();
+
+        let _: Value = client
+            .call_ok(
+                "session/close",
+                json!({ "thread_id": thread, "keep_running": true }),
+            )
+            .await;
+        assert!(lock(&server.sessions).contains_key(&thread));
+        assert!(!live.shutdown.is_cancelled());
+        assert_eq!(
+            client
+                .call_ok::<DaemonStatus>("daemon/status", json!({}))
+                .await
+                .busy_sessions,
+            1
+        );
+
+        // Clear background_work with ZERO EventBus events.
+        bg_work.set(false);
+
+        let closed = wait_closed_notice(&mut client, &thread).await;
+        assert_eq!(closed.error, None);
+        wait_sessions_changed_notice(&mut client).await;
+        assert!(!lock(&server.sessions).contains_key(&thread));
+        assert!(live.shutdown.is_cancelled());
+        assert_eq!(
+            client
+                .call_ok::<DaemonStatus>("daemon/status", json!({}))
+                .await
+                .busy_sessions,
+            0
+        );
+
         client.close().await;
     }
 }
