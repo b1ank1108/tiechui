@@ -2474,7 +2474,7 @@ impl Server {
                 runtime_options: config.runtime_options.clone(),
                 mode: config.mode.clone(),
             };
-            self.validate_switch_target(&seat.runtime, &switch)?;
+            self.validate_switch_target(&seat.runtime, &switch).await?;
             self.check_runtime_available(&seat.runtime).await?;
             let origin = SessionOrigin::Switch {
                 from_runtime: stored.runtime,
@@ -3444,7 +3444,7 @@ impl Server {
             .and_then(value)
     }
 
-    fn validate_switch_target(
+    async fn validate_switch_target(
         &self,
         target: &str,
         config: &SessionConfigParams,
@@ -3459,9 +3459,37 @@ impl Server {
         if target == tiechui_protocol::DEFAULT_RUNTIME
             && let Some(model) = &config.model
         {
-            crate::exec::parse_model(model).map_err(|(_, m)| invalid(m))?;
+            self.validate_native_model(model).await?;
         }
         Ok(())
+    }
+
+    async fn validate_native_model(&self, model: &str) -> Result<(), rpc::Error> {
+        let (provider, id) = model
+            .split_once('/')
+            .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
+            .ok_or_else(|| invalid("expected <provider>/<id>"))?;
+        let home = self.home.clone();
+        let provider = provider.to_owned();
+        let id = id.to_owned();
+        let raw = model.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let providers = tiechui_config::load_providers(&home.join("providers.toml"))
+                .map_err(|e| internal(e.to_string()))?;
+            let Some(provider_cfg) = providers.get(&provider) else {
+                return Err(invalid(format!("unknown provider {provider}")));
+            };
+            if !provider_cfg
+                .models
+                .iter()
+                .any(|candidate| candidate.id == id && candidate.context_window > 0)
+            {
+                return Err(invalid(format!("unknown model {raw}")));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)?
     }
 
     async fn switch_runtime(
@@ -3472,7 +3500,7 @@ impl Server {
         config: SessionConfigParams,
     ) -> Result<(SubmitResult, Option<RuntimeHandoff>), rpc::Error> {
         let target = normalize_switch_target(&target);
-        self.validate_switch_target(&target, &config)?;
+        self.validate_switch_target(&target, &config).await?;
         let guard = self.reloading.lock().await;
         let live = self.live(thread)?;
         if !live.capabilities.handoff {

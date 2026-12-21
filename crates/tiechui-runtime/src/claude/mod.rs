@@ -1399,10 +1399,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runtimes_claude_list_models_enforces_min_version_and_no_persistence() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("claude");
         let mode_file = dir.path().join("mode.txt");
         let argv_log = dir.path().join("argv.log");
         let script = dir.path().join("mock-claude.mjs");
@@ -1439,25 +1436,20 @@ for await (const line of rl) {
         .unwrap();
         let node =
             resolve_in_path("node", std::env::var_os("PATH").as_deref()).expect("node on PATH");
-        std::fs::write(&mode_file, "old").unwrap();
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nmode=$(cat \"{}\")\nif [ \"$1\" = \"--version\" ]; then\n  if [ \"$mode\" = \"old\" ]; then echo '2.1.310 (Claude Code)'; else echo '2.1.322 (Claude Code)'; fi\n  exit 0\nfi\nif [ \"$mode\" = \"old\" ]; then echo \"$*\" >> \"{}\"; exit 2; fi\nexec \"{}\" \"{}\" \"{}\" \"$@\"\n",
-                mode_file.display(),
+        let launch = crate::registry::install_versioned_cli(
+            dir.path(),
+            "claude",
+            &mode_file,
+            "2.1.310 (Claude Code)",
+            "2.1.322 (Claude Code)",
+            &format!(
+                "if [ \"$mode\" = \"old\" ]; then echo \"$*\" >> \"{}\"; exit 2; fi\nexec \"{}\" \"{}\" \"{}\" \"$@\"",
                 argv_log.display(),
                 node.display(),
                 script.display(),
                 argv_log.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = std::process::Command::new(&bin).arg("--version").output();
-
-        let search =
-            std::env::join_paths([dir.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
-        let launch = Launch { path: Some(search) };
+        );
 
         let err = ClaudeDriver.list_models(&launch).await.unwrap_err();
         assert_eq!(

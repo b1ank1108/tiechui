@@ -57,7 +57,6 @@ impl Launch {
     }
 }
 
-/// Models advertised by a runtime without opening a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCatalogue {
     pub models: Vec<ModelInfo>,
@@ -376,6 +375,32 @@ async fn read_bounded_stdout(
     drop(stdout);
     let status = child.wait().await?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn install_versioned_cli(
+    dir: &Path,
+    name: &str,
+    mode_file: &Path,
+    old_version: &str,
+    ok_version: &str,
+    body: &str,
+) -> Launch {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(mode_file, "old").expect("write test CLI mode file");
+    let bin = dir.join(name);
+    let script = format!(
+        "#!/bin/sh\nmode=$(cat \"{}\")\nif [ \"$1\" = \"--version\" ]; then\n  if [ \"$mode\" = \"old\" ]; then echo '{old_version}'; else echo '{ok_version}'; fi\n  exit 0\nfi\n{body}\n",
+        mode_file.display()
+    );
+    std::fs::write(&bin, script).expect("write test CLI wrapper");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+        .expect("mark test CLI executable");
+    let _ = std::process::Command::new(&bin).arg("--version").output();
+    let search = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")])
+        .expect("join test PATH");
+    Launch { path: Some(search) }
 }
 
 #[cfg(test)]

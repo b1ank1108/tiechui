@@ -170,6 +170,16 @@ fn parse_models_result(value: Value) -> RuntimeModelsResult {
     serde_json::from_value(value).unwrap()
 }
 
+async fn persist_initial_native_settings(client: &mut Client, thread: &str) {
+    submit_op(
+        client,
+        thread,
+        json!({"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "hello 1"}]}),
+    )
+    .await;
+    client.until(is_completed).await;
+}
+
 fn latest_session_updated(
     snap: &Snapshot,
 ) -> (&tiechui_protocol::ModelInfo, Option<ThinkingLevel>) {
@@ -274,7 +284,6 @@ async fn runtimes_models_fake_caches_refreshes_and_creates_no_sessions() {
 async fn runtimes_models_codex_fetches_without_opening_thread_caches_and_recovers_after_error() {
     let fixture = ModelsFixture::new("http://127.0.0.1:9");
 
-    // Launch 0 fails model/list — error must not be cached.
     write_ndjson(
         &fixture.codex_script.with_extension("ndjson.0"),
         &[
@@ -287,7 +296,6 @@ async fn runtimes_models_codex_fetches_without_opening_thread_caches_and_recover
             ),
         ],
     );
-    // Launch 1 succeeds with pagination and hidden model filtering.
     write_ndjson(
         &fixture.codex_script.with_extension("ndjson.1"),
         &[
@@ -321,7 +329,6 @@ async fn runtimes_models_codex_fetches_without_opening_thread_caches_and_recover
             }})),
         ],
     );
-    // Launch 2 serves refresh: true.
     write_ndjson(
         &fixture.codex_script.with_extension("ndjson.2"),
         &[
@@ -361,7 +368,6 @@ async fn runtimes_models_codex_fetches_without_opening_thread_caches_and_recover
     assert_eq!(opts.default_effort.as_deref(), Some("high"));
     assert_eq!(opts.default_service_tier.as_deref(), Some("fast"));
 
-    // Cache hit must not trigger launch 2.
     let cached = parse_models_result(
         client
             .ok("runtimes/models", json!({"runtime": "codex"}))
@@ -369,7 +375,6 @@ async fn runtimes_models_codex_fetches_without_opening_thread_caches_and_recover
     );
     assert_eq!(cached, loaded);
 
-    // Explicit refresh triggers launch 2.
     let refreshed = parse_models_result(
         client
             .ok(
@@ -603,16 +608,8 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
     let thread = opened.thread_id.0.clone();
     let session_path = opened.path.clone();
 
-    // Complete turn 1 on native chui so ModelChange(alpha) and ThinkingChange(low) persist.
-    submit_op(
-        &mut client,
-        &thread,
-        json!({"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "hello 1"}]}),
-    )
-    .await;
-    client.until(is_completed).await;
+    persist_initial_native_settings(&mut client, &thread).await;
 
-    // Capability violations must fail without closing or switching the live session.
     let bad_thinking = client
         .call(
             "session/submit",
@@ -639,7 +636,6 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
     assert_eq!(bad_opts["code"], RUNTIME_UNSUPPORTED_CODE);
     assert_eq!(bad_opts["data"]["feature"], "set_runtime_options");
 
-    // Invalid external option value on switch must fail and keep the session open on chui.
     let rejected_opt = client
         .call(
             "session/submit",
@@ -669,7 +665,6 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
     );
     assert_eq!(still_chui.runtime.as_deref(), Some("chui"));
 
-    // Switch chui -> fake with model + runtime_options.
     submit_op(
         &mut client,
         &thread,
@@ -704,7 +699,6 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
     let (fake_model, _) = latest_session_updated(&fake_snap);
     assert_eq!(fake_model.id, "fake-model");
 
-    // First turn on fake must run with the selected model & runtime_options.
     submit_op(
         &mut client,
         &thread,
@@ -730,7 +724,6 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
         "runtime_options must apply before first turn: {log:?}"
     );
 
-    // Switch fake -> chui with new native model fixture/beta + thinking: high (overriding prior alpha + low).
     submit_op(
         &mut client,
         &thread,
@@ -752,7 +745,6 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
     assert_eq!(native_model.id, "beta");
     assert_eq!(native_thinking, Some(ThinkingLevel::High));
 
-    // First turn back on chui must directly request model "beta" with reasoning.
     submit_op(
         &mut client,
         &thread,
@@ -769,7 +761,6 @@ async fn runtimes_switch_runtime_applies_thinking_and_runtime_options_atomically
     assert_eq!(last_body["model"], "beta", "{last_body}");
     assert_eq!(last_body["reasoning_effort"], "high", "{last_body}");
 
-    // Close and reopen from disk — switched model & thinking must be durably persisted.
     client
         .ok("session/close", json!({"thread_id": thread}))
         .await;
@@ -900,7 +891,6 @@ async fn runtimes_switch_runtime_to_codex_sends_model_and_options_on_first_turn(
     .await;
     client.until(is_completed).await;
 
-    // Same-runtime switch updates model + runtime_options in place without reopening.
     submit_op(
         &mut client,
         &thread,
@@ -933,5 +923,143 @@ async fn runtimes_switch_runtime_to_codex_sends_model_and_options_on_first_turn(
             .and_then(|o| o.service_tier.as_deref()),
         None
     );
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn runtimes_switch_runtime_rejects_unknown_native_model_without_closing_or_writing_handoff() {
+    let fixture = ModelsFixture::new("http://127.0.0.1:9");
+    std::fs::write(
+        &fixture.fake_script,
+        json!({
+            "turns": [
+                { "steps": [{ "op": "text", "text": "turn-1-fake" }] },
+                { "steps": [{ "op": "text", "text": "turn-2-fake-still-alive" }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut client = fixture.client(&[], true);
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({
+                    "cwd": fixture.cwd,
+                    "runtime": "fake",
+                    "model": "fake/fake-model"
+                }),
+            )
+            .await,
+    );
+    let thread = opened.thread_id.0.clone();
+    let session_path = opened.path.clone();
+
+    submit_op(
+        &mut client,
+        &thread,
+        json!({"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "first fake turn"}]}),
+    )
+    .await;
+    client.until(is_completed).await;
+
+    let starts_before = fixture
+        .fake_log_lines()
+        .iter()
+        .filter(|line| line.starts_with("start "))
+        .count();
+    assert_eq!(starts_before, 1);
+
+    let unknown_model_err = client
+        .call(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "switch_runtime",
+                    "runtime": "chui",
+                    "model": "fixture/does-not-exist"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_model_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown model"),
+        "{unknown_model_err}"
+    );
+
+    let unknown_provider_err = client
+        .call(
+            "session/submit",
+            json!({
+                "thread_id": thread,
+                "op": {
+                    "kind": "switch_runtime",
+                    "runtime": "chui",
+                    "model": "missing-provider/alpha"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_provider_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown provider"),
+        "{unknown_provider_err}"
+    );
+
+    let still_fake = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    );
+    assert_eq!(still_fake.runtime.as_deref(), Some("fake"));
+
+    let starts_after = fixture
+        .fake_log_lines()
+        .iter()
+        .filter(|line| line.starts_with("start "))
+        .count();
+    assert_eq!(
+        starts_after,
+        1,
+        "rejected switch must not close and restart active external runtime: {:?}",
+        fixture.fake_log_lines()
+    );
+
+    let entries = read_json_log(Path::new(&session_path));
+    let switch_or_handoff: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.get("custom_kind").and_then(Value::as_str),
+                Some("runtime.switch" | "runtime.handoff")
+            )
+        })
+        .collect();
+    assert!(
+        switch_or_handoff.is_empty(),
+        "rejected switch must write zero runtime.switch/runtime.handoff entries: {switch_or_handoff:?}"
+    );
+
+    submit_op(
+        &mut client,
+        &thread,
+        json!({"kind": "user_input", "delivery": "follow_up", "content": [{"kind": "text", "text": "second fake turn"}]}),
+    )
+    .await;
+    let done = client.until(is_completed).await;
+    assert!(done.iter().any(|ev| matches!(
+        &ev.event.event,
+        EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+    )));
     client.finish().await;
 }

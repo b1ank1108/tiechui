@@ -1250,10 +1250,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runtimes_codex_list_models_paginates_filters_hidden_and_rejects_old_version() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("codex");
         let mode_file = dir.path().join("mode.txt");
         let log = dir.path().join("calls.log");
         let script = dir.path().join("mock-codex.mjs");
@@ -1309,29 +1306,20 @@ for await (const line of rl) {
         .unwrap();
         let node =
             resolve_in_path("node", std::env::var_os("PATH").as_deref()).expect("node on PATH");
-        std::fs::write(&mode_file, "old").unwrap();
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nmode=$(cat \"{}\")\nif [ \"$1\" = \"--version\" ]; then\n  if [ \"$mode\" = \"old\" ]; then echo 'codex-cli 0.150.0'; else echo 'codex-cli 0.171.0'; fi\n  exit 0\nfi\nif [ \"$mode\" = \"old\" ]; then echo ran >> \"{}\"; exit 2; fi\nexec \"{}\" \"{}\" \"{}\"\n",
-                mode_file.display(),
+        let launch = crate::registry::install_versioned_cli(
+            dir.path(),
+            "codex",
+            &mode_file,
+            "codex-cli 0.150.0",
+            "codex-cli 0.171.0",
+            &format!(
+                "if [ \"$mode\" = \"old\" ]; then echo ran >> \"{}\"; exit 2; fi\nexec \"{}\" \"{}\" \"{}\"",
                 log.display(),
                 node.display(),
                 script.display(),
                 log.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = std::process::Command::new(&bin).arg("--version").output();
-
-        let search = std::env::join_paths([
-            dir.path(),
-            std::path::Path::new("/usr/bin"),
-            std::path::Path::new("/bin"),
-        ])
-        .unwrap();
-        let launch = Launch { path: Some(search) };
+        );
 
         let err = CodexDriver.list_models(&launch).await.unwrap_err();
         assert!(err.contains(MIN_VERSION), "{err}");

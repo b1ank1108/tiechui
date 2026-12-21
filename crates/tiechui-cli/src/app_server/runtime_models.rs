@@ -1,6 +1,3 @@
-//! Pre-session model catalogue queries (`runtimes/models`) with per-runtime caching and
-//! single-flight deduplication.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -21,7 +18,6 @@ struct CacheState {
     inflight: HashMap<String, InFlight>,
 }
 
-/// Process-local cache for external runtime model catalogues. Failures are never cached.
 #[derive(Default)]
 pub(super) struct RuntimeModelCache {
     state: Arc<Mutex<CacheState>>,
@@ -255,7 +251,6 @@ mod tests {
         let driver = ControlledDriver::new(1);
         let shutdown = CancellationToken::new();
 
-        // First call fails — failure must not be cached.
         let started = driver.started.notified();
         let c1 = cache.clone();
         let d1: Arc<dyn Driver> = driver.clone();
@@ -267,7 +262,6 @@ mod tests {
         assert_eq!(err, "transient failure #1");
         assert_eq!(driver.calls.load(Ordering::SeqCst), 1);
 
-        // Two concurrent cold requests coalesce into a single driver call.
         let started = driver.started.notified();
         let c_a = cache.clone();
         let d_a: Arc<dyn Driver> = driver.clone();
@@ -289,7 +283,6 @@ mod tests {
         assert_eq!(res_a.models[0].id, "model-v2");
         assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
 
-        // Cache hit does not invoke driver again.
         let cached = cache
             .get(driver.clone(), Launch::default(), false, shutdown.clone())
             .await
@@ -297,7 +290,6 @@ mod tests {
         assert_eq!(cached, res_a);
         assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
 
-        // Explicit refresh bypasses cache and updates the cached value.
         let started = driver.started.notified();
         let c_r = cache.clone();
         let d_r: Arc<dyn Driver> = driver.clone();
@@ -309,7 +301,6 @@ mod tests {
         assert_eq!(refreshed.models[0].id, "model-v3");
         assert_eq!(driver.calls.load(Ordering::SeqCst), 3);
 
-        // Subsequent refresh failure clears stale cache and does not cache the failure.
         driver.fail_until.store(4, Ordering::SeqCst);
         let started = driver.started.notified();
         let c_f = cache.clone();
