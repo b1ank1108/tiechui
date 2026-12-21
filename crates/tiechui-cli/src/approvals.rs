@@ -1,13 +1,13 @@
 //! Permission prompts and MCP elicitations for the TUI, through the session's queue.
 
 use tiechui_core::Interactions;
+use tiechui_module_api::serde_json::{Value, json};
+use tiechui_module_api::{
+    CancellationToken, PermissionMode, SharedPermissionMode, ToolError, async_trait,
+};
 use tiechui_module_mcp::ElicitationHandler;
 use tiechui_module_permissions::{
     ApprovalDecision as Decision, ApprovalRequest as Request, ApprovalRequester,
-};
-use tiechui_plugin_api::serde_json::{Value, json};
-use tiechui_plugin_api::{
-    CancellationToken, PermissionMode, SharedPermissionMode, ToolError, async_trait,
 };
 use tiechui_protocol::{ApprovalDecision, ApprovalRequest, FilePreview, TurnId};
 
@@ -126,9 +126,9 @@ mod tests {
     use super::*;
     use tiechui_core::{BoundedRetry, SessionActor, SessionConfig, SessionHandle};
     use tiechui_model::ModelId;
+    use tiechui_module_api::Registry;
     use tiechui_module_ask::QuestionRequester;
     use tiechui_module_subagents::ProjectConfirmation;
-    use tiechui_plugin_api::Registry;
     use tiechui_protocol::{
         EventKind, Op, Question, SessionEpoch, Submission, SubmissionId, ThreadId,
     };

@@ -10,7 +10,7 @@ license.workspace = true
 ignore.workspace = true
 saphyr.workspace = true
 sha2.workspace = true
-tiechui-plugin-api.workspace = true
+tiechui-module-api.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

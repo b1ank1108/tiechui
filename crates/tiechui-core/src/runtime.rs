@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{BranchView, RuntimeEvent};
+use tiechui_module_api::{BranchView, RuntimeEvent};
 
 impl SessionActor {
     pub(super) async fn inherit_runtime(&mut self) -> Result<(), String> {

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     Tool, ToolSpecTransform,
     model::ToolSpec,
     serde_json::{self, Map, Value},

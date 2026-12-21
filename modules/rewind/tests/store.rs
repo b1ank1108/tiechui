@@ -4,8 +4,8 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
 };
+use tiechui_module_api::{CancellationToken, protocol::LineStats};
 use tiechui_module_rewind::store::{Store, line_stats};
-use tiechui_plugin_api::{CancellationToken, protocol::LineStats};
 
 fn fixture() -> (tempfile::TempDir, Store, CancellationToken) {
     let root = tempfile::tempdir().unwrap();
@@ -725,8 +725,7 @@ async fn rewind_command_in_managed_worktree_restores_snapshot_conversation_first
     use std::collections::{BTreeMap, VecDeque};
     use std::process::Command as SysCommand;
     use std::sync::{Arc, Mutex};
-    use tiechui_module_rewind::{RewindModule, store::SnapshotRecord};
-    use tiechui_plugin_api::{
+    use tiechui_module_api::{
         BranchView, CommandHost, CommandSession, Module, ModuleConfig, Registry, SessionEffect,
         ToolError, async_trait,
         protocol::{
@@ -734,6 +733,7 @@ async fn rewind_command_in_managed_worktree_restores_snapshot_conversation_first
         },
         serde_json::json,
     };
+    use tiechui_module_rewind::{RewindModule, store::SnapshotRecord};
 
     struct TestHost {
         answers: Mutex<VecDeque<ApprovalDecision>>,

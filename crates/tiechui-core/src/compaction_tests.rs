@@ -1,9 +1,9 @@
 use super::*;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CompactionConfig, CompactionContext, CompactionOutcome, CompactionResult, Compactor,
     RestoreContext, RestoredContext,
 };
-use tiechui_plugin_api::{Module, ModuleConfig};
+use tiechui_module_api::{Module, ModuleConfig};
 
 async fn harness(
     scripts: Vec<Script>,
@@ -673,27 +673,27 @@ async fn range_module_keeps_native_capacity_fallback_available() {
 struct Projector(Mutex<Vec<bool>>);
 
 #[async_trait::async_trait]
-impl tiechui_plugin_api::RequestProjection for Projector {
-    fn fold(&self, _: &str, _: &serde_json::Value) -> Option<tiechui_plugin_api::ContextFold> {
+impl tiechui_module_api::RequestProjection for Projector {
+    fn fold(&self, _: &str, _: &serde_json::Value) -> Option<tiechui_module_api::ContextFold> {
         None
     }
 
     async fn project(
         &self,
-        context: tiechui_plugin_api::ProjectionContext,
+        context: tiechui_module_api::ProjectionContext,
         _: CancellationToken,
-    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, tiechui_plugin_api::ToolError> {
+    ) -> Result<Option<tiechui_module_api::ProjectedRequest>, tiechui_module_api::ToolError> {
         self.0.lock().unwrap().push(context.cache_cold);
         let mut messages: Vec<_> = context
             .messages
             .into_iter()
             .enumerate()
-            .map(|(index, message)| tiechui_plugin_api::ProjectedMessage {
+            .map(|(index, message)| tiechui_module_api::ProjectedMessage {
                 source: Some(index),
                 message,
             })
             .collect();
-        messages.push(tiechui_plugin_api::ProjectedMessage {
+        messages.push(tiechui_module_api::ProjectedMessage {
             source: None,
             message: Message {
                 role: Role::User,
@@ -704,7 +704,7 @@ impl tiechui_plugin_api::RequestProjection for Projector {
                 opaque: None,
             },
         });
-        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+        Ok(Some(tiechui_module_api::ProjectedRequest {
             messages,
             tail: vec![Message {
                 role: Role::User,
@@ -755,16 +755,16 @@ async fn projection_entries_are_persisted_before_the_view_is_sent() {
 struct CacheColdProbe(Mutex<Vec<bool>>);
 
 #[async_trait::async_trait]
-impl tiechui_plugin_api::RequestProjection for CacheColdProbe {
-    fn fold(&self, _: &str, _: &serde_json::Value) -> Option<tiechui_plugin_api::ContextFold> {
+impl tiechui_module_api::RequestProjection for CacheColdProbe {
+    fn fold(&self, _: &str, _: &serde_json::Value) -> Option<tiechui_module_api::ContextFold> {
         None
     }
 
     async fn project(
         &self,
-        context: tiechui_plugin_api::ProjectionContext,
+        context: tiechui_module_api::ProjectionContext,
         cancel: CancellationToken,
-    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, tiechui_plugin_api::ToolError> {
+    ) -> Result<Option<tiechui_module_api::ProjectedRequest>, tiechui_module_api::ToolError> {
         self.0.lock().unwrap().push(context.cache_cold);
         cancel.cancel();
         Ok(None)
@@ -1219,7 +1219,7 @@ async fn prefixed(scripts: Vec<Script>, half: usize) -> Harness {
         }),
         json!({"type":"object", "description": "schema ".repeat(half / 2)}),
         |registry| {
-            registry.register_context_provider(Arc::new(tiechui_plugin_api::StaticContext(vec![
+            registry.register_context_provider(Arc::new(tiechui_module_api::StaticContext(vec![
                 "policy ".repeat(half / 2),
             ])))
         },
@@ -1610,13 +1610,13 @@ struct FoldingProjector {
 }
 
 #[async_trait]
-impl tiechui_plugin_api::RequestProjection for FoldingProjector {
+impl tiechui_module_api::RequestProjection for FoldingProjector {
     fn fold(
         &self,
         kind: &str,
         data: &serde_json::Value,
-    ) -> Option<tiechui_plugin_api::ContextFold> {
-        (kind == "range.fold").then(|| tiechui_plugin_api::ContextFold {
+    ) -> Option<tiechui_module_api::ContextFold> {
+        (kind == "range.fold").then(|| tiechui_module_api::ContextFold {
             before: data["before"].as_u64().unwrap_or(0),
             after: data["after"].as_u64().unwrap_or(0),
             prefix: 0,
@@ -1626,13 +1626,13 @@ impl tiechui_plugin_api::RequestProjection for FoldingProjector {
 
     async fn project(
         &self,
-        context: tiechui_plugin_api::ProjectionContext,
+        context: tiechui_module_api::ProjectionContext,
         _: CancellationToken,
-    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+    ) -> Result<Option<tiechui_module_api::ProjectedRequest>, ToolError> {
         if !self.active.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let mut messages = vec![tiechui_plugin_api::ProjectedMessage {
+        let mut messages = vec![tiechui_module_api::ProjectedMessage {
             source: None,
             message: Message {
                 role: Role::User,
@@ -1643,12 +1643,12 @@ impl tiechui_plugin_api::RequestProjection for FoldingProjector {
             },
         }];
         if let Some((idx, last)) = context.messages.iter().enumerate().next_back() {
-            messages.push(tiechui_plugin_api::ProjectedMessage {
+            messages.push(tiechui_module_api::ProjectedMessage {
                 source: Some(idx),
                 message: last.clone(),
             });
         }
-        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+        Ok(Some(tiechui_module_api::ProjectedRequest {
             messages,
             tail: self.tail.lock().unwrap().clone(),
             entries: vec![],
@@ -1657,12 +1657,12 @@ impl tiechui_plugin_api::RequestProjection for FoldingProjector {
 }
 
 struct EphemeralTailExt(Mutex<Vec<Message>>);
-impl tiechui_plugin_api::RuntimeExtension for EphemeralTailExt {
+impl tiechui_module_api::RuntimeExtension for EphemeralTailExt {
     fn event(
         &self,
-        _: &tiechui_plugin_api::RuntimeEvent,
-        _: &tiechui_plugin_api::BranchView,
-    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
+        _: &tiechui_module_api::RuntimeEvent,
+        _: &tiechui_module_api::BranchView,
+    ) -> Result<tiechui_module_api::RuntimeOutput, ToolError> {
         Ok(Default::default())
     }
     fn messages(&self) -> Vec<Message> {
@@ -1833,12 +1833,12 @@ async fn estimation_unifies_auto_compact_and_request_across_model_tool_and_fold_
 
 struct CountingProjector(Arc<AtomicUsize>);
 #[async_trait]
-impl tiechui_plugin_api::RequestProjection for CountingProjector {
+impl tiechui_module_api::RequestProjection for CountingProjector {
     async fn project(
         &self,
-        _: tiechui_plugin_api::ProjectionContext,
+        _: tiechui_module_api::ProjectionContext,
         _: CancellationToken,
-    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+    ) -> Result<Option<tiechui_module_api::ProjectedRequest>, ToolError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(None)
     }
@@ -2113,12 +2113,12 @@ async fn warm_summary_reuses_prefix_forbids_tools_disables_thinking_and_falls_ba
 
 struct PrefixRewriteProjector;
 #[async_trait]
-impl tiechui_plugin_api::RequestProjection for PrefixRewriteProjector {
+impl tiechui_module_api::RequestProjection for PrefixRewriteProjector {
     async fn project(
         &self,
-        ctx: tiechui_plugin_api::ProjectionContext,
+        ctx: tiechui_module_api::ProjectionContext,
         _: CancellationToken,
-    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+    ) -> Result<Option<tiechui_module_api::ProjectedRequest>, ToolError> {
         let messages = ctx
             .messages
             .into_iter()
@@ -2127,13 +2127,13 @@ impl tiechui_plugin_api::RequestProjection for PrefixRewriteProjector {
                 if idx == 0 {
                     message.content = vec![text_content("[range-folded prefix]".into())];
                 }
-                tiechui_plugin_api::ProjectedMessage {
+                tiechui_module_api::ProjectedMessage {
                     message,
                     source: Some(idx),
                 }
             })
             .collect();
-        Ok(Some(tiechui_plugin_api::ProjectedRequest {
+        Ok(Some(tiechui_module_api::ProjectedRequest {
             messages,
             tail: vec![],
             entries: vec![],
@@ -2353,13 +2353,13 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
 
 struct FoldBarrierProjector;
 #[async_trait]
-impl tiechui_plugin_api::RequestProjection for FoldBarrierProjector {
+impl tiechui_module_api::RequestProjection for FoldBarrierProjector {
     fn fold(
         &self,
         kind: &str,
         _data: &serde_json::Value,
-    ) -> Option<tiechui_plugin_api::ContextFold> {
-        (kind == "context.fold_barrier").then_some(tiechui_plugin_api::ContextFold {
+    ) -> Option<tiechui_module_api::ContextFold> {
+        (kind == "context.fold_barrier").then_some(tiechui_module_api::ContextFold {
             before: 1000,
             after: 100,
             prefix: 1,
@@ -2369,9 +2369,9 @@ impl tiechui_plugin_api::RequestProjection for FoldBarrierProjector {
 
     async fn project(
         &self,
-        _ctx: tiechui_plugin_api::ProjectionContext,
+        _ctx: tiechui_module_api::ProjectionContext,
         _: CancellationToken,
-    ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+    ) -> Result<Option<tiechui_module_api::ProjectedRequest>, ToolError> {
         Ok(None)
     }
 }
@@ -2876,15 +2876,15 @@ async fn steer_during_post_tools_auto_compaction_reaches_next_request() {
                 input_schema: json!({"type":"object"}),
             })
         }
-        fn concurrency(&self, _: &serde_json::Value) -> tiechui_plugin_api::Concurrency {
-            tiechui_plugin_api::Concurrency::Exclusive
+        fn concurrency(&self, _: &serde_json::Value) -> tiechui_module_api::Concurrency {
+            tiechui_module_api::Concurrency::Exclusive
         }
         async fn run(
             &self,
             _: tiechui_model::ToolCall,
-            _: tiechui_plugin_api::ToolContext,
-        ) -> Result<tiechui_plugin_api::ToolOutput, tiechui_plugin_api::ToolError> {
-            Ok(tiechui_plugin_api::ToolOutput::text("payload ".repeat(250)))
+            _: tiechui_module_api::ToolContext,
+        ) -> Result<tiechui_module_api::ToolOutput, tiechui_module_api::ToolError> {
+            Ok(tiechui_module_api::ToolOutput::text("payload ".repeat(250)))
         }
     }
 

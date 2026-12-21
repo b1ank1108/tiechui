@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tiechui_plugin_api::model::ToolCall;
-use tiechui_plugin_api::tools::{ToolContext, ToolError, ToolOutput, exec};
+use tiechui_module_api::model::ToolCall;
+use tiechui_module_api::tools::{ToolContext, ToolError, ToolOutput, exec};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -481,7 +481,7 @@ pub(crate) fn run(
         Err(_) => state.clear(),
     }
     if ctx.cancel.is_cancelled()
-        && let Some(tiechui_plugin_api::model::Content::Text { text, .. }) =
+        && let Some(tiechui_module_api::model::Content::Text { text, .. }) =
             output.content.first_mut()
     {
         *text += if is_edit {

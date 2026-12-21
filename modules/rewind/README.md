@@ -15,7 +15,7 @@ clearing the draft, or `/rewind detach` records their removal. Commands require
 an interactive terminal.
 
 The tool interceptor checkpoints edit/write (and later registered replace,
-insert, and undo tools), using editing's shared plugin-api path resolver. It
+insert, and undo tools), using editing's shared module-api path resolver. It
 settles successful, failed, and cancelled writes. Backups live under
 `<profile>/state/rewind/<workspace hash>/<session hash>` and are never cleaned
 automatically. Permission-approved files outside the workspace are tracked by

@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use tiechui_model::{Content, Message, ReasoningLevel, Role, StopReason, Usage};
-use tiechui_plugin_api::{LifecycleEvent, RuntimeEvent};
+use tiechui_module_api::{LifecycleEvent, RuntimeEvent};
 use tiechui_protocol::*;
 use tiechui_providers::{ErrorKind, ProviderError};
 use tiechui_session::{EntryKind, ModelRef};

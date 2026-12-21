@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     futures::{FutureExt, StreamExt},
     model::{ToolCall, Usage},
     protocol::*,

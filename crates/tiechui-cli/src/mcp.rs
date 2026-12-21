@@ -2,11 +2,11 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use clap::ArgMatches;
+use tiechui_module_api::CancellationToken;
 use tiechui_module_mcp::{
     DeclineElicitation, McpModule,
     oauth::{CallbackError, CallbackHandle, Login, MAX_CALLBACK_URL_BYTES, OAuthStore},
 };
-use tiechui_plugin_api::CancellationToken;
 use tiechui_tools::exec::StdinEchoGuard;
 
 fn has_nonempty_env(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool {

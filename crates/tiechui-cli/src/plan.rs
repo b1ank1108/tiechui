@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     Concurrency, Module, ModuleConfig, Registry, Tool, ToolContext, ToolError, ToolOutput,
     async_trait,
     model::{ToolCall, ToolSpec},
@@ -96,7 +96,7 @@ impl Tool for SetPlanTool {
     async fn run(&self, call: ToolCall, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
         let view = parse_plan_args(&call.arguments).map_err(ToolError)?;
         let data = json!(&view);
-        (ctx.append_entry)(tiechui_plugin_api::tools::CustomSessionEntry {
+        (ctx.append_entry)(tiechui_module_api::tools::CustomSessionEntry {
             kind: PLAN_EVENT.into(),
             data: data.clone(),
         })?;

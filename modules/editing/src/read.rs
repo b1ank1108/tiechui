@@ -3,8 +3,8 @@ use std::io::{Read, Take};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use tiechui_plugin_api::model::ToolCall;
-use tiechui_plugin_api::tools::{
+use tiechui_module_api::model::ToolCall;
+use tiechui_module_api::tools::{
     ToolContext, ToolError, ToolOutput,
     output::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TextHead, format_size},
 };

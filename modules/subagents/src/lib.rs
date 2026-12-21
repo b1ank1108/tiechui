@@ -14,8 +14,8 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 #[cfg(test)]
-use tiechui_plugin_api::model::*;
-use tiechui_plugin_api::{
+use tiechui_module_api::model::*;
+use tiechui_module_api::{
     protocol::*,
     serde_json::{Value, json},
     *,
@@ -363,7 +363,7 @@ impl ResourceProvider for Service {
     fn resources(
         &self,
         active: &[String],
-        _: &[tiechui_plugin_api::protocol::Resource],
+        _: &[tiechui_module_api::protocol::Resource],
     ) -> Vec<Resource> {
         if !active.iter().any(|name| name == "subagent") {
             return vec![];

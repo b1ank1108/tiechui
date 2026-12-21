@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, collections::BTreeSet, sync::Arc};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::*,
     serde_json::{Value, json},
     *,

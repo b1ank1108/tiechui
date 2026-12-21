@@ -4,13 +4,13 @@ use std::sync::{Arc, RwLock};
 use serde_json::{Value, json};
 use tiechui_model::{Content, Message, Role, ToolCall, ToolSpec};
 #[cfg(test)]
-use tiechui_plugin_api::notice::{
+use tiechui_module_api::notice::{
     DEFAULT_NOTICE_BUDGET_TOKENS, MAX_NOTICE_BUDGET_TOKENS, MIN_NOTICE_BUDGET_TOKENS,
 };
-use tiechui_plugin_api::notice::{
+use tiechui_module_api::notice::{
     budget_for_window, estimate_tokens as notice_token_count, quote_data as quote_json_safe,
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     PresentationContext, PresentationSync, ToolPresentation, ToolSpecTransform, async_trait,
 };
 use tiechui_tools::{Concurrency, Tool, ToolContext, ToolError, ToolOutput};
@@ -1403,8 +1403,8 @@ pub(crate) fn render_availability_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiechui_module_api::{Module, ModuleConfig, Registry};
     use tiechui_module_tool_search::ToolSearchModule;
-    use tiechui_plugin_api::{Module, ModuleConfig, Registry};
 
     struct FakeTool {
         spec: ToolSpec,

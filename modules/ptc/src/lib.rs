@@ -15,7 +15,7 @@ pub use store::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     Concurrency, Module, ModuleConfig, Registry, Tool, ToolContext, ToolError, ToolOutput,
     async_trait,
     futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered},
@@ -252,7 +252,7 @@ async fn invoke(
     index: usize,
     call: ToolCall,
     ctx: ToolContext,
-    invoker: Arc<dyn tiechui_plugin_api::ToolInvoker>,
+    invoker: Arc<dyn tiechui_module_api::ToolInvoker>,
     permits: Arc<Semaphore>,
     error: Option<String>,
 ) -> (usize, ProgramCallState, Reply) {

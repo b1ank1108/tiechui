@@ -5,7 +5,7 @@ use std::time::Duration;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     ApprovalInterceptor, ApprovalVerdict, BeforeToolCall, Concurrency, InterceptorStage,
     LifecycleContext, LifecycleEvent, LifecycleInterceptor, LifecycleOutcome, Registry, Tool,
     ToolContext, ToolError, ToolInterceptor, ToolOutput, async_trait,

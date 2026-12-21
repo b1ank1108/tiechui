@@ -4,7 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::io::Write;
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     MeasuredMessage, PromptFragment, RequestObservation, ResponseUsage, SessionView, TurnInput,
 };
 use tiechui_providers::estimate;
@@ -418,7 +418,7 @@ impl SessionActor {
         let mut previous_prefix = None;
         let mut reset = true;
         let mut responses = VecDeque::new();
-        let mut fold: Option<tiechui_plugin_api::ContextFold> = None;
+        let mut fold: Option<tiechui_module_api::ContextFold> = None;
         for entry in path {
             match &entry.kind {
                 EntryKind::Custom { kind, data } => {
@@ -429,7 +429,7 @@ impl SessionActor {
                             view.reclaimed =
                                 view.reclaimed.saturating_add(next.before - next.after);
                             fold = Some(match fold.take() {
-                                Some(previous) => tiechui_plugin_api::ContextFold {
+                                Some(previous) => tiechui_module_api::ContextFold {
                                     before: previous.before,
                                     after: next.after,
                                     prefix: previous.prefix.min(next.prefix),

@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ChildThinking, ToolError, parse_child_thinking, serde_json,
 };
 

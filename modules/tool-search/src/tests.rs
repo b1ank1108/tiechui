@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::Mutex;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ToolInvoker,
     protocol::{SessionEpoch, ThreadId, TurnId},
     tools::{ExecutionScope, ToolSource, ToolUpdate},
@@ -181,7 +181,7 @@ fn parse_json_output(output: &ToolOutput) -> Value {
         "tool_search response exceeded 32 KiB: {} bytes",
         raw.len()
     );
-    tiechui_plugin_api::serde_json::from_str(&raw)
+    tiechui_module_api::serde_json::from_str(&raw)
         .unwrap_or_else(|error| panic!("invalid JSON output ({error}): {raw}"))
 }
 

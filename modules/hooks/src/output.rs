@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     ApprovalVerdict,
     serde_json::{self, Value},
 };

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     ModelStream, ToolContext, ToolError,
     futures::StreamExt,
     model::{Content, Message, ModelRequest, Role, StreamEvent, ToolCall},
@@ -115,7 +115,7 @@ async fn request(
         .as_ref()
         .ok_or_else(|| ToolError("Model access is unavailable".into()))?;
     let model = match reviewer {
-        Some(reviewer) => tiechui_plugin_api::model::ModelId(reviewer.into()),
+        Some(reviewer) => tiechui_module_api::model::ModelId(reviewer.into()),
         None => invoker
             .model()
             .ok_or_else(|| ToolError("Model access is unavailable".into()))?,

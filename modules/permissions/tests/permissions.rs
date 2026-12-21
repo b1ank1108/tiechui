@@ -3,16 +3,16 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use tiechui_module_permissions::{
-    ApprovalDecision, ApprovalRequest, ApprovalRequester, HeadlessPolicy, PermissionsModule,
-};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, CancellationToken, Module, ModuleConfig, PermissionMode, Registry, ToolContext,
     ToolError, async_trait,
     model::ToolCall,
     protocol::{SessionEpoch, ThreadId, TurnId},
     serde_json::{self, Value, json},
     tools::{CustomSessionEntry, ExecutionScope},
+};
+use tiechui_module_permissions::{
+    ApprovalDecision, ApprovalRequest, ApprovalRequester, HeadlessPolicy, PermissionsModule,
 };
 
 #[derive(Default)]
@@ -686,7 +686,7 @@ async fn mcp_path_arguments_and_sanitized_server_names_cannot_bypass_rules() {
     );
     config.mcp_servers.insert(
         "danger-srv".into(),
-        tiechui_plugin_api::McpServerConfig::default(),
+        tiechui_module_api::McpServerConfig::default(),
     );
     f.registry = Registry::from_modules(&[&module], &config).unwrap();
     denied(f.call("mcp__danger_srv__erase", json!({})).await);
@@ -1211,50 +1211,50 @@ struct Model {
     requests: Mutex<Vec<String>>,
     /// The `<provider>/<id>` of each `model_stream_on` request.
     routed: Mutex<Vec<String>>,
-    read_only: Option<Arc<dyn tiechui_plugin_api::Tool>>,
+    read_only: Option<Arc<dyn tiechui_module_api::Tool>>,
 }
 
-struct ReadOnly(tiechui_plugin_api::model::ToolSpec);
+struct ReadOnly(tiechui_module_api::model::ToolSpec);
 
 #[async_trait]
-impl tiechui_plugin_api::Tool for ReadOnly {
-    fn spec(&self) -> &tiechui_plugin_api::model::ToolSpec {
+impl tiechui_module_api::Tool for ReadOnly {
+    fn spec(&self) -> &tiechui_module_api::model::ToolSpec {
         &self.0
     }
     fn read_only(&self) -> bool {
         true
     }
-    fn concurrency(&self, _: &Value) -> tiechui_plugin_api::Concurrency {
-        tiechui_plugin_api::Concurrency::Shared
+    fn concurrency(&self, _: &Value) -> tiechui_module_api::Concurrency {
+        tiechui_module_api::Concurrency::Shared
     }
     async fn run(
         &self,
         _: ToolCall,
         _: ToolContext,
-    ) -> Result<tiechui_plugin_api::ToolOutput, ToolError> {
+    ) -> Result<tiechui_module_api::ToolOutput, ToolError> {
         unreachable!()
     }
 }
 
 #[async_trait]
-impl tiechui_plugin_api::ToolInvoker for Model {
-    fn get(&self, name: &str) -> Option<Arc<dyn tiechui_plugin_api::Tool>> {
+impl tiechui_module_api::ToolInvoker for Model {
+    fn get(&self, name: &str) -> Option<Arc<dyn tiechui_module_api::Tool>> {
         self.read_only
             .clone()
             .filter(|tool| tool.spec().name == name)
     }
-    async fn invoke(&self, _: ToolCall, _: ToolContext) -> tiechui_plugin_api::ToolOutput {
+    async fn invoke(&self, _: ToolCall, _: ToolContext) -> tiechui_module_api::ToolOutput {
         unreachable!()
     }
-    fn model(&self) -> Option<tiechui_plugin_api::model::ModelId> {
-        Some(tiechui_plugin_api::model::ModelId("fixture/model".into()))
+    fn model(&self) -> Option<tiechui_module_api::model::ModelId> {
+        Some(tiechui_module_api::model::ModelId("fixture/model".into()))
     }
     async fn model_stream(
         &self,
-        request: tiechui_plugin_api::model::ModelRequest,
+        request: tiechui_module_api::model::ModelRequest,
         _: CancellationToken,
-    ) -> Result<tiechui_plugin_api::ModelStream, ToolError> {
-        use tiechui_plugin_api::model::{Content, StreamEvent};
+    ) -> Result<tiechui_module_api::ModelStream, ToolError> {
+        use tiechui_module_api::model::{Content, StreamEvent};
         self.requests
             .lock()
             .unwrap()
@@ -1267,16 +1267,16 @@ impl tiechui_plugin_api::ToolInvoker for Model {
                 opaque: None,
             },
         };
-        Ok(Box::pin(tiechui_plugin_api::futures::stream::iter([Ok(
+        Ok(Box::pin(tiechui_module_api::futures::stream::iter([Ok(
             event,
         )])))
     }
     async fn model_stream_on(
         &self,
         model: &str,
-        request: tiechui_plugin_api::model::ModelRequest,
+        request: tiechui_module_api::model::ModelRequest,
         cancel: CancellationToken,
-    ) -> Result<tiechui_plugin_api::ModelStream, ToolError> {
+    ) -> Result<tiechui_module_api::ModelStream, ToolError> {
         assert_eq!(request.model.0, model);
         self.routed.lock().unwrap().push(model.into());
         self.model_stream(request, cancel).await
@@ -1302,11 +1302,11 @@ impl Fixture {
         });
         let mut ctx = self.context();
         ctx.invoker = Some(model.clone());
-        ctx.branch = Arc::new(vec![tiechui_plugin_api::protocol::BranchEntry {
+        ctx.branch = Arc::new(vec![tiechui_module_api::protocol::BranchEntry {
             id: "user".into(),
             parent_id: None,
             timestamp: 0,
-            content: Some(vec![tiechui_plugin_api::protocol::InputContent::Text {
+            content: Some(vec![tiechui_module_api::protocol::InputContent::Text {
                 text: "please run the tests".into(),
             }]),
             custom: None,
@@ -1407,18 +1407,18 @@ async fn protected_paths_ask_in_rules_and_auto_and_pass_in_yolo_unless_denied() 
 async fn yolo_approves_asks_after_reviewers_and_denies_fail_closed_without_prompting() {
     struct Reviewer;
     #[async_trait]
-    impl tiechui_plugin_api::ApprovalInterceptor for Reviewer {
+    impl tiechui_module_api::ApprovalInterceptor for Reviewer {
         async fn review(
             &self,
             call: &ToolCall,
             _: ToolContext,
-        ) -> Result<Option<tiechui_plugin_api::ApprovalVerdict>, ToolError> {
+        ) -> Result<Option<tiechui_module_api::ApprovalVerdict>, ToolError> {
             if call.arguments["command"] == "cargo publish" {
-                Ok(Some(tiechui_plugin_api::ApprovalVerdict::Deny(
+                Ok(Some(tiechui_module_api::ApprovalVerdict::Deny(
                     "hook refused".into(),
                 )))
             } else if call.arguments["command"] == "cargo check" {
-                Ok(Some(tiechui_plugin_api::ApprovalVerdict::Allow))
+                Ok(Some(tiechui_module_api::ApprovalVerdict::Allow))
             } else {
                 Ok(None)
             }
@@ -1857,7 +1857,7 @@ async fn auto_ignores_broad_bash_allows_and_hands_repeated_blocks_to_the_user() 
 
 #[test]
 fn the_main_session_reports_its_mode_on_restore_and_change_but_children_stay_quiet() {
-    use tiechui_plugin_api::{BranchView, RuntimeEvent, protocol::PERMISSION_MODE_EVENT};
+    use tiechui_module_api::{BranchView, RuntimeEvent, protocol::PERMISSION_MODE_EVENT};
     let f = Fixture::new(permissive());
     let module =
         PermissionsModule::with_requester(f.cwd.clone(), f.home.clone(), f.prompter.clone())
@@ -1906,7 +1906,7 @@ fn the_main_session_reports_its_mode_on_restore_and_change_but_children_stay_qui
 
 #[tokio::test]
 async fn permissions_command_persists_and_emits_mode_and_navigation_restores_branch_mode() {
-    use tiechui_plugin_api::{
+    use tiechui_module_api::{
         BranchView, CommandHost, CommandSession, RuntimeEvent, SessionEffect, async_trait,
         protocol::{ApprovalDecision, ApprovalRequest, BranchEntry, PERMISSION_MODE_EVENT},
     };
@@ -2037,8 +2037,8 @@ async fn auto_reviews_on_the_configured_classifier_model_with_recent_actions_but
         arguments: json!({"command": "touch build/tmp.txt"}),
         opaque: None,
     };
-    let output = tiechui_plugin_api::ToolOutput {
-        content: vec![tiechui_plugin_api::model::Content::Text {
+    let output = tiechui_module_api::ToolOutput {
+        content: vec![tiechui_module_api::model::Content::Text {
             text: "OUTPUT-MUST-NOT-REACH-THE-REVIEWER".into(),
             opaque: None,
         }],
@@ -2091,7 +2091,7 @@ async fn diagnostics_text(f: &Fixture) -> String {
 
 #[tokio::test]
 async fn auto_passes_read_only_mcp_tools_without_review_but_not_in_rules_mode() {
-    let spec = tiechui_plugin_api::model::ToolSpec {
+    let spec = tiechui_module_api::model::ToolSpec {
         name: "mcp__docs__search".into(),
         description: String::new(),
         input_schema: json!({"type": "object"}),
@@ -2099,7 +2099,7 @@ async fn auto_passes_read_only_mcp_tools_without_review_but_not_in_rules_mode() 
     let mut config = ModuleConfig::default();
     config.mcp_servers.insert(
         "docs".into(),
-        tiechui_plugin_api::McpServerConfig::default(),
+        tiechui_module_api::McpServerConfig::default(),
     );
     for (mode, asks) in [(PermissionMode::Auto, 0), (PermissionMode::Rules, 1)] {
         let mut f = Fixture::new(None);

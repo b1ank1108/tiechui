@@ -153,7 +153,7 @@ fn legacy_project_directory_does_not_trigger_trust_or_load_configuration() {
 
 #[test]
 fn exec_and_editing_modules_keep_tool_specs_and_can_be_disabled() {
-    use tiechui_plugin_api::{Module, ModuleConfig, Registry};
+    use tiechui_module_api::{Module, ModuleConfig, Registry};
     let modules: [&dyn Module; 2] = [
         &tiechui_module_exec::ExecModule { background: true },
         &tiechui_module_editing::EditingModule,

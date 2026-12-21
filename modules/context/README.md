@@ -24,7 +24,7 @@ in the scrollable preview. Existing pager scrolling and status-line colors are
 shared with the rest of the TUI.
 
 The `Command` contribution requests a generic `SessionView` through
-`tiechui-plugin-api` and returns a `CommandPanel` protocol event with the snapshot,
+`tiechui-module-api` and returns a `CommandPanel` protocol event with the snapshot,
 initial view and a body-free text report. The TUI consumes only protocol data;
 the kernel does not recognize the command name. Inspection does not call the
 model, write the session, or change outgoing requests. Reopening refreshes the

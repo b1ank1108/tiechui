@@ -611,7 +611,7 @@ async fn read_paths_match_cwd_at_prefix_and_decomposed_filenames() {
 
 #[tokio::test]
 async fn active_selection_and_observations_are_private_to_each_actor() {
-    use tiechui_plugin_api::{Module, ModuleConfig, Registry};
+    use tiechui_module_api::{Module, ModuleConfig, Registry};
     let directory = tempfile::tempdir().unwrap();
     let ctx = context(directory.path());
     let path = directory.path().join("shared.txt");

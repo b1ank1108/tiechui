@@ -4,11 +4,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use tiechui_module_prompts::{PromptsModule, render};
-use tiechui_plugin_api::protocol::CommandInfo;
-use tiechui_plugin_api::{
+use tiechui_module_api::protocol::CommandInfo;
+use tiechui_module_api::{
     CancellationToken, Command, Module, ModuleConfig, Registry, ToolError, async_trait,
 };
+use tiechui_module_prompts::{PromptsModule, render};
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();

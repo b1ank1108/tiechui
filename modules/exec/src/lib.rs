@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use shells::{Progress, Read, Shells, Start, elapsed, summary};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     model::{ToolCall, ToolSpec},
     protocol::{CommandInfo, SHELLS_EVENT, ShellMode, ShellTask},
     serde_json::{Value, json},

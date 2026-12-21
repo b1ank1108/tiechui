@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tiechui_plugin_api::{PermissionAction as Action, PermissionRule, PermissionsConfig};
+use tiechui_module_api::{PermissionAction as Action, PermissionRule, PermissionsConfig};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug)]

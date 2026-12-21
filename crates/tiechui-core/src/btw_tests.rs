@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{Module, ModuleConfig};
+use tiechui_module_api::{Module, ModuleConfig};
 
 async fn harness(scripts: Vec<Script>) -> Harness {
     Harness::with_contributions(
@@ -269,7 +269,7 @@ async fn side_calls_obey_the_same_permission_denials() {
         root.path().into(),
         HeadlessPolicy::Unavailable,
     )
-    .with_mode(tiechui_plugin_api::PermissionMode::Yolo);
+    .with_mode(tiechui_module_api::PermissionMode::Yolo);
     let mut h = Harness::with_contributions(
         vec![reply(vec![call("denied")]), answer("DENIED")],
         Arc::new(BoundedRetry::default()),

@@ -6,7 +6,7 @@ use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ToolInvoker, ToolSpecTransform,
     model::Content,
     protocol::{SessionEpoch, ThreadId, TurnId},
@@ -973,7 +973,7 @@ async fn store_file_lock_serializes_access_and_times_out_when_held() {
     let lock_path = h.state_root().join(".lock");
     assert!(lock_path.is_file());
 
-    let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
+    let held = tiechui_module_api::private::open_lock(&lock_path).unwrap();
     held.try_lock().unwrap();
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(120));
@@ -986,7 +986,7 @@ async fn store_file_lock_serializes_access_and_times_out_when_held() {
     assert!(output::text(&read_res).starts_with("1\n"));
     assert!(started.elapsed() >= Duration::from_millis(100));
 
-    let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
+    let held = tiechui_module_api::private::open_lock(&lock_path).unwrap();
     held.try_lock().unwrap();
     let direct = store::SessionStore::new(Some(h.state_root()), "test".into(), None);
     let err = direct
@@ -2166,11 +2166,11 @@ async fn store_binds_and_verifies_session_path_ownership() {
     assert!(h.run("load('secret');").await.is_error);
 
     let unowned_dir = h.state_root().join("legacy-unowned");
-    tiechui_plugin_api::private::create_dir_all(&unowned_dir).unwrap();
+    tiechui_module_api::private::create_dir_all(&unowned_dir).unwrap();
     {
         use std::io::Write;
         let mut f =
-            tiechui_plugin_api::private::open_lock(&unowned_dir.join("store.jsonl")).unwrap();
+            tiechui_module_api::private::open_lock(&unowned_dir.join("store.jsonl")).unwrap();
         f.write_all(b"{\"op\":\"set\",\"key\":\"k\",\"value\":1}\n")
             .unwrap();
     }
@@ -2291,7 +2291,7 @@ async fn cleanup_fast_returns_for_shared_state_without_ptc_and_for_symlink_sessi
     );
     assert!(!h.state_root().exists());
 
-    tiechui_plugin_api::private::create_dir_all(&h.state_root()).unwrap();
+    tiechui_module_api::private::create_dir_all(&h.state_root()).unwrap();
     assert!(
         prepare_session_store_cleanup(h.home(), "never-used", &session_path, &cancel)
             .unwrap()
@@ -2329,7 +2329,7 @@ async fn store_lock_wait_honors_cancellation_without_committing_after_release() 
     assert!(!h.run("store('init', 1);").await.is_error);
 
     let lock_path = h.state_root().join(".lock");
-    let held = tiechui_plugin_api::private::open_lock(&lock_path).unwrap();
+    let held = tiechui_module_api::private::open_lock(&lock_path).unwrap();
     held.try_lock().unwrap();
 
     let cancel = CancellationToken::new();
@@ -2356,14 +2356,14 @@ async fn store_and_doctor_both_reject_oversized_single_value_under_session_quota
     let mut h = Harness::new();
     h.tool.budget = JS_BUDGET;
     let session_dir = h.state_root().join("oversized");
-    tiechui_plugin_api::private::create_dir_all(&session_dir).unwrap();
+    tiechui_module_api::private::create_dir_all(&session_dir).unwrap();
     let store_file = session_dir.join("store.jsonl");
     let big = "x".repeat(store::MAX_VALUE_BYTES + 128);
     let line = format!("{{\"op\":\"set\",\"key\":\"big\",\"value\":\"{big}\"}}\n");
     assert!(line.len() < store::MAX_SESSION_BYTES);
     {
         use std::io::Write;
-        let mut f = tiechui_plugin_api::private::open_lock(&store_file).unwrap();
+        let mut f = tiechui_module_api::private::open_lock(&store_file).unwrap();
         f.write_all(line.as_bytes()).unwrap();
     }
 

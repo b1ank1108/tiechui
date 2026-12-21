@@ -1,13 +1,13 @@
 use super::*;
 #[path = "ptc_tests.rs"]
 mod ptc_tests;
-use tiechui_module_mcp::{DeclineElicitation, McpModule};
-use tiechui_module_tool_search::ToolSearchModule;
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     BeforeToolCall, InterceptorStage, McpOrigin, McpServerConfig, McpServerDefinition, Module,
     ModuleConfig, PresentationContext, ProjectedRequest, ProjectionContext, RequestProjection,
     ToolInterceptor, ToolPresentation,
 };
+use tiechui_module_mcp::{DeclineElicitation, McpModule};
+use tiechui_module_tool_search::ToolSearchModule;
 
 #[path = "../../../modules/mcp/tests/support/mod.rs"]
 mod support;
@@ -183,14 +183,14 @@ impl ToolPresentation for PresentationCounter {
         self.inner.present_specs(ctx, reserve_gateways)
     }
 
-    fn sync_snapshot(&self, sync: tiechui_plugin_api::PresentationSync) {
+    fn sync_snapshot(&self, sync: tiechui_module_api::PresentationSync) {
         self.count.fetch_add(1, Ordering::SeqCst);
         self.inner.sync_snapshot(sync);
     }
 
     fn isolated_search_tool(
         &self,
-        sync: tiechui_plugin_api::PresentationSync,
+        sync: tiechui_module_api::PresentationSync,
     ) -> Option<Arc<dyn tiechui_tools::Tool>> {
         self.inner.isolated_search_tool(sync)
     }
@@ -708,7 +708,7 @@ async fn real_name_denials_and_allowed_tool_filter_prevent_child_execution() {
                 cwd,
                 tiechui_module_permissions::HeadlessPolicy::Unavailable,
             )
-            .with_mode(tiechui_plugin_api::PermissionMode::Yolo)
+            .with_mode(tiechui_module_api::PermissionMode::Yolo)
             .register(&mut registry, &config)
             .unwrap();
         }

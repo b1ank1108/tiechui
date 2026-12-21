@@ -1,5 +1,5 @@
 use super::*;
-use tiechui_plugin_api::{Module, ModuleConfig};
+use tiechui_module_api::{Module, ModuleConfig};
 async fn harness(scripts: Vec<Script>) -> Harness {
     Harness::with_contributions(
         scripts,
@@ -600,13 +600,13 @@ async fn failed_empty_responses_count_reported_usage_once() {
 }
 
 struct Scheduled(Mutex<Option<u64>>);
-impl tiechui_plugin_api::RuntimeExtension for Scheduled {
+impl tiechui_module_api::RuntimeExtension for Scheduled {
     fn event(
         &self,
-        event: &tiechui_plugin_api::RuntimeEvent,
-        _: &tiechui_plugin_api::BranchView,
-    ) -> Result<tiechui_plugin_api::RuntimeOutput, ToolError> {
-        if let tiechui_plugin_api::RuntimeEvent::Input {
+        event: &tiechui_module_api::RuntimeEvent,
+        _: &tiechui_module_api::BranchView,
+    ) -> Result<tiechui_module_api::RuntimeOutput, ToolError> {
+        if let tiechui_module_api::RuntimeEvent::Input {
             continuation: Some(c),
             ..
         } = event
@@ -616,11 +616,11 @@ impl tiechui_plugin_api::RuntimeExtension for Scheduled {
         }
         Ok(Default::default())
     }
-    fn continuation(&self) -> Option<tiechui_plugin_api::Continuation> {
+    fn continuation(&self) -> Option<tiechui_module_api::Continuation> {
         self.0
             .lock()
             .unwrap()
-            .map(|generation| tiechui_plugin_api::Continuation {
+            .map(|generation| tiechui_module_api::Continuation {
                 kind: "test.scheduled".into(),
                 generation,
                 identity: "job".into(),
@@ -630,7 +630,7 @@ impl tiechui_plugin_api::RuntimeExtension for Scheduled {
                 visible: true,
             })
     }
-    fn accepts(&self, next: &tiechui_plugin_api::Continuation) -> bool {
+    fn accepts(&self, next: &tiechui_module_api::Continuation) -> bool {
         self.continuation()
             .is_some_and(|c| c.generation == next.generation)
     }
@@ -638,10 +638,10 @@ impl tiechui_plugin_api::RuntimeExtension for Scheduled {
 
 struct Inputs(Mutex<Vec<Vec<InputContent>>>);
 #[async_trait]
-impl tiechui_plugin_api::ContextProvider for Inputs {
+impl tiechui_module_api::ContextProvider for Inputs {
     async fn fragments(
         &self,
-        input: &tiechui_plugin_api::TurnInput,
+        input: &tiechui_module_api::TurnInput,
         _: CancellationToken,
     ) -> Result<Vec<String>, ToolError> {
         self.0.lock().unwrap().push(input.content.clone());
@@ -726,7 +726,7 @@ impl Inputs {
 
 async fn budget_harness(
     scripts: Vec<Script>,
-    session: tiechui_plugin_api::SessionBudgetConfig,
+    session: tiechui_module_api::SessionBudgetConfig,
 ) -> Harness {
     Harness::with_session_budget(
         scripts,
@@ -754,7 +754,7 @@ async fn default_session_budget_allows_unlimited_tool_steps() {
             reply(vec![call("s4")]),
             answer("all four steps done"),
         ],
-        tiechui_plugin_api::SessionBudgetConfig::default(),
+        tiechui_module_api::SessionBudgetConfig::default(),
     )
     .await;
     h.input("run four steps", InputDelivery::FollowUp).await;
@@ -812,7 +812,7 @@ async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() 
             reply(vec![call("s2")]),
             answer("resumed and finished"),
         ],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(2),
             max_turn_duration_sec: None,
         },
@@ -852,7 +852,7 @@ async fn max_tool_steps_stops_gracefully_pauses_active_goal_and_allows_resume() 
 async fn max_turn_duration_sec_stops_tool_loop_gracefully_and_pauses_goal() {
     let mut h = budget_harness(
         vec![reply(vec![call("slow")]), answer("should not run")],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: None,
             max_turn_duration_sec: Some(1),
         },
@@ -883,7 +883,7 @@ async fn max_tool_steps_three_injects_wrap_up_prompt_disables_tools_and_returns_
             reply(vec![call("s2")]),
             answer("Graceful wrap-up summary after two tool steps."),
         ],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(3),
             max_turn_duration_sec: None,
         },
@@ -936,7 +936,7 @@ async fn max_tool_steps_wrap_up_pauses_active_goal_without_truncation_or_continu
             answer("Goal progress summary before pause."),
             answer("Resumed goal step."),
         ],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(3),
             max_turn_duration_sec: None,
         },
@@ -974,15 +974,15 @@ async fn max_tool_steps_wrap_up_pauses_active_goal_without_truncation_or_continu
 async fn max_tool_steps_wrap_up_stops_before_stop_hook_from_looping() {
     struct AlwaysBlockStop;
     #[async_trait]
-    impl tiechui_plugin_api::LifecycleInterceptor for AlwaysBlockStop {
+    impl tiechui_module_api::LifecycleInterceptor for AlwaysBlockStop {
         async fn on_event(
             &self,
-            event: &tiechui_plugin_api::LifecycleEvent,
-            _: &tiechui_plugin_api::LifecycleContext,
+            event: &tiechui_module_api::LifecycleEvent,
+            _: &tiechui_module_api::LifecycleContext,
             _: CancellationToken,
-        ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
-            if matches!(event, tiechui_plugin_api::LifecycleEvent::BeforeStop { .. }) {
-                return Ok(tiechui_plugin_api::LifecycleOutcome {
+        ) -> Result<tiechui_module_api::LifecycleOutcome, ToolError> {
+            if matches!(event, tiechui_module_api::LifecycleEvent::BeforeStop { .. }) {
+                return Ok(tiechui_module_api::LifecycleOutcome {
                     block: Some("keep going forever".into()),
                     ..Default::default()
                 });
@@ -1008,7 +1008,7 @@ async fn max_tool_steps_wrap_up_stops_before_stop_hook_from_looping() {
                 .unwrap();
             r.register_lifecycle_interceptor(Arc::new(AlwaysBlockStop));
         },
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(3),
             max_turn_duration_sec: None,
         },
@@ -1032,7 +1032,7 @@ async fn max_tool_steps_wrap_up_stops_before_stop_hook_from_looping() {
 async fn max_tool_steps_one_hits_hard_cap_without_wrap_up_step() {
     let mut h = budget_harness(
         vec![reply(vec![call("s1")]), answer("should not run")],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(1),
             max_turn_duration_sec: None,
         },
@@ -1070,7 +1070,7 @@ async fn wrap_up_request_timeout_settles_via_stop_for_budget_without_wrapped_up(
     };
     let mut h = budget_harness(
         vec![reply(vec![call("s1")]), hanging_wrap_up],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(2),
             max_turn_duration_sec: Some(1),
         },
@@ -1118,7 +1118,7 @@ async fn wrap_up_request_retry_exhaustion_settles_via_stop_for_budget_and_pauses
                 .register(r, &ModuleConfig::default())
                 .unwrap();
         },
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(2),
             max_turn_duration_sec: None,
         },
@@ -1144,7 +1144,7 @@ async fn wrap_up_request_retry_exhaustion_settles_via_stop_for_budget_and_pauses
 async fn programmatic_zero_max_tool_steps_settles_before_first_tool_dispatch() {
     let mut h = budget_harness(
         vec![reply(vec![call("s1")]), answer("must not run")],
-        tiechui_plugin_api::SessionBudgetConfig {
+        tiechui_module_api::SessionBudgetConfig {
             max_tool_steps: Some(0),
             max_turn_duration_sec: None,
         },

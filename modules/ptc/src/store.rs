@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ToolError,
     private::{self, EntryInfo, EntryKind, PrivateDir},
     serde_json::{self, Map, Value, json},
@@ -655,7 +655,7 @@ fn is_claimed_session_entry(name: &str) -> bool {
 pub(crate) fn default_state_root() -> Result<PathBuf, ToolError> {
     resolve_state_root_from(
         std::env::var_os("TIECHUI_HOME"),
-        tiechui_plugin_api::user_home(),
+        tiechui_module_api::user_home(),
         std::env::current_dir,
     )
 }

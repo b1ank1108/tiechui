@@ -1,4 +1,4 @@
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, Command, ToolError, async_trait, protocol::CommandInfo,
 };
 

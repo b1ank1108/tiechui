@@ -1,7 +1,7 @@
 use crate::messages::Part;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use tiechui_plugin_api::{ToolError, protocol::BranchEntry};
+use tiechui_module_api::{ToolError, protocol::BranchEntry};
 
 pub const ENTRY: &str = "tiechui.compaction.v1";
 /// Version 1 predates candidate-bound blocks; it remains readable.

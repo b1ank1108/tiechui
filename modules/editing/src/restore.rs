@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::model::{Content, Message};
-use tiechui_plugin_api::{
+use tiechui_module_api::model::{Content, Message};
+use tiechui_module_api::{
     CancellationToken, Compactor, RestoreContext, RestoredContext, ToolError, async_trait,
 };
 
@@ -212,8 +212,8 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiechui_plugin_api::LifecycleContext;
-    use tiechui_plugin_api::model::{Role, ToolCall, ToolResult};
+    use tiechui_module_api::LifecycleContext;
+    use tiechui_module_api::model::{Role, ToolCall, ToolResult};
 
     fn estimate(text: &str) -> u64 {
         text.len() as u64 / 4

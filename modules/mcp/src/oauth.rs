@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, NetworkConfig, ToolError,
     serde_json::{self, Value, json},
 };
@@ -278,7 +278,7 @@ impl OAuthStore {
     }
 
     fn load(&self) -> Result<Option<Credentials>, ToolError> {
-        match tiechui_plugin_api::private::open_read(&self.path) {
+        match tiechui_module_api::private::open_read(&self.path) {
             Ok(mut file) => {
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
@@ -306,7 +306,7 @@ impl OAuthStore {
             .ok_or_else(|| error("Missing OAuth token filename"))?;
         let bytes =
             serde_json::to_vec(credentials).map_err(|_| error("Cannot serialize OAuth tokens"))?;
-        let dir = tiechui_plugin_api::private::PrivateDir::open_or_create_root(directory)?;
+        let dir = tiechui_module_api::private::PrivateDir::open_or_create_root(directory)?;
         let (mut file, tmp_name) = create_private_temp(&dir, file_name)?;
         let persist = (|| -> std::io::Result<()> {
             file.write_all(&bytes)?;
@@ -324,12 +324,12 @@ impl OAuthStore {
     }
 
     async fn lock(&self, cancel: &CancellationToken) -> Result<File, ToolError> {
-        tiechui_plugin_api::private::create_dir_all(
+        tiechui_module_api::private::create_dir_all(
             self.path
                 .parent()
                 .ok_or_else(|| error("Missing OAuth directory"))?,
         )?;
-        let file = tiechui_plugin_api::private::open_lock(&self.path.with_extension("lock"))?;
+        let file = tiechui_module_api::private::open_lock(&self.path.with_extension("lock"))?;
         loop {
             if cancel.is_cancelled() {
                 return Err(error("Operation aborted"));
@@ -456,7 +456,7 @@ fn url_form(fields: &[(&str, &str)]) -> String {
 }
 
 fn create_private_temp(
-    dir: &tiechui_plugin_api::private::PrivateDir,
+    dir: &tiechui_module_api::private::PrivateDir,
     file_name: &str,
 ) -> Result<(File, String), ToolError> {
     for _ in 0..8 {

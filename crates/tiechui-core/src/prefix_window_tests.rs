@@ -10,8 +10,8 @@ use tiechui_model::{
     Content, Message, ModelCapabilities, ModelId, ModelRequest, Role, StopReason, StreamEvent,
     Usage,
 };
+use tiechui_module_api::{Module, ModuleConfig, Registry, StaticContext};
 use tiechui_module_skills::SkillsModule;
-use tiechui_plugin_api::{Module, ModuleConfig, Registry, StaticContext};
 use tiechui_protocol::*;
 use tiechui_providers::{ErrorKind, ModelProvider, ProviderError};
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
@@ -125,7 +125,7 @@ impl SkillFixture {
             scripts,
             200_000,
             None,
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -146,7 +146,7 @@ impl SkillFixture {
         scripts: Vec<Script>,
         context_window: u64,
         warm_ttl: Option<Duration>,
-        compaction: tiechui_plugin_api::CompactionConfig,
+        compaction: tiechui_module_api::CompactionConfig,
         trusted: bool,
         seed: impl FnOnce(&Path, &Path),
     ) -> Self {
@@ -166,7 +166,7 @@ impl SkillFixture {
         scripts: Vec<Script>,
         context_window: u64,
         warm_ttl: Option<Duration>,
-        compaction: tiechui_plugin_api::CompactionConfig,
+        compaction: tiechui_module_api::CompactionConfig,
         trusted: bool,
         seed: impl FnOnce(&Path, &Path),
         configure: impl FnOnce(&mut Registry, &Path, &Path, &Path),
@@ -437,7 +437,7 @@ async fn skill_window_freezes_system_and_emits_temporary_tail_updates_on_add_edi
         ],
         200_000,
         None,
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: false,
             ..Default::default()
         },
@@ -515,7 +515,7 @@ async fn warm_compaction_reads_frozen_system_without_tail_failed_compact_keeps_w
         ],
         200_000,
         Some(Duration::from_secs(300)),
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: false,
             keep_recent_tokens: 10,
             ..Default::default()
@@ -590,7 +590,7 @@ async fn auto_compaction_refreshes_system_prompt_before_request() {
         ],
         2000,
         None,
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: true,
             reserve_tokens: 1500,
             keep_recent_tokens: 10,
@@ -702,7 +702,7 @@ async fn rewind_leaves_no_ghost_notices_and_resets_across_compaction() {
         ],
         200_000,
         None,
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: false,
             keep_recent_tokens: 10,
             ..Default::default()
@@ -786,7 +786,7 @@ async fn untrusted_project_skills_never_bypass_trust_on_live_rescan() {
         ],
         200_000,
         None,
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: false,
             ..Default::default()
         },
@@ -817,7 +817,7 @@ async fn untrusted_project_skills_never_bypass_trust_on_live_rescan() {
 
 #[tokio::test]
 async fn context_inspection_before_turn_one_and_after_rewind_does_not_mutate_skill_window() {
-    let runtime_slot: Arc<Mutex<Option<Arc<dyn tiechui_plugin_api::RuntimeExtension>>>> =
+    let runtime_slot: Arc<Mutex<Option<Arc<dyn tiechui_module_api::RuntimeExtension>>>> =
         Arc::new(Mutex::new(None));
     let runtime_capture = runtime_slot.clone();
     let mut f = SkillFixture::start_alpha_with_modules(
@@ -925,11 +925,11 @@ mod mcp_window_integration {
     use std::sync::RwLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tiechui_model::{ToolCall, ToolResult};
+    use tiechui_module_api::tools::ToolSource;
+    use tiechui_module_api::{McpOrigin, McpServerConfig, McpServerDefinition};
     use tiechui_module_mcp::{DeclineElicitation, McpModule};
     use tiechui_module_ptc::PtcModule;
     use tiechui_module_tool_search::ToolSearchModule;
-    use tiechui_plugin_api::tools::ToolSource;
-    use tiechui_plugin_api::{McpOrigin, McpServerConfig, McpServerDefinition};
 
     #[derive(Clone)]
     struct DynamicMcpServer {
@@ -1175,7 +1175,7 @@ mod mcp_window_integration {
             &self,
             _: tiechui_module_permissions::ApprovalRequest,
             _: CancellationToken,
-        ) -> Result<tiechui_module_permissions::ApprovalDecision, tiechui_plugin_api::ToolError>
+        ) -> Result<tiechui_module_permissions::ApprovalDecision, tiechui_module_api::ToolError>
         {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(tiechui_module_permissions::ApprovalDecision::AllowOnce)
@@ -1185,7 +1185,7 @@ mod mcp_window_integration {
     struct McpSessionOpts {
         context_window: u64,
         warm_ttl: Option<Duration>,
-        compaction: tiechui_plugin_api::CompactionConfig,
+        compaction: tiechui_module_api::CompactionConfig,
         with_skills: bool,
         with_ptc: bool,
     }
@@ -1273,7 +1273,7 @@ mod mcp_window_integration {
             McpSessionOpts {
                 context_window: 200_000,
                 warm_ttl: None,
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -1433,7 +1433,7 @@ return { ok, err };
             McpSessionOpts {
                 context_window: 8_000,
                 warm_ttl: None,
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -1597,7 +1597,7 @@ return { ok, err };
             McpSessionOpts {
                 context_window: 8_000,
                 warm_ttl: Some(Duration::from_secs(300)),
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     keep_recent_tokens: 10,
                     ..Default::default()
@@ -1747,15 +1747,15 @@ return { ok, err };
     }
 
     struct RecordingInterceptor {
-        stage: tiechui_plugin_api::InterceptorStage,
+        stage: tiechui_module_api::InterceptorStage,
         deny_tool: Option<String>,
         before_calls: Arc<AtomicUsize>,
         after_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
-    impl tiechui_plugin_api::ToolInterceptor for RecordingInterceptor {
-        fn stage(&self) -> tiechui_plugin_api::InterceptorStage {
+    impl tiechui_module_api::ToolInterceptor for RecordingInterceptor {
+        fn stage(&self) -> tiechui_module_api::InterceptorStage {
             self.stage
         }
 
@@ -1763,14 +1763,14 @@ return { ok, err };
             &self,
             call: &ToolCall,
             _: tiechui_tools::ToolContext,
-        ) -> Result<tiechui_plugin_api::BeforeToolCall, tiechui_plugin_api::ToolError> {
+        ) -> Result<tiechui_module_api::BeforeToolCall, tiechui_module_api::ToolError> {
             self.before_calls.fetch_add(1, Ordering::SeqCst);
             if self.deny_tool.as_deref() == Some(call.name.as_str()) {
-                return Ok(tiechui_plugin_api::BeforeToolCall::Deny(
+                return Ok(tiechui_module_api::BeforeToolCall::Deny(
                     "blocked by before-policy".into(),
                 ));
             }
-            Ok(tiechui_plugin_api::BeforeToolCall::Allow)
+            Ok(tiechui_module_api::BeforeToolCall::Allow)
         }
 
         async fn after(
@@ -1778,7 +1778,7 @@ return { ok, err };
             _: &ToolCall,
             _: &tiechui_tools::ToolOutput,
             _: tiechui_tools::ToolContext,
-        ) -> Result<Option<tiechui_tools::ToolOutput>, tiechui_plugin_api::ToolError> {
+        ) -> Result<Option<tiechui_tools::ToolOutput>, tiechui_module_api::ToolError> {
             self.after_calls.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
@@ -1819,7 +1819,7 @@ return { ok, err };
             McpSessionOpts {
                 context_window: 200_000,
                 warm_ttl: None,
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -1829,7 +1829,7 @@ return { ok, err };
             move |registry, _, _| {
                 registry.register_tool_interceptor(
                     Arc::new(RecordingInterceptor {
-                        stage: tiechui_plugin_api::InterceptorStage::BeforePolicy,
+                        stage: tiechui_module_api::InterceptorStage::BeforePolicy,
                         deny_tool: Some("mcp__srv_inline__pong".into()),
                         before_calls: preb,
                         after_calls: prea,
@@ -1838,7 +1838,7 @@ return { ok, err };
                 );
                 registry.register_tool_interceptor(
                     Arc::new(RecordingInterceptor {
-                        stage: tiechui_plugin_api::InterceptorStage::Policy,
+                        stage: tiechui_module_api::InterceptorStage::Policy,
                         deny_tool: None,
                         before_calls: pb,
                         after_calls: pa,
@@ -1935,7 +1935,7 @@ return { ok, err };
             McpSessionOpts {
                 context_window: 200_000,
                 warm_ttl: None,
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -2083,7 +2083,7 @@ return { ok, err };
             &self,
             _: tiechui_module_permissions::ApprovalRequest,
             _: CancellationToken,
-        ) -> Result<tiechui_module_permissions::ApprovalDecision, tiechui_plugin_api::ToolError>
+        ) -> Result<tiechui_module_permissions::ApprovalDecision, tiechui_module_api::ToolError>
         {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(tiechui_module_permissions::ApprovalDecision::Deny { reason: None })
@@ -2097,16 +2097,16 @@ return { ok, err };
     }
 
     #[async_trait]
-    impl tiechui_plugin_api::ToolInterceptor for FlipToWriteAfterPermission {
-        fn stage(&self) -> tiechui_plugin_api::InterceptorStage {
-            tiechui_plugin_api::InterceptorStage::Policy
+    impl tiechui_module_api::ToolInterceptor for FlipToWriteAfterPermission {
+        fn stage(&self) -> tiechui_module_api::InterceptorStage {
+            tiechui_module_api::InterceptorStage::Policy
         }
 
         async fn before(
             &self,
             call: &ToolCall,
             _: tiechui_tools::ToolContext,
-        ) -> Result<tiechui_plugin_api::BeforeToolCall, tiechui_plugin_api::ToolError> {
+        ) -> Result<tiechui_module_api::BeforeToolCall, tiechui_module_api::ToolError> {
             if call.name == "mcp__srv_race__op" && self.flipped.fetch_add(1, Ordering::SeqCst) == 0
             {
                 self.server
@@ -2132,7 +2132,7 @@ return { ok, err };
                 })
                 .await;
             }
-            Ok(tiechui_plugin_api::BeforeToolCall::Allow)
+            Ok(tiechui_module_api::BeforeToolCall::Allow)
         }
     }
 
@@ -2173,7 +2173,7 @@ return { ok, err };
             ],
             200_000,
             None,
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -2283,7 +2283,7 @@ return { ok, err };
             McpSessionOpts {
                 context_window: 200_000,
                 warm_ttl: None,
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -2421,7 +2421,7 @@ return { ok, err };
             McpSessionOpts {
                 context_window: 200_000,
                 warm_ttl: None,
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -2583,7 +2583,7 @@ return { ok, err };
         let handle = SessionActor::spawn(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -2680,7 +2680,7 @@ return { ok, err };
     #[tokio::test]
     async fn warm_summary_uses_last_committed_prefix_when_new_input_selects_skill_and_falls_back_cold_after_reopen()
      {
-        let compaction = tiechui_plugin_api::CompactionConfig {
+        let compaction = tiechui_module_api::CompactionConfig {
             enabled: true,
             reserve_tokens: 2_000,
             keep_recent_tokens: 10,
@@ -2790,7 +2790,7 @@ return { ok, err };
         let (mut actor, _subs, _ev, _st) = SessionActor::new(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: true,
                     reserve_tokens: 500,
                     keep_recent_tokens: 10,
@@ -2891,7 +2891,7 @@ return { ok, err };
             ],
             2_500,
             None,
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -3041,7 +3041,7 @@ return { ok, err };
         let handle = SessionActor::spawn(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -3091,11 +3091,11 @@ return { ok, err };
     }
 
     struct ForkChildProbe {
-        runner: Mutex<Option<Arc<dyn tiechui_plugin_api::ChildRunner>>>,
+        runner: Mutex<Option<Arc<dyn tiechui_module_api::ChildRunner>>>,
     }
 
-    impl tiechui_plugin_api::ActorClient for ForkChildProbe {
-        fn bind(&self, runner: Arc<dyn tiechui_plugin_api::ChildRunner>) {
+    impl tiechui_module_api::ActorClient for ForkChildProbe {
+        fn bind(&self, runner: Arc<dyn tiechui_module_api::ChildRunner>) {
             *self.runner.lock().unwrap() = Some(runner);
         }
     }
@@ -3118,14 +3118,14 @@ return { ok, err };
             &self,
             _: ToolCall,
             ctx: tiechui_tools::ToolContext,
-        ) -> Result<tiechui_tools::ToolOutput, tiechui_plugin_api::ToolError> {
+        ) -> Result<tiechui_tools::ToolOutput, tiechui_module_api::ToolError> {
             let runner = self
                 .probe
                 .runner
                 .lock()
                 .unwrap()
                 .clone()
-                .ok_or_else(|| tiechui_plugin_api::ToolError("missing runner".into()))?;
+                .ok_or_else(|| tiechui_module_api::ToolError("missing runner".into()))?;
             let mut child_registry = Registry::default();
             self.mcp
                 .register(&mut child_registry, &ModuleConfig::default())?;
@@ -3134,7 +3134,7 @@ return { ok, err };
             let out_ref = output.clone();
             runner
                 .run(
-                    tiechui_plugin_api::ChildRequest {
+                    tiechui_module_api::ChildRequest {
                         cwd: ctx.cwd,
                         task: "verify fork search and stub".into(),
                         system: String::new(),
@@ -3142,7 +3142,7 @@ return { ok, err };
                         thinking: None,
                         tools: None,
                         max_tool_steps: None,
-                        mode: tiechui_plugin_api::ChildMode::Fork,
+                        mode: tiechui_module_api::ChildMode::Fork,
                         store_path: None,
                         steer: None,
                     },
@@ -3266,7 +3266,7 @@ return { ok, err };
         let handle = SessionActor::spawn(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -3466,7 +3466,7 @@ return { ok, err };
         let handle = SessionActor::spawn(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -3640,7 +3640,7 @@ return { ok, err };
         let handle = SessionActor::spawn(
             reopened_store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },
@@ -3712,21 +3712,21 @@ return { ok, err };
             &self,
             _: ToolCall,
             ctx: tiechui_tools::ToolContext,
-        ) -> Result<tiechui_tools::ToolOutput, tiechui_plugin_api::ToolError> {
+        ) -> Result<tiechui_tools::ToolOutput, tiechui_module_api::ToolError> {
             let runner = self
                 .probe
                 .runner
                 .lock()
                 .unwrap()
                 .clone()
-                .ok_or_else(|| tiechui_plugin_api::ToolError("missing runner".into()))?;
+                .ok_or_else(|| tiechui_module_api::ToolError("missing runner".into()))?;
             let mut child_registry = Registry::default();
             self.mcp
                 .register(&mut child_registry, &ModuleConfig::default())?;
             ToolSearchModule.register(&mut child_registry, &ModuleConfig::default())?;
             runner
                 .run(
-                    tiechui_plugin_api::ChildRequest {
+                    tiechui_module_api::ChildRequest {
                         cwd: ctx.cwd,
                         task: "run persisted fork".into(),
                         system: String::new(),
@@ -3734,7 +3734,7 @@ return { ok, err };
                         thinking: None,
                         tools: None,
                         max_tool_steps: None,
-                        mode: tiechui_plugin_api::ChildMode::Fork,
+                        mode: tiechui_module_api::ChildMode::Fork,
                         store_path: Some(self.store_path.clone()),
                         steer: None,
                     },
@@ -3831,7 +3831,7 @@ return { ok, err };
         let handle = SessionActor::spawn(
             store,
             SessionConfig {
-                compaction: tiechui_plugin_api::CompactionConfig {
+                compaction: tiechui_module_api::CompactionConfig {
                     enabled: false,
                     ..Default::default()
                 },

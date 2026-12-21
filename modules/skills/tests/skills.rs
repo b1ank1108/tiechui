@@ -3,12 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tiechui_module_skills::SkillsModule;
-use tiechui_plugin_api::model::{Content, Message, Role, ToolCall, ToolResult};
-use tiechui_plugin_api::{
+use tiechui_module_api::model::{Content, Message, Role, ToolCall, ToolResult};
+use tiechui_module_api::{
     CancellationToken, Compactor, ContextProvider, LifecycleContext, Module, ModuleConfig,
     Registry, RestoreContext, RestoredContext, TurnInput, serde_json,
 };
+use tiechui_module_skills::SkillsModule;
 
 struct Fixture {
     temp: tempfile::TempDir,
@@ -468,7 +468,7 @@ async fn skills_disabled_in_config_are_left_out_of_the_session() {
     assert_eq!(names, ["kept"]);
     let input = TurnInput {
         cwd: fixture.cwd.clone(),
-        content: vec![tiechui_plugin_api::protocol::InputContent::Text {
+        content: vec![tiechui_module_api::protocol::InputContent::Text {
             text: "$unwanted".into(),
         }],
     };
@@ -486,7 +486,7 @@ async fn skills_disabled_in_config_are_left_out_of_the_session() {
 
 #[tokio::test]
 async fn explicit_skills_load_on_submission_with_exact_source_binding() {
-    use tiechui_plugin_api::protocol::InputContent;
+    use tiechui_module_api::protocol::InputContent;
     let fixture = Fixture::new();
     let path = fixture.home.join("skills").join("review").join("SKILL.md");
     write(
@@ -581,7 +581,7 @@ async fn explicit_skills_load_on_submission_with_exact_source_binding() {
 
 #[tokio::test]
 async fn same_name_skills_require_paths_and_never_rebind_stale_selections() {
-    use tiechui_plugin_api::protocol::InputContent;
+    use tiechui_module_api::protocol::InputContent;
     let fixture = Fixture::new();
     let roots = [
         fixture.user.join(".agents/skills"),

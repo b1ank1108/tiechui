@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
 use serde_json::json;
 use tempfile::TempDir;
 use tiechui_model::{ModelCapabilities, ModelId, OpaqueData, ToolSpec};
-use tiechui_plugin_api::StaticContext;
+use tiechui_module_api::StaticContext;
 use tiechui_tools::{Concurrency, Tool, ToolError, ToolRegistry};
 use tokio::sync::oneshot;
 
@@ -178,8 +178,8 @@ struct HarnessOptions {
     cwd: PathBuf,
     retry: Arc<dyn RetryPolicy>,
     schema: serde_json::Value,
-    compaction: tiechui_plugin_api::CompactionConfig,
-    session: tiechui_plugin_api::SessionBudgetConfig,
+    compaction: tiechui_module_api::CompactionConfig,
+    session: tiechui_module_api::SessionBudgetConfig,
     default_context: bool,
     media_cache: Option<Arc<media_retry::RejectedMediaCache>>,
 }
@@ -195,7 +195,7 @@ impl HarnessOptions {
             cwd,
             retry,
             schema: json!({"type": "object"}),
-            compaction: tiechui_plugin_api::CompactionConfig {
+            compaction: tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -264,7 +264,7 @@ impl Harness {
             retry,
             schema,
             configure,
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -289,7 +289,7 @@ impl Harness {
             retry,
             schema,
             configure,
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -303,7 +303,7 @@ impl Harness {
         retry: Arc<dyn RetryPolicy>,
         schema: serde_json::Value,
         configure: impl FnOnce(&mut Registry),
-        compaction: tiechui_plugin_api::CompactionConfig,
+        compaction: tiechui_module_api::CompactionConfig,
     ) -> Self {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = root.path().join("home");
@@ -326,7 +326,7 @@ impl Harness {
         scripts: Vec<Script>,
         retry: Arc<dyn RetryPolicy>,
         configure: impl FnOnce(&mut Registry),
-        session: tiechui_plugin_api::SessionBudgetConfig,
+        session: tiechui_module_api::SessionBudgetConfig,
     ) -> Self {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = root.path().join("home");
@@ -339,7 +339,7 @@ impl Harness {
             retry,
             json!({"type":"object"}),
             move |registry, _| configure(registry),
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -363,7 +363,7 @@ impl Harness {
             Arc::new(BoundedRetry::default()),
             json!({"type":"object"}),
             move |registry, _| configure(registry),
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: false,
                 ..Default::default()
             },
@@ -381,8 +381,8 @@ impl Harness {
         retry: Arc<dyn RetryPolicy>,
         schema: serde_json::Value,
         configure: impl FnOnce(&mut Registry, &Interactions),
-        compaction: tiechui_plugin_api::CompactionConfig,
-        session: tiechui_plugin_api::SessionBudgetConfig,
+        compaction: tiechui_module_api::CompactionConfig,
+        session: tiechui_module_api::SessionBudgetConfig,
     ) -> Self {
         Self::spawn_with_provider(
             HarnessOptions {
@@ -1347,13 +1347,13 @@ async fn new_input_cancels_retry_wait_and_invalidates_the_old_failure() {
 async fn retry_after_reload_preserves_input_context_and_refreshes_request_context() {
     struct Context(Arc<AtomicUsize>);
     #[async_trait]
-    impl tiechui_plugin_api::LifecycleInterceptor for Context {
+    impl tiechui_module_api::LifecycleInterceptor for Context {
         async fn on_event(
             &self,
             event: &LifecycleEvent,
-            _: &tiechui_plugin_api::LifecycleContext,
+            _: &tiechui_module_api::LifecycleContext,
             _: CancellationToken,
-        ) -> Result<tiechui_plugin_api::LifecycleOutcome, ToolError> {
+        ) -> Result<tiechui_module_api::LifecycleOutcome, ToolError> {
             let context = match event {
                 LifecycleEvent::UserInput { .. } => {
                     self.0.fetch_add(1, Ordering::SeqCst);
@@ -1362,7 +1362,7 @@ async fn retry_after_reload_preserves_input_context_and_refreshes_request_contex
                 LifecycleEvent::BeforeRequest => vec!["request context".into()],
                 _ => vec![],
             };
-            Ok(tiechui_plugin_api::LifecycleOutcome {
+            Ok(tiechui_module_api::LifecycleOutcome {
                 context,
                 ..Default::default()
             })
@@ -2544,7 +2544,7 @@ mod hooks_tests;
 struct Echo;
 
 #[async_trait]
-impl tiechui_plugin_api::Command for Echo {
+impl tiechui_module_api::Command for Echo {
     fn info(&self) -> CommandInfo {
         CommandInfo {
             name: "echo".into(),
@@ -2561,7 +2561,7 @@ impl tiechui_plugin_api::Command for Echo {
 struct Template;
 
 #[async_trait]
-impl tiechui_plugin_api::Command for Template {
+impl tiechui_module_api::Command for Template {
     fn info(&self) -> CommandInfo {
         CommandInfo {
             name: "template".into(),
@@ -2582,14 +2582,14 @@ impl tiechui_plugin_api::Command for Template {
     async fn session_run(
         &self,
         arguments: &str,
-        session: tiechui_plugin_api::CommandSession,
+        session: tiechui_module_api::CommandSession,
         _: CancellationToken,
     ) -> Result<String, ToolError> {
         let text = format!("expanded {arguments}");
         let content = vec![InputContent::Text { text }];
         session
             .host
-            .apply(tiechui_plugin_api::SessionEffect::Submit { content })
+            .apply(tiechui_module_api::SessionEffect::Submit { content })
             .await?;
         Ok(String::new())
     }
@@ -3118,12 +3118,12 @@ mod tool_search_tests;
 async fn interceptors_stream_one_off_requests_on_the_turn_model() {
     struct Review;
     #[async_trait]
-    impl tiechui_plugin_api::ToolInterceptor for Review {
+    impl tiechui_module_api::ToolInterceptor for Review {
         async fn before(
             &self,
             _: &ToolCall,
             ctx: ToolContext,
-        ) -> Result<tiechui_plugin_api::BeforeToolCall, ToolError> {
+        ) -> Result<tiechui_module_api::BeforeToolCall, ToolError> {
             let invoker = ctx.invoker.clone().unwrap();
             let request = ModelRequest {
                 disable_cache: true,
@@ -3149,7 +3149,7 @@ async fn interceptors_stream_one_off_requests_on_the_turn_model() {
                     text.push_str(&part);
                 }
             }
-            Ok(tiechui_plugin_api::BeforeToolCall::Deny(text))
+            Ok(tiechui_module_api::BeforeToolCall::Deny(text))
         }
     }
     let mut h = Harness::with_contributions(
@@ -3183,7 +3183,7 @@ async fn turn_model_tracks_live_switches_and_replays_from_assistant_history() {
         json!({"type":"object"}),
         |registry| {
             #[cfg(unix)]
-            tiechui_plugin_api::Module::register(
+            tiechui_module_api::Module::register(
                 &tiechui_module_exec::ExecModule { background: false },
                 registry,
                 &Default::default(),
@@ -3419,10 +3419,10 @@ async fn legacy_native_session_replays_turn_models_from_assistant_messages() {
 
 #[tokio::test]
 async fn rules_mode_preflights_blind_write_before_approval_without_existence_oracle() {
+    use tiechui_module_api::{Module, ModuleConfig, PermissionMode};
     use tiechui_module_permissions::{
         ApprovalDecision, ApprovalRequest, ApprovalRequester, PermissionsModule,
     };
-    use tiechui_plugin_api::{Module, ModuleConfig, PermissionMode};
 
     struct CountingRequester {
         surfaces: Mutex<Vec<String>>,
@@ -3869,7 +3869,7 @@ async fn pure_thinking_max_tokens_retries_with_ephemeral_convergence_hint() {
         }),
         json!({"type":"object"}),
         |_| {},
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: true,
             ..Default::default()
         },
@@ -4880,7 +4880,7 @@ async fn overflow_compaction_does_not_reset_abnormal_or_thinking_loop_recovery_b
         }),
         json!({"type":"object"}),
         |_| {},
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: true,
             keep_recent_tokens: 10,
             ..Default::default()
@@ -4939,7 +4939,7 @@ async fn overflow_compaction_does_not_reset_abnormal_or_thinking_loop_recovery_b
         }),
         json!({"type":"object"}),
         |_| {},
-        tiechui_plugin_api::CompactionConfig {
+        tiechui_module_api::CompactionConfig {
             enabled: true,
             keep_recent_tokens: 10,
             ..Default::default()
@@ -5071,7 +5071,7 @@ async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_a
             }),
             json!({"type":"object"}),
             |_| {},
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: true,
                 reserve_tokens: 9_990,
                 keep_recent_tokens: 1,
@@ -5136,7 +5136,7 @@ async fn turn_start_auto_compact_terminal_rejection_fails_without_sending_main_r
             }),
             json!({"type":"object"}),
             |_| {},
-            tiechui_plugin_api::CompactionConfig {
+            tiechui_module_api::CompactionConfig {
                 enabled: true,
                 reserve_tokens: 9_990,
                 keep_recent_tokens: 1,
@@ -5335,12 +5335,12 @@ async fn set_model_during_async_projection_keeps_replay_consistent_with_requeste
     }
 
     #[async_trait]
-    impl tiechui_plugin_api::RequestProjection for PausingProjection {
+    impl tiechui_module_api::RequestProjection for PausingProjection {
         async fn project(
             &self,
-            _ctx: tiechui_plugin_api::ProjectionContext,
+            _ctx: tiechui_module_api::ProjectionContext,
             _cancel: CancellationToken,
-        ) -> Result<Option<tiechui_plugin_api::ProjectedRequest>, ToolError> {
+        ) -> Result<Option<tiechui_module_api::ProjectedRequest>, ToolError> {
             let entered = self.entered.lock().unwrap().take();
             let release = self.release.lock().unwrap().take();
             if let Some(tx) = entered {
@@ -5508,7 +5508,7 @@ async fn interactive_command_rejects_command_input_receipt_instead_of_accepting(
     }
 
     #[async_trait::async_trait]
-    impl tiechui_plugin_api::Command for ModalHold {
+    impl tiechui_module_api::Command for ModalHold {
         fn info(&self) -> CommandInfo {
             CommandInfo {
                 name: "modal_hold".into(),
@@ -5526,7 +5526,7 @@ async fn interactive_command_rejects_command_input_receipt_instead_of_accepting(
         async fn session_run(
             &self,
             _: &str,
-            _: tiechui_plugin_api::CommandSession,
+            _: tiechui_module_api::CommandSession,
             _: CancellationToken,
         ) -> Result<String, ToolError> {
             let tx = self.entered.lock().unwrap().take();

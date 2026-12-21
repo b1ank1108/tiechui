@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tiechui_config::{ConfigPaths, IgnoredReason, load_with_mandatory_modules};
-use tiechui_plugin_api::{Module, ModuleConfig, Registry, StaticContext, ToolError};
+use tiechui_module_api::{Module, ModuleConfig, Registry, StaticContext, ToolError};
 
 struct TestModule {
     id: &'static str,
@@ -50,13 +50,13 @@ async fn defaults_and_explicit_overrides_control_registration() {
     config.modules.insert("on".into(), false);
     config.modules.insert("off".into(), true);
     let registry = Registry::from_modules(&[&on, &off], &config).unwrap();
-    let input = tiechui_plugin_api::TurnInput {
+    let input = tiechui_module_api::TurnInput {
         cwd: "/project".into(),
         content: vec![],
     };
     assert_eq!(
         registry.context_providers()[0]
-            .fragments(&input, tiechui_plugin_api::CancellationToken::new())
+            .fragments(&input, tiechui_module_api::CancellationToken::new())
             .await
             .unwrap(),
         vec!["off"]

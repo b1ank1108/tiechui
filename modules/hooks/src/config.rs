@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tiechui_plugin_api::serde_json::{self, json};
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::serde_json::{self, json};
+use tiechui_module_api::{CancellationToken, ToolError};
 
 use crate::{Event, check};
 
@@ -608,8 +608,8 @@ fn update_state<T>(
     change: impl FnOnce(&mut BTreeMap<String, String>) -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
     check(cancel)?;
-    tiechui_plugin_api::private::create_dir_all(home)?;
-    let lock = tiechui_plugin_api::private::open_lock(&home.join("hooks-trust.lock"))?;
+    tiechui_module_api::private::create_dir_all(home)?;
+    let lock = tiechui_module_api::private::open_lock(&home.join("hooks-trust.lock"))?;
     loop {
         check(cancel)?;
         match lock.try_lock() {

@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use tiechui_plugin_api::PermissionAction as Action;
+use tiechui_module_api::PermissionAction as Action;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::path::Access;

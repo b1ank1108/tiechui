@@ -365,7 +365,7 @@ impl BotSessionHub {
     }
 }
 
-#[tiechui_plugin_api::async_trait]
+#[tiechui_module_api::async_trait]
 impl BotSessionHost for BotSessionHub {
     fn issue_session_file(
         &self,

@@ -1,5 +1,5 @@
 use crate::{engine, messages::*, state::State};
-use tiechui_plugin_api::{model::*, *};
+use tiechui_module_api::{model::*, *};
 
 /// Earlier-turn plain tool results large enough to preview that are neither recorded nor folded.
 pub fn eligible(

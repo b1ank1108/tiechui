@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[cfg(test)]
-use tiechui_plugin_api::notice::{
+use tiechui_module_api::notice::{
     DEFAULT_NOTICE_BUDGET_TOKENS, MAX_NOTICE_BUDGET_TOKENS, MIN_NOTICE_BUDGET_TOKENS,
 };
-use tiechui_plugin_api::notice::{
+use tiechui_module_api::notice::{
     budget_for_window as resolve_notice_budget_tokens, estimate_tokens, quote_data,
 };
-use tiechui_plugin_api::serde_json;
+use tiechui_module_api::serde_json;
 
 pub(crate) const PREFIX_WINDOW_STAGE_EVENT: &str = "runtime.prefix_window_stage";
 pub(crate) const PREFIX_WINDOW_COMMIT_EVENT: &str = "runtime.prefix_window_commit";
@@ -630,7 +630,7 @@ pub(crate) fn render_availability_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiechui_plugin_api::serde_json::json;
+    use tiechui_module_api::serde_json::json;
 
     fn entry(name: &str, description: &str, location: &str) -> SkillEntry {
         SkillEntry {

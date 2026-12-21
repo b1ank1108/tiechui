@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use tiechui_plugin_api::{CancellationToken, ToolError};
+use tiechui_module_api::{CancellationToken, ToolError};
 
 use crate::frontmatter::LoadOutcome;
 use crate::{Diagnostic, Root, Skill, SkillsModule, check, frontmatter};

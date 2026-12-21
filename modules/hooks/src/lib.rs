@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
-use tiechui_plugin_api::protocol::CommandInfo;
-use tiechui_plugin_api::{
+use tiechui_module_api::protocol::CommandInfo;
+use tiechui_module_api::{
     ApprovalInterceptor, ApprovalVerdict, BeforeToolCall, CancellationToken, Command,
     LifecycleContext, LifecycleEvent, LifecycleInterceptor, LifecycleOutcome, Module, ModuleConfig,
     Registry, ToolContext, ToolError, ToolInterceptor, ToolOutput, async_trait,
@@ -76,7 +76,7 @@ pub struct HooksModule {
 
 struct Runtime {
     hooks: Vec<Hook>,
-    permission_mode: tiechui_plugin_api::SharedPermissionMode,
+    permission_mode: tiechui_module_api::SharedPermissionMode,
     context: Mutex<Option<LifecycleContext>>,
     tasks: Mutex<JoinSet<Outcome>>,
     limit: Arc<Semaphore>,
@@ -89,7 +89,7 @@ impl HooksModule {
         cwd: &Path,
         home: &Path,
         trusted: bool,
-        permission_mode: tiechui_plugin_api::SharedPermissionMode,
+        permission_mode: tiechui_module_api::SharedPermissionMode,
         cancel: &CancellationToken,
     ) -> Result<Self, ToolError> {
         let cwd = cwd.canonicalize()?;
@@ -323,9 +323,9 @@ impl Runtime {
     fn input(&self, ctx: &LifecycleContext) -> Value {
         json!({"session_id": ctx.session_id, "turn_id": ctx.turn_id, "transcript_path": ctx.transcript_path,
         "cwd": ctx.cwd, "model": ctx.model, "permission_mode": match self.permission_mode.get() {
-            tiechui_plugin_api::PermissionMode::Rules => "default",
-            tiechui_plugin_api::PermissionMode::Auto => "auto",
-            tiechui_plugin_api::PermissionMode::Yolo => "bypassPermissions",
+            tiechui_module_api::PermissionMode::Rules => "default",
+            tiechui_module_api::PermissionMode::Auto => "auto",
+            tiechui_module_api::PermissionMode::Yolo => "bypassPermissions",
         }})
     }
 
@@ -691,26 +691,26 @@ impl LifecycleInterceptor for Runtime {
 }
 
 #[async_trait]
-impl tiechui_plugin_api::Compactor for Runtime {
+impl tiechui_module_api::Compactor for Runtime {
     async fn before_compact(
         &self,
-        context: &tiechui_plugin_api::CompactionContext,
+        context: &tiechui_module_api::CompactionContext,
         cancel: CancellationToken,
-    ) -> Result<tiechui_plugin_api::CompactionOutcome, ToolError> {
+    ) -> Result<tiechui_module_api::CompactionOutcome, ToolError> {
         let outcome = self
             .on_event(
                 &LifecycleEvent::BeforeCompaction {
                     automatic: context.reason
-                        != tiechui_plugin_api::protocol::CompactionReason::Manual,
+                        != tiechui_module_api::protocol::CompactionReason::Manual,
                 },
                 &context.lifecycle,
                 cancel,
             )
             .await?;
         Ok(if let Some(reason) = outcome.stop.or(outcome.block) {
-            tiechui_plugin_api::CompactionOutcome::Stop(reason)
+            tiechui_module_api::CompactionOutcome::Stop(reason)
         } else {
-            tiechui_plugin_api::CompactionOutcome::Continue
+            tiechui_module_api::CompactionOutcome::Continue
         })
     }
 }

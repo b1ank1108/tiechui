@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
-use tiechui_plugin_api::{
+use tiechui_module_api::{
     CancellationToken, ToolError,
     protocol::{CheckpointStats, LineStats},
 };
@@ -78,7 +78,7 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 fn private_dir(path: &Path) -> Result<()> {
-    tiechui_plugin_api::private::create_dir_all(path)?;
+    tiechui_module_api::private::create_dir_all(path)?;
     Ok(())
 }
 #[cfg(unix)]
@@ -243,7 +243,7 @@ impl Store {
     fn lock(&self, cancel: &CancellationToken) -> Result<File> {
         private_dir(self.workspace())?;
         // The OS releases this workspace lock after a crash; file leases remain explicit.
-        let file = tiechui_plugin_api::private::open_lock(&self.workspace().join("writer.lock"))?;
+        let file = tiechui_module_api::private::open_lock(&self.workspace().join("writer.lock"))?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             check(cancel)?;
