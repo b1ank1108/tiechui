@@ -3097,6 +3097,15 @@ impl Server {
             Ok(Err(error)) => Some(error),
             Err(error) => Some(error.to_string()),
         };
+        self.finish_pump_exit(thread, &live, error);
+    }
+
+    fn finish_pump_exit(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        live: &Arc<Live>,
+        error: Option<String>,
+    ) {
         live.revoke_bot_credential();
         self.bot_sessions.unregister_session_context(&thread);
         if !live.shutdown.is_cancelled() {
@@ -3104,7 +3113,7 @@ impl Server {
                 let mut sessions = lock(&self.sessions);
                 let same = sessions
                     .get(&thread)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &live));
+                    .is_some_and(|cur| Arc::ptr_eq(cur, live));
                 if same {
                     sessions.remove(&thread);
                     let line = notification_line(
