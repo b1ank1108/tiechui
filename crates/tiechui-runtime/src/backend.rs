@@ -62,6 +62,8 @@ pub fn clamp_child_permission_mode(parent_mode: Option<&str>, requested: Option<
 #[derive(Debug, Clone)]
 pub struct StartParams {
     pub cwd: PathBuf,
+    /// Execution host profile directory (`$TIECHUI_HOME`), used for private `run/` files.
+    pub home: PathBuf,
     /// Output capability from the locked session header.
     pub visuals: Option<tiechui_session::SessionVisuals>,
     /// The model the client asked for, in the runtime's own naming.

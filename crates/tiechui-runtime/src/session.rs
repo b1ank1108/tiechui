@@ -594,6 +594,7 @@ pub async fn open_session(
         .flatten();
     let start_params = StartParams {
         cwd: cwd.clone(),
+        home: config.home.clone(),
         visuals: visuals.clone(),
         model: launch.requested_model.clone(),
         mode: launch.requested_mode.map(str::to_owned),

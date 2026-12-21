@@ -1138,17 +1138,40 @@ async fn builtin_mcp_set_plan_persists_in_the_calling_session_before_replying() 
     let thread = &opened.thread_id.0;
     submit(&mut client, thread, "go", "follow_up").await;
     let (_, approval, _) = next_approval(&mut client).await;
+    let launch_argv = &fixture.launches()[0];
+    let mcp_config_path = std::path::PathBuf::from(arg_after(launch_argv, "--mcp-config").unwrap());
+    assert_eq!(
+        mcp_config_path.parent(),
+        Some(fixture.path("home").join("run").as_path()),
+        "MCP config must live under $TIECHUI_HOME/run: {}",
+        mcp_config_path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mcp_config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
     let config: Value =
-        serde_json::from_str(arg_after(&fixture.launches()[0], "--mcp-config").unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&mcp_config_path).unwrap()).unwrap();
     let mcp = &config["mcpServers"]["tiechui"];
+    let auth_header = mcp["headers"]["Authorization"].as_str().unwrap();
+    let bearer_token = auth_header.strip_prefix("Bearer ").unwrap();
+    assert!(
+        !launch_argv
+            .iter()
+            .any(|arg| arg.contains(bearer_token) || arg.contains("Authorization")),
+        "bearer token must never appear in claude argv: {launch_argv:?}"
+    );
     let http = reqwest::Client::new();
     let set_plan = async |id, arguments: Value| {
         let reply: Value = http
             .post(mcp["url"].as_str().unwrap())
-            .header(
-                "Authorization",
-                mcp["headers"]["Authorization"].as_str().unwrap(),
-            )
+            .header("Authorization", auth_header)
             .json(&json!({
                 "jsonrpc":"2.0","id":id,"method":"tools/call",
                 "params":{"name":"set_plan","arguments":arguments}
@@ -1218,6 +1241,11 @@ async fn builtin_mcp_set_plan_persists_in_the_calling_session_before_replying() 
         if name == tiechui_protocol::PLAN_EVENT && data == view)
     ));
     assert!(client.finish().await.success());
+    assert!(
+        !mcp_config_path.exists(),
+        "MCP config temp file must be removed when session closes: {}",
+        mcp_config_path.display()
+    );
     let mut client = fixture.client();
     let reopened = snapshot(
         client
@@ -5124,4 +5152,125 @@ async fn interrupt_right_after_root_turn_ends_before_derived_turn_opens_still_re
     let after = client.until(is_completed).await;
     assert_eq!(completed_status(&after), TurnStatus::Completed);
     assert_script_followed(&fixture);
+}
+
+fn claude_mcp_files_in(home: &Path) -> Vec<std::path::PathBuf> {
+    let run_dir = home.join("run");
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("claude-mcp-") && name.ends_with(".json"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn builtin_mcp_config_file_is_private_rotated_on_respawn_and_cleaned_up_on_close_or_failure()
+{
+    let fixture = Fixture::new();
+    fixture.script_for_launch(0, handshake());
+    fixture.script_for_launch(1, handshake());
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, Some("rules")).await;
+    let thread = opened.thread_id.0.clone();
+
+    let first_argv = fixture.launches()[0].clone();
+    let first_path = std::path::PathBuf::from(arg_after(&first_argv, "--mcp-config").unwrap());
+    let run_dir = fixture.path("home").join("run");
+    assert_eq!(first_path.parent(), Some(run_dir.as_path()));
+    assert!(first_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&first_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+    let first_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&first_path).unwrap()).unwrap();
+    let token = first_json["mcpServers"]["tiechui"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_owned();
+    assert!(!token.is_empty());
+    assert!(
+        !first_argv.iter().any(|arg| arg.contains(&token)),
+        "token leaked into first launch argv: {first_argv:?}"
+    );
+
+    submit_op(
+        &mut client,
+        &thread,
+        json!({"kind": "run_command", "name": "permissions", "arguments": "auto"}),
+    )
+    .await;
+    client.until(switched_to("auto")).await;
+
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    let second_path = std::path::PathBuf::from(arg_after(&launches[1], "--mcp-config").unwrap());
+    assert_ne!(first_path, second_path);
+    assert!(
+        !first_path.exists(),
+        "previous MCP config file must be cleaned up after respawn"
+    );
+    assert!(second_path.is_file());
+    assert!(
+        !launches[1].iter().any(|arg| arg.contains(&token)),
+        "token leaked into respawned argv: {:?}",
+        launches[1]
+    );
+    let second_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&second_path).unwrap()).unwrap();
+    assert_eq!(
+        second_json["mcpServers"]["tiechui"]["headers"]["Authorization"],
+        first_json["mcpServers"]["tiechui"]["headers"]["Authorization"]
+    );
+
+    let _ = client
+        .ok("session/close", json!({"thread_id": thread}))
+        .await;
+    assert!(
+        !second_path.exists(),
+        "MCP config file must be cleaned up on session/close"
+    );
+    assert!(
+        claude_mcp_files_in(&fixture.path("home")).is_empty(),
+        "unexpected leftover MCP files: {:?}",
+        claude_mcp_files_in(&fixture.path("home"))
+    );
+    assert!(client.finish().await.success());
+
+    let fail_fixture = Fixture::new();
+    fail_fixture.script(vec![json!({"exit": 1})]);
+    let mut fail_client = fail_fixture.client();
+    let err = fail_client
+        .call(
+            "session/open",
+            json!({
+                "cwd": fail_fixture.cwd.to_str().unwrap(),
+                "runtime": "claude"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.is_null(), "expected startup error: {err}");
+    assert!(
+        claude_mcp_files_in(&fail_fixture.path("home")).is_empty(),
+        "failed startup must not leave claude-mcp-*.json behind: {:?}",
+        claude_mcp_files_in(&fail_fixture.path("home"))
+    );
+    assert!(fail_client.finish().await.success());
 }
