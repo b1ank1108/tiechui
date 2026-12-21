@@ -288,6 +288,10 @@ fn publish(
             }
             verify(snapshot, cancel)?;
             if snapshot.identity.is_some() {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "publishing verified staged edit file with preserved ownership and metadata"
+                )]
                 fs::rename(&temporary, &snapshot.target)?;
             } else if let Err(error) = fs::hard_link(&temporary, &snapshot.target) {
                 if !hard_link_unsupported(&error) {
@@ -491,7 +495,6 @@ pub(crate) fn run(
 
 #[cfg(all(test, unix))]
 mod tests {
-    #![allow(clippy::unwrap_used)]
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -506,6 +509,10 @@ mod tests {
             if identity_only {
                 let replacement = directory.path().join("external");
                 fs::write(&replacement, "one").unwrap();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test simulates external atomic file replacement"
+                )]
                 fs::rename(replacement, &path).unwrap();
             } else {
                 fs::write(&path, "external").unwrap();

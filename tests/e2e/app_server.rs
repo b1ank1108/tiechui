@@ -330,17 +330,33 @@ async fn visual_read_rejects_links_special_files_and_a_replaced_root() {
         .await;
     let socket = fixture.root.path().join("socket");
     let _listener = UnixListener::bind(&socket).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves Unix socket into visuals directory"
+    )]
     std::fs::rename(socket, root.join("socket.html")).unwrap();
     client
         .visual_error(&session, "socket.html", "not_file")
         .await;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test swaps visuals root directory with symlink"
+    )]
     std::fs::rename(&root, root.with_file_name("old")).unwrap();
     symlink(&foreign, &root).unwrap();
     client
         .visual_error(&session, "report.html", "invalid_path")
         .await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test swaps symlinked visuals root with foreign directory"
+    )]
     std::fs::rename(&root, root.with_file_name("alias")).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves foreign directory onto visuals root"
+    )]
     std::fs::rename(&foreign, &root).unwrap();
     client
         .visual_error(&session, "report.html", "invalid_path")
@@ -1122,6 +1138,10 @@ models = [
         expected,
         "the rejected batch must be retryable with its original IDs"
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test renames marker file to toggle fake runtime behavior"
+    )]
     std::fs::rename(fixture.cwd.join("refuse"), fixture.cwd.join("allowed")).unwrap();
     sender.send("session/submit", send.clone()).await;
     client.until(completed).await;

@@ -226,6 +226,15 @@ pub struct McpModule {
     _lifetime: Arc<Lifetime>,
 }
 
+struct McpStartOptions<'a> {
+    cwd: &'a Path,
+    project_trusted: bool,
+    cancel: CancellationToken,
+    elicitation: Arc<dyn ElicitationHandler>,
+    home: Option<&'a Path>,
+    tool_cache: cache::ToolCache,
+}
+
 impl McpModule {
     /// Returns immediately; each server initializes independently on the runtime.
     pub fn start(
@@ -258,13 +267,15 @@ impl McpModule {
         let tool_cache = load_tool_cache_sync(home, true);
         Self::start_with_cache(
             definitions,
-            cwd,
-            project_trusted,
-            cancel,
-            elicitation,
-            home,
             network,
-            tool_cache,
+            McpStartOptions {
+                cwd,
+                project_trusted,
+                cancel,
+                elicitation,
+                home,
+                tool_cache,
+            },
         )
     }
 
@@ -280,27 +291,31 @@ impl McpModule {
         let tool_cache = load_tool_cache_async(home, true).await;
         Self::start_with_cache(
             definitions,
+            network,
+            McpStartOptions {
+                cwd,
+                project_trusted,
+                cancel,
+                elicitation,
+                home,
+                tool_cache,
+            },
+        )
+    }
+
+    fn start_with_cache(
+        definitions: Vec<McpServerDefinition>,
+        network: NetworkConfig,
+        options: McpStartOptions<'_>,
+    ) -> Self {
+        let McpStartOptions {
             cwd,
             project_trusted,
             cancel,
             elicitation,
             home,
-            network,
             tool_cache,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_cache(
-        definitions: Vec<McpServerDefinition>,
-        cwd: &Path,
-        project_trusted: bool,
-        cancel: CancellationToken,
-        elicitation: Arc<dyn ElicitationHandler>,
-        home: Option<&Path>,
-        network: NetworkConfig,
-        tool_cache: cache::ToolCache,
-    ) -> Self {
+        } = options;
         let cancel = cancel.child_token();
         let inner = Arc::new(Inner {
             servers: RwLock::default(),
@@ -331,7 +346,6 @@ impl McpModule {
         module
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn from_config(
         config: &ModuleConfig,
         cwd: &Path,
@@ -344,17 +358,18 @@ impl McpModule {
         let tool_cache = load_tool_cache_sync(home, true);
         Self::from_config_with_cache(
             config,
-            cwd,
             project,
-            trusted,
-            cancel,
-            elicitation,
-            home,
-            tool_cache,
+            McpStartOptions {
+                cwd,
+                project_trusted: trusted,
+                cancel,
+                elicitation,
+                home,
+                tool_cache,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn from_config_async(
         config: &ModuleConfig,
         cwd: &Path,
@@ -367,17 +382,18 @@ impl McpModule {
         let tool_cache = load_tool_cache_async(home, true).await;
         Self::from_config_with_cache(
             config,
-            cwd,
             project,
-            trusted,
-            cancel,
-            elicitation,
-            home,
-            tool_cache,
+            McpStartOptions {
+                cwd,
+                project_trusted: trusted,
+                cancel,
+                elicitation,
+                home,
+                tool_cache,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn from_config_live(
         config: &ModuleConfig,
         cwd: &Path,
@@ -389,38 +405,25 @@ impl McpModule {
     ) -> Self {
         Self::from_config_with_cache(
             config,
-            cwd,
             project,
-            trusted,
-            cancel,
-            elicitation,
-            home,
-            cache::ToolCache::default(),
+            McpStartOptions {
+                cwd,
+                project_trusted: trusted,
+                cancel,
+                elicitation,
+                home,
+                tool_cache: cache::ToolCache::default(),
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn from_config_with_cache(
         config: &ModuleConfig,
-        cwd: &Path,
         project: Option<&Path>,
-        trusted: bool,
-        cancel: CancellationToken,
-        elicitation: Arc<dyn ElicitationHandler>,
-        home: Option<&Path>,
-        tool_cache: cache::ToolCache,
+        options: McpStartOptions<'_>,
     ) -> Self {
         let definitions = collect_definitions(config, project);
-        Self::start_with_cache(
-            definitions,
-            cwd,
-            trusted,
-            cancel,
-            elicitation,
-            home,
-            config.network.clone(),
-            tool_cache,
-        )
+        Self::start_with_cache(definitions, config.network.clone(), options)
     }
 
     pub fn has_starting(&self) -> bool {

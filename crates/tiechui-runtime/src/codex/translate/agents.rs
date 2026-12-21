@@ -888,7 +888,6 @@ impl Translator {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::process::Stdio;
     use std::sync::Arc;

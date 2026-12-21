@@ -476,6 +476,10 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
 
     copy_tree_preserving_modes(&old_home, &new_home);
     let moved_away = temp.path().join("old-home-gone");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves old home directory away before running relocate"
+    )]
     fs::rename(&old_home, &moved_away).unwrap();
 
     let out = run_chui_relocate(&new_home, &old_home, false);

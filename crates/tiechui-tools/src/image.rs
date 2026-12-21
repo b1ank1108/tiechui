@@ -1237,7 +1237,6 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), ImageError> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

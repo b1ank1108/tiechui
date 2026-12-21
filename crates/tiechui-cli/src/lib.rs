@@ -9,6 +9,7 @@ mod exec;
 mod home;
 mod hooks;
 mod interactive;
+mod loopback;
 mod mcp;
 mod plan;
 mod prepare;

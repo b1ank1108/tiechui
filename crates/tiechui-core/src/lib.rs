@@ -21,8 +21,12 @@ mod tool_window;
 mod turn;
 mod validation;
 
-pub use actors::child_turns;
+pub use actors::{
+    ChildProgress, child_turns, deliver_child_event, drain_child_steers, next_child_steer,
+    send_child_input,
+};
 pub use interactions::{Inbox, Interactions};
+pub use notification_history::build_notification_turn;
 pub use retry::{BoundedRetry, RetryPolicy};
 pub use state::{
     EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,

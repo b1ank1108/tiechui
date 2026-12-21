@@ -59,6 +59,42 @@ pub(super) fn handles(method: &str) -> bool {
         .any(|group| method.starts_with(group))
 }
 
+pub(super) fn respond_terminal_attach(
+    server: &Arc<Server>,
+    client_id: u64,
+    out: &super::ClientOut,
+    id: Id,
+    params: Value,
+) {
+    let parsed: TerminalParams = match parse(params) {
+        Ok(p) => p,
+        Err(error) => {
+            server.respond(client_id, out, id, Err(error));
+            return;
+        }
+    };
+    let mut reply_id = Some(id);
+    let outcome = server.workspace.attach_terminal_since_with(
+        &parsed.id,
+        parsed.resume_token.as_deref(),
+        parsed.since_seq,
+        |attached| {
+            reply_id
+                .take()
+                .is_none_or(|id| super::enqueue_reply(out, id, value(attached)))
+        },
+    );
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => server.remove_client(client_id),
+        Err(error) => {
+            if let Some(id) = reply_id.take() {
+                server.respond(client_id, out, id, Err(internal(error.0)));
+            }
+        }
+    }
+}
+
 pub(super) async fn dispatch(
     server: &Arc<Server>,
     client_id: u64,
@@ -116,6 +152,9 @@ pub(super) async fn dispatch(
         notify_bot_file_written(server, &bot_root, &bot_path);
         return Ok(reply);
     }
+    if method == "git/run" {
+        return dispatch_git_run(server, params).await;
+    }
     let worker = server.clone();
     let method_owned = method.to_owned();
     let reply =
@@ -126,6 +165,33 @@ pub(super) async fn dispatch(
         server.prune_worktree_cleanup_cache();
     }
     Ok(reply)
+}
+
+async fn dispatch_git_run(server: &Arc<Server>, params: Value) -> Reply {
+    let p: GitRunParams = parse(params)?;
+    let needs_gate = matches!(
+        p.op,
+        GitOp::Checkout { .. }
+            | GitOp::CheckoutCommit { .. }
+            | GitOp::CherryPick { .. }
+            | GitOp::Revert { .. }
+    );
+    let _gate = if needs_gate {
+        Some(server.checkout_gate.write().await)
+    } else {
+        None
+    };
+    let worker = server.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let env = git_env(&worker.home);
+        ws::run_with_checkout_check(&ws::root(&p.root)?, &p.op, &env, |root| {
+            check_checkout_sessions(&worker, root)
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| internal(error.0))?;
+    value(GitRunResult { output })
 }
 
 async fn dispatch_search(
@@ -292,12 +358,16 @@ pub(super) fn git_env(home: &Path) -> BTreeMap<String, String> {
 
 fn check_checkout_sessions(server: &Server, root: &Path) -> ws::Result<()> {
     let sessions: Vec<_> = lock(&server.sessions).values().cloned().collect();
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let worktrees = ws::WorktreeRegistrySnapshot::load(&server.home);
     for live in sessions {
         if !ws::is_path_within(&live.cwd, root) {
             continue;
         }
-        if let Some(wt) = ws::session_worktree(&server.home, &live.cwd)
-            && !ws::is_path_within(root, Path::new(&wt.path))
+        if let Some(wt_path) = worktrees.worktree_path_for_cwd(&live.cwd)
+            && !ws::is_path_within(root, wt_path)
         {
             continue;
         }
@@ -366,19 +436,10 @@ fn handle(server: &Server, client_id: u64, method: &str, params: Value) -> Reply
         "git/pr" => call(params, |p: RootParams| {
             ws::pull_request_with_env(&ws::root(&p.root)?, &git_env(home))
         }),
-        "git/run" => call(params, |p: GitRunParams| {
-            ws::run_with_checkout_check(&ws::root(&p.root)?, &p.op, &git_env(home), |root| {
-                check_checkout_sessions(server, root)
-            })
-            .map(|output| GitRunResult { output })
-        }),
         _ if method.starts_with("worktree/") => handle_worktree(home, method, params),
         "terminal/shells" => value(workspace.terminal_shells()),
         "terminal/create" => call(params, |p: TerminalCreateParams| {
             workspace.create_terminal(p)
-        }),
-        "terminal/attach" => call(params, |p: TerminalParams| {
-            workspace.attach_terminal_since(&p.id, p.resume_token.as_deref(), p.since_seq)
         }),
         "terminal/write" => call(params, |p: TerminalWriteParams| {
             workspace.write_terminal(&p.id, &p.data)
@@ -450,5 +511,154 @@ fn handle_worktree(home: &Path, method: &str, params: Value) -> Reply {
             ws::remove_worktree_with_env(home, &ws::root(&p.path)?, p.force, &git_env(home))
         }),
         _ => Err(super::failure(-32601, format!("unknown method {method}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn assert_frame_order_around_attach(frames: &[Value], idx: usize, attached: &TerminalAttached) {
+        for before in &frames[..idx] {
+            match before.get("method").and_then(Value::as_str) {
+                Some("terminal/output") => {
+                    let seq = before["params"]["seq"].as_u64().unwrap();
+                    assert!(
+                        seq <= attached.seq,
+                        "output seq {seq} preceded attach reply seq {}",
+                        attached.seq
+                    );
+                }
+                Some("terminal/exit") => {
+                    assert!(
+                        attached.exit.is_some(),
+                        "terminal/exit preceded attach reply with exit=None"
+                    );
+                }
+                _ => {}
+            }
+        }
+        for after in &frames[idx + 1..] {
+            if after.get("method").and_then(Value::as_str) == Some("terminal/output") {
+                let seq = after["params"]["seq"].as_u64().unwrap();
+                assert!(
+                    seq > attached.seq,
+                    "stale output seq {seq} <= attach reply seq {} arrived after reply",
+                    attached.seq
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_attach_reply_is_ordered_with_live_output_and_exit_broadcasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let server = Server::new(home);
+        let (client_id, out, mut rx) = server.add_client();
+
+        server
+            .workspace
+            .create_terminal(TerminalCreateParams {
+                id: "t-order".into(),
+                cwd: work.to_string_lossy().into_owned(),
+                cols: 80,
+                rows: 24,
+                env: None,
+            })
+            .unwrap();
+
+        #[cfg(unix)]
+        let script = concat!(
+            "printf '\\033[6n\\033[31mRED\\033[0m\\n'; ",
+            "i=0; while [ $i -lt 40 ]; do printf 'burst-%02d\\n' $i; i=$((i+1)); done; ",
+            "exit 0\n"
+        );
+        #[cfg(windows)]
+        let script = "for /L %i in (1,1,40) do @echo burst-%i\r\nexit 0\r\n";
+
+        server.workspace.write_terminal("t-order", script).unwrap();
+
+        let mut frames = Vec::<Value>::new();
+        let mut saw_exit = false;
+        let mut next_id = 1_i64;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !saw_exit && Instant::now() < deadline {
+            respond_terminal_attach(
+                &server,
+                client_id,
+                &out,
+                Id::Number(next_id),
+                json!({ "id": "t-order" }),
+            );
+            next_id += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            while let Some(line) = rx.try_recv() {
+                let parsed: Value = serde_json::from_str(&line).unwrap();
+                if parsed.get("method").and_then(Value::as_str) == Some("terminal/exit") {
+                    saw_exit = true;
+                }
+                frames.push(parsed);
+            }
+        }
+        assert!(saw_exit, "terminal should exit within timeout");
+
+        let final_id = next_id;
+        respond_terminal_attach(
+            &server,
+            client_id,
+            &out,
+            Id::Number(final_id),
+            json!({ "id": "t-order" }),
+        );
+        while let Some(line) = rx.try_recv() {
+            frames.push(serde_json::from_str(&line).unwrap());
+        }
+
+        let mut reply_count = 0usize;
+        let mut final_buffer = String::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            let Some(result) = frame.get("result") else {
+                continue;
+            };
+            reply_count += 1;
+            let attached: TerminalAttached = serde_json::from_value(result.clone()).unwrap();
+            if frame.get("id").and_then(Value::as_i64) == Some(final_id) {
+                final_buffer = attached.buffer.clone();
+            }
+            assert_frame_order_around_attach(&frames, idx, &attached);
+        }
+        assert!(reply_count >= 2, "expected multiple attach replies");
+        #[cfg(unix)]
+        {
+            let live_stream: String = frames
+                .iter()
+                .filter(|f| f.get("method").and_then(Value::as_str) == Some("terminal/output"))
+                .filter_map(|f| f["params"]["data"].as_str())
+                .collect();
+            assert!(
+                live_stream.contains("\x1b[6n"),
+                "live terminal/output must pass device queries through untouched"
+            );
+            assert!(
+                !final_buffer.contains("\x1b[6n"),
+                "device query leaked into replay buffer: {final_buffer:?}"
+            );
+            assert!(
+                final_buffer.contains("\x1b[31mRED\x1b[0m"),
+                "SGR sequence missing from replay buffer: {final_buffer:?}"
+            );
+        }
+
+        server.workspace.kill_terminal("t-order");
+        server.shutdown.cancel();
     }
 }

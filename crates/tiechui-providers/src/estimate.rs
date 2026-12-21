@@ -202,7 +202,6 @@ pub(crate) fn clamp(request: &ModelRequest, window: u64, output: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use image::{ImageBuffer, ImageFormat, Rgb};
     use tiechui_model::{Role, ToolResult};

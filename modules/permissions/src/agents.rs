@@ -20,11 +20,16 @@ fn declared_name(path: &Path) -> Option<String> {
     let doc = frontmatter_doc(&text).ok()??;
     doc.as_mapping_get("name")
         .and_then(YamlOwned::as_str)
+        .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
 }
 
 pub(super) fn find_in_dir(directory: &Path, target: &str) -> Option<PathBuf> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
     let entries = std::fs::read_dir(directory).ok()?;
     let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     paths.sort();

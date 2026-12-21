@@ -162,18 +162,7 @@ impl State {
                             "incomplete or duplicate tool-call identity",
                         ));
                     }
-                    let arguments: Value = if fragments.is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(fragments).map_err(|_| {
-                            ProviderError::stream("invalid completed tool-call JSON")
-                        })?
-                    };
-                    if !arguments.is_object() {
-                        return Err(ProviderError::stream(
-                            "tool-call arguments must be an object",
-                        ));
-                    }
+                    let arguments = crate::transport::parse_tool_call_arguments(fragments)?;
                     Content::ToolCall(ToolCall {
                         arguments,
                         ..call.clone()

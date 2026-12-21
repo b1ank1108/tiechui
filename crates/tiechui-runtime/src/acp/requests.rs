@@ -9,7 +9,10 @@ const OTHER_SUFFIXES: [&str; 3] = ["__other", "_other", "_custom"];
 const RECOMMENDED_TAG: &[u8] = b"(recommended)";
 
 pub enum Responder {
-    Permission(Vec<PermissionOptionWire>),
+    Permission {
+        options: Vec<PermissionOptionWire>,
+        allow_session: bool,
+    },
     Elicitation(Value),
     Custom(Box<dyn FnOnce(&ApprovalDecision) -> Value + Send>),
 }
@@ -17,7 +20,10 @@ pub enum Responder {
 impl Responder {
     pub fn into_response(self, decision: &ApprovalDecision) -> Value {
         match self {
-            Self::Permission(options) => permission_response(&options, decision),
+            Self::Permission {
+                options,
+                allow_session,
+            } => permission_response(&options, decision, allow_session),
             Self::Elicitation(schema) => elicitation_response(&schema, decision),
             Self::Custom(respond) => respond(decision),
         }
@@ -47,12 +53,12 @@ pub fn build_permission_approval(
     let (tool, arguments) = normalized_call(&state);
     let has_session_grant = parsed.options.iter().any(|opt| opt.kind == "allow_always");
     let (surface, values, preview) = permission_subject(&tool, &arguments, &state);
-    let session_patterns = if has_session_grant
+    let allow_session = has_session_grant
         && (surface != "command"
             || values
                 .iter()
-                .all(|cmd| crate::is_safe_for_session_allow(cmd)))
-    {
+                .all(|cmd| tiechui_module_permissions::is_safe_for_session_allow(cmd)));
+    let session_patterns = if allow_session {
         values.clone()
     } else {
         Vec::new()
@@ -70,7 +76,14 @@ pub fn build_permission_approval(
         preview,
         reason: None,
     };
-    Some((state, request, Responder::Permission(parsed.options)))
+    Some((
+        state,
+        request,
+        Responder::Permission {
+            options: parsed.options,
+            allow_session,
+        },
+    ))
 }
 
 fn permission_subject(
@@ -109,14 +122,19 @@ fn pick_option<'a>(options: &'a [PermissionOptionWire], kinds: &[&str]) -> Optio
     })
 }
 
-pub fn permission_response(options: &[PermissionOptionWire], decision: &ApprovalDecision) -> Value {
+pub fn permission_response(
+    options: &[PermissionOptionWire],
+    decision: &ApprovalDecision,
+    allow_session: bool,
+) -> Value {
     let chosen = match decision {
         ApprovalDecision::AllowOnce | ApprovalDecision::Accept { .. } => {
             pick_option(options, &["allow_once"])
         }
-        ApprovalDecision::AllowSession { .. } => {
+        ApprovalDecision::AllowSession { .. } if allow_session => {
             pick_option(options, &["allow_always", "allow_once"])
         }
+        ApprovalDecision::AllowSession { .. } => pick_option(options, &["allow_once"]),
         ApprovalDecision::Deny { .. } | ApprovalDecision::Decline => {
             pick_option(options, &["reject_once", "reject_always"])
         }
@@ -567,7 +585,6 @@ fn apply_question_field(out: &mut Map<String, Value>, field: &FormQuestionField,
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -599,7 +616,7 @@ mod tests {
             option("no", "reject_once"),
         ];
         assert_eq!(
-            permission_response(&always_only, &ApprovalDecision::AllowOnce),
+            permission_response(&always_only, &ApprovalDecision::AllowOnce, true),
             json!({ "outcome": { "outcome": "cancelled" } })
         );
         let both = [
@@ -607,34 +624,77 @@ mod tests {
             option("always", "allow_always"),
         ];
         assert_eq!(
-            permission_response(&both, &ApprovalDecision::AllowOnce),
+            permission_response(&both, &ApprovalDecision::AllowOnce, true),
             json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
+        );
+        assert_eq!(
+            permission_response(
+                &both,
+                &ApprovalDecision::AllowSession {
+                    both_directions: false
+                },
+                false,
+            ),
+            json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
+        );
+        assert_eq!(
+            permission_response(
+                &always_only,
+                &ApprovalDecision::AllowSession {
+                    both_directions: false
+                },
+                false,
+            ),
+            json!({ "outcome": { "outcome": "cancelled" } })
         );
     }
 
     #[test]
     fn unsafe_bash_command_clears_acp_session_patterns() {
         let dialect = crate::agy::AgyDialect::default();
-        let risky = json!({
-            "toolCall": {
-                "toolCallId": "tc1",
-                "title": "Run command",
-                "kind": "execute",
-                "rawInput": { "command": "git status && echo SHOULD_NOT_ARRIVE" }
-            },
-            "options": [
-                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
-                { "optionId": "always", "name": "Always", "kind": "allow_always" }
-            ]
-        });
-        let (_, approval, _) = build_permission_approval(&risky, None, &dialect).unwrap();
-        let ApprovalRequest::Permission {
-            session_patterns, ..
-        } = approval
-        else {
-            panic!("expected permission");
+        let allow_session = ApprovalDecision::AllowSession {
+            both_directions: false,
         };
-        assert!(session_patterns.is_empty());
+        for cmd in [
+            "git status && echo SHOULD_NOT_ARRIVE",
+            "sudo -u root sh -c 'id'",
+            "env -u X bash -c 'id'",
+            "bash -ec 'id'",
+            "python3.12 -c 'import os'",
+            "node -p '1+1'",
+            "'sh' -c 'id'",
+            "sh < x.sh",
+        ] {
+            let risky = json!({
+                "toolCall": {
+                    "toolCallId": "tc1",
+                    "title": "Run command",
+                    "kind": "execute",
+                    "rawInput": { "command": cmd }
+                },
+                "options": [
+                    { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "always", "name": "Always", "kind": "allow_always" }
+                ]
+            });
+            let (_, approval, responder) =
+                build_permission_approval(&risky, None, &dialect).unwrap();
+            let ApprovalRequest::Permission {
+                session_patterns, ..
+            } = approval
+            else {
+                panic!("expected permission");
+            };
+            assert!(
+                session_patterns.is_empty(),
+                "expected empty session_patterns for {cmd}"
+            );
+            assert_eq!(
+                responder.into_response(&allow_session),
+                json!({ "outcome": { "outcome": "selected", "optionId": "once" } }),
+                "AllowSession must not select allow_always for {cmd}"
+            );
+        }
 
         let safe = json!({
             "toolCall": {
@@ -648,7 +708,7 @@ mod tests {
                 { "optionId": "always", "name": "Always", "kind": "allow_always" }
             ]
         });
-        let (_, approval, _) = build_permission_approval(&safe, None, &dialect).unwrap();
+        let (_, approval, responder) = build_permission_approval(&safe, None, &dialect).unwrap();
         let ApprovalRequest::Permission {
             session_patterns, ..
         } = approval
@@ -656,5 +716,9 @@ mod tests {
             panic!("expected permission");
         };
         assert_eq!(session_patterns, vec!["git status"]);
+        assert_eq!(
+            responder.into_response(&allow_session),
+            json!({ "outcome": { "outcome": "selected", "optionId": "always" } })
+        );
     }
 }

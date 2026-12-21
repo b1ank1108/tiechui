@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1217,21 +1215,23 @@ async fn verify_failed_reopen_after_peer_close(
 
     let server_bg = server.clone();
     let path = live.path.clone();
+    let client_b_id = client_b.client_id();
     let open_fail = tokio::spawn(async move {
-        server_bg
-            .open_snapshot(
-                2,
-                "session/open",
-                json!({ "path": path, "model": "alpha/m1" }),
-            )
-            .await
+        let params: tiechui_protocol::app::SessionOpenParams =
+            serde_json::from_value(json!({ "path": path, "model": "alpha/m1" })).unwrap();
+        server_bg.open_session_snapshot(client_b_id, params).await
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(lock(&live.clients).holders.len(), 2);
     let _: Value = client_a
         .call_ok("session/close", json!({ "thread_id": thread }))
         .await;
+    assert!(
+        !live.shutdown.is_cancelled(),
+        "live session stays open while client_b reopen holds a lease"
+    );
     drop(sub_rx);
-    assert!(open_fail.await.unwrap().0.is_err());
+    assert!(open_fail.await.unwrap().is_err());
     assert!(live.shutdown.is_cancelled());
     assert!(!lock(&server.sessions).contains_key(&thread));
 
@@ -1246,7 +1246,6 @@ async fn verify_failed_reopen_after_peer_close(
     ));
     let dead_reply: Value = serde_json::from_str(&dead_rx.recv().await.unwrap()).unwrap();
     assert_eq!(dead_reply["error"]["code"], -32602);
-    let _ = client_b;
 }
 
 #[cfg(feature = "workspace")]
@@ -1408,5 +1407,80 @@ mod git_checkout {
         ));
         refused(&mut client, cwd, "回合运行中").await;
         client.call_ok::<Value>("git/run", checkout(&repo)).await;
+    }
+
+    #[tokio::test]
+    async fn cherry_pick_and_revert_refuse_active_sessions_and_gate_turn_start() {
+        let (_dir, repo, mut client) = setup();
+        // Add a commit on `release/v1` so we have a valid non-merge commit to cherry-pick / revert.
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run_git(&["switch", "release/v1"]);
+        std::fs::write(repo.join("picked.txt"), "picked\n").unwrap();
+        run_git(&["add", "picked.txt"]);
+        run_git(&["commit", "-q", "-m", "picked commit"]);
+        let pick_hash = run_git(&["rev-parse", "HEAD"]).trim().to_owned();
+        run_git(&["switch", "main"]);
+
+        let (thread, live, mut sub_rx) = insert_started_live(&client.server_clone(), &repo, "cp");
+        lock(&live.projection).apply(&make_event(
+            &thread,
+            1,
+            EventKind::TurnStarted {
+                turn: make_turn("one", TurnStatus::InProgress),
+            },
+        ));
+        for op in [
+            json!({"kind": "cherry_pick", "hash": pick_hash}),
+            json!({"kind": "revert", "hash": pick_hash}),
+        ] {
+            let err = client
+                .call("git/run", json!({"root": repo, "op": op}))
+                .await
+                .unwrap_err();
+            assert_eq!(err["message"], "回合运行中，无法切换分支");
+        }
+        lock(&live.projection).apply(&make_event(
+            &thread,
+            1,
+            EventKind::TurnCompleted {
+                turn: make_turn("one", TurnStatus::Completed),
+            },
+        ));
+
+        // Shared gate: holding the checkout write lock delays turn-starting submissions until released.
+        let server = client.server_clone();
+        let write_guard = server.checkout_gate.write().await;
+        let submit_server = server.clone();
+        let submit_thread = thread.clone();
+        let submit_task = tokio::spawn(async move {
+            submit_server
+                .submit(
+                    &submit_thread,
+                    Op::UserInput {
+                        content: vec![tiechui_protocol::InputContent::Text {
+                            text: "hello".into(),
+                        }],
+                        delivery: tiechui_protocol::InputDelivery::FollowUp,
+                        client_id: None,
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            sub_rx.try_recv().is_err(),
+            "turn submission must wait while checkout gate is held"
+        );
+        drop(write_guard);
+        assert!(sub_rx.recv().await.is_some());
+        submit_task.await.unwrap().unwrap();
     }
 }

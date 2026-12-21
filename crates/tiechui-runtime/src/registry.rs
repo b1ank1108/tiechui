@@ -370,7 +370,6 @@ async fn read_bounded_stdout(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

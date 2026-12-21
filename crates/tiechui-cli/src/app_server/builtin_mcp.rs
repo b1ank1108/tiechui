@@ -11,14 +11,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiechui_module_subagents::child_session_path;
 use tiechui_plugin_api::Tool;
@@ -36,9 +36,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::bot_sessions::{constant_time_eq, generate_secret_token};
 use super::{Server, lock};
 use crate::bot::{BotSessionAction, BotSessionHost as _, group_cli};
+use crate::loopback::{constant_time_eq, generate_secret_token};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
 
@@ -47,6 +47,7 @@ const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_PARALLEL_TASKS: usize = 8;
 const MAX_CONCURRENT_TASKS: usize = 8;
 const PREVIEW_BYTES: usize = 50 * 1024;
+const STREAM_BROADCAST_INTERVAL: Duration = Duration::from_millis(100);
 
 fn now_ms_i64() -> i64 {
     SystemTime::now()
@@ -103,22 +104,87 @@ struct PendingExtApproval {
     responder: oneshot::Sender<ApprovalDecision>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ChildMeta {
+    cwd: PathBuf,
+    permission_mode: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct PersistedExternalRecords {
+    records: Vec<AgentDispatch>,
+    #[serde(default)]
+    child_meta: HashMap<String, ChildMeta>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredExternalState {
+    Structured(PersistedExternalRecords),
+    Legacy(Vec<AgentDispatch>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitUrgency {
+    Throttled,
+    Immediate,
+}
+
+struct DiskFlushWait {
+    target_seq: u64,
+    rx: watch::Receiver<u64>,
+}
+
+impl DiskFlushWait {
+    async fn wait(mut self) {
+        while *self.rx.borrow_and_update() < self.target_seq {
+            if self.rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct ViewPublishPlan {
+    view: SubagentsView,
+    wait: Option<DiskFlushWait>,
+    sync_snapshot: Option<PersistedExternalRecords>,
+}
+
 struct ParentSubagents {
     records: Vec<AgentDispatch>,
+    child_meta: HashMap<String, ChildMeta>,
     next_seq: u64,
     active: HashMap<String, ActiveExtChild>,
     pending_approvals: HashMap<ApprovalId, PendingExtApproval>,
     slots: Arc<Semaphore>,
+    view_dirty: bool,
+    last_broadcast: Option<Instant>,
+    flush_gen: u64,
+    flush_task: Option<JoinHandle<()>>,
+    disk_dirty: bool,
+    disk_flushing: bool,
+    disk_seq: u64,
+    disk_flushed: watch::Sender<u64>,
 }
 
 impl Default for ParentSubagents {
     fn default() -> Self {
         Self {
             records: Vec::new(),
+            child_meta: HashMap::new(),
             next_seq: 0,
             active: HashMap::new(),
             pending_approvals: HashMap::new(),
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
+            view_dirty: false,
+            last_broadcast: None,
+            flush_gen: 0,
+            flush_task: None,
+            disk_dirty: false,
+            disk_flushing: false,
+            disk_seq: 0,
+            disk_flushed: watch::channel(0).0,
         }
     }
 }
@@ -132,22 +198,44 @@ impl ParentSubagents {
         }
     }
 
-    fn allocate_id(&mut self, home: &Path, thread_id: &str) -> String {
+    fn persisted_snapshot(&self) -> PersistedExternalRecords {
+        PersistedExternalRecords {
+            records: self.records.clone(),
+            child_meta: self.child_meta.clone(),
+        }
+    }
+
+    fn allocate_id(&mut self) -> String {
         loop {
             self.next_seq += 1;
             let id = format!("ag{}", self.next_seq);
-            let exists_on_disk = child_session_path(home, thread_id, &id)
-                .ok()
-                .flatten()
-                .is_some_and(|p| p.exists());
             let exists_in_records = self
                 .records
                 .iter()
                 .any(|r| r.tasks.iter().any(|t| t.id == id));
-            if !exists_on_disk && !exists_in_records {
+            if !exists_in_records {
                 return id;
             }
         }
+    }
+
+    fn converge_dangling_tasks(&mut self) -> bool {
+        let mut converged = false;
+        for record in &mut self.records {
+            for task in &mut record.tasks {
+                if let Some(num) = parse_agent_seq(&task.id) {
+                    self.next_seq = self.next_seq.max(num);
+                }
+                if task.state.active() && !self.active.contains_key(&task.id) {
+                    task.state = AgentState::Cancelled;
+                    if task.diagnostic.is_none() {
+                        task.diagnostic = Some("Interrupted before record settlement".into());
+                    }
+                    converged = true;
+                }
+            }
+        }
+        converged
     }
 
     fn find_latest_task(&self, id_or_name: &str) -> Option<(usize, usize, &AgentTask)> {
@@ -241,6 +329,17 @@ fn format_summary_line(task: &AgentTask) -> String {
     )
 }
 
+#[cfg(test)]
+type TestChildOpener = Arc<
+    dyn Fn(
+            &ChildLaunchSpec,
+            PathBuf,
+            CancellationToken,
+        ) -> Result<(tiechui_core::SessionHandle, ThreadId), String>
+        + Send
+        + Sync,
+>;
+
 pub(super) struct BuiltinMcpHub {
     home: PathBuf,
     server: Weak<Server>,
@@ -251,6 +350,9 @@ pub(super) struct BuiltinMcpHub {
     subagents: Mutex<HashMap<ThreadId, ParentSubagents>>,
     next_lease: AtomicU64,
     next_approval: AtomicU64,
+    next_dispatch: AtomicU64,
+    #[cfg(test)]
+    test_child_opener: Mutex<Option<TestChildOpener>>,
 }
 
 impl BuiltinMcpHub {
@@ -265,6 +367,9 @@ impl BuiltinMcpHub {
             subagents: Mutex::default(),
             next_lease: AtomicU64::new(1),
             next_approval: AtomicU64::new(1),
+            next_dispatch: AtomicU64::new(1),
+            #[cfg(test)]
+            test_child_opener: Mutex::new(None),
         })
     }
 
@@ -276,6 +381,9 @@ impl BuiltinMcpHub {
         lock(&self.leases).clear();
         let mut all = lock(&self.subagents);
         for parent in all.values_mut() {
+            if let Some(task) = parent.flush_task.take() {
+                task.abort();
+            }
             for (_, child) in parent.active.drain() {
                 child.cancel.cancel();
             }
@@ -389,16 +497,26 @@ impl BuiltinMcpHub {
     }
 
     fn release_lease(&self, thread_id: &ThreadId, lease_id: u64) {
-        let mut leases = lock(&self.leases);
-        if leases
-            .get(thread_id)
-            .is_some_and(|l| l.lease_id == lease_id)
-        {
-            leases.remove(thread_id);
+        let released = {
+            let mut leases = lock(&self.leases);
+            if leases
+                .get(thread_id)
+                .is_some_and(|l| l.lease_id == lease_id)
+            {
+                leases.remove(thread_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !released {
+            return;
         }
-        drop(leases);
         let mut subagents = lock(&self.subagents);
-        if let Some(parent) = subagents.get_mut(thread_id) {
+        if let Some(mut parent) = subagents.remove(thread_id) {
+            if let Some(task) = parent.flush_task.take() {
+                task.abort();
+            }
             for (_, child) in parent.active.drain() {
                 child.cancel.cancel();
             }
@@ -443,39 +561,66 @@ impl BuiltinMcpHub {
         (!parent.active.is_empty()).then_some(tiechui_protocol::IdleCompactionSkip::BackgroundWork)
     }
 
-    pub(super) fn hydrate_session(&self, thread_id: &ThreadId) {
+    pub(super) async fn hydrate_session(&self, thread_id: &ThreadId) {
         let Some(server) = self.server.upgrade() else {
             return;
         };
-        let records = load_external_records(&self.home, &thread_id.0);
-        if !records.is_empty() {
-            let view = {
-                let mut map = lock(&self.subagents);
-                let parent = map.entry(thread_id.clone()).or_default();
-                if parent.records.is_empty() {
-                    let mut max_seq = 0u64;
-                    for r in &records {
-                        for t in &r.tasks {
-                            if let Some(num) =
-                                t.id.strip_prefix("ag").and_then(|s| s.parse::<u64>().ok())
-                            {
-                                max_seq = max_seq.max(num);
-                            }
-                        }
-                    }
-                    parent.records = records;
-                    parent.next_seq = parent.next_seq.max(max_seq);
-                }
-                parent.view()
-            };
-            server.emit_synthetic_event(
-                thread_id,
-                EventKind::Extension {
-                    name: SUBAGENTS_EVENT.into(),
-                    data: json!(view),
-                },
-            );
+        let home = self.home.clone();
+        let tid = thread_id.0.clone();
+        let Ok((loaded, max_disk_seq)) = tokio::task::spawn_blocking(move || {
+            let state = load_external_records(&home, &tid);
+            let disk_seq = max_disk_agent_seq(&home, &tid);
+            (state, disk_seq)
+        })
+        .await
+        else {
+            return;
+        };
+        let Some((view, disk_wait)) = self.merge_hydrated_state(thread_id, loaded, max_disk_seq)
+        else {
+            return;
+        };
+        server.emit_synthetic_event(
+            thread_id,
+            EventKind::Extension {
+                name: SUBAGENTS_EVENT.into(),
+                data: json!(view),
+            },
+        );
+        if let Some(wait) = disk_wait {
+            wait.wait().await;
         }
+    }
+
+    fn merge_hydrated_state(
+        &self,
+        thread_id: &ThreadId,
+        loaded: PersistedExternalRecords,
+        max_disk_seq: u64,
+    ) -> Option<(SubagentsView, Option<DiskFlushWait>)> {
+        let mut map = lock(&self.subagents);
+        if loaded.records.is_empty() && !map.contains_key(thread_id) {
+            return None;
+        }
+        let parent = map.entry(thread_id.clone()).or_default();
+        parent.next_seq = parent.next_seq.max(max_disk_seq);
+        if parent.records.is_empty() && !loaded.records.is_empty() {
+            parent.records = loaded.records;
+        }
+        for (agent_id, meta) in loaded.child_meta {
+            parent.child_meta.entry(agent_id).or_insert(meta);
+        }
+        let converged = parent.converge_dangling_tasks();
+        if parent.records.is_empty() {
+            if parent.active.is_empty() && parent.pending_approvals.is_empty() {
+                map.remove(thread_id);
+            }
+            return None;
+        }
+        let wait = converged
+            .then(|| self.schedule_disk_flush(thread_id, parent).0)
+            .flatten();
+        Some((parent.view(), wait))
     }
 
     pub(super) fn try_answer_approval(
@@ -539,7 +684,7 @@ impl BuiltinMcpHub {
         let (tx, rx) = oneshot::channel();
         {
             let mut map = lock(&self.subagents);
-            let parent = map.entry(thread_id.clone()).or_default();
+            let parent = map.get_mut(thread_id)?;
             parent.pending_approvals.insert(
                 approval_id.clone(),
                 PendingExtApproval {
@@ -557,6 +702,23 @@ impl BuiltinMcpHub {
             },
         );
         Some((approval_id, rx))
+    }
+
+    fn retract_pending_approval(&self, thread_id: &ThreadId, approval_id: &ApprovalId) {
+        let removed = {
+            let mut map = lock(&self.subagents);
+            map.get_mut(thread_id)
+                .and_then(|parent| parent.pending_approvals.remove(approval_id))
+                .is_some()
+        };
+        if removed && let Some(server) = self.server.upgrade() {
+            server.emit_synthetic_event(
+                thread_id,
+                EventKind::ApprovalResolved {
+                    approval_id: approval_id.clone(),
+                },
+            );
+        }
     }
 
     fn withdraw_child_approvals(&self, thread_id: &ThreadId, agent_id: &str) {
@@ -583,23 +745,176 @@ impl BuiltinMcpHub {
         }
     }
 
-    fn emit_subagents_view(&self, thread_id: &ThreadId) {
-        let (view, records) = {
-            let map = lock(&self.subagents);
-            let Some(parent) = map.get(thread_id) else {
-                return;
+    fn schedule_disk_flush(
+        &self,
+        thread_id: &ThreadId,
+        parent: &mut ParentSubagents,
+    ) -> (Option<DiskFlushWait>, Option<PersistedExternalRecords>) {
+        parent.disk_seq = parent.disk_seq.wrapping_add(1);
+        let target_seq = parent.disk_seq;
+        if let (Some(hub), Ok(handle)) = (
+            self.self_weak.upgrade(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            parent.disk_dirty = true;
+            let rx = parent.disk_flushed.subscribe();
+            if !parent.disk_flushing {
+                parent.disk_flushing = true;
+                let tid = thread_id.clone();
+                handle.spawn(async move {
+                    hub.run_disk_writer(tid).await;
+                });
+            }
+            (Some(DiskFlushWait { target_seq, rx }), None)
+        } else {
+            let snapshot = parent.persisted_snapshot();
+            parent.disk_dirty = false;
+            parent.disk_flushed.send_replace(target_seq);
+            (None, Some(snapshot))
+        }
+    }
+
+    async fn run_disk_writer(self: Arc<Self>, thread_id: ThreadId) {
+        loop {
+            let next = {
+                let mut map = lock(&self.subagents);
+                let Some(parent) = map.get_mut(&thread_id) else {
+                    return;
+                };
+                if !parent.disk_dirty {
+                    parent.disk_flushing = false;
+                    return;
+                }
+                parent.disk_dirty = false;
+                (
+                    parent.disk_seq,
+                    parent.persisted_snapshot(),
+                    parent.disk_flushed.clone(),
+                )
             };
-            (parent.view(), parent.records.clone())
-        };
-        let _ = save_external_records(&self.home, &thread_id.0, &records);
+            let (seq, snapshot, flushed_tx) = next;
+            let home = self.home.clone();
+            let tid = thread_id.0.clone();
+            match tokio::task::spawn_blocking(move || save_external_records(&home, &tid, &snapshot))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => eprintln!(
+                    "chui app-server: failed to persist external subagent records for {}: {err}",
+                    thread_id.0
+                ),
+                Err(err) => eprintln!(
+                    "chui app-server: external subagent record writer panicked for {}: {err}",
+                    thread_id.0
+                ),
+            }
+            flushed_tx.send_replace(seq);
+        }
+    }
+
+    fn plan_view_publish(
+        &self,
+        thread_id: &ThreadId,
+        parent: &mut ParentSubagents,
+        urgency: EmitUrgency,
+    ) -> Option<ViewPublishPlan> {
+        if urgency == EmitUrgency::Throttled
+            && let Some(delay) = parent
+                .last_broadcast
+                .and_then(|last| STREAM_BROADCAST_INTERVAL.checked_sub(last.elapsed()))
+        {
+            parent.view_dirty = true;
+            if parent.flush_task.is_none()
+                && let (Some(hub), Ok(handle)) = (
+                    self.self_weak.upgrade(),
+                    tokio::runtime::Handle::try_current(),
+                )
+            {
+                parent.flush_gen = parent.flush_gen.wrapping_add(1);
+                let generation = parent.flush_gen;
+                let tid = thread_id.clone();
+                parent.flush_task = Some(handle.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    hub.flush_throttled_view(&tid, generation);
+                }));
+            }
+            return None;
+        }
+        if let Some(task) = parent.flush_task.take() {
+            task.abort();
+        }
+        parent.flush_gen = parent.flush_gen.wrapping_add(1);
+        parent.view_dirty = false;
+        parent.last_broadcast = Some(Instant::now());
+        let view = parent.view();
+        let (wait, sync_snapshot) = self.schedule_disk_flush(thread_id, parent);
+        Some(ViewPublishPlan {
+            view,
+            wait,
+            sync_snapshot,
+        })
+    }
+
+    fn execute_view_publish(
+        &self,
+        thread_id: &ThreadId,
+        plan: Option<ViewPublishPlan>,
+    ) -> Option<DiskFlushWait> {
+        let plan = plan?;
+        if let Some(snapshot) = plan.sync_snapshot
+            && let Err(err) = save_external_records(&self.home, &thread_id.0, &snapshot)
+        {
+            eprintln!(
+                "chui app-server: failed to persist external subagent records for {}: {err}",
+                thread_id.0
+            );
+        }
         if let Some(server) = self.server.upgrade() {
             server.emit_synthetic_event(
                 thread_id,
                 EventKind::Extension {
                     name: SUBAGENTS_EVENT.into(),
-                    data: json!(view),
+                    data: json!(plan.view),
                 },
             );
+        }
+        plan.wait
+    }
+
+    fn flush_throttled_view(&self, thread_id: &ThreadId, generation: u64) {
+        let plan = {
+            let mut map = lock(&self.subagents);
+            let Some(parent) = map.get_mut(thread_id) else {
+                return;
+            };
+            if parent.flush_gen != generation {
+                return;
+            }
+            parent.flush_task = None;
+            if !parent.view_dirty {
+                return;
+            }
+            self.plan_view_publish(thread_id, parent, EmitUrgency::Immediate)
+        };
+        let _ = self.execute_view_publish(thread_id, plan);
+    }
+
+    fn emit_subagents_view(
+        &self,
+        thread_id: &ThreadId,
+        urgency: EmitUrgency,
+    ) -> Option<DiskFlushWait> {
+        let plan = {
+            let mut map = lock(&self.subagents);
+            let parent = map.get_mut(thread_id)?;
+            self.plan_view_publish(thread_id, parent, urgency)
+        };
+        self.execute_view_publish(thread_id, plan)
+    }
+
+    async fn emit_subagents_view_and_flush(&self, thread_id: &ThreadId) {
+        if let Some(wait) = self.emit_subagents_view(thread_id, EmitUrgency::Immediate) {
+            wait.wait().await;
         }
     }
 
@@ -829,39 +1144,7 @@ impl BuiltinMcpHub {
             .server
             .upgrade()
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let action = match name {
-            "bot_session_list" => BotSessionAction::List,
-            "bot_session_read" => BotSessionAction::Read {
-                session_id: req_str(arguments, "session_id")?,
-                limit: arguments["limit"].as_u64().map(|n| n as usize),
-            },
-            "bot_session_send" => BotSessionAction::Send {
-                session_id: req_str(arguments, "session_id")?,
-                message: req_str(arguments, "message")?,
-            },
-            "bot_session_stop" => BotSessionAction::Stop {
-                session_id: req_str(arguments, "session_id")?,
-            },
-            "bot_worktree_list" => BotSessionAction::WorktreeList(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            "bot_worktree_start" => BotSessionAction::WorktreeStart(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            "bot_worktree_send" => BotSessionAction::WorktreeSend(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            "bot_worktree_stop" => BotSessionAction::WorktreeStop(
-                serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())?,
-            ),
-            other => {
-                let (kind, ..) = group_cli::specs()
-                    .into_iter()
-                    .find(|(_, name, ..)| *name == other)
-                    .ok_or_else(|| format!("Unknown bot tool '{other}'"))?;
-                group_cli::tool_action(kind, arguments).map_err(|e| e.to_string())?
-            }
-        };
+        let action = parse_bot_tool_action(name, arguments)?;
         let read_history = matches!(
             action,
             BotSessionAction::Group(crate::bot::GroupAction::Read(_))
@@ -971,7 +1254,11 @@ impl BuiltinMcpHub {
         ))
     }
 
-    fn stop_subagent_sync(&self, thread_id: &ThreadId, id_or_name: &str) -> Result<String, String> {
+    fn stop_subagent_inner(
+        &self,
+        thread_id: &ThreadId,
+        id_or_name: &str,
+    ) -> Result<(String, Option<DiskFlushWait>), String> {
         let query = id_or_name.trim();
         if query.is_empty() {
             return Err("`id` is required".into());
@@ -996,8 +1283,13 @@ impl BuiltinMcpHub {
             agent_id
         };
         self.withdraw_child_approvals(thread_id, &target_id);
-        self.emit_subagents_view(thread_id);
-        Ok(target_id)
+        let wait = self.emit_subagents_view(thread_id, EmitUrgency::Immediate);
+        Ok((target_id, wait))
+    }
+
+    fn stop_subagent_sync(&self, thread_id: &ThreadId, id_or_name: &str) -> Result<String, String> {
+        self.stop_subagent_inner(thread_id, id_or_name)
+            .map(|(id, _)| id)
     }
 
     async fn tool_subagent_stop(
@@ -1006,11 +1298,159 @@ impl BuiltinMcpHub {
         arguments: &Value,
     ) -> Result<ToolReply, String> {
         let id = req_str(arguments, "id")?;
-        let stopped_id = self.stop_subagent_sync(&lease.thread_id, &id)?;
+        let (stopped_id, wait) = self.stop_subagent_inner(&lease.thread_id, &id)?;
+        if let Some(wait) = wait {
+            wait.wait().await;
+        }
         Ok(ToolReply::ok(
             format!("Stopped subagent {stopped_id}."),
             Some(json!({ "agent_id": stopped_id, "state": "cancelled" })),
         ))
+    }
+
+    fn next_dispatch_id(&self, prefix: &str, started_at: i64) -> String {
+        let seq = self.next_dispatch.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{started_at}-{seq}")
+    }
+
+    fn register_batch_dispatch(
+        &self,
+        lease: &ActiveMcpLease,
+        parsed: ParsedDispatch,
+        resolved_cwds: Vec<PathBuf>,
+        max_disk_seq: u64,
+        parent_mode: &str,
+    ) -> Result<RegisteredBatch, String> {
+        let started_at = now_ms_i64();
+        let dispatch_id = self.next_dispatch_id("mcp-dispatch", started_at);
+        let mut map = lock(&self.subagents);
+        if let Some(existing_parent) = map.get(&lease.thread_id) {
+            ensure_no_active_name_conflicts(existing_parent, &parsed.tasks)?;
+        }
+        let parent = map.entry(lease.thread_id.clone()).or_default();
+        parent.next_seq = parent.next_seq.max(max_disk_seq);
+        let needed_slots = if parsed.mode == "chain" {
+            1
+        } else {
+            parsed.tasks.len()
+        };
+        let concurrency_hint = (parent.active.len() + needed_slots > MAX_CONCURRENT_TASKS)
+            .then(|| parent.format_children_summary())
+            .flatten();
+        let mut agent_tasks = Vec::with_capacity(parsed.tasks.len());
+        let mut launch_specs = Vec::with_capacity(parsed.tasks.len());
+        for (item, child_cwd) in parsed.tasks.into_iter().zip(resolved_cwds) {
+            let agent_id = parent.allocate_id();
+            let effective_mode =
+                clamp_child_permission_mode(Some(parent_mode), item.mode.as_deref());
+            let runtime_label = item.runtime.clone().filter(|r| r != DEFAULT_RUNTIME);
+            let cancel = CancellationToken::new();
+            let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+            let (done_tx, done_rx) = watch::channel(false);
+            parent.active.insert(
+                agent_id.clone(),
+                ActiveExtChild {
+                    cancel: cancel.clone(),
+                    steer: steer_tx,
+                },
+            );
+            parent.child_meta.insert(
+                agent_id.clone(),
+                ChildMeta {
+                    cwd: child_cwd.clone(),
+                    permission_mode: effective_mode.clone(),
+                },
+            );
+            agent_tasks.push(AgentTask {
+                id: agent_id.clone(),
+                name: item.name.clone(),
+                runtime: runtime_label.clone(),
+                background: item.background,
+                fork: false,
+                started_at,
+                agent: item.agent.unwrap_or_else(|| "default".into()),
+                task: item.task.clone(),
+                state: AgentState::Waiting,
+                output: String::new(),
+                thinking: String::new(),
+                diagnostic: None,
+                output_path: None,
+                thinking_path: None,
+                usage: TokenUsage::default(),
+                turns: 0,
+                model: item.model.clone().unwrap_or_default(),
+            });
+            launch_specs.push(ChildLaunchSpec {
+                thread_id: lease.thread_id.clone(),
+                dispatch_id: dispatch_id.clone(),
+                agent_id,
+                cwd: child_cwd,
+                runtime: runtime_label,
+                model: item.model,
+                thinking: item.thinking,
+                runtime_options: item.runtime_options,
+                effective_mode,
+                task: item.task,
+                resumed: false,
+                cancel,
+                steer_rx: Some(steer_rx),
+                done_tx,
+                done_rx,
+            });
+        }
+        let record = AgentDispatch {
+            id: dispatch_id,
+            session_id: lease.thread_id.0.clone(),
+            mode: parsed.mode.to_owned(),
+            background: parsed.all_background,
+            started_at,
+            tasks: agent_tasks,
+        };
+        parent.records.push(record.clone());
+        Ok(RegisteredBatch {
+            mode: parsed.mode,
+            all_background: parsed.all_background,
+            record,
+            launch_specs,
+            concurrency_hint,
+            slots: parent.slots.clone(),
+        })
+    }
+
+    async fn resolve_dispatch_disk_inputs(
+        &self,
+        lease: &ActiveMcpLease,
+        tasks: &[ParsedDispatchItem],
+    ) -> Result<(Vec<PathBuf>, u64), String> {
+        let parent_cwd = lease.cwd.clone();
+        let raw_cwds: Vec<Option<String>> = tasks.iter().map(|t| t.cwd.clone()).collect();
+        let home = self.home.clone();
+        let tid = lease.thread_id.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let cwds = resolve_batch_cwds(&parent_cwd, &raw_cwds)?;
+            let disk_seq = max_disk_agent_seq(&home, &tid);
+            Ok::<_, String>((cwds, disk_seq))
+        })
+        .await
+        .map_err(|e| format!("prepare child dispatch failed: {e}"))?
+    }
+
+    async fn validate_dispatch_preconditions(
+        &self,
+        lease: &ActiveMcpLease,
+        parsed: &ParsedDispatch,
+    ) -> Result<String, String> {
+        if parsed.mode == "parallel" && parsed.tasks.len() > MAX_PARALLEL_TASKS {
+            return Err(self.parallel_limit_error(&lease.thread_id));
+        }
+        validate_batch_unique_names(&parsed.tasks)?;
+        let server = self
+            .server
+            .upgrade()
+            .ok_or_else(|| "app-server is shutting down".to_owned())?;
+        let parent_mode = self.parent_permission_mode(&lease.thread_id);
+        validate_batch_runtimes(&server.runtimes, &parsed.tasks).await?;
+        Ok(parent_mode)
     }
 
     async fn tool_subagent(
@@ -1019,209 +1459,122 @@ impl BuiltinMcpHub {
         arguments: &Value,
     ) -> Result<ToolReply, String> {
         let parsed = parse_mcp_dispatch_args(arguments)?;
-        if parsed.tasks.len() > MAX_PARALLEL_TASKS {
-            let mut msg = format!("At most {MAX_PARALLEL_TASKS} parallel tasks are allowed");
-            if let Some(summary) = lock(&self.subagents)
-                .get(&lease.thread_id)
-                .and_then(ParentSubagents::format_children_summary)
-            {
-                msg.push_str("\n\n");
-                msg.push_str(&summary);
-            }
-            return Err(msg);
-        }
-        let server = self
-            .server
-            .upgrade()
-            .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let parent_mode = self.parent_permission_mode(&lease.thread_id);
+        let parent_mode = self.validate_dispatch_preconditions(lease, &parsed).await?;
+        let (resolved_cwds, max_disk_seq) = self
+            .resolve_dispatch_disk_inputs(lease, &parsed.tasks)
+            .await?;
+        let batch =
+            self.register_batch_dispatch(lease, parsed, resolved_cwds, max_disk_seq, &parent_mode)?;
+        let dispatch_id = batch.record.id.clone();
+        self.emit_subagents_view_and_flush(&lease.thread_id).await;
 
-        // Validate external runtimes up-front.
-        for item in &parsed.tasks {
-            if let Some(rt) = item.runtime.as_deref()
-                && rt != DEFAULT_RUNTIME
-            {
-                let driver = server
-                    .runtimes
-                    .driver(rt)
-                    .ok_or_else(|| format!("Unknown runtime '{rt}'"))?;
-                let probe = driver.probe(server.runtimes.launch()).await;
-                if !probe.available {
-                    let reason = probe.reason.unwrap_or_else(|| "probe failed".into());
-                    return Err(format!("Runtime '{rt}' is unavailable: {reason}"));
-                }
-            }
-        }
-
-        let started_at = now_ms_i64();
-        let dispatch_id = format!("mcp-dispatch-{started_at}");
-        let mut launch_specs = Vec::with_capacity(parsed.tasks.len());
-        let (record, concurrency_hint, slots) = {
-            let mut map = lock(&self.subagents);
-            let parent = map.entry(lease.thread_id.clone()).or_default();
-            for item in &parsed.tasks {
-                if let Some(name) = item.name.as_deref()
-                    && let Some(existing) = parent.find_active_by_name(name)
-                {
-                    let mut msg = format!(
-                        "Subagent name '{name}' is already in use by active subagent {}",
-                        existing.id
-                    );
-                    if let Some(summary) = parent.format_children_summary() {
-                        msg.push_str("\n\n");
-                        msg.push_str(&summary);
-                    }
-                    return Err(msg);
-                }
-            }
-            let concurrency_hint = (parent.active.len() + parsed.tasks.len()
-                > MAX_CONCURRENT_TASKS)
-                .then(|| parent.format_children_summary())
-                .flatten();
-            let mut agent_tasks = Vec::with_capacity(parsed.tasks.len());
-            for item in parsed.tasks {
-                let agent_id = parent.allocate_id(&self.home, &lease.thread_id.0);
-                let child_cwd = resolve_child_cwd(&lease.cwd, item.cwd.as_deref())?;
-                let effective_mode =
-                    clamp_child_permission_mode(Some(&parent_mode), item.mode.as_deref());
-                let runtime_label = item.runtime.clone().filter(|r| r != DEFAULT_RUNTIME);
-                let cancel = CancellationToken::new();
-                let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-                let (done_tx, done_rx) = watch::channel(false);
-                parent.active.insert(
-                    agent_id.clone(),
-                    ActiveExtChild {
-                        cancel: cancel.clone(),
-                        steer: steer_tx,
-                    },
-                );
-                agent_tasks.push(AgentTask {
-                    id: agent_id.clone(),
-                    name: item.name.clone(),
-                    runtime: runtime_label.clone(),
-                    background: item.background,
-                    fork: false,
-                    started_at,
-                    agent: item.agent.unwrap_or_else(|| "default".into()),
-                    task: item.task.clone(),
-                    state: AgentState::Waiting,
-                    output: String::new(),
-                    thinking: String::new(),
-                    diagnostic: None,
-                    output_path: None,
-                    thinking_path: None,
-                    usage: TokenUsage::default(),
-                    turns: 0,
-                    model: item.model.clone().unwrap_or_default(),
-                });
-                launch_specs.push(ChildLaunchSpec {
-                    thread_id: lease.thread_id.clone(),
-                    dispatch_id: dispatch_id.clone(),
-                    agent_id,
-                    cwd: child_cwd,
-                    runtime: runtime_label,
-                    model: item.model,
-                    thinking: item.thinking,
-                    runtime_options: item.runtime_options,
-                    effective_mode,
-                    task: item.task,
-                    resumed: false,
-                    cancel,
-                    steer_rx: Some(steer_rx),
-                    done_tx,
-                    done_rx,
-                });
-            }
-            let record = AgentDispatch {
-                id: dispatch_id.clone(),
-                session_id: lease.thread_id.0.clone(),
-                mode: parsed.mode.to_owned(),
-                background: parsed.all_background,
-                started_at,
-                tasks: agent_tasks,
-            };
-            parent.records.push(record.clone());
-            (record, concurrency_hint, parent.slots.clone())
-        };
-        self.emit_subagents_view(&lease.thread_id);
-
-        let mut done_waiters = Vec::new();
-        for spec in launch_specs {
-            done_waiters.push(spec.done_rx.clone());
-            let hub = self.clone();
-            let slots = slots.clone();
-            tokio::spawn(async move {
-                hub.run_child_task(spec, slots).await;
-            });
-        }
-
-        if parsed.all_background {
-            let ids: Vec<String> = record.tasks.iter().map(|t| t.id.clone()).collect();
-            let mut text = format!(
-                "Subagent(s) launched in the background: {}. Use `subagent_result` or `subagent_list` to inspect results.",
-                ids.join(", ")
-            );
-            if let Some(hint) = concurrency_hint {
-                text.push_str("\n\n");
-                text.push_str(&format!(
-                    "Concurrency limit ({MAX_CONCURRENT_TASKS}) reached; new subagents are queued behind active slots.\n{hint}"
-                ));
-            }
-            return Ok(ToolReply::ok(
-                text,
-                Some(json!({
-                    "status": "async_launched",
-                    "dispatch_id": record.id,
-                    "agents": record.tasks,
-                })),
+        let done_waiters = self.spawn_batch_tasks(batch.mode, batch.launch_specs, batch.slots);
+        if batch.all_background {
+            return Ok(format_background_reply(
+                batch.record,
+                batch.concurrency_hint,
             ));
         }
 
-        for mut rx in done_waiters {
-            while !*rx.borrow_and_update() {
-                if rx.changed().await.is_err() {
-                    break;
+        wait_all_done(done_waiters).await;
+        let settled = self.settled_dispatch(&lease.thread_id, &dispatch_id, batch.record);
+        Ok(format_settled_reply(settled))
+    }
+
+    fn settled_dispatch(
+        &self,
+        thread_id: &ThreadId,
+        dispatch_id: &str,
+        fallback: AgentDispatch,
+    ) -> AgentDispatch {
+        lock(&self.subagents)
+            .get(thread_id)
+            .and_then(|p| p.records.iter().find(|r| r.id == dispatch_id).cloned())
+            .unwrap_or(fallback)
+    }
+
+    fn parallel_limit_error(&self, thread_id: &ThreadId) -> String {
+        let mut msg = format!("At most {MAX_PARALLEL_TASKS} parallel tasks are allowed");
+        if let Some(summary) = lock(&self.subagents)
+            .get(thread_id)
+            .and_then(ParentSubagents::format_children_summary)
+        {
+            msg.push_str("\n\n");
+            msg.push_str(&summary);
+        }
+        msg
+    }
+
+    fn spawn_batch_tasks(
+        self: &Arc<Self>,
+        mode: &str,
+        launch_specs: Vec<ChildLaunchSpec>,
+        slots: Arc<Semaphore>,
+    ) -> Vec<watch::Receiver<bool>> {
+        let done_waiters: Vec<watch::Receiver<bool>> =
+            launch_specs.iter().map(|s| s.done_rx.clone()).collect();
+        if mode == "chain" {
+            let hub = self.clone();
+            tokio::spawn(async move {
+                hub.run_chain_tasks(launch_specs, slots).await;
+            });
+        } else {
+            for spec in launch_specs {
+                let hub = self.clone();
+                let slots = slots.clone();
+                tokio::spawn(async move {
+                    let _ = hub.run_child_task(spec, slots).await;
+                });
+            }
+        }
+        done_waiters
+    }
+
+    async fn run_chain_tasks(self: Arc<Self>, specs: Vec<ChildLaunchSpec>, slots: Arc<Semaphore>) {
+        let mut previous = String::new();
+        let mut iter = specs.into_iter();
+        while let Some(mut spec) = iter.next() {
+            spec.task = spec.task.replace("{previous}", &previous);
+            let (state, output) = self.clone().run_child_task(spec, slots.clone()).await;
+            if state == AgentState::Completed {
+                previous = output;
+            } else {
+                self.settle_unstarted_chain_tasks(iter).await;
+                break;
+            }
+        }
+    }
+
+    async fn settle_unstarted_chain_tasks(
+        &self,
+        remaining: impl IntoIterator<Item = ChildLaunchSpec>,
+    ) {
+        let specs: Vec<ChildLaunchSpec> = remaining.into_iter().collect();
+        let Some(thread_id) = specs.first().map(|s| s.thread_id.clone()) else {
+            return;
+        };
+        {
+            let mut map = lock(&self.subagents);
+            if let Some(parent) = map.get_mut(&thread_id) {
+                for spec in &specs {
+                    parent.active.remove(&spec.agent_id);
+                    if let Some(rec) = parent.records.iter_mut().find(|r| r.id == spec.dispatch_id)
+                        && let Some(task) = rec.tasks.iter_mut().find(|t| t.id == spec.agent_id)
+                        && task.state.active()
+                    {
+                        task.state = if spec.cancel.is_cancelled() {
+                            AgentState::Cancelled
+                        } else {
+                            AgentState::Skipped
+                        };
+                    }
                 }
             }
         }
-        let settled = {
-            let map = lock(&self.subagents);
-            map.get(&lease.thread_id)
-                .and_then(|p| p.records.iter().find(|r| r.id == dispatch_id).cloned())
-                .unwrap_or(record)
-        };
-        let text = settled
-            .tasks
-            .iter()
-            .map(|t| {
-                if t.output.is_empty() {
-                    format!(
-                        "### [{}] {:?}{}",
-                        t.id,
-                        t.state,
-                        t.diagnostic
-                            .as_deref()
-                            .map(|d| format!("\n{d}"))
-                            .unwrap_or_default()
-                    )
-                } else {
-                    format!("{}\n\n[agent_id: {}]", t.output, t.id)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let is_error = settled
-            .tasks
-            .iter()
-            .any(|t| matches!(t.state, AgentState::Failed | AgentState::Cancelled));
-        Ok(ToolReply {
-            text,
-            structured: Some(json!({
-                "dispatch_id": settled.id,
-                "agents": settled.tasks,
-            })),
-            is_error,
-        })
+        self.emit_subagents_view_and_flush(&thread_id).await;
+        for spec in specs {
+            let _ = spec.done_tx.send(true);
+        }
     }
 
     async fn tool_subagent_send(
@@ -1252,6 +1605,94 @@ impl BuiltinMcpHub {
         ))
     }
 
+    fn prepare_resume_spec(
+        &self,
+        thread_id: &ThreadId,
+        parent_cwd: &Path,
+        parent_mode: &str,
+        query: &str,
+        message: &str,
+        background: bool,
+    ) -> Result<SendPreparation, String> {
+        let mut map = lock(&self.subagents);
+        let Some(parent) = map.get_mut(thread_id) else {
+            return Err(format!("Unknown subagent '{query}'"));
+        };
+        let Some((_, _, task)) = parent.find_latest_task(query) else {
+            return Err(format!("Unknown subagent '{query}'"));
+        };
+        let prev = task.clone();
+        if let Some(active) = parent.active.get(&prev.id)
+            && active.steer.send(message.to_owned()).is_ok()
+        {
+            return Ok(SendPreparation::Steered(prev.id));
+        }
+        let started_at = now_ms_i64();
+        let dispatch_id = self.next_dispatch_id(&format!("mcp-send-{}", prev.id), started_at);
+        let cancel = CancellationToken::new();
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        parent.active.insert(
+            prev.id.clone(),
+            ActiveExtChild {
+                cancel: cancel.clone(),
+                steer: steer_tx,
+            },
+        );
+        let saved_meta = parent.child_meta.get(&prev.id).cloned();
+        let effective_mode = clamp_child_permission_mode(
+            Some(parent_mode),
+            saved_meta.as_ref().map(|m| m.permission_mode.as_str()),
+        );
+        let child_cwd = saved_meta
+            .map(|m| m.cwd)
+            .unwrap_or_else(|| parent_cwd.to_path_buf());
+        parent.child_meta.insert(
+            prev.id.clone(),
+            ChildMeta {
+                cwd: child_cwd.clone(),
+                permission_mode: effective_mode.clone(),
+            },
+        );
+        let mut resumed_task = prev.clone();
+        resumed_task.background = background;
+        resumed_task.started_at = started_at;
+        resumed_task.task = message.to_owned();
+        resumed_task.state = AgentState::Waiting;
+        resumed_task.output.clear();
+        resumed_task.thinking.clear();
+        resumed_task.diagnostic = None;
+        parent.records.push(AgentDispatch {
+            id: dispatch_id.clone(),
+            session_id: thread_id.0.clone(),
+            mode: "single".into(),
+            background,
+            started_at,
+            tasks: vec![resumed_task],
+        });
+        let spec = ChildLaunchSpec {
+            thread_id: thread_id.clone(),
+            dispatch_id,
+            agent_id: prev.id,
+            cwd: child_cwd,
+            runtime: prev.runtime,
+            model: (!prev.model.is_empty()).then_some(prev.model),
+            thinking: None,
+            runtime_options: None,
+            effective_mode,
+            task: message.to_owned(),
+            resumed: true,
+            cancel,
+            steer_rx: Some(steer_rx),
+            done_tx,
+            done_rx,
+        };
+        Ok(SendPreparation::Resumed(
+            Box::new(spec),
+            parent.slots.clone(),
+        ))
+    }
+
     async fn send_subagent(
         self: &Arc<Self>,
         thread_id: &ThreadId,
@@ -1269,75 +1710,24 @@ impl BuiltinMcpHub {
             return Err("`message` must not be empty".into());
         }
         let parent_mode = self.parent_permission_mode(thread_id);
-        let (resume_spec, slots) = {
-            let mut map = lock(&self.subagents);
-            let Some(parent) = map.get_mut(thread_id) else {
-                return Err(format!("Unknown subagent '{query}'"));
-            };
-            let Some((_, _, task)) = parent.find_latest_task(query) else {
-                return Err(format!("Unknown subagent '{query}'"));
-            };
-            let prev = task.clone();
-            if let Some(active) = parent.active.get(&prev.id)
-                && active.steer.send(message.to_owned()).is_ok()
-            {
-                return Ok((prev.id, "queued".into(), None));
-            }
-            let started_at = now_ms_i64();
-            let dispatch_id = format!("mcp-send-{}-{started_at}", prev.id);
-            let cancel = CancellationToken::new();
-            let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-            let (done_tx, done_rx) = watch::channel(false);
-            parent.active.insert(
-                prev.id.clone(),
-                ActiveExtChild {
-                    cancel: cancel.clone(),
-                    steer: steer_tx,
-                },
-            );
-            let mut resumed_task = prev.clone();
-            resumed_task.background = background;
-            resumed_task.started_at = started_at;
-            resumed_task.task = message.to_owned();
-            resumed_task.state = AgentState::Waiting;
-            resumed_task.output.clear();
-            resumed_task.thinking.clear();
-            resumed_task.diagnostic = None;
-            parent.records.push(AgentDispatch {
-                id: dispatch_id.clone(),
-                session_id: thread_id.0.clone(),
-                mode: "single".into(),
-                background,
-                started_at,
-                tasks: vec![resumed_task],
-            });
-            let effective_mode = clamp_child_permission_mode(Some(&parent_mode), None);
-            let spec = ChildLaunchSpec {
-                thread_id: thread_id.clone(),
-                dispatch_id,
-                agent_id: prev.id,
-                cwd: parent_cwd.to_path_buf(),
-                runtime: prev.runtime,
-                model: (!prev.model.is_empty()).then_some(prev.model),
-                thinking: None,
-                runtime_options: None,
-                effective_mode,
-                task: message.to_owned(),
-                resumed: true,
-                cancel,
-                steer_rx: Some(steer_rx),
-                done_tx,
-                done_rx,
-            };
-            (spec, parent.slots.clone())
+        let (resume_spec, slots) = match self.prepare_resume_spec(
+            thread_id,
+            parent_cwd,
+            &parent_mode,
+            query,
+            message,
+            background,
+        )? {
+            SendPreparation::Steered(agent_id) => return Ok((agent_id, "queued".into(), None)),
+            SendPreparation::Resumed(spec, slots) => (*spec, slots),
         };
         let agent_id = resume_spec.agent_id.clone();
         let dispatch_id = resume_spec.dispatch_id.clone();
         let mut done_rx = resume_spec.done_rx.clone();
-        self.emit_subagents_view(thread_id);
+        self.emit_subagents_view_and_flush(thread_id).await;
         let hub = self.clone();
         tokio::spawn(async move {
-            hub.run_child_task(resume_spec, slots).await;
+            let _ = hub.run_child_task(resume_spec, slots).await;
         });
         if background {
             return Ok((agent_id, "resumed".into(), None));
@@ -1357,37 +1747,53 @@ impl BuiltinMcpHub {
         Ok((agent_id, "completed".into(), output))
     }
 
-    async fn run_child_task(self: Arc<Self>, mut spec: ChildLaunchSpec, slots: Arc<Semaphore>) {
+    async fn run_child_task(
+        self: Arc<Self>,
+        mut spec: ChildLaunchSpec,
+        slots: Arc<Semaphore>,
+    ) -> (AgentState, String) {
         let permit = tokio::select! {
             biased;
             () = spec.cancel.cancelled() => {
-                self.finish_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, AgentState::Cancelled, None);
+                self.finish_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, AgentState::Cancelled, None).await;
                 let _ = spec.done_tx.send(true);
-                return;
+                return (AgentState::Cancelled, String::new());
             }
             acquired = slots.acquire_owned() => match acquired {
                 Ok(p) => p,
                 Err(_) => {
-                    self.finish_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, AgentState::Failed, Some("semaphore closed".into()));
+                    self.finish_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, AgentState::Failed, Some("semaphore closed".into())).await;
                     let _ = spec.done_tx.send(true);
-                    return;
+                    return (AgentState::Failed, String::new());
                 }
             }
         };
-        self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-            t.state = AgentState::Running;
-        });
+        let started_at = now_ms_i64();
+        let prompt = spec.task.clone();
+        self.update_child_task(
+            &spec.thread_id,
+            &spec.dispatch_id,
+            &spec.agent_id,
+            EmitUrgency::Immediate,
+            |t| {
+                t.state = AgentState::Running;
+                t.started_at = started_at;
+                t.task = prompt;
+            },
+        );
         let outcome = self.execute_child_session(&mut spec).await;
         drop(permit);
-        match outcome {
-            Ok(state) => {
+        let (final_state, final_output) = match outcome {
+            Ok((state, output)) => {
                 self.finish_child_task(
                     &spec.thread_id,
                     &spec.dispatch_id,
                     &spec.agent_id,
                     state,
                     None,
-                );
+                )
+                .await;
+                (state, output)
             }
             Err(err) => {
                 let state = if spec.cancel.is_cancelled() {
@@ -1401,257 +1807,376 @@ impl BuiltinMcpHub {
                     &spec.agent_id,
                     state,
                     Some(err),
-                );
+                )
+                .await;
+                (state, String::new())
+            }
+        };
+        let _ = spec.done_tx.send(true);
+        (final_state, final_output)
+    }
+
+    async fn open_child_session(
+        &self,
+        server: &Arc<Server>,
+        spec: &ChildLaunchSpec,
+        store_path: PathBuf,
+        child_shutdown: &CancellationToken,
+    ) -> Result<(tiechui_core::SessionHandle, ThreadId), String> {
+        prepare_child_store_async(
+            &store_path,
+            &spec.cwd,
+            spec.runtime.is_none(),
+            child_shutdown,
+        )
+        .await?;
+        #[cfg(test)]
+        if let Some(opener) = lock(&self.test_child_opener).clone() {
+            return opener(spec, store_path, child_shutdown.clone());
+        }
+        match spec.runtime.as_deref() {
+            Some(rt) => {
+                self.open_external_child_session(server, rt, spec, store_path, child_shutdown)
+                    .await
+            }
+            None => {
+                self.open_native_child_session(server, spec, store_path, child_shutdown)
+                    .await
             }
         }
-        let _ = spec.done_tx.send(true);
+    }
+
+    async fn open_external_child_session(
+        &self,
+        server: &Arc<Server>,
+        rt: &str,
+        spec: &ChildLaunchSpec,
+        store_path: PathBuf,
+        child_shutdown: &CancellationToken,
+    ) -> Result<(tiechui_core::SessionHandle, ThreadId), String> {
+        let driver = server
+            .runtimes
+            .driver(rt)
+            .ok_or_else(|| format!("Unknown runtime '{rt}'"))?;
+        let capabilities = driver.capabilities();
+        let backend = driver.backend(server.runtimes.launch())?;
+        let mut config = tiechui_runtime::SessionConfig::new(
+            self.home.clone(),
+            ExternalOpen::Subagent {
+                path: store_path,
+                cwd: spec.cwd.clone(),
+            },
+        );
+        config.mode = Some(spec.effective_mode.clone());
+        if !spec.resumed {
+            config.model = spec.model.clone();
+            config.runtime_options = spec.runtime_options.clone();
+        }
+        let opened = tiechui_runtime::open_session(
+            rt,
+            capabilities,
+            backend,
+            config,
+            child_shutdown.clone(),
+        )
+        .await?;
+        Ok((opened.handle, ThreadId(opened.id)))
+    }
+
+    async fn open_native_child_session(
+        &self,
+        server: &Arc<Server>,
+        spec: &ChildLaunchSpec,
+        store_path: PathBuf,
+        child_shutdown: &CancellationToken,
+    ) -> Result<(tiechui_core::SessionHandle, ThreadId), String> {
+        let mut options = crate::exec::Options {
+            home: Some(self.home.clone()),
+            cwd: Some(spec.cwd.clone()),
+            model: spec.model.clone(),
+            mode: Some(spec.effective_mode.clone()),
+            ..Default::default()
+        };
+        if let Some(th) = spec.thinking {
+            options.thinking = Some(format!("{th:?}").to_ascii_lowercase());
+        }
+        let mut warnings = Vec::new();
+        let prepared = crate::exec::prepare(
+            &options,
+            child_shutdown.clone(),
+            true,
+            crate::exec::Open::Path(store_path),
+            SessionEpoch(0),
+            &server.schedules,
+            &mut warnings,
+        )
+        .await
+        .map_err(|(_, msg)| msg)?;
+        Ok((prepared.handle, ThreadId(prepared.id)))
+    }
+
+    fn handle_child_approval_request(
+        &self,
+        ctx: &mut ChildSessionLoop,
+        spec: &ChildLaunchSpec,
+        child_approval_id: ApprovalId,
+        turn_id: Option<tiechui_protocol::TurnId>,
+        request: ApprovalRequest,
+    ) {
+        if let Some((old_parent_id, old_task)) = ctx.child_approvals.remove(&child_approval_id) {
+            old_task.abort();
+            self.retract_pending_approval(&spec.thread_id, &old_parent_id);
+        }
+        let Some((parent_id, rx)) =
+            self.register_pending_approval(&spec.thread_id, &spec.agent_id, request)
+        else {
+            return;
+        };
+        let subs = ctx.submissions.clone();
+        let ctid = ctx.child_thread_id.clone();
+        let cancel = ctx.child_shutdown.clone();
+        let child_id = child_approval_id.clone();
+        let task = tokio::spawn(async move {
+            let decision = tokio::select! {
+                biased;
+                () = cancel.cancelled() => ApprovalDecision::Cancel,
+                ans = rx => ans.unwrap_or(ApprovalDecision::Cancel),
+            };
+            let _ = subs
+                .send(Box::new(Submission {
+                    id: SubmissionId(format!("ext-child-appr-{}", child_id.0)),
+                    thread_id: ctid,
+                    epoch: SessionEpoch(0),
+                    op: Op::ApprovalResponse {
+                        approval_id: child_id,
+                        turn_id,
+                        decision,
+                    },
+                }))
+                .await;
+        });
+        ctx.child_approvals
+            .insert(child_approval_id, (parent_id, task));
+    }
+
+    fn apply_child_stream_update(&self, spec: &ChildLaunchSpec, update: StreamUpdate) {
+        if matches!(update, StreamUpdate::None) {
+            return;
+        }
+        self.update_child_task(
+            &spec.thread_id,
+            &spec.dispatch_id,
+            &spec.agent_id,
+            EmitUrgency::Throttled,
+            |t| apply_stream_update(t, update),
+        );
     }
 
     async fn execute_child_session(
         &self,
         spec: &mut ChildLaunchSpec,
-    ) -> Result<AgentState, String> {
+    ) -> Result<(AgentState, String), String> {
         let Some(server) = self.server.upgrade() else {
             return Err("app-server shutting down".into());
         };
         let store_path = child_session_path(&self.home, &spec.thread_id.0, &spec.agent_id)
             .map_err(|e| e.0)?
             .ok_or_else(|| "invalid child session path".to_owned())?;
-        if let Some(parent_dir) = store_path.parent() {
-            tiechui_config::private::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
-        }
         let child_shutdown = CancellationToken::new();
-        let (handle, child_thread_id) = match spec.runtime.as_deref() {
-            Some(rt) => {
-                let driver = server
-                    .runtimes
-                    .driver(rt)
-                    .ok_or_else(|| format!("Unknown runtime '{rt}'"))?;
-                let capabilities = driver.capabilities();
-                let backend = driver.backend(server.runtimes.launch())?;
-                let mut config = tiechui_runtime::SessionConfig::new(
-                    self.home.clone(),
-                    ExternalOpen::Subagent {
-                        path: store_path,
-                        cwd: spec.cwd.clone(),
-                    },
-                );
-                config.mode = Some(spec.effective_mode.clone());
-                if !spec.resumed {
-                    config.model = spec.model.clone();
-                    config.runtime_options = spec.runtime_options.clone();
-                }
-                let opened = tiechui_runtime::open_session(
-                    rt,
-                    capabilities,
-                    backend,
-                    config,
-                    child_shutdown.clone(),
-                )
-                .await?;
-                (opened.handle, ThreadId(opened.id))
-            }
-            None => {
-                let _ = tiechui_session::SessionStore::open_or_create(
-                    &store_path,
-                    &spec.cwd,
-                    &child_shutdown,
-                )
-                .map_err(|e| e.to_string())?;
-                let mut options = crate::exec::Options {
-                    home: Some(self.home.clone()),
-                    cwd: Some(spec.cwd.clone()),
-                    model: spec.model.clone(),
-                    mode: Some(spec.effective_mode.clone()),
-                    ..Default::default()
-                };
-                if let Some(th) = spec.thinking {
-                    options.thinking = Some(format!("{th:?}").to_ascii_lowercase());
-                }
-                let mut warnings = Vec::new();
-                let prepared = crate::exec::prepare(
-                    &options,
-                    child_shutdown.clone(),
-                    true,
-                    crate::exec::Open::Path(store_path),
-                    SessionEpoch(0),
-                    &server.schedules,
-                    &mut warnings,
-                )
-                .await
-                .map_err(|(_, msg)| msg)?;
-                (prepared.handle, ThreadId(prepared.id))
-            }
-        };
+        let (handle, child_thread_id) = self
+            .open_child_session(&server, spec, store_path, &child_shutdown)
+            .await?;
 
         let mut events = handle.events;
-        let submissions = handle.submissions;
-        let mut steer_rx = spec.steer_rx.take();
-        let mut initial_prompt = Some(spec.task.clone());
-        let mut final_state = AgentState::Completed;
-        let mut pending_tasks: Vec<JoinHandle<()>> = Vec::new();
-        let mut sub_seq: u64 = 1;
+        let mut ctx = ChildSessionLoop {
+            child_thread_id,
+            submissions: handle.submissions,
+            child_shutdown,
+            steer_rx: spec.steer_rx.take(),
+            initial_prompt: Some(spec.task.clone()),
+            child_approvals: HashMap::new(),
+            stream_state: ChildStreamState::default(),
+            sub_seq: 1,
+        };
+        let final_state = self.run_child_event_loop(spec, &mut events, &mut ctx).await;
+        self.drain_child_approvals(&spec.thread_id, &mut ctx.child_approvals);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
+        Ok((final_state, ctx.stream_state.full_output))
+    }
 
+    async fn run_child_event_loop(
+        &self,
+        spec: &ChildLaunchSpec,
+        events: &mut tokio::sync::broadcast::Receiver<tiechui_protocol::Event>,
+        ctx: &mut ChildSessionLoop,
+    ) -> AgentState {
         loop {
             tokio::select! {
                 biased;
                 () = spec.cancel.cancelled() => {
-                    final_state = AgentState::Cancelled;
-                    child_shutdown.cancel();
-                    break;
+                    ctx.child_shutdown.cancel();
+                    return AgentState::Cancelled;
                 }
-                Some(steer_msg) = async {
-                    match steer_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                }, if initial_prompt.is_none() => {
-                    sub_seq += 1;
-                    let _ = submissions
-                        .send(Box::new(Submission {
-                            id: SubmissionId(format!("ext-child-steer-{sub_seq}")),
-                            thread_id: child_thread_id.clone(),
-                            epoch: SessionEpoch(0),
-                            op: Op::UserInput {
-                                content: vec![InputContent::Text { text: steer_msg }],
-                                delivery: InputDelivery::Steer,
-                                client_id: None,
-                            },
-                        }))
-                        .await;
+                Some(steer_msg) = next_steer_message(&mut ctx.steer_rx), if ctx.initial_prompt.is_none() => {
+                    ctx.sub_seq += 1;
+                    send_child_input(&ctx.submissions, &ctx.child_thread_id, format!("ext-child-steer-{}", ctx.sub_seq), steer_msg, InputDelivery::Steer).await;
                 }
                 recv = events.recv() => {
-                    let event = match recv {
-                        Ok(ev) => ev,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    let Some(event) = next_broadcast_event(recv) else {
+                        return AgentState::Completed;
                     };
-                    match event.event {
-                        EventKind::ThreadStarted { .. } => {
-                            if let Some(prompt) = initial_prompt.take() {
-                                let _ = submissions
-                                    .send(Box::new(Submission {
-                                        id: SubmissionId("ext-child-init".into()),
-                                        thread_id: child_thread_id.clone(),
-                                        epoch: SessionEpoch(0),
-                                        op: Op::UserInput {
-                                            content: vec![InputContent::Text { text: prompt }],
-                                            delivery: InputDelivery::FollowUp,
-                                            client_id: None,
-                                        },
-                                    }))
-                                    .await;
-                            }
-                        }
-                        EventKind::SessionUpdated { model, .. } => {
-                            let label = if model.provider.is_empty() {
-                                model.id
-                            } else {
-                                format!("{}/{}", model.provider, model.id)
-                            };
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                if !label.is_empty() {
-                                    t.model = label;
-                                }
-                            });
-                        }
-                        EventKind::ItemDelta { delta, .. } => {
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                if t.output.len() < PREVIEW_BYTES {
-                                    t.output.push_str(&delta);
-                                }
-                            });
-                        }
-                        EventKind::ItemCompleted { item: Item::Known(KnownItem::AssistantMessage { text, .. }), .. } => {
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                t.output = truncate_preview(&text);
-                            });
-                        }
-                        EventKind::ItemCompleted { item: Item::Known(KnownItem::Thinking { text, .. }), .. } => {
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                t.thinking = truncate_preview(&text);
-                            });
-                        }
-                        EventKind::TokenUsageUpdated { last, .. } => {
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                t.usage.accumulate(last);
-                            });
-                        }
-                        EventKind::ApprovalRequested { approval_id: child_approval_id, turn_id, request } => {
-                            if let Some((_parent_id, rx)) =
-                                self.register_pending_approval(&spec.thread_id, &spec.agent_id, request)
-                            {
-                                let subs = submissions.clone();
-                                let ctid = child_thread_id.clone();
-                                let cancel = child_shutdown.clone();
-                                pending_tasks.push(tokio::spawn(async move {
-                                    let decision = tokio::select! {
-                                        biased;
-                                        () = cancel.cancelled() => ApprovalDecision::Cancel,
-                                        ans = rx => ans.unwrap_or(ApprovalDecision::Cancel),
-                                    };
-                                    let _ = subs
-                                        .send(Box::new(Submission {
-                                            id: SubmissionId(format!("ext-child-appr-{}", child_approval_id.0)),
-                                            thread_id: ctid,
-                                            epoch: SessionEpoch(0),
-                                            op: Op::ApprovalResponse {
-                                                approval_id: child_approval_id,
-                                                turn_id,
-                                                decision,
-                                            },
-                                        }))
-                                        .await;
-                                }));
-                            }
-                        }
-                        EventKind::TurnCompleted { turn } => {
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                t.turns = t.turns.saturating_add(1);
-                                if let Some(err) = &turn.error {
-                                    t.diagnostic = Some(err.clone());
-                                }
-                            });
-                            final_state = match turn.status {
-                                tiechui_protocol::TurnStatus::Completed => AgentState::Completed,
-                                tiechui_protocol::TurnStatus::Interrupted => AgentState::Cancelled,
-                                tiechui_protocol::TurnStatus::Failed => AgentState::Failed,
-                                tiechui_protocol::TurnStatus::InProgress => AgentState::Completed,
-                            };
-                            if let Some(next_msg) = steer_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-                                sub_seq += 1;
-                                let _ = submissions
-                                    .send(Box::new(Submission {
-                                        id: SubmissionId(format!("ext-child-follow-{sub_seq}")),
-                                        thread_id: child_thread_id.clone(),
-                                        epoch: SessionEpoch(0),
-                                        op: Op::UserInput {
-                                            content: vec![InputContent::Text { text: next_msg }],
-                                            delivery: InputDelivery::FollowUp,
-                                            client_id: None,
-                                        },
-                                    }))
-                                    .await;
-                                continue;
-                            }
-                            child_shutdown.cancel();
-                            break;
-                        }
-                        EventKind::Error { message } => {
-                            self.update_child_task(&spec.thread_id, &spec.dispatch_id, &spec.agent_id, |t| {
-                                t.diagnostic = Some(message);
-                            });
-                        }
-                        _ => {}
+                    if let Some(event) = event
+                        && let Some(done_state) = self.process_child_event(spec, ctx, event.event).await
+                    {
+                        ctx.child_shutdown.cancel();
+                        return done_state;
                     }
                 }
             }
         }
-        for t in pending_tasks {
-            t.abort();
+    }
+
+    fn drain_child_approvals(
+        &self,
+        thread_id: &ThreadId,
+        child_approvals: &mut HashMap<ApprovalId, (ApprovalId, JoinHandle<()>)>,
+    ) {
+        for (_, (parent_id, task)) in child_approvals.drain() {
+            task.abort();
+            self.retract_pending_approval(thread_id, &parent_id);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
-        Ok(final_state)
+    }
+
+    async fn process_child_event(
+        &self,
+        spec: &ChildLaunchSpec,
+        ctx: &mut ChildSessionLoop,
+        event: EventKind,
+    ) -> Option<AgentState> {
+        match event {
+            EventKind::ThreadStarted { .. } => {
+                if let Some(prompt) = ctx.initial_prompt.take() {
+                    send_child_input(
+                        &ctx.submissions,
+                        &ctx.child_thread_id,
+                        "ext-child-init".into(),
+                        prompt,
+                        InputDelivery::FollowUp,
+                    )
+                    .await;
+                }
+            }
+            EventKind::ApprovalRequested {
+                approval_id,
+                turn_id,
+                request,
+            } => {
+                self.handle_child_approval_request(ctx, spec, approval_id, turn_id, request);
+            }
+            EventKind::ApprovalResolved { approval_id } => {
+                if let Some((parent_id, task)) = ctx.child_approvals.remove(&approval_id) {
+                    task.abort();
+                    self.retract_pending_approval(&spec.thread_id, &parent_id);
+                }
+            }
+            EventKind::TurnCompleted { turn } => {
+                return self.handle_child_turn_completed(spec, ctx, turn).await;
+            }
+            other => self.process_child_stream_or_meta(spec, &mut ctx.stream_state, other),
+        }
+        None
+    }
+
+    fn process_child_stream_or_meta(
+        &self,
+        spec: &ChildLaunchSpec,
+        stream_state: &mut ChildStreamState,
+        event: EventKind,
+    ) {
+        match event {
+            EventKind::SessionUpdated { model, .. } => {
+                let label = format_model_label(&model);
+                if !label.is_empty() {
+                    self.update_child_task(
+                        &spec.thread_id,
+                        &spec.dispatch_id,
+                        &spec.agent_id,
+                        EmitUrgency::Throttled,
+                        |t| t.model = label,
+                    );
+                }
+            }
+            EventKind::ItemStarted { item, .. } => {
+                self.apply_child_stream_update(spec, stream_state.on_item_started(&item));
+            }
+            EventKind::ItemDelta { item_id, delta, .. } => {
+                self.apply_child_stream_update(
+                    spec,
+                    stream_state.on_item_delta(&item_id.0, &delta),
+                );
+            }
+            EventKind::ItemCompleted { item, .. } => {
+                self.apply_child_stream_update(spec, stream_state.on_item_completed(&item));
+            }
+            EventKind::TokenUsageUpdated { last, .. } => {
+                self.update_child_task(
+                    &spec.thread_id,
+                    &spec.dispatch_id,
+                    &spec.agent_id,
+                    EmitUrgency::Throttled,
+                    |t| t.usage.accumulate(last),
+                );
+            }
+            EventKind::Error { message } => {
+                self.update_child_task(
+                    &spec.thread_id,
+                    &spec.dispatch_id,
+                    &spec.agent_id,
+                    EmitUrgency::Immediate,
+                    |t| t.diagnostic = Some(message),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_child_turn_completed(
+        &self,
+        spec: &ChildLaunchSpec,
+        ctx: &mut ChildSessionLoop,
+        turn: tiechui_protocol::Turn,
+    ) -> Option<AgentState> {
+        let next_msg = ctx.steer_rx.as_mut().and_then(|rx| rx.try_recv().ok());
+        let urgency = if next_msg.is_some() {
+            EmitUrgency::Immediate
+        } else {
+            EmitUrgency::Throttled
+        };
+        self.update_child_task(
+            &spec.thread_id,
+            &spec.dispatch_id,
+            &spec.agent_id,
+            urgency,
+            |t| {
+                t.turns = t.turns.saturating_add(1);
+                if let Some(err) = &turn.error {
+                    t.diagnostic = Some(err.clone());
+                }
+            },
+        );
+        if let Some(next_msg) = next_msg {
+            ctx.sub_seq += 1;
+            send_child_input(
+                &ctx.submissions,
+                &ctx.child_thread_id,
+                format!("ext-child-follow-{}", ctx.sub_seq),
+                next_msg,
+                InputDelivery::FollowUp,
+            )
+            .await;
+            return None;
+        }
+        Some(turn_status_to_agent_state(turn.status))
     }
 
     fn update_child_task(
@@ -1659,28 +2184,27 @@ impl BuiltinMcpHub {
         thread_id: &ThreadId,
         dispatch_id: &str,
         agent_id: &str,
+        urgency: EmitUrgency,
         f: impl FnOnce(&mut AgentTask),
     ) {
-        let updated = {
+        let plan = {
             let mut map = lock(&self.subagents);
             let Some(parent) = map.get_mut(thread_id) else {
                 return;
             };
-            let mut changed = false;
-            if let Some(rec) = parent.records.iter_mut().find(|r| r.id == dispatch_id)
-                && let Some(task) = rec.tasks.iter_mut().find(|t| t.id == agent_id)
-            {
-                f(task);
-                changed = true;
-            }
-            changed
+            let Some(rec) = parent.records.iter_mut().find(|r| r.id == dispatch_id) else {
+                return;
+            };
+            let Some(task) = rec.tasks.iter_mut().find(|t| t.id == agent_id) else {
+                return;
+            };
+            f(task);
+            self.plan_view_publish(thread_id, parent, urgency)
         };
-        if updated {
-            self.emit_subagents_view(thread_id);
-        }
+        let _ = self.execute_view_publish(thread_id, plan);
     }
 
-    fn finish_child_task(
+    async fn finish_child_task(
         &self,
         thread_id: &ThreadId,
         dispatch_id: &str,
@@ -1705,7 +2229,352 @@ impl BuiltinMcpHub {
             }
         }
         self.withdraw_child_approvals(thread_id, agent_id);
-        self.emit_subagents_view(thread_id);
+        self.emit_subagents_view_and_flush(thread_id).await;
+    }
+}
+
+struct ChildSessionLoop {
+    child_thread_id: ThreadId,
+    submissions: mpsc::Sender<Box<Submission>>,
+    child_shutdown: CancellationToken,
+    steer_rx: Option<mpsc::UnboundedReceiver<String>>,
+    initial_prompt: Option<String>,
+    child_approvals: HashMap<ApprovalId, (ApprovalId, JoinHandle<()>)>,
+    stream_state: ChildStreamState,
+    sub_seq: u64,
+}
+
+async fn prepare_child_store_async(
+    store_path: &Path,
+    cwd: &Path,
+    ensure_native_store: bool,
+    child_shutdown: &CancellationToken,
+) -> Result<(), String> {
+    let dir_to_create = store_path.parent().map(Path::to_path_buf);
+    let store_path_bg = store_path.to_path_buf();
+    let cwd_bg = cwd.to_path_buf();
+    let shutdown_bg = child_shutdown.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(parent_dir) = dir_to_create {
+            tiechui_config::private::create_dir_all(&parent_dir).map_err(|e| e.to_string())?;
+        }
+        if ensure_native_store {
+            let _ = tiechui_session::SessionStore::open_or_create(
+                &store_path_bg,
+                &cwd_bg,
+                &shutdown_bg,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("prepare child session store failed: {e}"))?
+}
+
+fn next_broadcast_event(
+    recv: Result<tiechui_protocol::Event, tokio::sync::broadcast::error::RecvError>,
+) -> Option<Option<tiechui_protocol::Event>> {
+    match recv {
+        Ok(ev) => Some(Some(ev)),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(None),
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+    }
+}
+
+struct RegisteredBatch {
+    mode: &'static str,
+    all_background: bool,
+    record: AgentDispatch,
+    launch_specs: Vec<ChildLaunchSpec>,
+    concurrency_hint: Option<String>,
+    slots: Arc<Semaphore>,
+}
+
+enum SendPreparation {
+    Steered(String),
+    Resumed(Box<ChildLaunchSpec>, Arc<Semaphore>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildItemKind {
+    Assistant,
+    Thinking,
+}
+
+#[derive(Default)]
+struct ChildStreamState {
+    item_kinds: HashMap<String, ChildItemKind>,
+    assistant_pending_replace: bool,
+    thinking_pending_replace: bool,
+    full_output: String,
+}
+
+enum StreamUpdate {
+    None,
+    ReplaceOutput(String),
+    AppendOutput(String),
+    ReplaceThinking(String),
+    AppendThinking(String),
+}
+
+impl ChildStreamState {
+    fn on_item_started(&mut self, item: &Item) -> StreamUpdate {
+        match item {
+            Item::Known(KnownItem::AssistantMessage { id, text }) => {
+                self.item_kinds
+                    .insert(id.0.clone(), ChildItemKind::Assistant);
+                if text.is_empty() {
+                    self.assistant_pending_replace = true;
+                    StreamUpdate::None
+                } else {
+                    self.assistant_pending_replace = false;
+                    self.full_output = text.clone();
+                    StreamUpdate::ReplaceOutput(truncate_preview(text))
+                }
+            }
+            Item::Known(KnownItem::Thinking { id, text }) => {
+                self.item_kinds
+                    .insert(id.0.clone(), ChildItemKind::Thinking);
+                if text.is_empty() {
+                    self.thinking_pending_replace = true;
+                    StreamUpdate::None
+                } else {
+                    self.thinking_pending_replace = false;
+                    StreamUpdate::ReplaceThinking(truncate_preview(text))
+                }
+            }
+            _ => StreamUpdate::None,
+        }
+    }
+
+    fn on_item_delta(&mut self, item_id: &str, delta: &str) -> StreamUpdate {
+        if delta.is_empty() {
+            return StreamUpdate::None;
+        }
+        match self.item_kinds.get(item_id).copied() {
+            Some(ChildItemKind::Assistant) => {
+                if self.assistant_pending_replace {
+                    self.assistant_pending_replace = false;
+                    self.full_output = delta.to_owned();
+                    StreamUpdate::ReplaceOutput(truncate_preview(delta))
+                } else {
+                    self.full_output.push_str(delta);
+                    StreamUpdate::AppendOutput(delta.to_owned())
+                }
+            }
+            Some(ChildItemKind::Thinking) => {
+                if self.thinking_pending_replace {
+                    self.thinking_pending_replace = false;
+                    StreamUpdate::ReplaceThinking(truncate_preview(delta))
+                } else {
+                    StreamUpdate::AppendThinking(delta.to_owned())
+                }
+            }
+            None => StreamUpdate::None,
+        }
+    }
+
+    fn on_item_completed(&mut self, item: &Item) -> StreamUpdate {
+        match item {
+            Item::Known(KnownItem::AssistantMessage { id, text }) => {
+                self.item_kinds
+                    .insert(id.0.clone(), ChildItemKind::Assistant);
+                self.assistant_pending_replace = false;
+                self.full_output = text.clone();
+                StreamUpdate::ReplaceOutput(truncate_preview(text))
+            }
+            Item::Known(KnownItem::Thinking { id, text }) => {
+                self.item_kinds
+                    .insert(id.0.clone(), ChildItemKind::Thinking);
+                self.thinking_pending_replace = false;
+                StreamUpdate::ReplaceThinking(truncate_preview(text))
+            }
+            _ => StreamUpdate::None,
+        }
+    }
+}
+
+fn apply_stream_update(task: &mut AgentTask, update: StreamUpdate) {
+    match update {
+        StreamUpdate::None => {}
+        StreamUpdate::ReplaceOutput(text) => task.output = text,
+        StreamUpdate::AppendOutput(delta) => append_preview(&mut task.output, &delta),
+        StreamUpdate::ReplaceThinking(text) => task.thinking = text,
+        StreamUpdate::AppendThinking(delta) => append_preview(&mut task.thinking, &delta),
+    }
+}
+
+async fn next_steer_message(
+    steer_rx: &mut Option<mpsc::UnboundedReceiver<String>>,
+) -> Option<String> {
+    match steer_rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_child_input(
+    submissions: &mpsc::Sender<Box<Submission>>,
+    child_thread_id: &ThreadId,
+    submission_id: String,
+    text: String,
+    delivery: InputDelivery,
+) {
+    let _ = submissions
+        .send(Box::new(Submission {
+            id: SubmissionId(submission_id),
+            thread_id: child_thread_id.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::UserInput {
+                content: vec![InputContent::Text { text }],
+                delivery,
+                client_id: None,
+            },
+        }))
+        .await;
+}
+
+fn format_model_label(model: &tiechui_protocol::ModelInfo) -> String {
+    if model.provider.is_empty() {
+        model.id.clone()
+    } else {
+        format!("{}/{}", model.provider, model.id)
+    }
+}
+
+fn turn_status_to_agent_state(status: tiechui_protocol::TurnStatus) -> AgentState {
+    match status {
+        tiechui_protocol::TurnStatus::Completed | tiechui_protocol::TurnStatus::InProgress => {
+            AgentState::Completed
+        }
+        tiechui_protocol::TurnStatus::Interrupted => AgentState::Cancelled,
+        tiechui_protocol::TurnStatus::Failed => AgentState::Failed,
+    }
+}
+
+fn ensure_no_active_name_conflicts(
+    parent: &ParentSubagents,
+    tasks: &[ParsedDispatchItem],
+) -> Result<(), String> {
+    for item in tasks {
+        if let Some(name) = item.name.as_deref()
+            && let Some(existing) = parent.find_active_by_name(name)
+        {
+            let mut msg = format!(
+                "Subagent name '{name}' is already in use by active subagent {}",
+                existing.id
+            );
+            if let Some(summary) = parent.format_children_summary() {
+                msg.push_str("\n\n");
+                msg.push_str(&summary);
+            }
+            return Err(msg);
+        }
+    }
+    Ok(())
+}
+
+fn validate_batch_unique_names(tasks: &[ParsedDispatchItem]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for item in tasks {
+        if let Some(name) = item.name.as_deref()
+            && !seen.insert(name)
+        {
+            return Err(format!("Duplicate subagent name '{name}' in batch"));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_batch_runtimes(
+    runtimes: &tiechui_runtime::Registry,
+    tasks: &[ParsedDispatchItem],
+) -> Result<(), String> {
+    let mut probed = HashSet::new();
+    for item in tasks {
+        let Some(rt) = item.runtime.as_deref().filter(|rt| *rt != DEFAULT_RUNTIME) else {
+            continue;
+        };
+        if !probed.insert(rt) {
+            continue;
+        }
+        let driver = runtimes
+            .driver(rt)
+            .ok_or_else(|| format!("Unknown runtime '{rt}'"))?;
+        let probe = driver.probe(runtimes.launch()).await;
+        if !probe.available {
+            let reason = probe.reason.unwrap_or_else(|| "probe failed".into());
+            return Err(format!("Runtime '{rt}' is unavailable: {reason}"));
+        }
+    }
+    Ok(())
+}
+
+async fn wait_all_done(done_waiters: Vec<watch::Receiver<bool>>) {
+    for mut rx in done_waiters {
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn format_background_reply(record: AgentDispatch, concurrency_hint: Option<String>) -> ToolReply {
+    let ids: Vec<String> = record.tasks.iter().map(|t| t.id.clone()).collect();
+    let mut text = format!(
+        "Subagent(s) launched in the background: {}. Use `subagent_result` or `subagent_list` to inspect results.",
+        ids.join(", ")
+    );
+    if let Some(hint) = concurrency_hint {
+        text.push_str("\n\n");
+        text.push_str(&format!(
+            "Concurrency limit ({MAX_CONCURRENT_TASKS}) reached; new subagents are queued behind active slots.\n{hint}"
+        ));
+    }
+    ToolReply::ok(
+        text,
+        Some(json!({
+            "status": "async_launched",
+            "dispatch_id": record.id,
+            "agents": record.tasks,
+        })),
+    )
+}
+
+fn format_settled_reply(settled: AgentDispatch) -> ToolReply {
+    let text = settled
+        .tasks
+        .iter()
+        .map(|t| {
+            if t.output.is_empty() {
+                format!(
+                    "### [{}] {:?}{}",
+                    t.id,
+                    t.state,
+                    t.diagnostic
+                        .as_deref()
+                        .map(|d| format!("\n{d}"))
+                        .unwrap_or_default()
+                )
+            } else {
+                format!("{}\n\n[agent_id: {}]", t.output, t.id)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let is_error = settled
+        .tasks
+        .iter()
+        .any(|t| matches!(t.state, AgentState::Failed | AgentState::Cancelled));
+    ToolReply {
+        text,
+        structured: Some(json!({
+            "dispatch_id": settled.id,
+            "agents": settled.tasks,
+        })),
+        is_error,
     }
 }
 
@@ -1799,62 +2668,79 @@ fn parse_thinking(raw: Option<&str>) -> Result<Option<ThinkingLevel>, String> {
     }
 }
 
+fn parse_mcp_task_item(
+    raw: RawMcpTask,
+    top_bg: Option<bool>,
+) -> Result<ParsedDispatchItem, String> {
+    if raw.task.trim().is_empty() {
+        return Err("Task text must not be empty".into());
+    }
+    let background = raw.background.or(top_bg).unwrap_or(true);
+    let thinking = parse_thinking(raw.thinking.as_deref())?;
+    let runtime = raw
+        .runtime
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let external = runtime.as_deref().is_some_and(|rt| rt != DEFAULT_RUNTIME);
+    if external && thinking.is_some() {
+        return Err("external agents use runtime_options".into());
+    }
+    if !external && raw.runtime_options.is_some() {
+        return Err("native agents use thinking".into());
+    }
+    Ok(ParsedDispatchItem {
+        agent: raw
+            .agent
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        name: raw
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        runtime,
+        background,
+        task: raw.task,
+        cwd: raw.cwd,
+        model: raw
+            .model
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        thinking,
+        runtime_options: raw.runtime_options,
+        mode: raw.mode,
+    })
+}
+
+fn extract_raw_dispatch_list(args: &Value) -> Result<(&'static str, Vec<RawMcpTask>), String> {
+    let mode_count = usize::from(args.get("task").is_some())
+        + usize::from(args.get("tasks").is_some())
+        + usize::from(args.get("chain").is_some());
+    if mode_count > 1 {
+        return Err("Use exactly one of `task`, `tasks`, or `chain`".into());
+    }
+    if let Some(arr) = args.get("tasks") {
+        let parsed: Vec<RawMcpTask> =
+            serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
+        return Ok(("parallel", parsed));
+    }
+    if let Some(arr) = args.get("chain") {
+        let parsed: Vec<RawMcpTask> =
+            serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
+        return Ok(("chain", parsed));
+    }
+    let parsed: RawMcpTask = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+    Ok(("single", vec![parsed]))
+}
+
 fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
     let top_bg = args["background"].as_bool();
-    let (mode, raw_list): (&'static str, Vec<RawMcpTask>) = if let Some(arr) = args.get("tasks") {
-        let parsed: Vec<RawMcpTask> =
-            serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
-        ("parallel", parsed)
-    } else if let Some(arr) = args.get("chain") {
-        let parsed: Vec<RawMcpTask> =
-            serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
-        ("chain", parsed)
-    } else {
-        let parsed: RawMcpTask = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-        ("single", vec![parsed])
-    };
+    let (mode, raw_list) = extract_raw_dispatch_list(args)?;
     if raw_list.is_empty() {
         return Err("Tasks must not be empty".into());
     }
     let mut tasks = Vec::with_capacity(raw_list.len());
     for raw in raw_list {
-        if raw.task.trim().is_empty() {
-            return Err("Task text must not be empty".into());
-        }
-        let background = raw.background.or(top_bg).unwrap_or(true);
-        let thinking = parse_thinking(raw.thinking.as_deref())?;
-        let runtime = raw
-            .runtime
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let external = runtime.as_deref().is_some_and(|rt| rt != DEFAULT_RUNTIME);
-        if external && thinking.is_some() {
-            return Err("external agents use runtime_options".into());
-        }
-        if !external && raw.runtime_options.is_some() {
-            return Err("native agents use thinking".into());
-        }
-        tasks.push(ParsedDispatchItem {
-            agent: raw
-                .agent
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-            name: raw
-                .name
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-            runtime,
-            background,
-            task: raw.task,
-            cwd: raw.cwd,
-            model: raw
-                .model
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-            thinking,
-            runtime_options: raw.runtime_options,
-            mode: raw.mode,
-        });
+        tasks.push(parse_mcp_task_item(raw, top_bg)?);
     }
     let all_background = tasks.iter().all(|t| t.background);
     Ok(ParsedDispatch {
@@ -1864,14 +2750,48 @@ fn parse_mcp_dispatch_args(args: &Value) -> Result<ParsedDispatch, String> {
     })
 }
 
-fn resolve_child_cwd(parent_cwd: &Path, child: Option<&str>) -> Result<PathBuf, String> {
+fn resolve_batch_cwds(
+    parent_cwd: &Path,
+    child_cwds: &[Option<String>],
+) -> Result<Vec<PathBuf>, String> {
     let boundary = fs::canonicalize(parent_cwd).map_err(|e| e.to_string())?;
-    let candidate = parent_cwd.join(child.unwrap_or("."));
-    let resolved = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
-    if !resolved.starts_with(&boundary) || !resolved.is_dir() {
-        return Err("Child cwd must remain inside the parent workspace".into());
+    let mut resolved = Vec::with_capacity(child_cwds.len());
+    for child in child_cwds {
+        let candidate = parent_cwd.join(child.as_deref().unwrap_or("."));
+        let canonical = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+        if !canonical.starts_with(&boundary) || !canonical.is_dir() {
+            return Err("Child cwd must remain inside the parent workspace".into());
+        }
+        resolved.push(canonical);
     }
     Ok(resolved)
+}
+
+fn parse_agent_seq(id: &str) -> Option<u64> {
+    id.strip_prefix("ag").and_then(|s| s.parse::<u64>().ok())
+}
+
+fn max_disk_agent_seq(home: &Path, thread_id: &str) -> u64 {
+    let Some(sample) = child_session_path(home, thread_id, "ag1").ok().flatten() else {
+        return 0;
+    };
+    let Some(dir) = sample.parent() else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        if let Some(num) = parse_agent_seq(stem) {
+            max_seq = max_seq.max(num);
+        }
+    }
+    max_seq
 }
 
 fn truncate_preview(text: &str) -> String {
@@ -1883,6 +2803,22 @@ fn truncate_preview(text: &str) -> String {
         end -= 1;
     }
     text[..end].to_owned()
+}
+
+fn append_preview(buf: &mut String, delta: &str) {
+    let remaining = PREVIEW_BYTES.saturating_sub(buf.len());
+    if remaining == 0 || delta.is_empty() {
+        return;
+    }
+    if delta.len() <= remaining {
+        buf.push_str(delta);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !delta.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&delta[..end]);
 }
 
 fn task_caller(lease: &ActiveMcpLease) -> TaskCaller {
@@ -1913,6 +2849,62 @@ fn parse_opt_json<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn parse_json_arg<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, String> {
+    serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())
+}
+
+fn parse_bot_session_action(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<BotSessionAction>, String> {
+    Ok(Some(match name {
+        "bot_session_list" => BotSessionAction::List,
+        "bot_session_read" => BotSessionAction::Read {
+            session_id: req_str(arguments, "session_id")?,
+            limit: arguments["limit"].as_u64().map(|n| n as usize),
+        },
+        "bot_session_send" => BotSessionAction::Send {
+            session_id: req_str(arguments, "session_id")?,
+            message: req_str(arguments, "message")?,
+        },
+        "bot_session_stop" => BotSessionAction::Stop {
+            session_id: req_str(arguments, "session_id")?,
+        },
+        _ => return Ok(None),
+    }))
+}
+
+fn parse_bot_worktree_action(
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<BotSessionAction>, String> {
+    Ok(Some(match name {
+        "bot_worktree_list" => BotSessionAction::WorktreeList(parse_json_arg(arguments)?),
+        "bot_worktree_start" => BotSessionAction::WorktreeStart(parse_json_arg(arguments)?),
+        "bot_worktree_send" => BotSessionAction::WorktreeSend(parse_json_arg(arguments)?),
+        "bot_worktree_stop" => BotSessionAction::WorktreeStop(parse_json_arg(arguments)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn parse_bot_group_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
+    let (kind, ..) = group_cli::specs()
+        .into_iter()
+        .find(|(_, spec_name, ..)| *spec_name == name)
+        .ok_or_else(|| format!("Unknown bot tool '{name}'"))?;
+    group_cli::tool_action(kind, arguments).map_err(|e| e.to_string())
+}
+
+fn parse_bot_tool_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
+    if let Some(action) = parse_bot_session_action(name, arguments)? {
+        return Ok(action);
+    }
+    if let Some(action) = parse_bot_worktree_action(name, arguments)? {
+        return Ok(action);
+    }
+    parse_bot_group_action(name, arguments)
+}
+
 fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     if thread_id.is_empty()
         || thread_id.contains(['/', '\\', '\0'])
@@ -1930,7 +2922,7 @@ fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
 fn save_external_records(
     home: &Path,
     thread_id: &str,
-    records: &[AgentDispatch],
+    state: &PersistedExternalRecords,
 ) -> Result<(), String> {
     let Some(target) = external_records_path(home, thread_id) else {
         return Err("invalid thread_id".into());
@@ -1938,42 +2930,54 @@ fn save_external_records(
     if let Some(parent) = target.parent() {
         tiechui_config::private::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
-    let bytes = serde_json::to_vec(records).map_err(|e| e.to_string())?;
-    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    tiechui_config::private::write_atomic(&target, &bytes).map_err(|e| e.to_string())
 }
 
-fn load_external_records(home: &Path, thread_id: &str) -> Vec<AgentDispatch> {
+fn load_external_records(home: &Path, thread_id: &str) -> PersistedExternalRecords {
     let Some(path) = external_records_path(home, thread_id) else {
-        return Vec::new();
+        return PersistedExternalRecords::default();
     };
     let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
+        return PersistedExternalRecords::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    match serde_json::from_slice::<StoredExternalState>(&bytes) {
+        Ok(StoredExternalState::Structured(state)) => state,
+        Ok(StoredExternalState::Legacy(records)) => PersistedExternalRecords {
+            records,
+            child_meta: HashMap::new(),
+        },
+        Err(_) => PersistedExternalRecords::default(),
+    }
 }
 
 fn core_tool_defs() -> Vec<Value> {
     let plan = crate::plan::plan_tool_spec();
     let runtime_options = RuntimeOptions::tool_schema();
+    let task_item = json!({
+        "type": "object",
+        "required": ["task"],
+        "properties": {
+            "task": { "type": "string" },
+            "name": { "type": "string" },
+            "runtime": { "type": "string" },
+            "model": { "type": "string" },
+            "runtime_options": runtime_options,
+            "cwd": { "type": "string" },
+            "background": { "type": "boolean" },
+            "mode": { "type": "string" }
+        }
+    });
     vec![
         json!({
             "name": "subagent",
-            "description": "Delegate isolated tasks to a child agent (`chui`, `codex`, `claude`, or `agy`). Runs in background by default; pass `background: false` to wait.",
+            "description": "Delegate isolated tasks to a child agent (`chui`, `codex`, `claude`, or `agy`). Supports `task`, parallel `tasks`, or sequential `chain` (with `{previous}` substitution). Runs in background by default; pass `background: false` to wait.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string" },
-                    "tasks": { "type": "array", "items": { "type": "object", "required": ["task"], "properties": { "task": { "type": "string" }, "name": { "type": "string" }, "runtime": { "type": "string" }, "model": { "type": "string" }, "runtime_options": runtime_options, "cwd": { "type": "string" }, "background": { "type": "boolean" }, "mode": { "type": "string" } } } },
+                    "tasks": { "type": "array", "items": task_item },
+                    "chain": { "type": "array", "items": task_item },
                     "name": { "type": "string" },
                     "runtime": { "type": "string" },
                     "model": { "type": "string" },
@@ -2764,5 +3768,1099 @@ pub(super) mod tests {
         assert!(cancel.is_cancelled());
 
         server.shutdown_all().await;
+    }
+
+    struct CountingDriver {
+        id: &'static str,
+        probes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tiechui_runtime::Driver for CountingDriver {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn label(&self) -> &'static str {
+            self.id
+        }
+
+        fn capabilities(&self) -> tiechui_protocol::RuntimeCapabilities {
+            tiechui_protocol::RuntimeCapabilities::minimal()
+        }
+
+        fn gated_ops(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn probe<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _launch: &'life1 tiechui_runtime::Launch,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = tiechui_runtime::Probe> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                tiechui_runtime::Probe {
+                    available: true,
+                    version: Some("1.0.0-test".into()),
+                    path: None,
+                    reason: None,
+                }
+            })
+        }
+
+        fn backend(
+            &self,
+            _launch: &tiechui_runtime::Launch,
+        ) -> Result<Box<dyn tiechui_runtime::Backend>, String> {
+            Err("handled by test_child_opener".into())
+        }
+    }
+
+    struct MockMcpHarness {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        cwd: PathBuf,
+        tid: ThreadId,
+        probes: Arc<std::sync::atomic::AtomicUsize>,
+        server: Arc<Server>,
+        live: Arc<super::super::Live>,
+        cfg: BuiltinMcpConfig,
+        _lease: Arc<BuiltinMcpLease>,
+    }
+
+    impl MockMcpHarness {
+        fn new(thread_id: &str, mode: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let cwd = dir.path().join("project");
+            fs::create_dir_all(&cwd).unwrap();
+            let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server = server_with_mock_driver(home.clone(), probes.clone());
+            let live = register_live_parent(&server, thread_id, &cwd, mode);
+            let (cfg, lease) = server
+                .builtin_mcp
+                .issue_lease(thread_id, &cwd, "codex", None, mpsc::channel(1).0)
+                .expect("lease");
+            Self {
+                _dir: dir,
+                home,
+                cwd,
+                tid: ThreadId(thread_id.to_owned()),
+                probes,
+                server,
+                live,
+                cfg,
+                _lease: lease,
+            }
+        }
+
+        fn set_opener(&self, opener: TestChildOpener) {
+            *lock(&self.server.builtin_mcp.test_child_opener) = Some(opener);
+        }
+
+        fn install_instant_completer(&self) {
+            self.set_opener(instant_completer());
+        }
+
+        async fn call(&self, name: &str, arguments: Value) -> Value {
+            call_mcp_tool(&self.cfg, name, arguments).await
+        }
+    }
+
+    fn server_with_mock_driver(
+        home: PathBuf,
+        probes: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<Server> {
+        let driver = Arc::new(CountingDriver {
+            id: "mock-ext",
+            probes,
+        });
+        let registry =
+            tiechui_runtime::Registry::new(vec![driver], tiechui_runtime::Launch::default())
+                .expect("registry");
+        Server::with_runtimes(home, Arc::new(registry))
+    }
+
+    fn instant_completer() -> TestChildOpener {
+        Arc::new(|spec, _path, _cancel| {
+            Ok(spawn_scripted_child(
+                &spec.agent_id,
+                |ctid, ev_tx, mut sub_rx| async move {
+                    let _ = recv_prompt(&mut sub_rx).await;
+                    send_turn_done(&ev_tx, &ctid, tiechui_protocol::TurnStatus::Completed, None);
+                },
+            ))
+        })
+    }
+
+    fn send_turn_done(
+        ev_tx: &tokio::sync::broadcast::Sender<tiechui_protocol::Event>,
+        ctid: &ThreadId,
+        status: tiechui_protocol::TurnStatus,
+        error: Option<String>,
+    ) {
+        let _ = ev_tx.send(child_event(
+            ctid,
+            EventKind::TurnCompleted {
+                turn: tiechui_protocol::Turn {
+                    id: tiechui_protocol::TurnId("t1".into()),
+                    status,
+                    items: Vec::new(),
+                    started_at: 0,
+                    ended_at: None,
+                    error,
+                    model: None,
+                },
+            },
+        ));
+    }
+
+    fn send_assistant_stream(
+        ev_tx: &tokio::sync::broadcast::Sender<tiechui_protocol::Event>,
+        ctid: &ThreadId,
+        chunks: &[&str],
+    ) {
+        let turn_id = tiechui_protocol::TurnId("t1".into());
+        let msg_id = tiechui_protocol::ItemId("m1".into());
+        let _ = ev_tx.send(child_event(
+            ctid,
+            EventKind::ItemStarted {
+                turn_id: turn_id.clone(),
+                item: Item::Known(KnownItem::AssistantMessage {
+                    id: msg_id.clone(),
+                    text: String::new(),
+                }),
+            },
+        ));
+        for chunk in chunks {
+            let _ = ev_tx.send(child_event(
+                ctid,
+                EventKind::ItemDelta {
+                    turn_id: turn_id.clone(),
+                    item_id: msg_id.clone(),
+                    delta: (*chunk).to_owned(),
+                },
+            ));
+        }
+    }
+
+    async fn wait_projection_until(
+        live: &Arc<super::super::Live>,
+        mut pred: impl FnMut(&super::super::Projection) -> bool,
+        label: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !pred(&lock(&live.projection)) {
+                live.applied.notified().await;
+            }
+        })
+        .await
+        .expect(label);
+    }
+
+    fn register_live_parent(
+        server: &Arc<Server>,
+        thread_id: &str,
+        cwd: &Path,
+        permission_mode: &str,
+    ) -> Arc<super::super::Live> {
+        let tid = ThreadId(thread_id.to_owned());
+        let mut proj = super::super::Projection::with_resume_identity("boot".into(), 1);
+        proj.apply_with_replay(
+            &child_event(
+                &tid,
+                EventKind::ThreadStarted {
+                    thread: tiechui_protocol::Thread {
+                        id: tid.clone(),
+                        epoch: SessionEpoch(0),
+                        turns: Vec::new(),
+                    },
+                    replay: false,
+                },
+            ),
+            Instant::now(),
+        );
+        proj.apply_with_replay(
+            &child_event(
+                &tid,
+                EventKind::Extension {
+                    name: PERMISSION_MODE_EVENT.into(),
+                    data: json!(permission_mode),
+                },
+            ),
+            Instant::now(),
+        );
+        let projection = Arc::new(Mutex::new(proj));
+        let (sub_tx, _sub_rx) = mpsc::channel(8);
+        let (_started_tx, started_rx) = watch::channel(Some(SessionEpoch(0)));
+        let live = super::super::Live::native_for_test(
+            cwd.join(format!("{thread_id}.jsonl")),
+            cwd.to_path_buf(),
+            sub_tx,
+            projection,
+            started_rx,
+        );
+        lock(&server.sessions).insert(tid, live.clone());
+        live
+    }
+
+    fn spawn_scripted_child<F, Fut>(
+        child_id: &str,
+        script: F,
+    ) -> (tiechui_core::SessionHandle, ThreadId)
+    where
+        F: FnOnce(
+                ThreadId,
+                tokio::sync::broadcast::Sender<tiechui_protocol::Event>,
+                mpsc::Receiver<Box<Submission>>,
+            ) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let ctid = ThreadId(child_id.to_owned());
+        let (sub_tx, sub_rx) = mpsc::channel(16);
+        let (ev_tx, ev_rx) = tokio::sync::broadcast::channel(512);
+        let task_ctid = ctid.clone();
+        let task_ev_tx = ev_tx.clone();
+        let task = tokio::spawn(async move {
+            let _ = task_ev_tx.send(child_event(
+                &task_ctid,
+                EventKind::ThreadStarted {
+                    thread: tiechui_protocol::Thread {
+                        id: task_ctid.clone(),
+                        epoch: SessionEpoch(0),
+                        turns: Vec::new(),
+                    },
+                    replay: false,
+                },
+            ));
+            script(task_ctid, task_ev_tx, sub_rx).await;
+            Ok(())
+        });
+        (
+            tiechui_core::SessionHandle {
+                submissions: sub_tx,
+                events: ev_rx,
+                state: tiechui_core::SessionState::empty(),
+                task,
+            },
+            ctid,
+        )
+    }
+
+    fn child_event(thread_id: &ThreadId, event: EventKind) -> tiechui_protocol::Event {
+        tiechui_protocol::Event {
+            submission_id: None,
+            thread_id: thread_id.clone(),
+            epoch: SessionEpoch(0),
+            event,
+        }
+    }
+
+    async fn recv_prompt(sub_rx: &mut mpsc::Receiver<Box<Submission>>) -> String {
+        while let Some(sub) = sub_rx.recv().await {
+            if let Op::UserInput { content, .. } = sub.op {
+                return content
+                    .into_iter()
+                    .filter_map(|c| match c {
+                        InputContent::Text { text } => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+        String::new()
+    }
+
+    async fn call_mcp_tool(cfg: &BuiltinMcpConfig, name: &str, arguments: Value) -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let (status, reply) = mcp_post(&cfg.url, Some(&cfg.bearer_token), req).await;
+        assert_eq!(status, StatusCode::OK);
+        reply["result"].clone()
+    }
+
+    #[tokio::test]
+    async fn send_subagent_restores_persisted_permission_mode_and_cwd_across_restart() {
+        let h = MockMcpHarness::new("thr-perm", "yolo");
+        let child_sub = h.cwd.join("restricted");
+        fs::create_dir_all(&child_sub).unwrap();
+        let canonical_sub = fs::canonicalize(&child_sub).unwrap();
+
+        let observed: Arc<Mutex<Vec<(PathBuf, String, bool)>>> = Arc::default();
+        let make_opener = |obs: Arc<Mutex<Vec<(PathBuf, String, bool)>>>| -> TestChildOpener {
+            Arc::new(move |spec, _path, _cancel| {
+                lock(&obs).push((spec.cwd.clone(), spec.effective_mode.clone(), spec.resumed));
+                Ok(spawn_scripted_child(
+                    &spec.agent_id,
+                    |ctid, ev_tx, mut sub_rx| async move {
+                        let prompt = recv_prompt(&mut sub_rx).await;
+                        let _ = ev_tx.send(child_event(
+                            &ctid,
+                            EventKind::ItemCompleted {
+                                turn_id: tiechui_protocol::TurnId("t1".into()),
+                                item: Item::Known(KnownItem::AssistantMessage {
+                                    id: tiechui_protocol::ItemId("m1".into()),
+                                    text: format!("ack:{prompt}"),
+                                }),
+                            },
+                        ));
+                        send_turn_done(
+                            &ev_tx,
+                            &ctid,
+                            tiechui_protocol::TurnStatus::Completed,
+                            None,
+                        );
+                    },
+                ))
+            })
+        };
+
+        h.set_opener(make_opener(observed.clone()));
+        let dispatched = h
+            .call(
+                "subagent",
+                json!({
+                    "name": "sandboxed",
+                    "runtime": "mock-ext",
+                    "mode": "rules",
+                    "cwd": "restricted",
+                    "task": "first",
+                    "background": false
+                }),
+            )
+            .await;
+        assert_eq!(dispatched["isError"], false, "{dispatched}");
+
+        let sent = h
+            .call(
+                "subagent_send",
+                json!({ "to": "sandboxed", "message": "second", "background": false }),
+            )
+            .await;
+        assert_eq!(sent["isError"], false, "{sent}");
+        h.server.shutdown_all().await;
+
+        let server2 = server_with_mock_driver(h.home.clone(), h.probes.clone());
+        *lock(&server2.builtin_mcp.test_child_opener) = Some(make_opener(observed.clone()));
+        register_live_parent(&server2, &h.tid.0, &h.cwd, "yolo");
+        let (cfg2, _lease2) = server2
+            .builtin_mcp
+            .issue_lease(&h.tid.0, &h.cwd, "codex", None, mpsc::channel(1).0)
+            .expect("lease2");
+        server2.builtin_mcp.hydrate_session(&h.tid).await;
+
+        let resumed_after_restart = call_mcp_tool(
+            &cfg2,
+            "subagent_send",
+            json!({ "to": "sandboxed", "message": "third", "background": false }),
+        )
+        .await;
+        assert_eq!(
+            resumed_after_restart["isError"], false,
+            "{resumed_after_restart}"
+        );
+
+        let auto_child = call_mcp_tool(
+            &cfg2,
+            "subagent",
+            json!({
+                "name": "auto-worker",
+                "runtime": "mock-ext",
+                "mode": "auto",
+                "cwd": "restricted",
+                "task": "first-auto",
+                "background": false
+            }),
+        )
+        .await;
+        assert_eq!(auto_child["isError"], false, "{auto_child}");
+        server2.emit_synthetic_event(
+            &h.tid,
+            EventKind::Extension {
+                name: PERMISSION_MODE_EVENT.into(),
+                data: json!("rules"),
+            },
+        );
+        let clamped = call_mcp_tool(
+            &cfg2,
+            "subagent_send",
+            json!({ "to": "auto-worker", "message": "after-downgrade", "background": false }),
+        )
+        .await;
+        assert_eq!(clamped["isError"], false, "{clamped}");
+
+        assert_eq!(
+            *lock(&observed),
+            vec![
+                (canonical_sub.clone(), "rules".into(), false),
+                (canonical_sub.clone(), "rules".into(), true),
+                (canonical_sub.clone(), "rules".into(), true),
+                (canonical_sub.clone(), "auto".into(), false),
+                (canonical_sub, "rules".into(), true),
+            ]
+        );
+        server2.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn hydrate_session_converges_dangling_records_and_unblocks_switches_and_redispatch() {
+        let h = MockMcpHarness::new("thr-hydrate", "rules");
+        h.install_instant_completer();
+
+        let make_task = |id: &str, name: &str, state: AgentState| AgentTask {
+            id: id.into(),
+            name: Some(name.into()),
+            runtime: Some("mock-ext".into()),
+            background: true,
+            fork: false,
+            started_at: 1,
+            agent: "default".into(),
+            task: name.into(),
+            state,
+            output: String::new(),
+            thinking: String::new(),
+            diagnostic: None,
+            output_path: None,
+            thinking_path: None,
+            usage: TokenUsage::default(),
+            turns: 0,
+            model: String::new(),
+        };
+        let persisted = PersistedExternalRecords {
+            records: vec![AgentDispatch {
+                id: "mcp-dispatch-1-1".into(),
+                session_id: h.tid.0.clone(),
+                mode: "parallel".into(),
+                background: true,
+                started_at: 1,
+                tasks: vec![
+                    make_task("ag1", "worker-run", AgentState::Running),
+                    make_task("ag2", "worker-wait", AgentState::Waiting),
+                    make_task("ag3", "worker-done", AgentState::Completed),
+                ],
+            }],
+            child_meta: HashMap::new(),
+        };
+        save_external_records(&h.home, &h.tid.0, &persisted).unwrap();
+
+        h.server.builtin_mcp.hydrate_session(&h.tid).await;
+
+        assert!(!lock(&h.live.projection).has_active_subagent());
+        assert!(
+            super::super::check_switch_safety(&h.live, super::super::SwitchTarget::Runtime).is_ok()
+        );
+        #[cfg(feature = "workspace")]
+        assert!(
+            super::super::check_switch_safety(&h.live, super::super::SwitchTarget::Branch).is_ok()
+        );
+
+        let reloaded = load_external_records(&h.home, &h.tid.0);
+        let states: Vec<AgentState> = reloaded.records[0].tasks.iter().map(|t| t.state).collect();
+        assert_eq!(
+            states,
+            vec![
+                AgentState::Cancelled,
+                AgentState::Cancelled,
+                AgentState::Completed
+            ]
+        );
+        assert!(reloaded.records[0].tasks[0].diagnostic.is_some());
+
+        let redispatch = h
+            .call(
+                "subagent",
+                json!({
+                    "name": "worker-run",
+                    "runtime": "mock-ext",
+                    "task": "fresh run",
+                    "background": false
+                }),
+            )
+            .await;
+        assert_eq!(redispatch["isError"], false, "{redispatch}");
+
+        let legacy_tid = ThreadId("thr-legacy-hydrate".into());
+        let legacy_path = external_records_path(&h.home, &legacy_tid.0).unwrap();
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec(&persisted.records).unwrap(),
+        )
+        .unwrap();
+        let legacy_live = register_live_parent(&h.server, &legacy_tid.0, &h.cwd, "rules");
+        h.server.builtin_mcp.hydrate_session(&legacy_tid).await;
+        assert!(!lock(&legacy_live.projection).has_active_subagent());
+        let legacy_reloaded = load_external_records(&h.home, &legacy_tid.0);
+        assert_eq!(
+            legacy_reloaded.records[0].tasks[0].state,
+            AgentState::Cancelled
+        );
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_ids_have_monotonic_suffix_without_millisecond_collisions() {
+        let h = MockMcpHarness::new("thr-ids", "rules");
+        h.install_instant_completer();
+
+        let id1 = h
+            .server
+            .builtin_mcp
+            .next_dispatch_id("mcp-dispatch", 1_700_000_000_000);
+        let id2 = h
+            .server
+            .builtin_mcp
+            .next_dispatch_id("mcp-dispatch", 1_700_000_000_000);
+        let id3 = h
+            .server
+            .builtin_mcp
+            .next_dispatch_id("mcp-send-ag1", 1_700_000_000_000);
+        let id4 = h
+            .server
+            .builtin_mcp
+            .next_dispatch_id("mcp-send-ag1", 1_700_000_000_000);
+        assert_ne!(id1, id2);
+        assert_ne!(id3, id4);
+
+        let r1 = h
+            .call(
+                "subagent",
+                json!({ "runtime": "mock-ext", "task": "one", "background": false }),
+            )
+            .await;
+        let r2 = h
+            .call(
+                "subagent",
+                json!({ "runtime": "mock-ext", "task": "two", "background": false }),
+            )
+            .await;
+        assert_ne!(
+            r1["structuredContent"]["dispatch_id"],
+            r2["structuredContent"]["dispatch_id"]
+        );
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn batch_dispatch_rejects_duplicate_names_and_bad_cwd_without_leaking_active() {
+        let h = MockMcpHarness::new("thr-batch-val", "rules");
+
+        let dup_reply = h
+            .call(
+                "subagent",
+                json!({
+                    "tasks": [
+                        { "name": "same", "runtime": "mock-ext", "task": "a" },
+                        { "name": "same", "runtime": "mock-ext", "task": "b" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(dup_reply["isError"], true, "{dup_reply}");
+        assert!(
+            dup_reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Duplicate subagent name")
+        );
+        assert!(!lock(&h.server.builtin_mcp.subagents).contains_key(&h.tid));
+
+        let cwd_reply = h
+            .call(
+                "subagent",
+                json!({
+                    "tasks": [
+                        { "name": "first-ok", "runtime": "mock-ext", "task": "a", "cwd": "." },
+                        { "name": "second-bad", "runtime": "mock-ext", "task": "b", "cwd": ".." }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(cwd_reply["isError"], true, "{cwd_reply}");
+        assert!(!lock(&h.server.builtin_mcp.subagents).contains_key(&h.tid));
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn chain_executes_sequentially_substitutes_previous_and_skips_after_failure() {
+        let h = MockMcpHarness::new("thr-chain", "rules");
+        let received_prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let active_now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompts_ref = received_prompts.clone();
+        let active_ref = active_now.clone();
+        let max_ref = max_concurrent.clone();
+
+        h.set_opener(Arc::new(move |spec, _path, _cancel| {
+            let prompts_ref = prompts_ref.clone();
+            let active_ref = active_ref.clone();
+            let max_ref = max_ref.clone();
+            Ok(spawn_scripted_child(
+                &spec.agent_id,
+                move |ctid, ev_tx, mut sub_rx| async move {
+                    let prompt = recv_prompt(&mut sub_rx).await;
+                    let cur = active_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_ref.fetch_max(cur, Ordering::SeqCst);
+                    lock(&prompts_ref).push(prompt.clone());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let (status, error) = if prompt == "fail-step" {
+                        (tiechui_protocol::TurnStatus::Failed, Some("boom".into()))
+                    } else {
+                        let _ = ev_tx.send(child_event(
+                            &ctid,
+                            EventKind::ItemCompleted {
+                                turn_id: tiechui_protocol::TurnId("t1".into()),
+                                item: Item::Known(KnownItem::AssistantMessage {
+                                    id: tiechui_protocol::ItemId("m1".into()),
+                                    text: prompt,
+                                }),
+                            },
+                        ));
+                        (tiechui_protocol::TurnStatus::Completed, None)
+                    };
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                    send_turn_done(&ev_tx, &ctid, status, error);
+                },
+            ))
+        }));
+
+        let reply = h
+            .call(
+                "subagent",
+                json!({
+                    "background": false,
+                    "chain": [
+                        { "runtime": "mock-ext", "task": "alpha" },
+                        { "runtime": "mock-ext", "task": "{previous} + {previous}" },
+                        { "runtime": "mock-ext", "task": "fail-step" },
+                        { "runtime": "mock-ext", "task": "never-executed" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *lock(&received_prompts),
+            vec!["alpha", "alpha + alpha", "fail-step"]
+        );
+        let agents: Vec<AgentTask> =
+            serde_json::from_value(reply["structuredContent"]["agents"].clone()).unwrap();
+        assert_eq!(agents.len(), 4);
+        assert_eq!(agents[0].state, AgentState::Completed);
+        assert_eq!(agents[0].output, "alpha");
+        assert_eq!(agents[1].state, AgentState::Completed);
+        assert_eq!(agents[1].task, "alpha + alpha");
+        assert_eq!(agents[1].output, "alpha + alpha");
+        assert_eq!(agents[2].state, AgentState::Failed);
+        assert_eq!(agents[3].state, AgentState::Skipped);
+        assert!(agents[3].output.is_empty());
+        assert!(
+            lock(&h.server.builtin_mcp.subagents)
+                .get(&h.tid)
+                .unwrap()
+                .active
+                .is_empty()
+        );
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn subagent_preview_excludes_thinking_and_tool_deltas() {
+        let h = MockMcpHarness::new("thr-preview", "rules");
+        h.set_opener(Arc::new(|spec, _path, _cancel| {
+            Ok(spawn_scripted_child(
+                &spec.agent_id,
+                |ctid, ev_tx, mut sub_rx| async move {
+                    let _ = recv_prompt(&mut sub_rx).await;
+                    let turn_id = tiechui_protocol::TurnId("t1".into());
+                    let th_id = tiechui_protocol::ItemId("th-1".into());
+                    let tc_id = tiechui_protocol::ItemId("tc-1".into());
+                    let tr_id = tiechui_protocol::ItemId("tr-1".into());
+                    for ev in [
+                        EventKind::ItemStarted {
+                            turn_id: turn_id.clone(),
+                            item: Item::Known(KnownItem::Thinking {
+                                id: th_id.clone(),
+                                text: String::new(),
+                            }),
+                        },
+                        EventKind::ItemDelta {
+                            turn_id: turn_id.clone(),
+                            item_id: th_id,
+                            delta: "SECRET_REASONING".into(),
+                        },
+                        EventKind::ItemStarted {
+                            turn_id: turn_id.clone(),
+                            item: Item::Known(KnownItem::ToolCall {
+                                id: tc_id.clone(),
+                                name: "bash".into(),
+                                arguments: json!({}),
+                            }),
+                        },
+                        EventKind::ItemDelta {
+                            turn_id: turn_id.clone(),
+                            item_id: tc_id,
+                            delta: "TOOL_CALL_ARGS".into(),
+                        },
+                        EventKind::ItemStarted {
+                            turn_id: turn_id.clone(),
+                            item: Item::Known(KnownItem::ToolResult {
+                                id: tr_id.clone(),
+                                call_id: tiechui_protocol::ItemId("tc-1".into()),
+                                output: json!({}),
+                                is_error: false,
+                                deferred: false,
+                                total_bytes: None,
+                            }),
+                        },
+                        EventKind::ItemDelta {
+                            turn_id,
+                            item_id: tr_id,
+                            delta: "TOOL_RESULT_STDOUT".into(),
+                        },
+                    ] {
+                        let _ = ev_tx.send(child_event(&ctid, ev));
+                    }
+                    send_assistant_stream(&ev_tx, &ctid, &["VISIBLE_", "ANSWER"]);
+                    send_turn_done(&ev_tx, &ctid, tiechui_protocol::TurnStatus::Completed, None);
+                },
+            ))
+        }));
+
+        let reply = h
+            .call(
+                "subagent",
+                json!({ "runtime": "mock-ext", "task": "check", "background": false }),
+            )
+            .await;
+        assert_eq!(reply["isError"], false, "{reply}");
+        let agents: Vec<AgentTask> =
+            serde_json::from_value(reply["structuredContent"]["agents"].clone()).unwrap();
+        assert_eq!(agents[0].output, "VISIBLE_ANSWER");
+        assert_eq!(agents[0].thinking, "SECRET_REASONING");
+        assert!(!agents[0].output.contains("SECRET_REASONING"));
+        assert!(!agents[0].output.contains("TOOL_CALL_ARGS"));
+        assert!(!agents[0].output.contains("TOOL_RESULT_STDOUT"));
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn release_lease_checks_lease_id_and_cleans_up_subagents_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let server = Server::new(dir.path().to_path_buf());
+        let tid = ThreadId("thr-lease-check".into());
+
+        let (_cfg1, lease1) = server
+            .builtin_mcp
+            .issue_lease(&tid.0, &cwd, "codex", None, mpsc::channel(1).0)
+            .expect("lease1");
+        let (cfg2, lease2) = server
+            .builtin_mcp
+            .issue_lease(&tid.0, &cwd, "codex", None, mpsc::channel(1).0)
+            .expect("lease2");
+
+        let active_cancel = CancellationToken::new();
+        {
+            let mut map = lock(&server.builtin_mcp.subagents);
+            let parent = map.entry(tid.clone()).or_default();
+            parent.active.insert(
+                "ag1".into(),
+                ActiveExtChild {
+                    cancel: active_cancel.clone(),
+                    steer: mpsc::unbounded_channel().0,
+                },
+            );
+        }
+
+        lease1.revoke();
+        assert!(!active_cancel.is_cancelled());
+        assert!(lock(&server.builtin_mcp.subagents).contains_key(&tid));
+        let (status_active, _) = mcp_post(
+            &cfg2.url,
+            Some(&cfg2.bearer_token),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(status_active, StatusCode::OK);
+
+        lease2.revoke();
+        assert!(active_cancel.is_cancelled());
+        assert!(!lock(&server.builtin_mcp.subagents).contains_key(&tid));
+
+        server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn child_approval_resolved_retracts_parent_approval() {
+        let h = MockMcpHarness::new("thr-appr-retract", "rules");
+        let withdraw_gate = Arc::new(tokio::sync::Notify::new());
+        let finish_gate = Arc::new(tokio::sync::Notify::new());
+        let wg = withdraw_gate.clone();
+        let fg = finish_gate.clone();
+
+        h.set_opener(Arc::new(move |spec, _path, _cancel| {
+            let wg = wg.clone();
+            let fg = fg.clone();
+            Ok(spawn_scripted_child(
+                &spec.agent_id,
+                move |ctid, ev_tx, mut sub_rx| async move {
+                    let _ = recv_prompt(&mut sub_rx).await;
+                    let ap_id = ApprovalId("child-ap-1".into());
+                    let _ = ev_tx.send(child_event(
+                        &ctid,
+                        EventKind::ApprovalRequested {
+                            turn_id: Some(tiechui_protocol::TurnId("t1".into())),
+                            approval_id: ap_id.clone(),
+                            request: ApprovalRequest::Permission {
+                                actor: None,
+                                call_id: "c1".into(),
+                                tool: "bash".into(),
+                                arguments: json!({"command": "echo hi"}),
+                                surface: "command".into(),
+                                values: vec!["echo hi".into()],
+                                matched_pattern: None,
+                                origin: "mock-ext".into(),
+                                session_patterns: Vec::new(),
+                                preview: None,
+                                reason: None,
+                            },
+                        },
+                    ));
+                    wg.notified().await;
+                    let _ = ev_tx.send(child_event(
+                        &ctid,
+                        EventKind::ApprovalResolved { approval_id: ap_id },
+                    ));
+                    fg.notified().await;
+                    send_turn_done(&ev_tx, &ctid, tiechui_protocol::TurnStatus::Completed, None);
+                },
+            ))
+        }));
+
+        let launched = h
+            .call(
+                "subagent",
+                json!({ "runtime": "mock-ext", "task": "needs approval", "background": true }),
+            )
+            .await;
+        assert_eq!(launched["isError"], false, "{launched}");
+
+        wait_projection_until(
+            &h.live,
+            |p| p.has_pending_approval(),
+            "parent approval requested",
+        )
+        .await;
+        assert_eq!(
+            h.server.builtin_mcp.compaction_blocker(&h.tid),
+            Some(tiechui_protocol::IdleCompactionSkip::PendingApproval)
+        );
+
+        withdraw_gate.notify_one();
+        wait_projection_until(
+            &h.live,
+            |p| !p.has_pending_approval(),
+            "parent approval retracted on child ApprovalResolved",
+        )
+        .await;
+        assert_eq!(
+            h.server.builtin_mcp.compaction_blocker(&h.tid),
+            Some(tiechui_protocol::IdleCompactionSkip::BackgroundWork)
+        );
+
+        finish_gate.notify_one();
+        wait_projection_until(&h.live, |p| !p.has_active_subagent(), "child completed").await;
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_deltas_are_throttled_and_concurrent_saves_use_unique_temp_files() {
+        let h = MockMcpHarness::new("thr-throttle", "rules");
+        h.set_opener(Arc::new(|spec, _path, _cancel| {
+            Ok(spawn_scripted_child(
+                &spec.agent_id,
+                |ctid, ev_tx, mut sub_rx| async move {
+                    let _ = recv_prompt(&mut sub_rx).await;
+                    let chunks = vec!["x"; 150];
+                    send_assistant_stream(&ev_tx, &ctid, &chunks);
+                    send_turn_done(&ev_tx, &ctid, tiechui_protocol::TurnStatus::Completed, None);
+                },
+            ))
+        }));
+
+        let reply = h
+            .call(
+                "subagent",
+                json!({ "runtime": "mock-ext", "task": "burst", "background": false }),
+            )
+            .await;
+        assert_eq!(reply["isError"], false, "{reply}");
+        let agents: Vec<AgentTask> =
+            serde_json::from_value(reply["structuredContent"]["agents"].clone()).unwrap();
+        assert_eq!(agents[0].output.len(), 150);
+
+        let token = lock(&h.live.projection).resume_token();
+        let (_, replay_lines) = lock(&h.live.projection)
+            .delta_since(&token, 0, Instant::now())
+            .expect("replay delta");
+        let replay_subagent_events = replay_lines
+            .iter()
+            .filter(|raw| raw.contains(SUBAGENTS_EVENT))
+            .count();
+        assert!(
+            replay_subagent_events <= 6,
+            "expected throttled broadcasts (<= 6), got {replay_subagent_events}"
+        );
+
+        let on_disk = load_external_records(&h.home, &h.tid.0);
+        assert_eq!(on_disk.records[0].tasks[0].state, AgentState::Completed);
+        assert_eq!(on_disk.records[0].tasks[0].output.len(), 150);
+
+        let mut handles = Vec::new();
+        for writer_idx in 0..12 {
+            let home_clone = h.home.clone();
+            let state = on_disk.clone();
+            handles.push(tokio::task::spawn_blocking(move || {
+                for _ in 0..5 {
+                    save_external_records(&home_clone, "thr-concurrent-save", &state)
+                        .unwrap_or_else(|e| panic!("writer {writer_idx} failed: {e}"));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        let dir_path = external_records_path(&h.home, "thr-concurrent-save")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir_path)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
+        assert_eq!(
+            load_external_records(&h.home, "thr-concurrent-save")
+                .records
+                .len(),
+            1
+        );
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn batch_dispatch_deduplicates_runtime_probes() {
+        let h = MockMcpHarness::new("thr-probe-dedup", "rules");
+        h.install_instant_completer();
+
+        let parallel = h
+            .call(
+                "subagent",
+                json!({
+                    "background": false,
+                    "tasks": [
+                        { "runtime": "mock-ext", "task": "t1" },
+                        { "runtime": "mock-ext", "task": "t2" },
+                        { "runtime": "mock-ext", "task": "t3" },
+                        { "runtime": "mock-ext", "task": "t4" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(parallel["isError"], false, "{parallel}");
+        assert_eq!(h.probes.load(Ordering::SeqCst), 1);
+
+        let chain = h
+            .call(
+                "subagent",
+                json!({
+                    "background": false,
+                    "chain": [
+                        { "runtime": "mock-ext", "task": "c1" },
+                        { "runtime": "mock-ext", "task": "c2" },
+                        { "runtime": "mock-ext", "task": "c3" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(chain["isError"], false, "{chain}");
+        assert_eq!(h.probes.load(Ordering::SeqCst), 2);
+
+        h.server.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_throttled_preview_flushes_via_trailing_timer_mid_turn() {
+        let h = MockMcpHarness::new("thr-trailing-flush", "rules");
+        let finish_gate = Arc::new(tokio::sync::Notify::new());
+        let fg = finish_gate.clone();
+
+        h.set_opener(Arc::new(move |spec, _path, _cancel| {
+            let fg = fg.clone();
+            Ok(spawn_scripted_child(
+                &spec.agent_id,
+                move |ctid, ev_tx, mut sub_rx| async move {
+                    let _ = recv_prompt(&mut sub_rx).await;
+                    send_assistant_stream(&ev_tx, &ctid, &["hello ", "trailing ", "flush"]);
+                    fg.notified().await;
+                    send_turn_done(&ev_tx, &ctid, tiechui_protocol::TurnStatus::Completed, None);
+                },
+            ))
+        }));
+
+        let launched = h
+            .call(
+                "subagent",
+                json!({ "runtime": "mock-ext", "task": "pause mid-turn", "background": true }),
+            )
+            .await;
+        assert_eq!(launched["isError"], false, "{launched}");
+
+        wait_projection_until(
+            &h.live,
+            |p| {
+                p.extension_data(SUBAGENTS_EVENT)
+                    .and_then(|v| serde_json::from_value::<SubagentsView>(v.clone()).ok())
+                    .is_some_and(|view| {
+                        view.records.iter().any(|r| {
+                            r.tasks.iter().any(|t| {
+                                t.state == AgentState::Running && t.output == "hello trailing flush"
+                            })
+                        })
+                    })
+            },
+            "trailing throttle timer flushed mid-turn preview",
+        )
+        .await;
+
+        finish_gate.notify_one();
+        wait_projection_until(&h.live, |p| !p.has_active_subagent(), "child settled").await;
+        h.server.shutdown_all().await;
     }
 }

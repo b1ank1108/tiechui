@@ -62,19 +62,19 @@ struct PreparedChild {
     overrides: ActorOverrides,
 }
 
-struct ChildProgress {
-    thread_id: ThreadId,
-    submitted_users: usize,
-    seen_users: usize,
-    started_turn: bool,
-    active_turn: bool,
-    terminal: bool,
-    failed_or_interrupted: bool,
-    diagnostic: Option<String>,
+pub struct ChildProgress {
+    pub thread_id: ThreadId,
+    pub submitted_users: usize,
+    pub seen_users: usize,
+    pub started_turn: bool,
+    pub active_turn: bool,
+    pub terminal: bool,
+    pub failed_or_interrupted: bool,
+    pub diagnostic: Option<String>,
 }
 
 impl ChildProgress {
-    fn new(thread_id: ThreadId) -> Self {
+    pub fn new(thread_id: ThreadId) -> Self {
         Self {
             thread_id,
             submitted_users: 0,
@@ -87,7 +87,7 @@ impl ChildProgress {
         }
     }
 
-    fn is_settled(&self) -> bool {
+    pub fn is_settled(&self) -> bool {
         self.terminal
             && !self.active_turn
             && (self.failed_or_interrupted || self.seen_users >= self.submitted_users)
@@ -605,7 +605,7 @@ impl Runner {
     }
 }
 
-fn deliver(
+pub fn deliver_child_event(
     events: &Arc<dyn Fn(Event) + Send + Sync>,
     event: Event,
     shutdown: &CancellationToken,
@@ -619,14 +619,15 @@ fn deliver(
     }
 }
 
-async fn send_child_input(
+pub async fn send_child_input(
     submissions: &mpsc::Sender<Box<Submission>>,
     progress: &mut ChildProgress,
+    id_prefix: &str,
     text: String,
     delivery: InputDelivery,
     shutdown: &CancellationToken,
 ) {
-    let id = SubmissionId(format!("child-input-{}", progress.submitted_users));
+    let id = SubmissionId(format!("{id_prefix}-{}", progress.submitted_users));
     let sent = submissions
         .send(Box::new(Submission {
             id,
@@ -646,18 +647,27 @@ async fn send_child_input(
     }
 }
 
-async fn drain_ready_steers(
+pub async fn drain_child_steers(
     steer: &mut Option<mpsc::UnboundedReceiver<String>>,
     submissions: &mpsc::Sender<Box<Submission>>,
     progress: &mut ChildProgress,
+    id_prefix: &str,
     shutdown: &CancellationToken,
 ) {
     while let Some(text) = steer.as_mut().and_then(|rx| rx.try_recv().ok()) {
-        send_child_input(submissions, progress, text, InputDelivery::Steer, shutdown).await;
+        send_child_input(
+            submissions,
+            progress,
+            id_prefix,
+            text,
+            InputDelivery::Steer,
+            shutdown,
+        )
+        .await;
     }
 }
 
-async fn next_steer(steer: &mut Option<mpsc::UnboundedReceiver<String>>) -> String {
+pub async fn next_child_steer(steer: &mut Option<mpsc::UnboundedReceiver<String>>) -> String {
     if let Some(rx) = steer.as_mut()
         && let Some(text) = rx.recv().await
     {
@@ -702,19 +712,19 @@ async fn handle_broadcast_event(
         Ok(event) => {
             observe_child_event(&event.event, progress);
             if matches!(event.event, EventKind::TurnCompleted { .. }) {
-                drain_ready_steers(steer, submissions, progress, shutdown).await;
+                drain_child_steers(steer, submissions, progress, "child-input", shutdown).await;
                 if progress.is_settled()
                     && let Some(rx) = steer.as_mut()
                 {
                     rx.close();
-                    drain_ready_steers(steer, submissions, progress, shutdown).await;
+                    drain_child_steers(steer, submissions, progress, "child-input", shutdown).await;
                 }
                 if progress.is_settled() {
                     shutdown.cancel();
                 }
             }
             if should_deliver_child_event(&event.event, progress) {
-                deliver(events, event, shutdown, &mut progress.diagnostic);
+                deliver_child_event(events, event, shutdown, &mut progress.diagnostic);
             }
             true
         }
@@ -742,7 +752,7 @@ fn finish_child_task(
     while let Ok(event) = handle_events.try_recv() {
         observe_child_event(&event.event, progress);
         if should_deliver_child_event(&event.event, progress) {
-            deliver(events, event, shutdown, &mut progress.diagnostic);
+            deliver_child_event(events, event, shutdown, &mut progress.diagnostic);
         }
     }
     match progress.diagnostic.take() {
@@ -824,6 +834,7 @@ impl ChildRunner for Runner {
         send_child_input(
             &handle.submissions,
             &mut progress,
+            "child-input",
             request.task,
             InputDelivery::FollowUp,
             &shutdown,
@@ -832,8 +843,8 @@ impl ChildRunner for Runner {
         loop {
             tokio::select! {
                 biased;
-                text = next_steer(&mut steer), if steer.is_some() => {
-                    send_child_input(&handle.submissions, &mut progress, text, InputDelivery::Steer, &shutdown).await;
+                text = next_child_steer(&mut steer), if steer.is_some() => {
+                    send_child_input(&handle.submissions, &mut progress, "child-input", text, InputDelivery::Steer, &shutdown).await;
                 }
                 result = handle.events.recv() => {
                     if !handle_broadcast_event(result, &mut steer, &handle.submissions, &events, &shutdown, &mut progress).await {

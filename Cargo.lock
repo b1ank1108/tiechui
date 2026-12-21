@@ -3242,7 +3242,6 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "similar",
@@ -3468,6 +3467,7 @@ dependencies = [
  "tiechui-core",
  "tiechui-exec",
  "tiechui-model",
+ "tiechui-module-permissions",
  "tiechui-module-rewind",
  "tiechui-protocol",
  "tiechui-session",
@@ -4438,7 +4438,6 @@ version = "0.7.0"
 dependencies = [
  "clap",
  "schemars 0.8.22",
- "serde",
  "serde_json",
  "tempfile",
  "tiechui-config",

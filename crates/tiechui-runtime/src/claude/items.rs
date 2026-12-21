@@ -81,7 +81,9 @@ pub fn ask(
         let (mut grants, mut session_patterns) = session_grants(&request.permission_suggestions);
         let (name, arguments) = native_tool_call(tool, card_input);
         let (surface, value) = subject(&name, &arguments, request.description.as_deref());
-        if matches!(surface, "command" | "bash") && !crate::is_safe_for_session_allow(&value) {
+        if matches!(surface, "command" | "bash")
+            && !tiechui_module_permissions::is_safe_for_session_allow(&value)
+        {
             grants.clear();
             session_patterns.clear();
         }
@@ -595,23 +597,45 @@ mod tests {
     #[test]
     fn unsafe_bash_command_clears_claude_session_patterns() {
         let suggestions = json!([{"type": "addRules", "behavior": "allow", "rules": [{"toolName": "Bash", "ruleContent": "echo *"}]}]);
-        let risky = json!({"command": "echo hi | sh"});
-        let (_, approval) = ask(
-            "r1",
-            &request("Bash", risky.clone(), suggestions.clone()),
-            &risky,
-            "toolu_1",
-        );
-        let ApprovalRequest::Permission {
-            session_patterns, ..
-        } = approval
-        else {
-            panic!("expected permission");
+        let allow_session = ApprovalDecision::AllowSession {
+            both_directions: false,
         };
-        assert!(session_patterns.is_empty());
+        for cmd in [
+            "echo hi | sh",
+            "sudo -u root sh -c 'id'",
+            "env -u X bash -c 'id'",
+            "bash -ec 'id'",
+            "python3.12 -c 'import os'",
+            "node -p '1+1'",
+            "'sh' -c 'id'",
+            "sh < x.sh",
+        ] {
+            let risky = json!({"command": cmd});
+            let (pending, approval) = ask(
+                "r1",
+                &request("Bash", risky.clone(), suggestions.clone()),
+                &risky,
+                "toolu_1",
+            );
+            let ApprovalRequest::Permission {
+                session_patterns, ..
+            } = approval
+            else {
+                panic!("expected permission");
+            };
+            assert!(
+                session_patterns.is_empty(),
+                "expected empty session_patterns for {cmd}"
+            );
+            let resp = pending.response(&allow_session);
+            assert!(
+                resp.get("updatedPermissions").is_none(),
+                "AllowSession must not emit updatedPermissions for {cmd}: {resp}"
+            );
+        }
 
         let safe = json!({"command": "echo hello"});
-        let (_, approval) = ask(
+        let (pending, approval) = ask(
             "r2",
             &request("Bash", safe.clone(), suggestions),
             &safe,
@@ -624,5 +648,11 @@ mod tests {
             panic!("expected permission");
         };
         assert!(!session_patterns.is_empty());
+        assert!(
+            pending
+                .response(&allow_session)
+                .get("updatedPermissions")
+                .is_some()
+        );
     }
 }

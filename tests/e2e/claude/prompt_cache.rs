@@ -38,9 +38,8 @@ fn clock_client(fixture: &Fixture) -> Client {
 }
 
 fn set_time(fixture: &Fixture, time: u64) {
-    let next = fixture.path("next-clock");
-    std::fs::write(&next, time.to_string()).unwrap();
-    std::fs::rename(next, fixture.path("clock")).unwrap();
+    tiechui_config::private::write_atomic(&fixture.path("clock"), time.to_string().as_bytes())
+        .unwrap();
 }
 
 fn hour_request(id: &str, tokens: u64) -> Value {

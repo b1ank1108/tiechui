@@ -1479,7 +1479,9 @@ impl App {
         self.resource_picker = None;
         self.clear_saved_refill();
         self.refilled = false;
-        self.command_usage.record(&name);
+        if let Some(warning) = self.command_usage.record(&name) {
+            self.notice = Some(warning);
+        }
         self.run_command(name, action, arguments);
         true
     }
@@ -2136,6 +2138,13 @@ impl App {
     }
 
     fn refresh_mention(&mut self) {
+        let recalled = self
+            .browsing
+            .is_some_and(|(_, revision)| revision == self.composer.revision());
+        if recalled {
+            self.mention = None;
+            return;
+        }
         let Some((range, query, skills)) = self.composer.resource_token() else {
             self.mention = None;
             self.dismissed = None;

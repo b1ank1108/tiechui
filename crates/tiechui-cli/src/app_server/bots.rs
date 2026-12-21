@@ -79,8 +79,7 @@ pub(super) fn require_bots_enabled(server: &Server) -> Result<(), rpc::Error> {
 pub(super) fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
     match error.kind {
         tiechui_workspace::BotErrorKind::InvalidInput
-        | tiechui_workspace::BotErrorKind::Conflict
-        | tiechui_workspace::BotErrorKind::VersionConflict => invalid(error.message),
+        | tiechui_workspace::BotErrorKind::Conflict => invalid(error.message),
         tiechui_workspace::BotErrorKind::Internal => internal(error.message),
     }
 }

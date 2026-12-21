@@ -2673,6 +2673,32 @@ async fn definition_max_tool_steps_parses_renders_validates_and_forwards_to_chil
         let err = definitions::existing_max_tool_steps(&raw).unwrap_err();
         assert!(err.contains("max_tool_steps"), "{err}");
     }
+
+    for explicit in [
+        "---\nname: limited\ndescription: old\ncustom_note: keep-me\n? max_tool_steps\n: 4\n---\nOld",
+        "---\nname: limited\ndescription: old\ncustom_note: keep-me\n?\n  max_tool_steps\n: 4\n---\nOld",
+        "---\nname: limited\ndescription: old\n? custom_explicit\n: preserved\n? max_tool_steps\n: 4\n---\nOld",
+    ] {
+        let updated = definitions::Definition {
+            max_tool_steps: Some(6),
+            ..def.clone()
+        };
+        let rendered = definitions::render(explicit, &updated);
+        assert_eq!(
+            rendered.matches("max_tool_steps").count(),
+            1,
+            "explicit managed key should not remain or leave dangling value: {rendered}"
+        );
+        assert!(
+            !rendered.contains("\n: 4\n"),
+            "explicit managed key value must be dropped: {rendered}"
+        );
+        assert_eq!(definitions::existing_max_tool_steps(&rendered), Ok(Some(6)));
+        std::fs::write(directory.join("limited.md"), &rendered).unwrap();
+        let agents =
+            definitions::discover(&h.service.home, &h.ctx.cwd, "user", &h.ctx.cancel).unwrap();
+        assert_eq!(agents["limited"].max_tool_steps, Some(6));
+    }
 }
 
 #[test]
@@ -3027,6 +3053,10 @@ fn output_archive_rejects_ancestor_symlinks_and_directory_swap() {
     assert_eq!(scanned.len(), 1);
 
     let moved_real = root.path().join("moved-subagents");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test moves directory to simulate TOCTOU symlink swap"
+    )]
     fs::rename(home.join("state/subagents"), &moved_real).unwrap();
     symlink(&outside, home.join("state/subagents")).unwrap();
 

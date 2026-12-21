@@ -137,12 +137,18 @@ impl ContextProvider for ContextFilesModule {
             context.push_str("\n</project_context>");
             fragments.push(context);
         }
-        fragments.push(format!(
-            "<cwd>\n{}\n</cwd>",
-            input.cwd.to_string_lossy().replace('\\', "/")
-        ));
+        fragments.push(format_cwd_fragment(&input.cwd));
         Ok(fragments)
     }
+}
+
+fn format_cwd_fragment(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    #[cfg(windows)]
+    let display = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let display = raw;
+    format!("<cwd>\n{display}\n</cwd>")
 }
 
 fn check(cancel: &CancellationToken) -> Result<(), ToolError> {
@@ -150,5 +156,20 @@ fn check(cancel: &CancellationToken) -> Result<(), ToolError> {
         Err(ToolError("Operation aborted".into()))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_cwd_fragment_preserves_backslashes_on_posix() {
+        let cwd = Path::new(r"/tmp/dir\with\backslash");
+        let rendered = format_cwd_fragment(cwd);
+        #[cfg(not(windows))]
+        assert_eq!(rendered, "<cwd>\n/tmp/dir\\with\\backslash\n</cwd>");
+        #[cfg(windows)]
+        assert_eq!(rendered, "<cwd>\n/tmp/dir/with/backslash\n</cwd>");
     }
 }

@@ -23,6 +23,7 @@ use tiechui_protocol::app::{
     BotGroupWaitingMember, BotGroupsChanged, BotRecord, LiveState, validate_bot_group_name_str,
     validate_max_running_seats,
 };
+#[cfg(feature = "workspace")]
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::{
@@ -96,11 +97,13 @@ impl From<&BotRecord> for SeatProfile {
 impl SeatProfile {
     fn with_model_override(mut self, selection: Option<&BotGroupModelOverride>) -> Self {
         if let Some(selection) = selection {
-            if selection.runtime != self.runtime {
-                self.thinking = None;
-                self.runtime_options = None;
-            }
-            self.runtime.clone_from(&selection.runtime);
+            tiechui_workspace::BotRegistry::switch_runtime_defaults(
+                &mut self.runtime,
+                &mut self.model,
+                &mut self.thinking,
+                &mut self.runtime_options,
+                selection.runtime.clone(),
+            );
             self.model.clone_from(&selection.model);
         }
         self
@@ -376,7 +379,7 @@ impl BotGroupEngine {
         }
     }
 
-    fn group_mutex(&self, group_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn group_mutex(&self, group_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock(&self.group_locks)
             .entry(group_id.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -512,9 +515,7 @@ impl BotGroupEngine {
 #[cfg(feature = "workspace")]
 fn map_bot_err(error: BotError) -> rpc::Error {
     match error.kind {
-        BotErrorKind::InvalidInput | BotErrorKind::Conflict | BotErrorKind::VersionConflict => {
-            invalid(error.message)
-        }
+        BotErrorKind::InvalidInput | BotErrorKind::Conflict => invalid(error.message),
         BotErrorKind::Internal => internal(error.message),
     }
 }
@@ -649,8 +650,20 @@ async fn load_enriched_groups(server: &Server) -> Result<Vec<BotGroupRecord>, rp
 }
 
 #[cfg(feature = "workspace")]
+async fn load_enriched_groups_cached(server: &Server) -> Result<Vec<BotGroupRecord>, rpc::Error> {
+    let (mut groups, bots) = run_group_op(server, |groups, bots| {
+        Ok((groups.list_cached()?, bots.list_cached()?))
+    })
+    .await?;
+    for group in &mut groups {
+        enrich_group_live_state(server, group, &bots);
+    }
+    Ok(groups)
+}
+
+#[cfg(feature = "workspace")]
 async fn broadcast_groups_changed(server: &Arc<Server>) -> Result<Vec<BotGroupRecord>, rpc::Error> {
-    let groups = load_enriched_groups(server).await?;
+    let groups = load_enriched_groups_cached(server).await?;
     server.notify(
         "bots/groups_changed",
         BotGroupsChanged {
@@ -921,7 +934,7 @@ async fn read(server: &Arc<Server>, params: Value) -> Reply {
             limit,
             |row| room::request_context(&srv, row),
         )?;
-        Ok((group, bots.list()?, messages, has_earlier))
+        Ok((group, bots.list_cached()?, messages, has_earlier))
     })
     .await?;
     enrich_group_live_state(server, &mut group, &bots);
@@ -939,12 +952,10 @@ async fn read(server: &Arc<Server>, params: Value) -> Reply {
 #[cfg(feature = "workspace")]
 async fn preview_audience(server: &Server, params: Value) -> Reply {
     let params: BotGroupPreviewAudienceParams = parse(params)?;
-    let group_mutex = server.bot_groups.group_mutex(&params.group_id);
-    let _group_guard = group_mutex.lock().await;
     let preview = run_group_op(server, move |groups, bots| {
-        let group = groups.get(&params.group_id)?;
+        let group = groups.get_cached(&params.group_id)?;
         let members = room_members_slice(&group, params.thread_id.as_deref())?;
-        let bots = bots.list()?;
+        let bots = bots.list_cached()?;
         let profiles = room_profiles(members, &bots);
         Ok(room_audience(&params.text, &group, members, &profiles))
     })
@@ -1794,12 +1805,12 @@ async fn enqueue_root_message(
     let group_id = params.group_id.clone();
     let thread_id = params.thread_id.clone();
     let ((mut updated, outcome), all_bots) = run_group_op(server, move |groups, bots| {
-        let all_bots = bots.list()?;
-        let result = groups.mutate_when(
+        let all_bots = bots.list_cached()?;
+        let result = groups.mutate_single_when(
             &group_id,
             None,
             false,
-            |group, _| prepare_send_in_group(&sender, group, &all_bots, params),
+            |group| prepare_send_in_group(&sender, group, &all_bots, params),
             |outcome| matches!(outcome, GroupSend::Appended(..)),
         )?;
         Ok((result, all_bots))
@@ -2381,17 +2392,30 @@ fn resolve_allowed_handoffs(
 }
 
 #[cfg(feature = "workspace")]
-#[allow(clippy::too_many_arguments)]
-fn apply_finished_turn_to_message(
-    msg: &mut BotGroupMessage,
-    operation_id: &str,
+struct FinishedTurnPatch<'a> {
+    operation_id: &'a str,
     turn_snapshot_seq: u64,
     finished_turn: Turn,
     final_status: BotGroupTurnStatus,
-    reply_text: &str,
+    reply_text: &'a str,
     handed_off: Vec<String>,
     completed_seq: u64,
+}
+
+#[cfg(feature = "workspace")]
+fn apply_finished_turn_to_message(
+    msg: &mut BotGroupMessage,
+    patch: FinishedTurnPatch<'_>,
 ) -> Option<usize> {
+    let FinishedTurnPatch {
+        operation_id,
+        turn_snapshot_seq,
+        finished_turn,
+        final_status,
+        reply_text,
+        handed_off,
+        completed_seq,
+    } = patch;
     let index = msg.turns.iter().position(|t| {
         !t.revoked && t.operation_id == operation_id && t.snapshot_event_seq == turn_snapshot_seq
     })?;

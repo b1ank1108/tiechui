@@ -169,13 +169,14 @@ impl SeatProfile {
         permission_mode: Option<String>,
     ) -> Result<(), rpc::Error> {
         self.avatar = None;
-        if let Some(runtime) = runtime
-            && runtime != self.runtime
-        {
-            self.runtime = runtime;
-            self.model = None;
-            self.thinking = None;
-            self.runtime_options = None;
+        if let Some(runtime) = runtime {
+            tiechui_workspace::BotRegistry::switch_runtime_defaults(
+                &mut self.runtime,
+                &mut self.model,
+                &mut self.thinking,
+                &mut self.runtime_options,
+                runtime,
+            );
         }
         self.model = model.or(self.model.take());
         if let Some(mode) = permission_mode {

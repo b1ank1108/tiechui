@@ -12,6 +12,7 @@ use tiechui_protocol::app::{
     BotCreateParams, BotDeleteResult, BotDiskRecord, BotRecord, BotSessionDefaults,
     BotUpdateParams, is_valid_bot_slug, validate_bot_name_str,
 };
+use tiechui_protocol::{RuntimeOptions, ThinkingLevel};
 
 use crate::bot_projects::{
     bot_projects_file_path, load_bot_open_projects, load_bot_projects, render_agents_tasks_section,
@@ -31,7 +32,6 @@ const MAX_SLUG_BASE_LEN: usize = 48;
 pub enum BotErrorKind {
     InvalidInput,
     Conflict,
-    VersionConflict,
     Internal,
 }
 
@@ -52,13 +52,6 @@ impl BotError {
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             kind: BotErrorKind::Conflict,
-            message: message.into(),
-        }
-    }
-
-    pub fn version_conflict(message: impl Into<String>) -> Self {
-        Self {
-            kind: BotErrorKind::VersionConflict,
             message: message.into(),
         }
     }
@@ -220,10 +213,11 @@ pub fn render_hot_sync_fragment(
             }
         };
         let mode = bot.permission_mode.as_deref().unwrap_or("跟随主机默认");
-        sections.push(format!(
+        let settings = format!(
             "- 最新 Bot 设置：名称「{}」、Runtime `{}`、默认模型 `{model}`、{options}、权限档 `{mode}`。",
             bot.name, bot.runtime
-        ));
+        );
+        sections.push(escape_fence_body(&settings));
     }
     if let Some(soul_text) = soul {
         changes.push("soul");
@@ -270,9 +264,32 @@ fn render_memory_fragment(path: &Path, excerpt: &str, remaining: usize) -> Strin
     }
 }
 
+impl BotRegistry {
+    /// Switches `runtime` to `next_runtime`, clearing `model`, `thinking`, and
+    /// `runtime_options` whenever the runtime changes. Returns `true` if the runtime changed.
+    pub fn switch_runtime_defaults(
+        runtime: &mut String,
+        model: &mut Option<String>,
+        thinking: &mut Option<ThinkingLevel>,
+        runtime_options: &mut Option<RuntimeOptions>,
+        next_runtime: impl Into<String>,
+    ) -> bool {
+        let next_runtime = next_runtime.into();
+        if next_runtime == *runtime {
+            return false;
+        }
+        *runtime = next_runtime;
+        *model = None;
+        *thinking = None;
+        *runtime_options = None;
+        true
+    }
+}
+
 pub struct BotRegistry {
     home: PathBuf,
     known_dirs: Mutex<HashMap<String, PathBuf>>,
+    cached_list: Mutex<Option<Vec<BotRecord>>>,
 }
 
 impl BotRegistry {
@@ -280,6 +297,7 @@ impl BotRegistry {
         Self {
             home,
             known_dirs: Mutex::default(),
+            cached_list: Mutex::default(),
         }
     }
 
@@ -290,10 +308,24 @@ impl BotRegistry {
         }
     }
 
+    fn invalidate_cache(&self) {
+        *lock(&self.cached_list) = None;
+    }
+
     pub fn list(&self) -> BotResult<Vec<BotRecord>> {
         let listed = list_bots(&self.home)?;
         self.remember(&listed);
+        *lock(&self.cached_list) = Some(listed.clone());
         Ok(listed)
+    }
+
+    /// Returns a cached snapshot of bots without rescanning `<home>/bots/`, populating the cache
+    /// on first access or after mutations.
+    pub fn list_cached(&self) -> BotResult<Vec<BotRecord>> {
+        if let Some(cached) = lock(&self.cached_list).clone() {
+            return Ok(cached);
+        }
+        self.list()
     }
 
     pub fn get(&self, bot_id: &str) -> BotResult<BotRecord> {
@@ -351,6 +383,7 @@ impl BotRegistry {
             Ok(record)
         })?;
         self.remember(std::slice::from_ref(&created));
+        self.invalidate_cache();
         Ok(created)
     }
 
@@ -373,6 +406,7 @@ impl BotRegistry {
             Ok(bot)
         })?;
         self.remember(std::slice::from_ref(&updated));
+        self.invalidate_cache();
         Ok(updated)
     }
 
@@ -400,6 +434,7 @@ impl BotRegistry {
         })?;
         if let Some(bot) = &updated {
             self.remember(std::slice::from_ref(bot));
+            self.invalidate_cache();
         }
         Ok(updated)
     }
@@ -439,6 +474,7 @@ impl BotRegistry {
             Ok(dir)
         })?;
         lock(&self.known_dirs).remove(bot_id);
+        self.invalidate_cache();
         Ok(BotDeleteResult {
             bot_id: bot_id.to_owned(),
             deleted_folder: delete_folder,
@@ -531,7 +567,7 @@ fn next_sidebar_order(existing: &[BotRecord]) -> i64 {
         .map_or(0, |max| max.saturating_add(1))
 }
 
-fn slugify_base(name: &str) -> String {
+fn slugify_base_with_fallback(name: &str, fallback: &str) -> String {
     let mut slug = String::new();
     let mut pending_dash = false;
     for ch in name.chars() {
@@ -550,14 +586,14 @@ fn slugify_base(name: &str) -> String {
     }
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
-        "bot".to_owned()
+        fallback.to_owned()
     } else {
         trimmed.to_owned()
     }
 }
 
-fn allocate_slug(root: &Path, name: &str) -> String {
-    let base = slugify_base(name);
+pub(crate) fn allocate_slug_with_fallback(root: &Path, name: &str, fallback: &str) -> String {
+    let base = slugify_base_with_fallback(name, fallback);
     if fs::symlink_metadata(root.join(&base)).is_err() {
         return base;
     }
@@ -569,6 +605,10 @@ fn allocate_slug(root: &Path, name: &str) -> String {
         }
         idx += 1;
     }
+}
+
+fn allocate_slug(root: &Path, name: &str) -> String {
+    allocate_slug_with_fallback(root, name, "bot")
 }
 
 fn apply_bot_update(
@@ -597,14 +637,14 @@ fn apply_bot_update(
 }
 
 fn apply_bot_runtime_and_model(bot: &mut BotRecord, defaults: &BotSessionDefaults) {
-    let prev_runtime = bot.runtime.clone();
     if let Some(rt) = &defaults.runtime {
-        bot.runtime = normalize_runtime(Some(rt));
-    }
-    if bot.runtime != prev_runtime {
-        bot.model = None;
-        bot.thinking = None;
-        bot.runtime_options = None;
+        BotRegistry::switch_runtime_defaults(
+            &mut bot.runtime,
+            &mut bot.model,
+            &mut bot.thinking,
+            &mut bot.runtime_options,
+            normalize_runtime(Some(rt)),
+        );
     }
     if let Some(model) = &defaults.model {
         bot.model = clean_opt_str(model.as_deref());
@@ -735,46 +775,14 @@ pub(crate) fn ensure_not_symlink(path: &Path) -> Result<()> {
     }
 }
 
-fn open_temp_atomic(tmp: &Path, private_mode: bool) -> Result<fs::File> {
-    #[cfg(not(unix))]
-    let _ = private_mode;
-    let _ = fs::remove_file(tmp);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(tmp)?;
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
-}
-
 pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8], private_mode: bool) -> Result<()> {
     ensure_not_symlink(target)?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| Error(format!("missing parent for {}", target.display())))?;
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        random_short_id(0)
-    ));
-    let mut file = open_temp_atomic(&tmp, private_mode)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, target)?;
+    let mode = private_mode.then_some(0o600);
+    tiechui_config::private::write_atomic_with_mode(target, mode, bytes)?;
     Ok(())
 }
 
-fn remove_file_if_present(path: &Path) -> Result<()> {
+pub(crate) fn remove_file_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -1165,4 +1173,44 @@ pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMe
             remaining_facts,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_runtime_defaults_clears_only_when_runtime_changes() {
+        let mut runtime = "chui".to_owned();
+        let mut model = Some("anthropic/claude-sonnet".to_owned());
+        let mut thinking = Some(ThinkingLevel::High);
+        let mut options = Some(RuntimeOptions {
+            effort: Some("high".to_owned()),
+            service_tier: Some("fast".to_owned()),
+        });
+
+        assert!(!BotRegistry::switch_runtime_defaults(
+            &mut runtime,
+            &mut model,
+            &mut thinking,
+            &mut options,
+            "chui",
+        ));
+        assert_eq!(runtime, "chui");
+        assert_eq!(model.as_deref(), Some("anthropic/claude-sonnet"));
+        assert_eq!(thinking, Some(ThinkingLevel::High));
+        assert!(options.is_some());
+
+        assert!(BotRegistry::switch_runtime_defaults(
+            &mut runtime,
+            &mut model,
+            &mut thinking,
+            &mut options,
+            "codex",
+        ));
+        assert_eq!(runtime, "codex");
+        assert!(model.is_none());
+        assert!(thinking.is_none());
+        assert!(options.is_none());
+    }
 }

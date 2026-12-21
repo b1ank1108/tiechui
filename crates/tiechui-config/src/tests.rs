@@ -1715,6 +1715,59 @@ fn redact_replaces_percent_encoded_and_decoded_passwords() {
     );
 }
 
+#[test]
+fn redact_proxy_secrets_and_debug_redact_passwords_with_parens_and_quotes() {
+    for pw in ["s3cret", "a)b-secret", "it's-secret", "x>y-secret"] {
+        let mut net = NetworkConfig {
+            proxy: Some(format!("http://u:{pw}@127.0.0.1:8080")),
+            no_proxy: None,
+            ca_cert: None,
+        };
+        let raw_debug = format!("{net:?}");
+        assert!(
+            !raw_debug.contains(pw) && raw_debug.contains("http://u:<redacted>@127.0.0.1:8080"),
+            "raw debug leaked {pw}: {raw_debug}"
+        );
+        net.normalize().unwrap();
+        let norm_debug = format!("{net:?}");
+        let stored = net.proxy.as_deref().unwrap();
+        assert!(
+            !norm_debug.contains(pw) && norm_debug.contains("http://u:<redacted>@127.0.0.1:8080"),
+            "normalized debug leaked {pw}: {norm_debug}"
+        );
+        let generic = redact_proxy_secrets(stored);
+        assert_eq!(generic, "http://u:<redacted>@127.0.0.1:8080", "pw={pw}");
+    }
+
+    assert_eq!(
+        redact_proxy_secrets("failed via (http://u:a)b-secret@127.0.0.1:8080) retrying"),
+        "failed via (http://u:<redacted>@127.0.0.1:8080) retrying"
+    );
+    assert_eq!(
+        redact_proxy_secrets("failed via 'http://u:it's-secret@127.0.0.1:8080' retrying"),
+        "failed via 'http://u:<redacted>@127.0.0.1:8080' retrying"
+    );
+    assert_eq!(
+        redact_proxy_secrets("first(http://a.com)second(http://u:a)b@127.0.0.1:8080)"),
+        "first(http://a.com)second(http://u:<redacted>@127.0.0.1:8080)"
+    );
+    assert_eq!(
+        redact_proxy_secrets(r#"{"proxy":"http://127.0.0.1:8080","email":"a:b@c"}"#),
+        r#"{"proxy":"http://127.0.0.1:8080","email":"a:b@c"}"#
+    );
+
+    let bare = NetworkConfig {
+        proxy: Some("u:a)b-secret@127.0.0.1:8080".into()),
+        no_proxy: None,
+        ca_cert: None,
+    };
+    let bare_debug = format!("{bare:?}");
+    assert!(
+        !bare_debug.contains("a)b-secret") && bare_debug.contains("u:<redacted>@127.0.0.1:8080"),
+        "bare proxy debug leaked password: {bare_debug}"
+    );
+}
+
 use crate::test_support::TEST_CA_PEM;
 
 fn assert_tilde_ca_cert_cases(home: &Path) {

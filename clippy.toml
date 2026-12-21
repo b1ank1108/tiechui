@@ -1,2 +1,5 @@
 allow-unwrap-in-tests = true
 allow-print-in-tests = true
+disallowed-methods = [
+    { path = "std::fs::rename", reason = "use tiechui_config::private::write_atomic for atomic file writes; annotate genuine non-atomic moves with #[expect(clippy::disallowed_methods, reason = \"...\")]" },
+]

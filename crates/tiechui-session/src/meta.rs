@@ -56,10 +56,8 @@ pub fn save_meta(session: &Path, meta: &Meta) -> Result<(), SessionError> {
             _ => Ok(()),
         };
     }
-    let temp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec(meta).map_err(|error| SessionError::new(&path, error))?;
-    fs::write(&temp, bytes)
-        .and_then(|()| fs::rename(&temp, &path))
+    tiechui_config::private::write_atomic(&path, &bytes)
         .map_err(|error| SessionError::new(&path, error))
 }
 
@@ -80,9 +78,14 @@ pub fn trash(home: &Path, session: &Path) -> Result<PathBuf, SessionError> {
             .map_err(|error| SessionError::new(path, error))?;
     }
     let target = directory.join(name);
+    #[expect(clippy::disallowed_methods, reason = "moving session file to trash")]
     fs::rename(session, &target).map_err(|error| SessionError::new(session, error))?;
     let meta = meta_path(session);
     if meta.exists() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "moving session metadata file to trash"
+        )]
         fs::rename(&meta, meta_path(&target)).map_err(|error| SessionError::new(&meta, error))?;
     }
     Ok(target)
@@ -112,7 +115,6 @@ pub fn set_initial_title(session: &Path, title: &str) -> Result<bool, SessionErr
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

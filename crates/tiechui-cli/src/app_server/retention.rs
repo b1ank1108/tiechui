@@ -250,16 +250,17 @@ pub(super) fn sweep_with_coordinator(
     coordinator: &LiveCoordinator,
     cancel: &CancellationToken,
 ) -> Result<PruneReport, String> {
-    sweep_inner(
+    let empty_archives = HashSet::new();
+    sweep_inner(SweepRequest {
         home,
-        Some(coordinator),
-        &[],
-        &HashSet::new(),
-        SystemTime::now(),
-        None,
+        coordinator: Some(coordinator),
+        explicit_open_sessions: &[],
+        explicit_live_archives: &empty_archives,
+        now: SystemTime::now(),
+        max_uncached_files: None,
         cancel,
-        None,
-    )
+        on_after_scan: None,
+    })
 }
 
 #[cfg(test)]
@@ -270,16 +271,16 @@ pub(super) fn sweep_at(
     now: SystemTime,
     cancel: &CancellationToken,
 ) -> Result<PruneReport, String> {
-    sweep_inner(
+    sweep_inner(SweepRequest {
         home,
-        None,
-        open_sessions,
-        live_archives,
+        coordinator: None,
+        explicit_open_sessions: open_sessions,
+        explicit_live_archives: live_archives,
         now,
-        None,
+        max_uncached_files: None,
         cancel,
-        None,
-    )
+        on_after_scan: None,
+    })
 }
 
 fn is_retention_fallback(diag: &tiechui_config::Diagnostic) -> bool {
@@ -312,17 +313,47 @@ fn load_retention_policy(home: &Path) -> Result<Option<ArchiveRetentionPolicy>, 
     Ok(Some(policy))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sweep_inner(
-    home: &Path,
-    coordinator: Option<&LiveCoordinator>,
-    explicit_open_sessions: &[PathBuf],
-    explicit_live_archives: &HashSet<OsString>,
+struct SweepRequest<'a> {
+    home: &'a Path,
+    coordinator: Option<&'a LiveCoordinator>,
+    explicit_open_sessions: &'a [PathBuf],
+    explicit_live_archives: &'a HashSet<OsString>,
     now: SystemTime,
     max_uncached_files: Option<usize>,
-    cancel: &CancellationToken,
+    cancel: &'a CancellationToken,
     on_after_scan: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<PruneReport, String> {
+}
+
+struct LiveDeleteContext<'a> {
+    home: &'a Path,
+    coordinator: Option<&'a LiveCoordinator>,
+    cancel: &'a CancellationToken,
+    protected: &'a mut HashSet<OsString>,
+    scanned_paths: &'a mut HashSet<PathBuf>,
+    cache: &'a mut SessionRefCache,
+}
+
+struct ArchiveScanRequest<'a> {
+    home: &'a Path,
+    open_sessions: &'a [PathBuf],
+    live_archives: &'a HashSet<OsString>,
+    policy: ArchiveRetentionPolicy,
+    now: SystemTime,
+    max_uncached_files: Option<usize>,
+    cancel: &'a CancellationToken,
+}
+
+fn sweep_inner(request: SweepRequest<'_>) -> Result<PruneReport, String> {
+    let SweepRequest {
+        home,
+        coordinator,
+        explicit_open_sessions,
+        explicit_live_archives,
+        now,
+        max_uncached_files,
+        cancel,
+        on_after_scan,
+    } = request;
     if cancel.is_cancelled() {
         return Ok(PruneReport::default());
     }
@@ -352,13 +383,15 @@ fn sweep_inner(
         None => &mut local_cache,
     };
     let (mut protected, mut scanned_paths, incomplete) = collect_protected_archives(
-        home,
-        &open_sessions,
-        &live_archives,
-        policy,
-        now,
-        max_uncached_files,
-        cancel,
+        ArchiveScanRequest {
+            home,
+            open_sessions: &open_sessions,
+            live_archives: &live_archives,
+            policy,
+            now,
+            max_uncached_files,
+            cancel,
+        },
         cache,
     );
     if let Some(hook) = on_after_scan {
@@ -372,6 +405,14 @@ fn sweep_inner(
         return Ok(PruneReport::default());
     }
     let initial_protected = protected.clone();
+    let mut delete_ctx = LiveDeleteContext {
+        home,
+        coordinator,
+        cancel,
+        protected: &mut protected,
+        scanned_paths: &mut scanned_paths,
+        cache,
+    };
     prune_output_archives_in_dir(
         &output_dir,
         scanned,
@@ -379,33 +420,27 @@ fn sweep_inner(
         &initial_protected,
         now,
         cancel,
-        |dir, entry| {
-            delete_with_live_check(
-                home,
-                dir,
-                entry,
-                coordinator,
-                cancel,
-                &mut protected,
-                &mut scanned_paths,
-                cache,
-            )
-        },
+        |dir, entry| delete_with_live_check(dir, entry, &mut delete_ctx),
     )
     .map_err(|error| error.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn delete_with_live_check(
-    home: &Path,
     dir: &PrivateDir,
     entry: &ScannedArchive,
-    coordinator: Option<&LiveCoordinator>,
-    cancel: &CancellationToken,
-    protected: &mut HashSet<OsString>,
-    scanned_paths: &mut HashSet<PathBuf>,
-    cache: &mut SessionRefCache,
+    ctx: &mut LiveDeleteContext<'_>,
 ) -> std::io::Result<PruneAction> {
+    let LiveDeleteContext {
+        home,
+        coordinator,
+        cancel,
+        protected,
+        scanned_paths,
+        cache,
+    } = ctx;
+    let home = *home;
+    let coordinator = *coordinator;
+    let cancel = *cancel;
     if cancel.is_cancelled() {
         return Ok(PruneAction::Abort);
     }
@@ -524,17 +559,19 @@ fn candidates_need_prune(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_protected_archives(
-    home: &Path,
-    open_sessions: &[PathBuf],
-    live_archives: &HashSet<OsString>,
-    policy: ArchiveRetentionPolicy,
-    now: SystemTime,
-    max_uncached_files: Option<usize>,
-    cancel: &CancellationToken,
+    request: ArchiveScanRequest<'_>,
     cache: &mut SessionRefCache,
 ) -> (HashSet<OsString>, HashSet<PathBuf>, bool) {
+    let ArchiveScanRequest {
+        home,
+        open_sessions,
+        live_archives,
+        policy,
+        now,
+        max_uncached_files,
+        cancel,
+    } = request;
     let recent_days = if policy.max_days > 0 {
         policy.max_days
     } else {
@@ -1059,7 +1096,6 @@ fn is_valid_archive_filename(name: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::fs::{self, File};
@@ -1480,30 +1516,31 @@ mod tests {
 
         // Incremental batching with a shared LiveCoordinator cache makes progress across sweeps.
         let coordinator = LiveCoordinator::new(Arc::new(Mutex::default()));
-        let pass1 = sweep_inner(
-            &fx.home,
-            Some(&coordinator),
-            &[],
-            &HashSet::new(),
-            fx.now,
-            Some(1),
-            &CancellationToken::new(),
-            None,
-        )
+        let empty = HashSet::new();
+        let pass1 = sweep_inner(SweepRequest {
+            home: &fx.home,
+            coordinator: Some(&coordinator),
+            explicit_open_sessions: &[],
+            explicit_live_archives: &empty,
+            now: fx.now,
+            max_uncached_files: Some(1),
+            cancel: &CancellationToken::new(),
+            on_after_scan: None,
+        })
         .unwrap();
         assert_eq!(pass1.deleted_files, 0);
         assert!(fx.output_dir.join("subagent-expired1.out").is_file());
 
-        let pass2 = sweep_inner(
-            &fx.home,
-            Some(&coordinator),
-            &[],
-            &HashSet::new(),
-            fx.now,
-            Some(1),
-            &CancellationToken::new(),
-            None,
-        )
+        let pass2 = sweep_inner(SweepRequest {
+            home: &fx.home,
+            coordinator: Some(&coordinator),
+            explicit_open_sessions: &[],
+            explicit_live_archives: &empty,
+            now: fx.now,
+            max_uncached_files: Some(1),
+            cancel: &CancellationToken::new(),
+            on_after_scan: None,
+        })
         .unwrap();
         assert_eq!(pass2.deleted_files, 1);
         assert!(!fx.output_dir.join("subagent-expired1.out").exists());
@@ -1564,16 +1601,17 @@ mod tests {
         assert!(fs::metadata(&big_path).unwrap().len() > 33 * 1024 * 1024);
 
         let coordinator = LiveCoordinator::new(Arc::new(Mutex::default()));
-        let report = sweep_inner(
-            &fx.home,
-            Some(&coordinator),
-            &[],
-            &HashSet::new(),
-            fx.now,
-            None,
-            &CancellationToken::new(),
-            None,
-        )
+        let empty = HashSet::new();
+        let report = sweep_inner(SweepRequest {
+            home: &fx.home,
+            coordinator: Some(&coordinator),
+            explicit_open_sessions: &[],
+            explicit_live_archives: &empty,
+            now: fx.now,
+            max_uncached_files: None,
+            cancel: &CancellationToken::new(),
+            on_after_scan: None,
+        })
         .unwrap();
         assert_eq!(report.deleted_files, 1, "{report:?}");
         assert!(!fx.output_dir.join("subagent-expired1.out").exists());
@@ -1610,15 +1648,16 @@ mod tests {
         let refresh_path = fx.output_dir.join("subagent-refreshe.out");
         let now = fx.now;
 
-        let report = sweep_inner(
-            &fx.home,
-            Some(&coordinator),
-            &[],
-            &HashSet::new(),
+        let empty = HashSet::new();
+        let report = sweep_inner(SweepRequest {
+            home: &fx.home,
+            coordinator: Some(&coordinator),
+            explicit_open_sessions: &[],
+            explicit_live_archives: &empty,
             now,
-            None,
-            &CancellationToken::new(),
-            Some(Box::new(move || {
+            max_uncached_files: None,
+            cancel: &CancellationToken::new(),
+            on_after_scan: Some(Box::new(move || {
                 // Race 1: reopen old soft-archived session right after scan, before delete.
                 let (tx, _rx) = mpsc::channel(4);
                 let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
@@ -1632,7 +1671,7 @@ mod tests {
                 f.write_all(b"-updated").unwrap();
                 f.set_modified(now).unwrap();
             })),
-        )
+        })
         .unwrap();
 
         assert_eq!(report.deleted_files, 1, "{report:?}");
@@ -1874,15 +1913,16 @@ mod tests {
         let handoff_sessions = sessions.clone();
         let handoff_path = archived_jsonl.clone();
         let handoff_work = fx.work.clone();
-        let report = sweep_inner(
-            &fx.home,
-            Some(&coordinator),
-            &[],
-            &HashSet::new(),
-            fx.now,
-            None,
-            &CancellationToken::new(),
-            Some(Box::new(move || {
+        let empty = HashSet::new();
+        let report = sweep_inner(SweepRequest {
+            home: &fx.home,
+            coordinator: Some(&coordinator),
+            explicit_open_sessions: &[],
+            explicit_live_archives: &empty,
+            now: fx.now,
+            max_uncached_files: None,
+            cancel: &CancellationToken::new(),
+            on_after_scan: Some(Box::new(move || {
                 let guard = handoff_coord.begin_open(handoff_path.clone());
                 let (tx, _rx) = mpsc::channel(1);
                 let (_ready_tx, started) = watch::channel(Some(SessionEpoch(1)));
@@ -1898,7 +1938,7 @@ mod tests {
                 );
                 drop(guard);
             })),
-        )
+        })
         .unwrap();
         assert_eq!(report.deleted_files, 1, "{report:?}");
         assert!(!fx.output_dir.join("subagent-orphan03.out").exists());

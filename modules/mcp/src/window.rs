@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;

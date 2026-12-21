@@ -74,12 +74,7 @@ impl ModelProvider for Responses {
         let model = self.transport.model(&request.model)?;
         let compat = self.compat.with(model.compat.as_ref());
         let body = request::encode(&request, model, &compat)?;
-        let mut outgoing = self
-            .transport
-            .client
-            .post(self.transport.endpoint.clone())
-            .header("authorization", self.transport.key.clone())
-            .header("accept", "text/event-stream");
+        let mut outgoing = self.transport.sse_post();
         // Sticky routing for the session's cache, as Codex sends it.
         if let Some(key) = &request.cache_key {
             outgoing = outgoing.header("session-id", key);

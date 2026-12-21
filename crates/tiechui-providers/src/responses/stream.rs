@@ -170,18 +170,7 @@ impl State {
                     if !ids.insert(&call.id) {
                         return Err(ProviderError::stream("duplicate tool-call identity"));
                     }
-                    let arguments: Value = if arguments.is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(arguments).map_err(|_| {
-                            ProviderError::stream("invalid completed tool-call JSON")
-                        })?
-                    };
-                    if !arguments.is_object() {
-                        return Err(ProviderError::stream(
-                            "tool-call arguments must be an object",
-                        ));
-                    }
+                    let arguments = crate::transport::parse_tool_call_arguments(arguments)?;
                     Content::ToolCall(ToolCall {
                         arguments,
                         ..call.clone()

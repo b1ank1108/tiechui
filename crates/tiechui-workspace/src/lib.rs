@@ -60,8 +60,9 @@ pub use git::{
     show_with_env, status_with_env,
 };
 pub use project_tasks::{
-    ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup, ProjectTaskMutation,
-    ProjectTaskResult, ProjectTaskStore, validate_tasks_disk_file,
+    AllScopesListing, ProjectTaskError, ProjectTaskErrorKind, ProjectTaskLookup,
+    ProjectTaskMutation, ProjectTaskReorderResult, ProjectTaskResult, ProjectTaskStore,
+    ScopeReadError, validate_tasks_disk_file,
 };
 pub use relocate::{
     FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
@@ -76,12 +77,12 @@ use tiechui_protocol::workspace::{
 pub use transfer::stat_many;
 pub use win_path::paths_equal;
 pub use worktree::{
-    CreateWorktreeOptions, adopt_worktree_bot_owner, create_bot_worktree_with_options,
-    create_worktree_with_env, create_worktree_with_options, ensure_worktree_checkout,
-    list_worktrees_with_env, managed_worktree_with_env, project_worktree_paths,
-    prune_orphan_worktree_records, release_all_bot_worktrees, release_worktree_bot_owner,
-    remove_worktree_with_env, session_worktree, session_worktree_with_origin,
-    update_worktree_coordinator, worktree_project_root,
+    CreateWorktreeOptions, WorktreeRegistrySnapshot, adopt_worktree_bot_owner,
+    create_bot_worktree_with_options, create_worktree_with_env, create_worktree_with_options,
+    ensure_worktree_checkout, list_worktrees_with_env, managed_worktree_with_env,
+    project_worktree_paths, prune_orphan_worktree_records, release_all_bot_worktrees,
+    release_worktree_bot_owner, remove_worktree_with_env, session_worktree,
+    session_worktree_with_origin, update_worktree_coordinator, worktree_project_root,
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,
@@ -202,7 +203,7 @@ impl Workspace {
             .project_tasks
             .as_ref()
             .ok_or_else(|| ProjectTaskError::internal("workspace has no home directory"))?;
-        let _ = store.migrate_legacy_bot_items();
+        store.ensure_migrated();
         Ok(store)
     }
 
@@ -273,6 +274,18 @@ impl Workspace {
         since_seq: Option<u64>,
     ) -> Result<TerminalAttached> {
         Ok(self.terminal(id)?.attached_since(resume_token, since_seq))
+    }
+
+    pub fn attach_terminal_since_with<R>(
+        &self,
+        id: &str,
+        resume_token: Option<&str>,
+        since_seq: Option<u64>,
+        emit: impl FnOnce(TerminalAttached) -> R,
+    ) -> Result<R> {
+        Ok(self
+            .terminal(id)?
+            .attached_since_with(resume_token, since_seq, emit))
     }
 
     pub fn write_terminal(&self, id: &str, data: &str) -> Result<()> {
@@ -412,7 +425,6 @@ impl Workspace {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod terminal_resume_tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -430,8 +442,14 @@ mod terminal_resume_tests {
             env: None,
         };
         ws.create_terminal(create()).unwrap();
-        ws.write_terminal("term-resume", "echo MARKER_ONE\n")
-            .unwrap();
+        #[cfg(windows)]
+        let (cmd_one, cmd_two) = ("echo MARKER_ONE\r\n", "echo MARKER_TWO\r\n");
+        #[cfg(not(windows))]
+        let (cmd_one, cmd_two) = (
+            "printf '%s%s\\n' MARKER _ONE\n",
+            "printf '%s%s\\n' MARKER _TWO\n",
+        );
+        ws.write_terminal("term-resume", cmd_one).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let first = loop {
             let att = ws.attach_terminal("term-resume").unwrap();
@@ -456,8 +474,7 @@ mod terminal_resume_tests {
         assert_eq!(idle_delta.resume_token.as_deref(), Some(token1.as_str()));
 
         // Emit more output and resume from `first.seq`.
-        ws.write_terminal("term-resume", "echo MARKER_TWO\n")
-            .unwrap();
+        ws.write_terminal("term-resume", cmd_two).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let delta = loop {
             let att = ws

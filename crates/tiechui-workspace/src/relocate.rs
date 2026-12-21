@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -10,8 +9,6 @@ use tiechui_protocol::app::{BotGroupDiskRecord, BotGroupMessage};
 
 use crate::ports::{clean_path, resolve_existing_prefix};
 use crate::{Error, Result, fail};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileRewriteStats {
@@ -24,29 +21,6 @@ pub struct RewindRelocateReport {
     pub dirs_moved: usize,
     pub files_rewritten: usize,
     pub paths_rewritten: usize,
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
 }
 
 /// Rewrites absolute paths rooted at a previous `$TIECHUI_HOME` into the active `$TIECHUI_HOME`.
@@ -759,6 +733,10 @@ fn move_rewind_session_dir(
             target_sess_dir.display()
         ));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "relocating rewind session directory to new workspace hash"
+    )]
     fs::rename(sess_dir, &target_sess_dir)?;
     sync_dir(&target_ws_dir)?;
     sync_dir(rewind_root)?;
@@ -854,41 +832,9 @@ fn write_atomic_preserving_mode(target: &Path, meta: &fs::Metadata, bytes: &[u8]
     let parent = target
         .parent()
         .ok_or_else(|| Error(format!("missing parent for {}", target.display())))?;
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.relocate.tmp.{}.{seq}", std::process::id()));
-    let mut guard = TempFileGuard::new(tmp.clone());
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = meta.permissions().mode() & 0o7777;
-        options.mode(mode);
-        mode
-    };
-    let mut file = options.open(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(not(unix))]
-    if meta.permissions().readonly() {
-        let mut perms = fs::metadata(&tmp)?.permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&tmp, perms)?;
-    }
-
-    fs::rename(&tmp, target)?;
-    guard.disarm();
+    tiechui_config::private::write_atomic_preserving_metadata(target, meta, |file| {
+        file.write_all(bytes)
+    })?;
     sync_dir(parent)?;
     Ok(())
 }

@@ -1111,7 +1111,6 @@ impl App {
 
 #[cfg(test)]
 pub(super) mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use super::*;
     use crate::Options;

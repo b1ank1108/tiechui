@@ -544,7 +544,6 @@ pub async fn clipboard(cancel: CancellationToken) -> Option<Clipboard> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
 
     use base64::{Engine, engine::general_purpose::STANDARD};
     use tiechui_tools::image::{MAX_BASE64_BYTES, MAX_DIMENSION, inspect_dimensions};

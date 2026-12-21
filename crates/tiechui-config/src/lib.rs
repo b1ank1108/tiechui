@@ -262,7 +262,7 @@ pub struct NetworkConfig {
 
 impl fmt::Debug for NetworkConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let proxy = self.proxy.as_deref().map(redact_proxy_secrets);
+        let proxy = self.proxy.as_deref().map(redact_proxy_url);
         f.debug_struct("NetworkConfig")
             .field("proxy", &proxy)
             .field("no_proxy", &self.no_proxy)
@@ -399,6 +399,31 @@ pub fn proxy_has_credentials(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn redact_authority(authority: &str, out: &mut String) {
+    if let Some((userinfo, host_port)) = authority.rsplit_once('@')
+        && let Some((user, _)) = userinfo.split_once(':')
+    {
+        out.push_str(user);
+        out.push_str(":<redacted>@");
+        out.push_str(host_port);
+    } else {
+        out.push_str(authority);
+    }
+}
+
+fn redact_proxy_url(raw: &str) -> String {
+    let (prefix, body) = match raw.find("://") {
+        Some(pos) => (&raw[..pos + 3], &raw[pos + 3..]),
+        None => ("", raw),
+    };
+    let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(prefix);
+    redact_authority(&body[..authority_end], &mut out);
+    out.push_str(&body[authority_end..]);
+    out
+}
+
 pub fn redact_proxy_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -406,19 +431,13 @@ pub fn redact_proxy_secrets(text: &str) -> String {
         let head_end = pos + 3;
         out.push_str(&rest[..head_end]);
         let after = &rest[head_end..];
-        let authority_end = after
-            .find(['/', '?', '#', ' ', '\t', '\r', '\n', ')', '"', '\'', '>'])
+        let mut authority_end = after
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n', '"', '>'])
             .unwrap_or(after.len());
-        let authority = &after[..authority_end];
-        if let Some((userinfo, host_port)) = authority.rsplit_once('@')
-            && let Some((user, _)) = userinfo.split_once(':')
-        {
-            out.push_str(user);
-            out.push_str(":<redacted>@");
-            out.push_str(host_port);
-        } else {
-            out.push_str(authority);
+        if after[..authority_end].ends_with(':') && after[authority_end..].starts_with("//") {
+            authority_end -= 1;
         }
+        redact_authority(&after[..authority_end], &mut out);
         rest = &after[authority_end..];
     }
     out.push_str(rest);

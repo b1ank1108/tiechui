@@ -177,7 +177,6 @@ fn days_in_month(year: i32, month: u8) -> u8 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

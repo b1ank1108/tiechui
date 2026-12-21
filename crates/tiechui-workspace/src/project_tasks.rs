@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -99,6 +100,26 @@ pub struct ProjectTaskMutation {
     pub project_path: Option<String>,
     pub task: ProjectTask,
     pub tasks: Vec<ProjectTask>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTaskReorderResult {
+    pub scope: TaskScope,
+    pub tasks: Vec<ProjectTask>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeReadError {
+    pub path: PathBuf,
+    pub error: ProjectTaskError,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllScopesListing {
+    pub tasks: Vec<ProjectTask>,
+    pub errors: Vec<ScopeReadError>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,11 +316,15 @@ impl<'a> ProjectTaskLookup<'a> {
 
 pub struct ProjectTaskStore {
     home: PathBuf,
+    migration_done: AtomicBool,
 }
 
 impl ProjectTaskStore {
     pub fn new(home: PathBuf) -> Self {
-        Self { home }
+        Self {
+            home,
+            migration_done: AtomicBool::new(false),
+        }
     }
 
     pub fn normalize_project_path(&self, raw: &str) -> ProjectTaskResult<String> {
@@ -391,36 +416,29 @@ impl ProjectTaskStore {
 
     pub fn migrate_legacy_bot_items(&self) -> ProjectTaskResult<usize> {
         let bots_dir = self.home.join("bots");
-        let entries = match fs::read_dir(&bots_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
-            Err(err) => return Err(err.into()),
-        };
-        let mut candidates = Vec::new();
-        for entry in entries {
-            let Ok(entry) = entry else { continue };
-            let dir = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            let items_path = dir.join(LEGACY_ITEMS_FILENAME);
-            let bot_json_path = dir.join("bot.json");
-            if is_regular_non_symlink(&items_path) && is_regular_non_symlink(&bot_json_path) {
-                candidates.push(dir);
-            }
-        }
+        let candidates = collect_legacy_bot_dirs(&bots_dir)?;
         if candidates.is_empty() {
+            self.migration_done.store(true, Ordering::Release);
             return Ok(0);
         }
-        candidates.sort();
         let valid_group_ids = load_valid_group_ids(&self.home);
         let mut total_migrated = 0_usize;
+        let mut errors = Vec::new();
         for bot_dir in candidates {
-            total_migrated += self.migrate_single_bot_dir(&bot_dir, &valid_group_ids)?;
+            match self.migrate_single_bot_dir(&bot_dir, &valid_group_ids) {
+                Ok(count) => total_migrated += count,
+                Err(err) => {
+                    errors.push(format!("{}: {}", bot_dir.display(), err.message));
+                }
+            }
         }
+        if !errors.is_empty() {
+            return Err(ProjectTaskError::internal(format!(
+                "迁移部分 Bot 事项失败（已迁移 {total_migrated} 条）：{}",
+                errors.join("；")
+            )));
+        }
+        self.migration_done.store(true, Ordering::Release);
         Ok(total_migrated)
     }
 
@@ -436,39 +454,57 @@ impl ProjectTaskStore {
                 return Ok(0);
             }
             let bot_json_path = bot_dir.join("bot.json");
-            let Some(bot_id) = read_legacy_entity_id(&bot_json_path) else {
-                return Ok(0);
-            };
+            let bot_id = read_legacy_entity_id(&bot_json_path).ok_or_else(|| {
+                ProjectTaskError::internal(format!("无效的 {}", bot_json_path.display()))
+            })?;
             let bytes = fs::read(&items_path)?;
-            let Ok(legacy) = serde_json::from_slice::<LegacyBotItemsFile>(&bytes) else {
-                return Ok(0);
-            };
-            let migrated_count = legacy.items.len();
-            if migrated_count > 0 {
-                let mut batches: Vec<(TaskScope, Vec<MigratedTaskSeed>)> = Vec::new();
-                for item in &legacy.items {
-                    let seed = convert_legacy_bot_item(&bot_id, item, valid_group_ids);
-                    if let Some((_, list)) = batches.iter_mut().find(|(s, _)| s == &seed.scope) {
-                        list.push(seed);
-                    } else {
-                        batches.push((seed.scope.clone(), vec![seed]));
-                    }
-                }
-                for (target_scope, seeds) in batches {
-                    self.append_migrated_tasks(&target_scope, seeds)?;
-                }
-            }
+            let legacy = serde_json::from_slice::<LegacyBotItemsFile>(&bytes).map_err(|err| {
+                ProjectTaskError::internal(format!("解析 {} 失败：{err}", items_path.display()))
+            })?;
+            let migrated_count =
+                self.migrate_legacy_batches(&bot_id, &legacy.items, valid_group_ids)?;
             let backup_path = next_migrated_backup_path(bot_dir);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "archiving migrated legacy items.json to backup"
+            )]
             fs::rename(&items_path, &backup_path)?;
             Ok(migrated_count)
         })
+    }
+
+    fn migrate_legacy_batches(
+        &self,
+        bot_id: &str,
+        items: &[LegacyBotItem],
+        valid_group_ids: &HashSet<String>,
+    ) -> ProjectTaskResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut batches: Vec<(TaskScope, Vec<MigratedTaskSeed>)> = Vec::new();
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let seed =
+                convert_legacy_bot_item(bot_id, item, index, &mut id_counts, valid_group_ids);
+            if let Some((_, list)) = batches.iter_mut().find(|(s, _)| s == &seed.scope) {
+                list.push(seed);
+            } else {
+                batches.push((seed.scope.clone(), vec![seed]));
+            }
+        }
+        let mut inserted = 0_usize;
+        for (target_scope, seeds) in batches {
+            inserted += self.append_migrated_tasks(&target_scope, seeds)?;
+        }
+        Ok(inserted)
     }
 
     fn append_migrated_tasks(
         &self,
         scope: &TaskScope,
         seeds: Vec<MigratedTaskSeed>,
-    ) -> ProjectTaskResult<()> {
+    ) -> ProjectTaskResult<usize> {
         let root = ensure_tasks_root(&self.home)?;
         let json_path = scope_json_path(&root, scope);
         let lock_path = scope_lock_path(&root, scope);
@@ -477,15 +513,20 @@ impl ProjectTaskStore {
                 Some(disk) => disk,
                 None => ProjectTasksDiskFile::empty(scope.clone()),
             };
+            let mut existing_ids: HashSet<String> =
+                disk.tasks.iter().map(|t| t.id.clone()).collect();
             let mut touched_statuses = HashSet::new();
+            let mut inserted = 0_usize;
             for seed in seeds {
+                if !existing_ids.insert(seed.id.clone()) {
+                    continue;
+                }
                 let number = disk.next_number.max(1);
                 disk.next_number = number.saturating_add(1);
-                let id = allocate_task_id(&disk.tasks);
                 let order = next_order_for_status(&disk.tasks, seed.status);
                 touched_statuses.insert(seed.status);
                 let task = ProjectTask {
-                    id,
+                    id: seed.id,
                     number,
                     scope: scope.clone(),
                     project_path: scope.project_path().map(str::to_owned),
@@ -505,17 +546,27 @@ impl ProjectTaskStore {
                     updated_at: seed.updated_at,
                 };
                 disk.tasks.push(task);
+                inserted += 1;
+            }
+            if inserted == 0 {
+                return Ok(0);
             }
             for status in touched_statuses {
                 densify_status_column(&mut disk.tasks, status);
             }
             sort_tasks(&mut disk.tasks);
-            write_tasks_file(&json_path, &disk)
+            write_tasks_file(&json_path, &disk)?;
+            Ok(inserted)
         })
     }
 
-    fn ensure_migrated(&self) {
-        let _ = self.migrate_legacy_bot_items();
+    pub(crate) fn ensure_migrated(&self) {
+        if self.migration_done.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(err) = self.migrate_legacy_bot_items() {
+            eprintln!("chui: legacy bot items migration failed: {}", err.message);
+        }
     }
 
     pub fn list(&self, params: &ProjectTaskListParams) -> ProjectTaskResult<Vec<ProjectTask>> {
@@ -571,17 +622,6 @@ impl ProjectTaskStore {
         self.ensure_migrated();
         let canonical = self.normalize_scope(raw_scope)?;
         let tasks = self.read_scope_tasks_by_canonical(&canonical)?;
-        Ok((canonical, tasks))
-    }
-
-    pub fn list_project(
-        &self,
-        raw_project_path: &str,
-    ) -> ProjectTaskResult<(String, Vec<ProjectTask>)> {
-        let canonical = self.normalize_project_path(raw_project_path)?;
-        let (_, tasks) = self.list_scope(&TaskScope::Project {
-            project_path: canonical.clone(),
-        })?;
         Ok((canonical, tasks))
     }
 
@@ -725,7 +765,7 @@ impl ProjectTaskStore {
     pub fn reorder(
         &self,
         params: &ProjectTaskReorderParams,
-    ) -> ProjectTaskResult<(TaskScope, Vec<ProjectTask>)> {
+    ) -> ProjectTaskResult<ProjectTaskReorderResult> {
         self.reorder_at(params, now_ms())
     }
 
@@ -733,7 +773,7 @@ impl ProjectTaskStore {
         &self,
         params: &ProjectTaskReorderParams,
         now: u64,
-    ) -> ProjectTaskResult<(TaskScope, Vec<ProjectTask>)> {
+    ) -> ProjectTaskResult<ProjectTaskReorderResult> {
         self.ensure_migrated();
         let canonical =
             self.resolve_scope(params.scope.as_ref(), params.project_path.as_deref())?;
@@ -746,7 +786,11 @@ impl ProjectTaskStore {
         let json_path = scope_json_path(&root, &canonical);
         if !regular_file_exists(&json_path)? {
             if lookups.is_empty() {
-                return Ok((canonical, Vec::new()));
+                return Ok(ProjectTaskReorderResult {
+                    scope: canonical,
+                    tasks: Vec::new(),
+                    changed: false,
+                });
             }
             return Err(not_found_error(lookups[0]));
         }
@@ -754,7 +798,11 @@ impl ProjectTaskStore {
         with_task_file_lock(&lock_path, || {
             let Some(mut disk) = read_tasks_file(&json_path)? else {
                 if lookups.is_empty() {
-                    return Ok((canonical.clone(), Vec::new()));
+                    return Ok(ProjectTaskReorderResult {
+                        scope: canonical.clone(),
+                        tasks: Vec::new(),
+                        changed: false,
+                    });
                 }
                 return Err(not_found_error(lookups[0]));
             };
@@ -763,7 +811,11 @@ impl ProjectTaskStore {
             if changed {
                 write_tasks_file(&json_path, &disk)?;
             }
-            Ok((canonical.clone(), disk.tasks))
+            Ok(ProjectTaskReorderResult {
+                scope: canonical.clone(),
+                tasks: disk.tasks,
+                changed,
+            })
         })
     }
 
@@ -887,34 +939,54 @@ impl ProjectTaskStore {
         })
     }
 
-    fn list_all_scopes(&self) -> ProjectTaskResult<Vec<ProjectTask>> {
+    pub fn list_all_scopes_with_errors(&self) -> ProjectTaskResult<AllScopesListing> {
+        self.ensure_migrated();
+        let (listing, _) = self.list_all_scopes_inner()?;
+        Ok(listing)
+    }
+
+    fn list_all_scopes_inner(&self) -> ProjectTaskResult<(AllScopesListing, usize)> {
         let root = tasks_root(&self.home)?;
-        let entries = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
-        };
+        let scope_files = collect_scope_files(&root)?;
         let mut all = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with('.') {
-                continue;
-            }
-            let Some(key) = name_str.strip_suffix(".json") else {
-                continue;
-            };
-            let path = entry.path();
-            let lock_path = lock_path_for_key(&root, key);
-            if let Ok(Some(disk)) = with_task_file_lock(&lock_path, || read_tasks_file(&path)) {
-                all.extend(disk.tasks);
+        let mut errors = Vec::new();
+        let mut loaded_scopes = 0_usize;
+        for (key, path) in scope_files {
+            let lock_path = lock_path_for_key(&root, &key);
+            match with_task_file_lock(&lock_path, || read_tasks_file(&path)) {
+                Ok(Some(disk)) => {
+                    loaded_scopes += 1;
+                    all.extend(disk.tasks);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "chui: failed to read task scope file {}: {}",
+                        path.display(),
+                        err.message
+                    );
+                    errors.push(ScopeReadError { path, error: err });
+                }
             }
         }
         sort_tasks(&mut all);
-        Ok(all)
+        Ok((AllScopesListing { tasks: all, errors }, loaded_scopes))
+    }
+
+    fn list_all_scopes(&self) -> ProjectTaskResult<Vec<ProjectTask>> {
+        let (listing, loaded_scopes) = self.list_all_scopes_inner()?;
+        if loaded_scopes == 0 && !listing.errors.is_empty() {
+            let details: Vec<String> = listing
+                .errors
+                .iter()
+                .map(|item| format!("{}: {}", item.path.display(), item.error.message))
+                .collect();
+            return Err(ProjectTaskError::internal(format!(
+                "读取任务范围文件失败：{}",
+                details.join("；")
+            )));
+        }
+        Ok(listing.tasks)
     }
 
     fn read_scope_tasks_by_canonical(
@@ -1009,9 +1081,62 @@ impl ProjectTaskStore {
                 project_path: canonical.project_path().map(str::to_owned),
                 task,
                 tasks: disk.tasks,
+                changed,
             })
         })
     }
+}
+
+fn collect_legacy_bot_dirs(bots_dir: &Path) -> ProjectTaskResult<Vec<PathBuf>> {
+    let entries = match fs::read_dir(bots_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let dir = entry.path();
+        if !is_regular_dir_non_symlink(&dir) {
+            continue;
+        }
+        if is_regular_non_symlink(&dir.join(LEGACY_ITEMS_FILENAME))
+            && is_regular_non_symlink(&dir.join("bot.json"))
+        {
+            candidates.push(dir);
+        }
+    }
+    candidates.sort();
+    Ok(candidates)
+}
+
+fn is_regular_dir_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn collect_scope_files(root: &Path) -> ProjectTaskResult<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Some(key) = name_str.strip_suffix(".json") else {
+            continue;
+        };
+        out.push((key.to_owned(), entry.path()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -1022,6 +1147,8 @@ struct LegacyBotItemsFile {
 
 #[derive(Deserialize)]
 struct LegacyBotItem {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -1062,6 +1189,7 @@ struct LegacyBotItemGroupOrigin {
 }
 
 struct MigratedTaskSeed {
+    id: String,
     scope: TaskScope,
     title: String,
     description: String,
@@ -1071,6 +1199,44 @@ struct MigratedTaskSeed {
     created_by: ProjectTaskCreator,
     created_at: u64,
     updated_at: u64,
+}
+
+fn migrated_task_id(
+    bot_id: &str,
+    item: &LegacyBotItem,
+    index: usize,
+    id_counts: &mut HashMap<String, usize>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tiechui-legacy-bot-item-v1\0");
+    hasher.update(bot_id.as_bytes());
+    hasher.update(b"\0");
+    if let Some(legacy_id) = item.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let occ = id_counts
+            .entry(legacy_id.to_owned())
+            .and_modify(|count| *count += 1)
+            .or_insert(0);
+        hasher.update(b"id:");
+        hasher.update(legacy_id.as_bytes());
+        if *occ > 0 {
+            hasher.update(b"#");
+            hasher.update(occ.to_string().as_bytes());
+        }
+    } else {
+        hasher.update(b"idx:");
+        hasher.update(index.to_string().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(item.title.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(item.created_at.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("task-mig-{hex}")
 }
 
 fn is_regular_non_symlink(path: &Path) -> bool {
@@ -1170,8 +1336,11 @@ fn merge_legacy_description(item: &LegacyBotItem) -> String {
 fn convert_legacy_bot_item(
     bot_id: &str,
     item: &LegacyBotItem,
+    index: usize,
+    id_counts: &mut HashMap<String, usize>,
     valid_group_ids: &HashSet<String>,
 ) -> MigratedTaskSeed {
+    let id = migrated_task_id(bot_id, item, index, id_counts);
     let (scope, group_origin) = match &item.group_origin {
         Some(origin) if valid_group_ids.contains(origin.group_id.trim()) => {
             let group_id = origin.group_id.trim().to_owned();
@@ -1252,6 +1421,7 @@ fn convert_legacy_bot_item(
     };
     let updated_at = item.updated_at.max(created_at);
     MigratedTaskSeed {
+        id,
         scope,
         title,
         description,
@@ -1712,7 +1882,6 @@ fn write_tasks_file(path: &Path, disk: &ProjectTasksDiskFile) -> ProjectTaskResu
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::BTreeMap;
     use std::process::Command;
@@ -2410,7 +2579,7 @@ mod tests {
         let e = mk("E", ProjectTaskStatus::InProgress, 500);
         assert_eq!(e.order, 1);
 
-        let (_, reordered) = store
+        let reordered = store
             .reorder_at(
                 &ProjectTaskReorderParams {
                     scope: None,
@@ -2420,7 +2589,8 @@ mod tests {
                 },
                 600,
             )
-            .unwrap();
+            .unwrap()
+            .tasks;
         let todo_titles: Vec<&str> = reordered
             .iter()
             .filter(|t| t.status == ProjectTaskStatus::Todo)
@@ -2428,7 +2598,7 @@ mod tests {
             .collect();
         assert_eq!(todo_titles, vec!["C", "A", "B"]);
 
-        let (_, moved) = store
+        let moved = store
             .reorder_at(
                 &ProjectTaskReorderParams {
                     scope: None,
@@ -2438,7 +2608,8 @@ mod tests {
                 },
                 700,
             )
-            .unwrap();
+            .unwrap()
+            .tasks;
         let in_prog: Vec<(&str, u64)> = moved
             .iter()
             .filter(|t| t.status == ProjectTaskStatus::InProgress)
@@ -2896,5 +3067,286 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(invalid.kind, ProjectTaskErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn migrate_legacy_bot_items_is_idempotent_after_partial_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bot_dir = home.join("bots/partial");
+        let group_dir = home.join("bot-groups/ops");
+        fs::create_dir_all(&bot_dir).unwrap();
+        fs::create_dir_all(&group_dir).unwrap();
+        fs::write(
+            bot_dir.join("bot.json"),
+            json!({ "id": "bot-partial", "name": "Partial", "slug": "partial" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            group_dir.join("group.json"),
+            json!({ "id": "bg-partial", "name": "Ops", "slug": "ops" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            bot_dir.join("items.json"),
+            json!({
+                "format_version": 1,
+                "items": [
+                    {
+                        "id": "legacy-1",
+                        "title": "Bot 事项一",
+                        "status": "planned",
+                        "created_at": 100,
+                        "updated_at": 110
+                    },
+                    {
+                        "id": "legacy-2",
+                        "title": "群聊事项二",
+                        "status": "working",
+                        "group_origin": { "group_id": "bg-partial", "thread_id": "gt-1" },
+                        "created_at": 200,
+                        "updated_at": 210
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = ProjectTaskStore::new(home.clone());
+        let group_scope = TaskScope::BotGroup {
+            group_id: "bg-partial".into(),
+        };
+        let blocked_group_file = store.scope_file_path(&group_scope).unwrap();
+        fs::create_dir_all(&blocked_group_file).unwrap();
+
+        let first_err = store.migrate_legacy_bot_items().unwrap_err();
+        assert_eq!(first_err.kind, ProjectTaskErrorKind::Internal);
+        assert!(bot_dir.join("items.json").is_file());
+
+        let bot_scope = TaskScope::Bot {
+            bot_id: "bot-partial".into(),
+        };
+        let bot_tasks_mid = store.list_scope(&bot_scope).unwrap().1;
+        assert_eq!(bot_tasks_mid.len(), 1);
+        let first_id = bot_tasks_mid[0].id.clone();
+
+        fs::remove_dir(&blocked_group_file).unwrap();
+        let retried = store.migrate_legacy_bot_items().unwrap();
+        assert_eq!(retried, 1);
+        assert!(!bot_dir.join("items.json").exists());
+        assert!(bot_dir.join("items.json.migrated.bak").is_file());
+
+        let bot_tasks_after = store.list_scope(&bot_scope).unwrap().1;
+        assert_eq!(bot_tasks_after.len(), 1);
+        assert_eq!(bot_tasks_after[0].id, first_id);
+        let group_tasks_after = store.list_scope(&group_scope).unwrap().1;
+        assert_eq!(group_tasks_after.len(), 1);
+        assert_eq!(group_tasks_after[0].title, "群聊事项二");
+    }
+
+    #[test]
+    fn migrate_legacy_bot_items_isolates_failing_bot_and_migrates_remaining_bots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bad_dir = home.join("bots/a-bad");
+        let good_dir = home.join("bots/b-good");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+
+        fs::write(
+            bad_dir.join("bot.json"),
+            json!({ "id": "bot-bad", "name": "Bad", "slug": "a-bad" }).to_string(),
+        )
+        .unwrap();
+        fs::write(bad_dir.join("items.json"), "{ invalid json").unwrap();
+
+        fs::write(
+            good_dir.join("bot.json"),
+            json!({ "id": "bot-good", "name": "Good", "slug": "b-good" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            good_dir.join("items.json"),
+            json!({
+                "format_version": 1,
+                "items": [
+                    { "id": "g1", "title": "健康 Bot 任务", "status": "planned", "created_at": 10, "updated_at": 20 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = ProjectTaskStore::new(home);
+        let err = store.migrate_legacy_bot_items().unwrap_err();
+        assert!(err.message.contains("a-bad"), "{}", err.message);
+        assert!(bad_dir.join("items.json").is_file());
+        assert!(!good_dir.join("items.json").exists());
+        assert!(good_dir.join("items.json.migrated.bak").is_file());
+
+        let good_tasks = store
+            .list_scope(&TaskScope::Bot {
+                bot_id: "bot-good".into(),
+            })
+            .unwrap()
+            .1;
+        assert_eq!(good_tasks.len(), 1);
+        assert_eq!(good_tasks[0].title, "健康 Bot 任务");
+
+        fs::write(
+            bad_dir.join("items.json"),
+            json!({
+                "format_version": 1,
+                "items": [
+                    { "id": "b1", "title": "修复后的任务", "status": "done", "created_at": 30, "updated_at": 40 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(store.migrate_legacy_bot_items().unwrap(), 1);
+        assert!(!bad_dir.join("items.json").exists());
+        let all = store.list(&ProjectTaskListParams::default()).unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn list_all_scopes_surfaces_errors_instead_of_silently_hiding_corrupt_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let store = ProjectTaskStore::new(home.clone());
+        let corrupt_repo = tmp.path().join("only-corrupt");
+        fs::create_dir_all(&corrupt_repo).unwrap();
+        let corrupt_path = store
+            .project_file_path(&corrupt_repo.display().to_string())
+            .unwrap();
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, "{ broken json").unwrap();
+
+        let err = store.list(&ProjectTaskListParams::default()).unwrap_err();
+        assert_eq!(err.kind, ProjectTaskErrorKind::Internal);
+
+        let good_repo = tmp.path().join("healthy");
+        fs::create_dir_all(&good_repo).unwrap();
+        let created = store
+            .create(&project_create(
+                &good_repo.display().to_string(),
+                "健康任务",
+            ))
+            .unwrap()
+            .task;
+
+        let listing = store.list_all_scopes_with_errors().unwrap();
+        assert_eq!(listing.tasks, vec![created]);
+        assert_eq!(listing.errors.len(), 1);
+        assert_eq!(listing.errors[0].path, corrupt_path);
+    }
+
+    #[test]
+    fn ensure_migrated_caches_completion_and_noop_mutations_skip_rewrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let proj = repo.display().to_string();
+
+        let store = ProjectTaskStore::new(home.clone());
+        assert!(
+            store
+                .list(&ProjectTaskListParams::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        let late_bot = home.join("bots/late");
+        fs::create_dir_all(&late_bot).unwrap();
+        fs::write(
+            late_bot.join("bot.json"),
+            json!({ "id": "bot-late", "name": "Late", "slug": "late" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            late_bot.join("items.json"),
+            json!({
+                "format_version": 1,
+                "items": [{ "id": "l1", "title": "不应被重复扫描", "status": "planned", "created_at": 1, "updated_at": 1 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Cached migration completion prevents rescanning <home>/bots on subsequent calls.
+        let created = store
+            .create_at(&project_create(&proj, "任务一"), 100)
+            .unwrap();
+        assert!(created.changed);
+        let _ = store.list(&ProjectTaskListParams::default()).unwrap();
+        assert!(
+            late_bot.join("items.json").is_file(),
+            "cached migration must not rescan <home>/bots/"
+        );
+
+        // No-op mutations report changed=false and do not rewrite the scope file.
+        let scope_file = store.project_file_path(&proj).unwrap();
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&scope_file).unwrap().ino()
+        };
+
+        let noop_update = store
+            .update_at(
+                &ProjectTaskUpdateParams {
+                    scope: None,
+                    project_path: Some(proj.clone()),
+                    task_id: created.task.id.clone(),
+                    title: Some("任务一".into()),
+                    ..Default::default()
+                },
+                200,
+            )
+            .unwrap();
+        assert!(!noop_update.changed);
+
+        let noop_reorder = store
+            .reorder_at(
+                &ProjectTaskReorderParams {
+                    scope: None,
+                    project_path: Some(proj.clone()),
+                    status: ProjectTaskStatus::Todo,
+                    task_ids: vec![created.task.id.clone()],
+                },
+                210,
+            )
+            .unwrap();
+        assert!(!noop_reorder.changed);
+
+        let noop_unlink = store
+            .unlink_session_at(
+                &ProjectTaskUnlinkSessionParams {
+                    scope: None,
+                    project_path: Some(proj),
+                    task_id: created.task.id,
+                    session_id: ThreadId("nonexistent".into()),
+                },
+                220,
+            )
+            .unwrap();
+        assert!(!noop_unlink.changed);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&scope_file).unwrap().ino(),
+                ino_before,
+                "no-op mutations must not rewrite the scope file"
+            );
+        }
+
+        // Direct migrate_legacy_bot_items() still performs an explicit scan when requested.
+        assert_eq!(store.migrate_legacy_bot_items().unwrap(), 1);
+        assert!(!late_bot.join("items.json").exists());
     }
 }

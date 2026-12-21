@@ -242,6 +242,35 @@ fn search_caps_hits_within_a_single_file() {
 }
 
 #[test]
+fn search_exact_max_hits_is_not_truncated_and_one_more_marks_truncated() {
+    let dir = repo();
+    let root = dir.path();
+    let query = || SearchParams {
+        query: "needle".into(),
+        ..Default::default()
+    };
+
+    write(root, "exact.txt", &"needle\n".repeat(2000));
+    let exact = ws::search(root, &query()).unwrap();
+    assert_eq!((exact.total, exact.truncated), (2000, false));
+    assert_eq!(exact.groups[0].hits.len(), 2000);
+
+    write(root, "extra.txt", "needle\n");
+    let cross_file = ws::search(root, &query()).unwrap();
+    assert_eq!((cross_file.total, cross_file.truncated), (2000, true));
+
+    std::fs::remove_file(root.join("extra.txt")).unwrap();
+    write(root, "exact.txt", &"needle\n".repeat(2001));
+    let over_one = ws::search(root, &query()).unwrap();
+    assert_eq!((over_one.total, over_one.truncated), (2000, true));
+
+    write(root, "exact.txt", &"needle\n".repeat(1000));
+    write(root, "second.txt", &"needle\n".repeat(1000));
+    let split_exact = ws::search(root, &query()).unwrap();
+    assert_eq!((split_exact.total, split_exact.truncated), (2000, false));
+}
+
+#[test]
 fn status_splits_staged_and_unstaged_changes() {
     let dir = repo();
     let root = dir.path();
@@ -546,6 +575,91 @@ fn git_rebase_takes_precedence_over_cherry_pick() {
     assert_eq!(git_status(root).operation, Some(GitOperation::Rebase));
 }
 
+#[test]
+fn git_operation_distinguishes_rebase_merges_am_and_sequencer_todo() {
+    // 1. `rebase --rebase-merges` creates both `rebase-merge` and `MERGE_HEAD` on conflict.
+    let (rebase_dir, before) = conflicted_repo("rebase");
+    let rebase_root = rebase_dir.path();
+    write(rebase_root, ".git/MERGE_HEAD", &before);
+    assert_eq!(
+        git_status(rebase_root).operation,
+        Some(GitOperation::Rebase)
+    );
+
+    // 2. `git am` creates `.git/rebase-apply/applying`; must NOT be reported as Rebase,
+    //    yet branch switch must still be blocked cleanly.
+    let am_dir = repo();
+    let am_root = am_dir.path();
+    git(am_root, &["branch", "feature"]);
+    write(am_root, ".git/rebase-apply/applying", "");
+    assert_eq!(git_status(am_root).operation, None);
+    assert_checkout_refused(am_root, false, "git am 正在进行，无法切换分支");
+    assert_checkout_refused(am_root, true, "git am 正在进行，无法切换分支");
+
+    // 3. Multi-commit `cherry-pick`: after resolving & committing the first commit,
+    //    `CHERRY_PICK_HEAD` is gone while `.git/sequencer/todo` still has `pick ...`.
+    let seq_dir = repo();
+    let seq_root = seq_dir.path();
+    git(seq_root, &["switch", "-c", "feature"]);
+    write(seq_root, "a.txt", "c1\n");
+    git(seq_root, &["commit", "-am", "c1"]);
+    let c1 = oid(seq_root, "HEAD");
+    write(seq_root, "a.txt", "c2\n");
+    git(seq_root, &["commit", "-am", "c2"]);
+    let c2 = oid(seq_root, "HEAD");
+    git(seq_root, &["switch", "main"]);
+    write(seq_root, "a.txt", "main-conflict\n");
+    git(seq_root, &["commit", "-am", "main-conflict"]);
+    let cp = Command::new("git")
+        .current_dir(seq_root)
+        .args(["cherry-pick", &c1, &c2])
+        .output()
+        .unwrap();
+    assert!(!cp.status.success());
+    write(seq_root, "a.txt", "resolved-c1\n");
+    git(seq_root, &["add", "a.txt"]);
+    git(seq_root, &["commit", "--no-edit"]);
+    assert!(!seq_root.join(".git/CHERRY_PICK_HEAD").exists());
+    assert!(seq_root.join(".git/sequencer/todo").exists());
+    assert_eq!(
+        git_status(seq_root).operation,
+        Some(GitOperation::CherryPick)
+    );
+    assert_checkout_refused(seq_root, false, "cherry-pick 正在进行，无法切换分支");
+
+    // 4. `sequencer/todo` starting with `revert` reports `GitOperation::Revert`.
+    write(
+        seq_root,
+        ".git/sequencer/todo",
+        &format!("# comment\nrevert {c2} c2\n"),
+    );
+    assert_eq!(git_status(seq_root).operation, Some(GitOperation::Revert));
+}
+
+#[test]
+fn git_checkout_does_not_parse_branch_names_as_git_flags() {
+    let dir = repo();
+    let root = dir.path();
+    let before = oid(root, "HEAD");
+    let env = BTreeMap::new();
+    for create in [false, true] {
+        let op = GitOp::Checkout {
+            branch: "--orphan=x".into(),
+            create,
+        };
+        assert!(
+            ws::run_with_env(root, &op, &env).is_err(),
+            "expected flag-like branch name to be rejected (create={create})"
+        );
+        assert_eq!(git(root, &["branch", "--show-current"]).trim(), "main");
+        assert_eq!(oid(root, "HEAD"), before);
+        assert!(
+            !git(root, &["branch", "--list", "x"]).contains('x'),
+            "flag-like branch must not create branch x"
+        );
+    }
+}
+
 fn abort_conflict(op: &str) {
     let (dir, before) = conflicted_repo(op);
     let root = dir.path();
@@ -677,6 +791,28 @@ fn git_checkout_commit_checks_worktree_and_sessions_before_detaching() {
     ws::run_with_env(root, &op, &env).unwrap();
     assert_eq!(oid(root, "HEAD"), hash);
     assert!(git(root, &["branch", "--show-current"]).is_empty());
+
+    // CherryPick and Revert also invoke the session safety hook before mutating the worktree.
+    git(root, &["switch", "-c", "cp-src"]);
+    write(root, "picked.txt", "picked\n");
+    git(root, &["add", "picked.txt"]);
+    git(root, &["commit", "-q", "-m", "picked"]);
+    let pick_hash = oid(root, "HEAD");
+    git(root, &["switch", "main"]);
+    let main_before = oid(root, "HEAD");
+    for op in [
+        GitOp::CherryPick {
+            hash: pick_hash.clone(),
+        },
+        GitOp::Revert { hash: pick_hash },
+    ] {
+        let err = ws::run_with_checkout_check(root, &op, &env, |_| {
+            Err(ws::Error("有会话正在运行".into()))
+        })
+        .unwrap_err();
+        assert_eq!(err.0, "有会话正在运行");
+        assert_eq!(oid(root, "HEAD"), main_before);
+    }
 }
 
 #[test]
@@ -840,6 +976,19 @@ fn git_commit_files_use_first_parent_including_merges_and_empty_tree_for_root() 
             .iter()
             .all(|f| f.status == GitFileStatus::Added && f.removed == 0)
     );
+
+    let blob_oid = oid(root, "HEAD:a.txt");
+    let tree_oid = oid(root, "HEAD^{tree}");
+    git(root, &["tag", "-a", "v-tag", "-m", "annotated tag"]);
+    let tag_oid = git(root, &["rev-parse", "refs/tags/v-tag"])
+        .trim()
+        .to_owned();
+    for non_commit in [&blob_oid, &tree_oid, &tag_oid] {
+        assert!(
+            ws::commit_files_with_env(root, non_commit, &BTreeMap::new()).is_err(),
+            "expected non-commit object {non_commit} to be rejected"
+        );
+    }
 }
 
 #[test]
@@ -952,6 +1101,66 @@ fn git_graph_empty_repository_has_no_next_page() {
     let page = ws::graph_with_env(dir.path(), 200, None, &BTreeMap::new()).unwrap();
     assert!(page.commits.is_empty() && !page.has_more && !page.stale);
     assert!(page.cursor.is_none());
+}
+
+#[test]
+fn git_graph_handles_pre_1970_timestamps_and_clamps_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+
+    // Import 505 commits rapidly, starting with a pre-1970 negative unix timestamp.
+    let mut stream = String::new();
+    for i in 1..=505 {
+        let ts = if i == 1 {
+            -86_400_i64
+        } else {
+            1_700_000_000 + i
+        };
+        let msg = format!("commit {i}\n\nbody line {i}");
+        stream.push_str("commit refs/heads/main\n");
+        stream.push_str(&format!("mark :{i}\n"));
+        stream.push_str(&format!("committer Test <test@example.com> {ts} +0000\n"));
+        stream.push_str(&format!("data {}\n{msg}\n", msg.len()));
+        if i > 1 {
+            stream.push_str(&format!("from :{}\n", i - 1));
+        }
+    }
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let env = BTreeMap::new();
+    let zero_limit = ws::graph_with_env(root, 0, None, &env).unwrap();
+    assert_eq!(zero_limit.commits.len(), 1);
+    assert!(zero_limit.has_more);
+
+    let first = ws::graph_with_env(root, 5_000, None, &env).unwrap();
+    assert_eq!(first.commits.len(), 500);
+    assert!(first.has_more);
+
+    let second = ws::graph_with_env(root, 5_000, first.cursor.as_deref(), &env).unwrap();
+    assert!(!second.stale);
+    assert_eq!(second.commits.len(), 5);
+    assert!(!second.has_more);
+    let oldest = second.commits.last().unwrap();
+    assert_eq!(oldest.subject, "commit 1");
+    assert_eq!(oldest.body, "commit 1\n\nbody line 1");
+    assert_eq!(oldest.at, 0);
 }
 
 #[test]

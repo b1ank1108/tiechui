@@ -3808,6 +3808,35 @@ async fn select_effort(client: &mut Client, thread: &str, effort: &str) {
 }
 
 #[tokio::test]
+async fn get_settings_probe_retries_once_on_transient_error_and_recovers_ultracode() {
+    let fixture = Fixture::new();
+    let mut steps = initialize_with(catalogue());
+    steps.extend([
+        control(json!({"subtype":"get_settings"})),
+        control_failed("temporary settings read timeout", "check_failed"),
+    ]);
+    steps.extend(settings(applied("high", false)));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let (models, _) = listed(&mut client, &opened).await;
+    let default = models
+        .iter()
+        .find(|m| m.id == "default")
+        .expect("default model listed");
+    let efforts = &default
+        .runtime_options
+        .as_ref()
+        .expect("runtime_options")
+        .efforts;
+    assert!(
+        efforts.iter().any(|choice| choice.value == "ultracode"),
+        "expected ultracode to recover after transient retry: {efforts:?}"
+    );
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn unconfirmed_ultracode_can_be_cleared_by_reselecting_the_previous_effort() {
     let fixture = Fixture::new();
     let enable = json!({"effortLevel":"xhigh","ultracode":true});
