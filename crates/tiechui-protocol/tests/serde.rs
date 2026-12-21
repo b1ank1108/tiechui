@@ -1055,7 +1055,7 @@ fn approval_turn_id_typescript_declaration_is_optional_and_nullable() {
 fn deferred_tool_result_image_ref_and_read_rpcs_round_trip() {
     use tiechui_protocol::app::{
         ReadImageParams, ReadImageResult, ReadToolOutputParams, ReadToolOutputResult,
-        SessionOpenParams, ThreadParams,
+        SessionCloseParams, SessionOpenParams, ThreadParams,
     };
 
     let inline_result = KnownItem::ToolResult {
@@ -1101,6 +1101,25 @@ fn deferred_tool_result_image_ref_and_read_rpcs_round_trip() {
     let legacy_thread: ThreadParams = serde_json::from_value(json!({"thread_id": "t1"})).unwrap();
     assert!(!legacy_thread.defer_outputs);
     assert!(!legacy_thread.defer_images);
+
+    let legacy_close: SessionCloseParams =
+        serde_json::from_value(json!({"thread_id": "t1"})).unwrap();
+    assert_eq!(legacy_close.thread_id, ThreadId("t1".into()));
+    assert_eq!(legacy_close.keep_running, None);
+    let close_none_val = round_trip(&legacy_close);
+    assert!(close_none_val.get("keep_running").is_none());
+
+    let close_keep_val = round_trip(&SessionCloseParams {
+        thread_id: ThreadId("t1".into()),
+        keep_running: Some(true),
+    });
+    assert_eq!(close_keep_val["keep_running"], true);
+
+    let close_stop_val = round_trip(&SessionCloseParams {
+        thread_id: ThreadId("t1".into()),
+        keep_running: Some(false),
+    });
+    assert_eq!(close_stop_val["keep_running"], false);
 
     round_trip(&ReadToolOutputParams {
         thread_id: ThreadId("t1".into()),

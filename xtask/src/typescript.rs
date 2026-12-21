@@ -141,6 +141,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
         d.visit::<app::ThreadParams>();
+        d.visit::<app::SessionCloseParams>();
         d.visit::<app::ReadToolOutputParams>();
         d.visit::<app::ReadToolOutputResult>();
         d.visit::<app::ReadImageParams>();
