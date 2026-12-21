@@ -47,7 +47,7 @@ use crate::backend::{
     Backend, BackendEvent, BackendItem, ChildOf, CommandAction, NativeOutcome, ScopedKnownItem,
     StartParams, Started, SteerOutcome, Steered, SubagentUpdate, TurnStart,
 };
-use crate::registry::{Driver, Launch, Probe};
+use crate::registry::{Driver, Launch, ModelCatalogue, Probe};
 use crate::tool_output;
 
 pub const SCRIPT_ENV: &str = "CHUI_FAKE_RUNTIME_SCRIPT";
@@ -101,6 +101,29 @@ impl Driver for FakeDriver {
             },
             None => Probe::unavailable(format!("{SCRIPT_ENV} is not set")),
         }
+    }
+
+    async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String> {
+        let probe = self.probe(launch).await;
+        if !probe.available {
+            return Err(probe
+                .reason
+                .unwrap_or_else(|| format!("{SCRIPT_ENV} is not set")));
+        }
+        if let Some(path) = std::env::var_os(LOG_ENV)
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(file, "list_models");
+        }
+        let models = catalogue();
+        let default_model = models.first().map(|model| model.id.clone());
+        Ok(ModelCatalogue {
+            models,
+            default_model,
+        })
     }
 
     fn backend(&self, _: &Launch) -> Result<Box<dyn Backend>, String> {

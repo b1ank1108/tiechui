@@ -3814,6 +3814,24 @@ pub(super) mod tests {
             })
         }
 
+        fn list_models<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _launch: &'life1 tiechui_runtime::Launch,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<tiechui_runtime::ModelCatalogue, String>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(tiechui_runtime::ModelCatalogue::default()) })
+        }
+
         fn backend(
             &self,
             _launch: &tiechui_runtime::Launch,

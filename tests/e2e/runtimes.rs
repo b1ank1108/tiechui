@@ -5,6 +5,8 @@ mod client;
 mod fake_agy;
 #[cfg(all(unix, feature = "workspace"))]
 mod github;
+#[path = "runtimes/models.rs"]
+mod models;
 #[path = "runtimes/plans.rs"]
 mod plans;
 #[cfg(unix)]

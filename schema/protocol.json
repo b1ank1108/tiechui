@@ -2694,6 +2694,26 @@
             },
             "runtime": {
               "type": "string"
+            },
+            "runtime_options": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuntimeOptions"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "thinking": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ThinkingLevel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           }
         }

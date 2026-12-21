@@ -30,9 +30,10 @@ use crate::backend::{
 };
 use crate::process::{self, Process, StderrTail, overridable, seconds};
 use crate::registry::{
-    Driver, Launch, Probe, at_least, parse_version, probe_at_least, resolve_in_path, too_old,
+    Driver, Launch, ModelCatalogue, Probe, at_least, parse_version, probe_at_least,
+    resolve_in_path, too_old,
 };
-use crate::rpc::{CallError, Rpc, RpcError};
+use crate::rpc::{CallError, Incoming, Rpc, RpcError};
 use items::Policy;
 use translate::{ClosingFork, Shared, Translator};
 
@@ -118,6 +119,10 @@ impl Driver for CodexDriver {
 
     async fn probe(&self, launch: &Launch) -> Probe {
         probe_at_least("codex", MIN_VERSION, launch).await
+    }
+
+    async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String> {
+        list_codex_models(launch, Timeouts::current()).await
     }
 
     fn backend(&self, launch: &Launch) -> Result<Box<dyn Backend>, String> {
@@ -527,33 +532,11 @@ impl CodexBackend {
     }
 
     async fn list_models(&self, rpc: &Rpc) -> Vec<wire::Model> {
-        let mut models = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let params = match &cursor {
-                Some(cursor) => json!({"cursor": cursor}),
-                None => json!({}),
-            };
-            let page = rpc
-                .call("model/list", params, self.timeouts.request)
-                .await
-                .map_err(|error| error.describe("codex", "model/list"))
-                .and_then(|value| {
-                    serde_json::from_value::<wire::ModelPage>(value)
-                        .map_err(|error| format!("codex model/list response: {error}"))
-                });
-            match page {
-                Ok(page) => {
-                    models.extend(page.data);
-                    match page.next_cursor {
-                        Some(next) => cursor = Some(next),
-                        None => return models,
-                    }
-                }
-                Err(error) => {
-                    debug(&error);
-                    return models;
-                }
+        match fetch_models(rpc, self.timeouts.request).await {
+            Ok(models) => models,
+            Err(error) => {
+                debug(&error);
+                Vec::new()
             }
         }
     }
@@ -1052,6 +1035,121 @@ impl Backend for CodexBackend {
     }
 }
 
+async fn fetch_models(rpc: &Rpc, timeout: Duration) -> Result<Vec<wire::Model>, String> {
+    const MAX_PAGES: usize = 32;
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let params = match &cursor {
+            Some(cursor) => json!({"cursor": cursor}),
+            None => json!({}),
+        };
+        let value = rpc
+            .call("model/list", params, timeout)
+            .await
+            .map_err(|error| error.describe("codex", "model/list"))?;
+        let page: wire::ModelPage = serde_json::from_value(value)
+            .map_err(|error| format!("codex model/list response: {error}"))?;
+        models.extend(page.data);
+        match page.next_cursor.filter(|next| !next.is_empty()) {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(models)
+}
+
+async fn forward_probe_rpc(mut frames: mpsc::Receiver<Vec<u8>>, rpc: Arc<Rpc>) {
+    while let Some(frame) = frames.recv().await {
+        let Ok(incoming) = serde_json::from_slice::<Incoming>(&frame) else {
+            continue;
+        };
+        let Some(id) = incoming.id else {
+            continue;
+        };
+        if incoming.method.is_some() {
+            let _ = rpc.reject(&id, -32601, "unsupported").await;
+            continue;
+        }
+        let outcome = match incoming.error {
+            Some(error) => Err(error),
+            None => Ok(incoming.result.unwrap_or(Value::Null)),
+        };
+        rpc.resolve(&id, outcome);
+    }
+    rpc.close();
+}
+
+async fn probe_codex_catalogue(rpc: &Rpc, timeouts: Timeouts) -> Result<ModelCatalogue, String> {
+    let response = rpc
+        .call("initialize", wire::initialize_params(), timeouts.handshake)
+        .await
+        .map_err(|error| error.describe("codex", "initialize"))?;
+    let agent = response["userAgent"].as_str().unwrap_or_default();
+    if let Some(version) = parse_version(agent)
+        && let Some(reason) = too_old("codex", &version, MIN_VERSION)
+    {
+        return Err(reason);
+    }
+    rpc.notify("initialized").await?;
+    let raw = fetch_models(rpc, timeouts.request).await?;
+    let mut default_model = None;
+    let mut models = Vec::new();
+    for model in raw.iter().filter(|model| !model.hidden) {
+        if default_model.is_none() && model.is_default {
+            default_model = Some(model.id.clone());
+        }
+        models.push(items::model_info(model));
+    }
+    Ok(ModelCatalogue {
+        models,
+        default_model,
+    })
+}
+
+async fn list_codex_models(launch: &Launch, timeouts: Timeouts) -> Result<ModelCatalogue, String> {
+    let probe = probe_at_least("codex", MIN_VERSION, launch).await;
+    if !probe.available {
+        return Err(probe
+            .reason
+            .unwrap_or_else(|| "codex is not available".into()));
+    }
+    let binary = probe
+        .path
+        .ok_or_else(|| "codex is not on PATH".to_owned())?;
+    let mut process = Process::spawn_env(
+        &binary,
+        &["app-server", "--listen", "stdio://"],
+        &std::env::temp_dir(),
+        launch.path.as_ref(),
+        |_| false,
+        &[],
+    )
+    .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
+    let (stdin, stdout, stderr) = process.take_stdio("codex")?;
+    let rpc = Arc::new(Rpc::new(stdin, "codex", false));
+    let tail = StderrTail::default();
+    let (frames, inbound) = mpsc::channel(64);
+    let read_task = tokio::spawn(process::read_frames("codex", stdout, frames));
+    let stderr_task = tokio::spawn(process::read_stderr("codex", stderr, tail.clone()));
+    let dispatch_task = tokio::spawn(forward_probe_rpc(inbound, rpc.clone()));
+
+    let outcome = probe_codex_catalogue(&rpc, timeouts).await;
+
+    rpc.close();
+    read_task.abort();
+    dispatch_task.abort();
+    process.close().await;
+    let _ = stderr_task.await;
+    outcome.map_err(|error| {
+        if error.contains("exited") {
+            format!("{error}{}", tail.detail())
+        } else {
+            error
+        }
+    })
+}
+
 /// `codex app-server` (0.171.0) reports missing rollouts with `-32600` and
 /// `"no rollout found for thread id …"`, and reuses `-32600` for other invalid requests.
 fn is_rollout_not_found(error: &RpcError) -> bool {
@@ -1147,5 +1245,123 @@ mod tests {
         );
         assert!(env.contains(&("FOO".into(), "bar".into())));
         assert!(env.contains(&(BUILTIN_MCP_TOKEN_ENV.into(), "secret-tok-xyz".into())));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtimes_codex_list_models_paginates_filters_hidden_and_rejects_old_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("codex");
+        let mode_file = dir.path().join("mode.txt");
+        let log = dir.path().join("calls.log");
+        let script = dir.path().join("mock-codex.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const log = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(log, msg.method + "\n");
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "fake/0.171.0" } }) + "\n");
+  } else if (msg.method === "model/list") {
+    if (!msg.params?.cursor) {
+      process.stdout.write(JSON.stringify({
+        id: msg.id,
+        result: {
+          data: [
+            { id: "hidden-m", model: "hidden-m", hidden: true, isDefault: true },
+            {
+              id: "gpt-5.5-codex",
+              model: "gpt-5.5-codex",
+              hidden: false,
+              isDefault: true,
+              supportedReasoningEfforts: [
+                { reasoningEffort: "high", label: "High", description: "Deep" },
+                { reasoningEffort: "persistent", label: "Persistent" }
+              ],
+              defaultReasoningEffort: "high",
+              serviceTiers: [{ id: "fast", name: "Fast", description: "Priority" }],
+              defaultServiceTier: "fast"
+            }
+          ],
+          nextCursor: "page-2"
+        }
+      }) + "\n");
+    } else {
+      process.stdout.write(JSON.stringify({
+        id: msg.id,
+        result: {
+          data: [{ id: "gpt-5.4-mini", model: "gpt-5.4-mini", hidden: false }],
+          nextCursor: null
+        }
+      }) + "\n");
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let node =
+            resolve_in_path("node", std::env::var_os("PATH").as_deref()).expect("node on PATH");
+        std::fs::write(&mode_file, "old").unwrap();
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nmode=$(cat \"{}\")\nif [ \"$1\" = \"--version\" ]; then\n  if [ \"$mode\" = \"old\" ]; then echo 'codex-cli 0.150.0'; else echo 'codex-cli 0.171.0'; fi\n  exit 0\nfi\nif [ \"$mode\" = \"old\" ]; then echo ran >> \"{}\"; exit 2; fi\nexec \"{}\" \"{}\" \"{}\"\n",
+                mode_file.display(),
+                log.display(),
+                node.display(),
+                script.display(),
+                log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::process::Command::new(&bin).arg("--version").output();
+
+        let search = std::env::join_paths([
+            dir.path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap();
+        let launch = Launch { path: Some(search) };
+
+        let err = CodexDriver.list_models(&launch).await.unwrap_err();
+        assert!(err.contains(MIN_VERSION), "{err}");
+        assert!(!log.exists(), "old codex must not spawn app-server");
+
+        std::fs::write(&mode_file, "ok").unwrap();
+        let catalogue = CodexDriver.list_models(&launch).await.unwrap();
+        let ids: Vec<&str> = catalogue.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-5.5-codex", "gpt-5.4-mini"]);
+        assert_eq!(catalogue.default_model.as_deref(), Some("gpt-5.5-codex"));
+        let opts = catalogue.models[0].runtime_options.as_deref().unwrap();
+        let efforts: Vec<&str> = opts.efforts.iter().map(|e| e.value.as_str()).collect();
+        let tiers: Vec<&str> = opts
+            .service_tiers
+            .iter()
+            .map(|t| t.value.as_str())
+            .collect();
+        assert_eq!(efforts, vec!["high", "persistent"]);
+        assert_eq!(tiers, vec!["fast"]);
+        assert_eq!(opts.default_effort.as_deref(), Some("high"));
+        assert_eq!(opts.default_service_tier.as_deref(), Some("fast"));
+
+        let methods = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !methods.contains("thread/start"),
+            "must not start thread: {methods}"
+        );
+        assert_eq!(
+            methods.lines().collect::<Vec<_>>(),
+            vec!["initialize", "initialized", "model/list", "model/list"]
+        );
     }
 }

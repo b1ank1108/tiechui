@@ -439,6 +439,7 @@ fn select_resume_point(
 struct LaunchInputs {
     is_subagent: bool,
     is_new: bool,
+    stored_model: Option<String>,
     requested_model: Option<String>,
     stored_options: RuntimeOptions,
     requested_mode: Option<&'static str>,
@@ -454,13 +455,14 @@ fn prepare_launch_inputs(
     let is_subagent = matches!(config.open, Open::Subagent { .. });
     let is_new =
         matches!(config.open, Open::New { .. }) || (is_subagent && store.entries().is_empty());
+    let stored_model = history::stored_model(store, runtime);
     let requested_model = config
         .model
         .as_deref()
         .map(|m| strip_runtime_prefix(runtime, m))
         .filter(|m| !m.is_empty())
         .map(str::to_owned)
-        .or_else(|| history::stored_model(store, runtime));
+        .or_else(|| stored_model.clone());
     let stored_options = history::stored_options(store, runtime).unwrap_or_default();
     let stored_mode = tiechui_session::stored_permission_mode(store);
     let explicit_mode = config
@@ -471,6 +473,7 @@ fn prepare_launch_inputs(
     LaunchInputs {
         is_subagent,
         is_new,
+        stored_model,
         requested_model,
         stored_options,
         requested_mode,
@@ -718,9 +721,11 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
     let (context, total) = history::usage(&store);
     let tracks_turn_end = history::tracks_turn_end(&store);
     let initial_models = vec![started.model.clone()];
+    let explicit_model_changed =
+        config.model.is_some() && launch.stored_model.as_deref() != Some(started.model.id.as_str());
     let persist_initial_model = launch
         .requested_model
-        .is_some_and(|m| launch.is_new || m != started.model.id);
+        .is_some_and(|m| launch.is_new || explicit_model_changed || m != started.model.id);
     let end_snapshots = SnapshotWaiter::default();
     let background_work = BackgroundWork::default();
     let resume_failed = had_resume && !started.resumed;

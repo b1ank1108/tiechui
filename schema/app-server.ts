@@ -779,7 +779,7 @@ export type Op = { "kind": "compact", instructions: string | null, } | { "kind":
 /**
  * Client-generated id echoed into this input's user message and queue entry.
  */
-client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "move_queued", operation_id: string, message_id: MessageId, anchor_id: MessageId, position: QueuePosition, } | { "kind": "edit_queued", message_id: MessageId, text: string, } | { "kind": "delete_queued", message_id: MessageId, } | { "kind": "send_queued_now", message_id: MessageId, } | { "kind": "send_all_queued", message_id: MessageId, } | { "kind": "steer_queued_head", turn_id: TurnId, message_id: MessageId, } | { "kind": "set_queue_paused", paused: boolean, } | { "kind": "retract", message_ids: Array<MessageId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, };
+client_id?: string, } | { "kind": "interrupt", turn_id: TurnId, } | { "kind": "set_model", provider: string, model: string, } | { "kind": "set_thinking", level: ThinkingLevel, } | { "kind": "set_runtime_options", options: RuntimeOptions, } | { "kind": "branch", entry_id: string, } | { "kind": "reload" } | { "kind": "approval_response", approval_id: ApprovalId, turn_id?: TurnId | null, decision: ApprovalDecision, } | { "kind": "move_queued", operation_id: string, message_id: MessageId, anchor_id: MessageId, position: QueuePosition, } | { "kind": "edit_queued", message_id: MessageId, text: string, } | { "kind": "delete_queued", message_id: MessageId, } | { "kind": "send_queued_now", message_id: MessageId, } | { "kind": "send_all_queued", message_id: MessageId, } | { "kind": "steer_queued_head", turn_id: TurnId, message_id: MessageId, } | { "kind": "set_queue_paused", paused: boolean, } | { "kind": "retract", message_ids: Array<MessageId>, } | { "kind": "run_command", name: string, arguments: string, } | { "kind": "run_shell", command: string, } | { "kind": "switch_runtime", runtime: string, model?: string, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, };
 
 export type Params = Array<JsonValue> | { [key in string]: JsonValue };
 
@@ -1086,6 +1086,14 @@ path?: string,
 reason?: string, capabilities: RuntimeCapabilities, };
 
 export type RuntimeModelOptions = { efforts: Array<RuntimeOption>, service_tiers: Array<RuntimeOption>, default_effort?: string, default_service_tier?: string, };
+
+export type RuntimeModelsParams = { runtime: string, refresh?: boolean, };
+
+export type RuntimeModelsResult = { runtime: string, models: Array<ModelInfo>, default_model?: string, 
+/**
+ * Unix milliseconds when this catalogue was fetched.
+ */
+fetched_at: number, };
 
 export type RuntimeOption = { value: string, label: string, description?: string, };
 

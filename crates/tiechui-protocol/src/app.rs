@@ -11,7 +11,7 @@ use serde_json::Value;
 
 pub use crate::bot_groups::*;
 use crate::{
-    ApprovalDecision, ApprovalId, Event, InputContent, ItemId, Op, RuntimeCapabilities,
+    ApprovalDecision, ApprovalId, Event, InputContent, ItemId, ModelInfo, Op, RuntimeCapabilities,
     RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
 };
 
@@ -114,6 +114,27 @@ pub struct DaemonStatus {
     pub connected_clients: usize,
     pub busy_sessions: usize,
     pub alive_terminals: usize,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeModelsParams {
+    pub runtime: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub refresh: bool,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeModelsResult {
+    pub runtime: String,
+    pub models: Vec<ModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub default_model: Option<String>,
+    /// Unix milliseconds when this catalogue was fetched.
+    pub fetched_at: u64,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]

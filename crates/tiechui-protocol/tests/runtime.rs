@@ -13,6 +13,8 @@ fn native_capabilities_allow_every_gated_entry() {
         Op::SwitchRuntime {
             runtime: "codex".into(),
             model: None,
+            thinking: None,
+            runtime_options: None,
         },
     ] {
         assert_eq!(native.unsupported_op(&op), None);
@@ -50,7 +52,9 @@ fn a_runtime_lacking_a_capability_refuses_exactly_its_entries() {
     assert_eq!(
         caps.unsupported_op(&Op::SwitchRuntime {
             runtime: "codex".into(),
-            model: None
+            model: None,
+            thinking: None,
+            runtime_options: None,
         }),
         Some("switch_runtime")
     );
@@ -229,4 +233,87 @@ fn open_params_and_snapshots_from_servers_without_runtimes_decode() {
     assert_eq!(snapshot.capabilities, None);
     let wire = serde_json::to_value(&snapshot).unwrap();
     assert!(wire.get("runtime").is_none() && wire.get("capabilities").is_none());
+}
+
+#[test]
+fn switch_runtime_carries_optional_thinking_and_runtime_options() {
+    let legacy: Op = serde_json::from_value(json!({
+        "kind": "switch_runtime",
+        "runtime": "codex",
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy,
+        Op::SwitchRuntime {
+            runtime: "codex".into(),
+            model: None,
+            thinking: None,
+            runtime_options: None,
+        }
+    );
+    let wire = serde_json::to_value(&legacy).unwrap();
+    assert!(wire.get("model").is_none());
+    assert!(wire.get("thinking").is_none());
+    assert!(wire.get("runtime_options").is_none());
+
+    let with_options = Op::SwitchRuntime {
+        runtime: "codex".into(),
+        model: Some("codex/gpt-5".into()),
+        thinking: Some(ThinkingLevel::High),
+        runtime_options: Some(RuntimeOptions {
+            effort: Some("high".into()),
+            service_tier: Some("fast".into()),
+        }),
+    };
+    let wire = serde_json::to_value(&with_options).unwrap();
+    assert_eq!(wire["thinking"], "high");
+    assert_eq!(wire["runtime_options"]["effort"], "high");
+    assert_eq!(wire["runtime_options"]["service_tier"], "fast");
+    assert_eq!(serde_json::from_value::<Op>(wire).unwrap(), with_options);
+}
+
+#[test]
+fn runtime_models_params_and_result_round_trip() {
+    let params: app::RuntimeModelsParams =
+        serde_json::from_value(json!({"runtime": "codex"})).unwrap();
+    assert_eq!(params.runtime, "codex");
+    assert!(!params.refresh);
+    assert!(
+        serde_json::to_value(&params)
+            .unwrap()
+            .get("refresh")
+            .is_none()
+    );
+
+    let refreshed: app::RuntimeModelsParams =
+        serde_json::from_value(json!({"runtime": "claude", "refresh": true})).unwrap();
+    assert!(refreshed.refresh);
+    assert_eq!(serde_json::to_value(&refreshed).unwrap()["refresh"], true);
+
+    let result = app::RuntimeModelsResult {
+        runtime: "codex".into(),
+        models: vec![ModelInfo {
+            provider: "codex".into(),
+            id: "gpt-5".into(),
+            context_window: 0,
+            reasoning: true,
+            thinking_levels: Vec::new(),
+            runtime_options: Some(Box::new(RuntimeModelOptions {
+                efforts: vec![RuntimeOption::new("high")],
+                service_tiers: vec![RuntimeOption::new("fast")],
+                default_effort: Some("high".into()),
+                default_service_tier: None,
+            })),
+        }],
+        default_model: Some("gpt-5".into()),
+        fetched_at: 1_700_000_000_000,
+    };
+    let wire = serde_json::to_value(&result).unwrap();
+    assert_eq!(wire["runtime"], "codex");
+    assert_eq!(wire["default_model"], "gpt-5");
+    assert_eq!(wire["fetched_at"], 1_700_000_000_000_u64);
+    assert_eq!(
+        serde_json::from_value::<app::RuntimeModelsResult>(wire).unwrap(),
+        result
+    );
 }

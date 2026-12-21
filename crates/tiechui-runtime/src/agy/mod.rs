@@ -23,7 +23,8 @@ use crate::acp::{
 use crate::backend::{Backend, StartParams};
 use crate::process::{configure_env, overridable};
 use crate::registry::{
-    Driver, Launch, PROBE_TIMEOUT, Probe, at_least, parse_version, resolve_in_path, run_bounded_cli,
+    Driver, Launch, ModelCatalogue, PROBE_TIMEOUT, Probe, at_least, parse_version, resolve_in_path,
+    run_bounded_cli,
 };
 use tools::PathRoot;
 
@@ -98,6 +99,21 @@ impl Driver for AgyDriver {
 
     async fn probe(&self, launch: &Launch) -> Probe {
         probe_agy(launch).await
+    }
+
+    async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String> {
+        let probe = probe_agy(launch).await;
+        if !probe.available {
+            return Err(probe
+                .reason
+                .unwrap_or_else(|| "agy is not available".into()));
+        }
+        let path = probe.path.ok_or_else(|| "agy is not on PATH".to_owned())?;
+        let output = run_agy_cli(&path, &["models"], launch, MODELS_TIMEOUT).await?;
+        Ok(ModelCatalogue {
+            models: parse_models_output(&output),
+            default_model: None,
+        })
     }
 
     fn backend(&self, launch: &Launch) -> Result<Box<dyn Backend>, String> {
@@ -519,5 +535,46 @@ mod tests {
             errors::classify_text_chunk(false, "⚠ RESOURCE_EXHAUSTED (code 429): Quota exceeded."),
             TextDisposition::FailTurn("RESOURCE_EXHAUSTED (code 429): Quota exceeded.".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtimes_agy_list_models_checks_version_and_parses_cli_models() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agy");
+        let mode_file = dir.path().join("mode.txt");
+        let marker = dir.path().join("ran-models");
+        std::fs::write(&mode_file, "old").unwrap();
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nmode=$(cat \"{}\")\nif [ \"$1\" = \"--version\" ]; then\n  if [ \"$mode\" = \"old\" ]; then echo '1.5.1'; else echo '1.5.14'; fi\n  exit 0\nfi\nif [ \"$mode\" = \"old\" ]; then touch \"{}\"; exit 2; fi\nif [ \"$mode\" = \"fail\" ]; then exit 1; fi\nif [ \"$1\" = \"models\" ]; then printf 'gemini-4-neon-high\\tGemini 4\\ngemini-3.8-flash-low\\tFlash\\n'; else exit 2; fi\n",
+                mode_file.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::process::Command::new(&bin).arg("--version").output();
+
+        let search =
+            std::env::join_paths([dir.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let launch = Launch { path: Some(search) };
+
+        let err = AgyDriver.list_models(&launch).await.unwrap_err();
+        assert!(err.contains(MIN_VERSION), "{err}");
+        assert!(!marker.exists(), "old version must not invoke agy models");
+
+        std::fs::write(&mode_file, "ok").unwrap();
+        let catalogue = AgyDriver.list_models(&launch).await.unwrap();
+        let ids: Vec<&str> = catalogue.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-4-neon-high", "gemini-3.8-flash-low"]);
+        assert_eq!(catalogue.default_model, None);
+
+        std::fs::write(&mode_file, "fail").unwrap();
+        let err = AgyDriver.list_models(&launch).await.unwrap_err();
+        assert!(err.contains("exited"), "{err}");
     }
 }

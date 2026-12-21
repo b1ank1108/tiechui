@@ -1,7 +1,11 @@
 # 外部 Agent Runtime
 
 驱动通过 `Started` 返回当前模型和线程选项，通过 `BackendEvent::Models` 发布模型
-目录。执行模式和速度沿用运行时原始值。会话在调用 `Backend::set_runtime_options`
+目录，并通过无副作用的 `Driver::list_models` 在打开会话前返回 `ModelCatalogue`
+（含 `models` 与可选 `default_model`）：`codex` 经 `model/list`、`claude` 经
+`--no-session-persistence --strict-mcp-config` 下的 `initialize`（保持最低版本
+`2.1.322` 门禁）、`agy` 经 `agy models`、`fake` 返回固定目录，均不落盘会话或
+rollout 文件。执行模式和速度沿用运行时原始值。会话在调用 `Backend::set_runtime_options`
 前校验整次提交，在活动分支用 `runtime.options` 记录显式偏好。
 
 重开时只恢复当前 runtime 的选择。某个值不再可用时优先采用线程报告的可用值，

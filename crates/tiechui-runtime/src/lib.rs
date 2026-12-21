@@ -38,8 +38,8 @@ pub use history::{
 };
 pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process};
 pub use registry::{
-    Driver, Launch, PROBE_TIMEOUT, Probe, Registry, at_least, capabilities_of, parse_version,
-    probe_binary, resolve_in_path,
+    Driver, Launch, ModelCatalogue, PROBE_TIMEOUT, Probe, Registry, at_least, capabilities_of,
+    parse_version, probe_binary, resolve_in_path,
 };
 pub use session::{
     BackgroundWork, EnvHook, INTERRUPT_WINDOW, IdleCompactionPolicy, McpHook, McpPlanRequest, Open,

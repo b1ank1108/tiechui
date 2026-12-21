@@ -227,7 +227,7 @@ fn mentioned<'a>(text: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a
         .max_by_key(|name| name.len())
 }
 
-fn model_info(model: &wire::Model, ultracode_available: bool) -> ModelInfo {
+pub(super) fn model_info(model: &wire::Model, ultracode_available: bool) -> ModelInfo {
     let mut efforts: Vec<_> = model
         .supported_effort_levels
         .iter()

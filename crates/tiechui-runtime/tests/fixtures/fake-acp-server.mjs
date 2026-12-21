@@ -39,6 +39,10 @@ if (args[0] === "--version") {
 }
 
 if (args[0] === "models") {
+  if (scenario.modelsExitCode) {
+    process.stderr.write("agy models failed\n");
+    process.exit(scenario.modelsExitCode);
+  }
   process.stderr.write("Fetching available models...\n");
   const lines = scenario.cliModels ?? [
     "gemini-4-neon-high\tGemini 4 Neon (High)",

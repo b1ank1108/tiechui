@@ -152,6 +152,8 @@ pub struct Model {
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
     pub supported_reasoning_efforts: Vec<EffortOption>,
     #[serde(default)]
     pub default_reasoning_effort: Option<String>,

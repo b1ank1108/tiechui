@@ -19,8 +19,10 @@ use tiechui_protocol::{
     ApprovalDecision, IdleCompactionSkip, InputContent, ModelInfo, PERMISSIONS_COMMAND,
     RuntimeCapabilities, RuntimeOptions, SteeringMode,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::backend::{
     Backend, BackendEvent, BuiltinMcpConfig, CommandAction, NativeOutcome, StartParams, Started,
@@ -28,7 +30,7 @@ use crate::backend::{
 };
 use crate::history::NativeTurn;
 use crate::process::{self, Process, StderrTail, overridable, seconds};
-use crate::registry::{Driver, Launch, Probe, probe_at_least, resolve_in_path};
+use crate::registry::{Driver, Launch, ModelCatalogue, Probe, probe_at_least, resolve_in_path};
 use catalogue::SharedCatalogue;
 use run::{ActiveTurn, Handshake, Shared, SupervisorCommand, UserWrite, Writer};
 use translate::{Translator, UsageHistory};
@@ -40,6 +42,17 @@ use translate::{Translator, UsageHistory};
 /// requests, `system/commands_changed` and the per-message `stream_event` usage; a lower bound
 /// needs recordings of an older version.
 pub const MIN_VERSION: &str = "2.1.322";
+
+const MODEL_PROBE_ARGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+];
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_RESULT_EXIT_GRACE: Duration = Duration::from_secs(9);
@@ -113,6 +126,10 @@ impl Driver for ClaudeDriver {
 
     async fn probe(&self, launch: &Launch) -> Probe {
         probe_at_least("claude", MIN_VERSION, launch).await
+    }
+
+    async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String> {
+        list_claude_models(launch, Timeouts::current()).await
     }
 
     fn backend(&self, launch: &Launch) -> Result<Box<dyn Backend>, String> {
@@ -1092,6 +1109,137 @@ impl Backend for ClaudeBackend {
     }
 }
 
+fn parse_claude_init_models(response: wire::ControlResponse) -> Result<ModelCatalogue, String> {
+    if response.subtype != "success" {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "claude initialize failed".into()));
+    }
+    let listed: wire::Initialized = serde_json::from_value(response.response)
+        .map_err(|error| format!("claude initialize response: {error}"))?;
+    let models: Vec<ModelInfo> = listed
+        .models
+        .iter()
+        .map(|model| catalogue::model_info(model, false))
+        .collect();
+    let default_model = models
+        .iter()
+        .find(|model| model.id == "default")
+        .map(|model| model.id.clone());
+    Ok(ModelCatalogue {
+        models,
+        default_model,
+    })
+}
+
+fn format_claude_probe_error(incoming: &wire::Incoming) -> String {
+    if !incoming.errors.is_empty() {
+        return incoming.errors.join("; ");
+    }
+    incoming
+        .result
+        .clone()
+        .or_else(|| incoming.subtype.clone())
+        .unwrap_or_else(|| "claude initialize failed".into())
+}
+
+fn classify_claude_init_frame(frame: &[u8]) -> Option<Result<ModelCatalogue, String>> {
+    let incoming = serde_json::from_slice::<wire::Incoming>(frame).ok()?;
+    if incoming.kind == "result" && incoming.is_error {
+        return Some(Err(format_claude_probe_error(&incoming)));
+    }
+    if incoming.kind == "control_response"
+        && let Some(response) = incoming.response
+        && response.request_id.as_deref() == Some("tiechui-init")
+    {
+        return Some(parse_claude_init_models(response));
+    }
+    None
+}
+
+async fn read_claude_init_models(
+    frames: &mut mpsc::Receiver<Vec<u8>>,
+    timeout: Duration,
+) -> Result<ModelCatalogue, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let next = tokio::time::timeout_at(deadline, frames.recv())
+            .await
+            .map_err(|_| {
+                format!(
+                    "claude timed out: no answer to initialize within {}",
+                    seconds(timeout)
+                )
+            })?;
+        let Some(frame) = next else {
+            return Err("claude exited".into());
+        };
+        if let Some(outcome) = classify_claude_init_frame(&frame) {
+            return outcome;
+        }
+    }
+}
+
+async fn write_claude_init(
+    stdin: &mut tokio::process::ChildStdin,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut line = serde_json::to_vec(&wire::initialize_request("tiechui-init"))
+        .map_err(|error| error.to_string())?;
+    line.push(b'\n');
+    let write = async {
+        stdin.write_all(&line).await?;
+        stdin.flush().await
+    };
+    tokio::time::timeout(timeout, write)
+        .await
+        .map_err(|_| "claude stopped reading its input".to_owned())?
+        .map_err(|error| format!("cannot write to claude: {error}"))
+}
+
+async fn list_claude_models(launch: &Launch, timeouts: Timeouts) -> Result<ModelCatalogue, String> {
+    let probe = probe_at_least("claude", MIN_VERSION, launch).await;
+    if !probe.available {
+        return Err(probe
+            .reason
+            .unwrap_or_else(|| "claude is not available".into()));
+    }
+    let binary = probe
+        .path
+        .ok_or_else(|| "claude is not on PATH".to_owned())?;
+    let mut process = Process::spawn_env(
+        &binary,
+        MODEL_PROBE_ARGS,
+        &std::env::temp_dir(),
+        launch.path.as_ref(),
+        items::is_host_variable,
+        &[],
+    )
+    .map_err(|error| format!("cannot start {}: {error}", binary.display()))?;
+    let (mut stdin, stdout, stderr) = process.take_stdio("claude")?;
+    let tail = StderrTail::default();
+    let (frames, mut inbound) = mpsc::channel(64);
+    let read_task = tokio::spawn(process::read_frames("claude", stdout, frames));
+    let stderr_task = tokio::spawn(process::read_stderr("claude", stderr, tail.clone()));
+
+    let outcome = match write_claude_init(&mut stdin, timeouts.handshake).await {
+        Ok(()) => read_claude_init_models(&mut inbound, timeouts.handshake).await,
+        Err(error) => Err(error),
+    };
+
+    drop(stdin);
+    read_task.abort();
+    process.close().await;
+    let _ = stderr_task.await;
+    outcome.map_err(|error| {
+        if error == "claude exited" {
+            format!("{error}{}", tail.detail())
+        } else {
+            error
+        }
+    })
+}
+
 fn effort_request(effort: Option<&str>, leaving_ultracode: bool) -> Value {
     let mut settings = match effort {
         Some("ultracode") => json!({"effortLevel":"xhigh", "ultracode":true}),
@@ -1246,5 +1394,96 @@ mod tests {
         assert!(p2.exists());
         drop(second);
         assert!(!p2.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtimes_claude_list_models_enforces_min_version_and_no_persistence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let mode_file = dir.path().join("mode.txt");
+        let argv_log = dir.path().join("argv.log");
+        let script = dir.path().join("mock-claude.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const argvLog = process.argv[2];
+fs.writeFileSync(argvLog, JSON.stringify(process.argv.slice(3)));
+const rl = readline.createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    process.stdout.write(JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {
+          commands: [],
+          models: [
+            { value: "default", resolvedModel: "claude-sonnet-4-6", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
+            { value: "haiku", resolvedModel: "claude-haiku-4-5", supportsEffort: false, supportedEffortLevels: [] }
+          ]
+        }
+      }
+    }) + "\n");
+    break;
+  }
+}
+"#,
+        )
+        .unwrap();
+        let node =
+            resolve_in_path("node", std::env::var_os("PATH").as_deref()).expect("node on PATH");
+        std::fs::write(&mode_file, "old").unwrap();
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nmode=$(cat \"{}\")\nif [ \"$1\" = \"--version\" ]; then\n  if [ \"$mode\" = \"old\" ]; then echo '2.1.310 (Claude Code)'; else echo '2.1.322 (Claude Code)'; fi\n  exit 0\nfi\nif [ \"$mode\" = \"old\" ]; then echo \"$*\" >> \"{}\"; exit 2; fi\nexec \"{}\" \"{}\" \"{}\" \"$@\"\n",
+                mode_file.display(),
+                argv_log.display(),
+                node.display(),
+                script.display(),
+                argv_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::process::Command::new(&bin).arg("--version").output();
+
+        let search =
+            std::env::join_paths([dir.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let launch = Launch { path: Some(search) };
+
+        let err = ClaudeDriver.list_models(&launch).await.unwrap_err();
+        assert_eq!(
+            err,
+            "claude 2.1.310 is older than the minimum supported version 2.1.322"
+        );
+        assert!(!argv_log.exists(), "old claude must not spawn -p");
+
+        std::fs::write(&mode_file, "ok").unwrap();
+        let catalogue = ClaudeDriver.list_models(&launch).await.unwrap();
+        let ids: Vec<&str> = catalogue.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["default", "haiku"]);
+        assert_eq!(catalogue.default_model.as_deref(), Some("default"));
+        let opts = catalogue.models[0].runtime_options.as_deref().unwrap();
+        let efforts: Vec<&str> = opts.efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(efforts, vec!["off", "low", "medium", "high"]);
+        assert_eq!(opts.default_effort.as_deref(), Some("high"));
+
+        let args: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&argv_log).unwrap()).unwrap();
+        assert!(
+            args.iter().any(|a| a == "--no-session-persistence"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--session-id"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--resume"), "{args:?}");
     }
 }

@@ -221,6 +221,8 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BtwModelParams>();
         d.visit::<app::ApprovalParams>();
         d.visit::<tiechui_protocol::RuntimeInfo>();
+        d.visit::<app::RuntimeModelsParams>();
+        d.visit::<app::RuntimeModelsResult>();
         d.visit::<tiechui_protocol::RuntimeUnsupported>();
         d.visit::<tiechui_protocol::QueueError>();
         d.visit::<tiechui_protocol::SubagentItem>();

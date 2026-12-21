@@ -99,7 +99,12 @@ impl Opening {
                     None,
                     &id,
                     self.profile.runtime.clone(),
-                    self.profile.model.clone(),
+                    app_server::SessionConfigParams {
+                        model: self.profile.model.clone(),
+                        thinking: self.profile.thinking,
+                        runtime_options: self.profile.runtime_options.clone(),
+                        mode: None,
+                    },
                 )
                 .await?;
         }

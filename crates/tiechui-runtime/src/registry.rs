@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tiechui_protocol::{DEFAULT_RUNTIME, GATED_OPS, RuntimeCapabilities, RuntimeInfo};
+use tiechui_protocol::{DEFAULT_RUNTIME, GATED_OPS, ModelInfo, RuntimeCapabilities, RuntimeInfo};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -57,6 +57,13 @@ impl Launch {
     }
 }
 
+/// Models advertised by a runtime without opening a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCatalogue {
+    pub models: Vec<ModelInfo>,
+    pub default_model: Option<String>,
+}
+
 /// One external runtime.
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -68,6 +75,8 @@ pub trait Driver: Send + Sync {
     fn gated_ops(&self) -> &'static [&'static str];
     /// Whether the runtime can be started, without side effects.
     async fn probe(&self, launch: &Launch) -> Probe;
+    /// Lists models advertised by the runtime without creating any session or rollout files.
+    async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String>;
     fn backend(&self, launch: &Launch) -> Result<Box<dyn Backend>, String>;
 }
 
@@ -395,6 +404,9 @@ mod tests {
         }
         async fn probe(&self, _: &Launch) -> Probe {
             Probe::unavailable("stub")
+        }
+        async fn list_models(&self, _: &Launch) -> Result<ModelCatalogue, String> {
+            Err("stub".into())
         }
         fn backend(&self, _: &Launch) -> Result<Box<dyn Backend>, String> {
             Err("stub".into())

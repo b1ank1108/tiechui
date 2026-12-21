@@ -80,11 +80,16 @@ chui bot group seat --name 验收 --brief "核对清单"
 `turn/rewind_check` 返回的模式。
 
 `chui app-server` 在 `runtimes/list` 中用 `capabilities.runtime_options` 标明驱动
-是否支持调整执行选项。打开会话后从当前模型的 `runtime_options` 读取可选值。
+是否支持调整执行选项，并提供 `runtimes/models { runtime, refresh? }` 在打开会话前
+预拉模型目录与各模型的 `runtime_options`（外部驱动结果在守护进程内缓存并做并发单飞
+去重，`refresh: true` 强制刷新，失败不缓存，且不创建任何会话文件；原生 `chui`
+实时读取 `providers.toml`）。打开会话后也可从当前模型的 `runtime_options` 读取可选值。
 例如用 `session/submit` 提交 `{"kind":"set_runtime_options","options":{"effort":"high"}}`
 只更新执行模式。等 `session_updated` 确认当前值，拒绝原因由 `error` 返回。
-Bot 的外部默认值同样使用 `runtime_options`，工作树派发接受 `--effort` 和
-`--service-tier`。原生会话使用 `thinking` 与 `set_thinking`。
+`Op::SwitchRuntime` 同步接受可选 `model`、`thinking`（仅原生）与 `runtime_options`
+（仅支持该能力的外部驱动），切换前按目标能力位校验，切换完成后的快照与首轮请求直接
+生效目标配置。Bot 的外部默认值同样使用 `runtime_options`，工作树派发接受 `--effort`
+和 `--service-tier`。原生会话使用 `thinking` 与 `set_thinking`。
 
 ## 会话输入队列
 
