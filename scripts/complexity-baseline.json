@@ -1,0 +1,2279 @@
+{
+  "crates/tiechui-cli/src/app_server/agents.rs": {
+    "save": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/bot_groups.rs": {
+    "collect_removed_thread_sessions": [
+      10
+    ],
+    "create": [
+      10
+    ],
+    "delete_thread": [
+      12
+    ],
+    "preflight_turn_job": [
+      10
+    ],
+    "prepare_send_in_group": [
+      15
+    ],
+    "remove_session_visuals_dir": [
+      11
+    ],
+    "trash_removed_thread_sessions": [
+      12
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/bot_groups/room.rs": {
+    "end_job": [
+      10
+    ],
+    "resume": [
+      11
+    ],
+    "stop": [
+      13
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/bot_groups_tests.rs": {
+    "bot_groups_interrupted_peer_request_without_stop_still_delivers_sibling_result": [
+      13
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/bot_sessions.rs": {
+    "dispatch_action": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/bot_worktrees.rs": {
+    "adopt_worktree": [
+      17
+    ],
+    "deliver_wakeup_to_bot": [
+      17
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/bots.rs": {
+    "seed_session_defaults": [
+      13
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/builtin_mcp.rs": {
+    "call_tool": [
+      18
+    ],
+    "format_children_summary": [
+      10
+    ],
+    "handle_rpc_item": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/github.rs": {
+    "add_turn": [
+      10
+    ],
+    "changes": [
+      12
+    ],
+    "completed": [
+      11
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/hooks.rs": {
+    "handle": [
+      18
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/mcp.rs": {
+    "handle": [
+      18
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/mod.rs": {
+    "apply_reopen_overrides": [
+      10
+    ],
+    "check_switch_safety": [
+      12
+    ],
+    "connect_socket": [
+      14
+    ],
+    "dispatch_module": [
+      11
+    ],
+    "dispatch_providers": [
+      15
+    ],
+    "dispatch_session": [
+      22
+    ],
+    "hot_apply_mcp_locked": [
+      10
+    ],
+    "move_session_to_trash": [
+      12
+    ],
+    "open_bot_group_session": [
+      10
+    ],
+    "send_submission_at_epoch": [
+      21
+    ],
+    "serve_socket": [
+      28
+    ],
+    "start_external": [
+      11
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/prompts.rs": {
+    "handle": [
+      11
+    ],
+    "save": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/retention.rs": {
+    "delete_with_live_check": [
+      12
+    ],
+    "extract_archive_refs_from_bytes": [
+      10
+    ],
+    "scan_child_parent_dir": [
+      13
+    ],
+    "scan_child_sessions": [
+      15
+    ],
+    "scan_main_bucket": [
+      14
+    ],
+    "scan_main_sessions": [
+      13
+    ],
+    "scan_session_stream": [
+      10
+    ],
+    "sweep_inner": [
+      15
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/task_sessions.rs": {
+    "execute_action_sync": [
+      23
+    ],
+    "parse_loopback_action": [
+      32
+    ],
+    "resolve_single_target": [
+      19
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/tasks.rs": {
+    "handle": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/visuals.rs": {
+    "read_html": [
+      18
+    ]
+  },
+  "crates/tiechui-cli/src/app_server/workspace.rs": {
+    "dispatch": [
+      21
+    ],
+    "handle": [
+      44
+    ]
+  },
+  "crates/tiechui-cli/src/bot.rs": {
+    "format_action_value": [
+      12
+    ],
+    "parse_tool_action": [
+      13
+    ],
+    "run": [
+      15
+    ]
+  },
+  "crates/tiechui-cli/src/doctor.rs": {
+    "check_project_tasks_file": [
+      13
+    ],
+    "inspect": [
+      21
+    ],
+    "run": [
+      21
+    ],
+    "walk": [
+      31
+    ],
+    "walk_dir": [
+      11
+    ]
+  },
+  "crates/tiechui-cli/src/exec.rs": {
+    "event": [
+      30
+    ]
+  },
+  "crates/tiechui-cli/src/hooks.rs": {
+    "run": [
+      16
+    ]
+  },
+  "crates/tiechui-cli/src/interactive.rs": {
+    "run": [
+      25
+    ],
+    "trust": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/lib.rs": {
+    "run": [
+      24
+    ]
+  },
+  "crates/tiechui-cli/src/mcp.rs": {
+    "read_bounded_line": [
+      13
+    ],
+    "read_callback_lines": [
+      11
+    ],
+    "run": [
+      28
+    ],
+    "write_login_prompt": [
+      12
+    ]
+  },
+  "crates/tiechui-cli/src/prepare.rs": {
+    "attach_runtime_modules": [
+      14
+    ]
+  },
+  "crates/tiechui-cli/src/setup.rs": {
+    "run": [
+      21
+    ]
+  },
+  "crates/tiechui-cli/src/skills.rs": {
+    "list": [
+      15
+    ]
+  },
+  "crates/tiechui-cli/src/subagents.rs": {
+    "run": [
+      39
+    ]
+  },
+  "crates/tiechui-cli/src/task_cli.rs": {
+    "format_task_detail": [
+      14
+    ],
+    "parse_cli_action": [
+      17
+    ],
+    "parse_tool_action": [
+      17
+    ]
+  },
+  "crates/tiechui-cli/src/trust.rs": {
+    "consent": [
+      10
+    ],
+    "has_project_resources": [
+      10
+    ]
+  },
+  "crates/tiechui-cli/src/usage/aggregate.rs": {
+    "aggregate": [
+      19
+    ]
+  },
+  "crates/tiechui-cli/src/usage/external_claude.rs": {
+    "parse_claude_jsonl_file": [
+      30
+    ]
+  },
+  "crates/tiechui-cli/src/usage/external_codex.rs": {
+    "extract_model": [
+      12
+    ],
+    "parse_codex_jsonl_file": [
+      33
+    ],
+    "resolve_codex_usage_delta": [
+      12
+    ]
+  },
+  "crates/tiechui-cli/src/usage/scanner.rs": {
+    "build_corpus": [
+      24
+    ],
+    "load_bots_metadata": [
+      11
+    ],
+    "scan_all": [
+      15
+    ]
+  },
+  "crates/tiechui-cli/src/usage/tiechui_parser.rs": {
+    "handle_custom_entry": [
+      11
+    ],
+    "parse_tiechui_session_file": [
+      26
+    ]
+  },
+  "crates/tiechui-cli/src/usage/time.rs": {
+    "parse_iso8601_to_unix_ms": [
+      46
+    ]
+  },
+  "crates/tiechui-cli/src/visuals.rs": {
+    "save": [
+      10
+    ]
+  },
+  "crates/tiechui-config/src/lib.rs": {
+    "id": [
+      21
+    ]
+  },
+  "crates/tiechui-config/src/load.rs": {
+    "parse_providers": [
+      17
+    ]
+  },
+  "crates/tiechui-config/src/paths.rs": {
+    "discover_with_env": [
+      15
+    ]
+  },
+  "crates/tiechui-config/src/permissions.rs": {
+    "validate_field": [
+      13
+    ]
+  },
+  "crates/tiechui-config/src/private.rs": {
+    "create_dir_all": [
+      13
+    ],
+    "unlink_verified_file": [
+      13,
+      13
+    ]
+  },
+  "crates/tiechui-config/src/range.rs": {
+    "validate_range_field": [
+      10
+    ]
+  },
+  "crates/tiechui-config/src/save.rs": {
+    "save_mcp_server": [
+      11
+    ],
+    "save_model": [
+      14
+    ],
+    "save_preference_checked": [
+      15
+    ],
+    "save_provider": [
+      10
+    ]
+  },
+  "crates/tiechui-config/src/tests.rs": {
+    "completions_compat_defaults_and_strict_values_survive_loading": [
+      10
+    ]
+  },
+  "crates/tiechui-config/src/trust.rs": {
+    "set_many": [
+      13
+    ]
+  },
+  "crates/tiechui-core/src/commands.rs": {
+    "effect": [
+      23
+    ],
+    "interactive_command": [
+      18
+    ]
+  },
+  "crates/tiechui-core/src/compaction/mod.rs": {
+    "compact": [
+      16
+    ],
+    "compact_inner": [
+      28
+    ],
+    "complete": [
+      10
+    ],
+    "execute_warm_summary": [
+      11
+    ],
+    "settle_compact": [
+      10
+    ],
+    "summarize": [
+      28
+    ]
+  },
+  "crates/tiechui-core/src/compaction/prepare.rs": {
+    "prepare": [
+      36
+    ],
+    "serialize": [
+      13
+    ]
+  },
+  "crates/tiechui-core/src/compaction_tests.rs": {
+    "shrink_retries_share_the_request_budget_stop_at_two_and_cancel_cleanly": [
+      12
+    ]
+  },
+  "crates/tiechui-core/src/inspection.rs": {
+    "content": [
+      10
+    ],
+    "push": [
+      15
+    ],
+    "session_view": [
+      34
+    ]
+  },
+  "crates/tiechui-core/src/interception.rs": {
+    "execute_inner": [
+      21
+    ]
+  },
+  "crates/tiechui-core/src/lib.rs": {
+    "accept_submission": [
+      10
+    ],
+    "busy": [
+      16
+    ],
+    "command": [
+      10
+    ],
+    "complete": [
+      10
+    ],
+    "consume_request_stream": [
+      11
+    ],
+    "control": [
+      34
+    ],
+    "execute": [
+      16
+    ],
+    "handle_stream_event": [
+      15
+    ],
+    "lifecycle": [
+      13
+    ],
+    "project_history": [
+      10
+    ],
+    "replay_branch": [
+      38
+    ],
+    "restore": [
+      27
+    ],
+    "run_inner": [
+      37
+    ],
+    "shell": [
+      14
+    ],
+    "stream_delta": [
+      11
+    ],
+    "user": [
+      21
+    ]
+  },
+  "crates/tiechui-core/src/loop_guard.rs": {
+    "is_bare_base64_segment": [
+      10
+    ],
+    "push_char": [
+      11
+    ]
+  },
+  "crates/tiechui-core/src/media_retry.rs": {
+    "classify_media_rejection": [
+      12
+    ],
+    "is_image_input_param": [
+      10
+    ],
+    "normalized_content_reason": [
+      24
+    ]
+  },
+  "crates/tiechui-core/src/queue.rs": {
+    "apply": [
+      13
+    ],
+    "edit": [
+      12
+    ],
+    "send_head": [
+      11
+    ],
+    "user_entry": [
+      10
+    ]
+  },
+  "crates/tiechui-core/src/queue/history.rs": {
+    "replay": [
+      12
+    ]
+  },
+  "crates/tiechui-core/src/replay.rs": {
+    "prepare": [
+      22
+    ],
+    "repair": [
+      15
+    ]
+  },
+  "crates/tiechui-core/src/replay_resume_tests.rs": {
+    "both_wires_keep_partial_usage_on_cut_and_cancel_without_counting_finish_twice": [
+      28
+    ],
+    "context_clamping_uses_successful_usage_and_only_estimates_trailing_messages": [
+      12
+    ],
+    "native_steer_folds_into_current_turn_on_reopen_while_legacy_stays_split": [
+      10
+    ],
+    "priced_usage_and_legacy_entries_count_after_resume_on_both_wires": [
+      10
+    ],
+    "range_projection_without_state_preserves_http_request_bodies_on_both_wires": [
+      10
+    ]
+  },
+  "crates/tiechui-core/src/runtime.rs": {
+    "continue_idle": [
+      21
+    ],
+    "inherit_runtime": [
+      14
+    ]
+  },
+  "crates/tiechui-core/src/subagent_tests.rs": {
+    "fork_child_shares_byte_identical_wire_prefix_and_1h_long_cache_breakpoints_and_resumes_across_fresh_runner": [
+      10
+    ],
+    "records_recover_after_actor_restart_and_follow_selected_branch": [
+      11
+    ],
+    "respond": [
+      10,
+      10
+    ],
+    "subagent_module_fork_mode_shares_1h_cache_prefix_wraps_boilerplate_once_and_blocks_recursion": [
+      15
+    ],
+    "subagent_send_steers_running_child_resumes_across_restart_and_avoids_double_counting_usage": [
+      12
+    ]
+  },
+  "crates/tiechui-core/src/tests.rs": {
+    "model_and_thinking_changes_survive_reload_and_resume_without_changing_origin": [
+      10
+    ],
+    "turn_model_tracks_live_switches_and_replays_from_assistant_history": [
+      12
+    ]
+  },
+  "crates/tiechui-core/src/tool_window.rs": {
+    "compute_deviation": [
+      12
+    ],
+    "resolve": [
+      10
+    ],
+    "seed_from_inherited_specs": [
+      15
+    ]
+  },
+  "crates/tiechui-core/src/turn.rs": {
+    "begin_turn": [
+      16
+    ],
+    "execute_response_tools": [
+      15
+    ],
+    "handle_request_completion": [
+      14
+    ],
+    "handle_request_error": [
+      10
+    ],
+    "post_tools_maintenance": [
+      18
+    ],
+    "run_request_attempt": [
+      10
+    ],
+    "try_overflow_recovery": [
+      15
+    ]
+  },
+  "crates/tiechui-core/src/validation.rs": {
+    "coerce": [
+      19
+    ],
+    "normalize_optional_nulls": [
+      12
+    ],
+    "primitive": [
+      15
+    ]
+  },
+  "crates/tiechui-exec/src/execute.rs": {
+    "execute_with_env": [
+      24
+    ]
+  },
+  "crates/tiechui-module-api/src/paths.rs": {
+    "resolve_tool_path": [
+      11
+    ]
+  },
+  "crates/tiechui-protocol/src/lib.rs": {
+    "fmt": [
+      12
+    ]
+  },
+  "crates/tiechui-protocol/src/resources.rs": {
+    "reference_start": [
+      20
+    ]
+  },
+  "crates/tiechui-protocol/src/runtime.rs": {
+    "allows": [
+      13
+    ],
+    "gated_op_name": [
+      13
+    ]
+  },
+  "crates/tiechui-providers/src/anthropic/request.rs": {
+    "encode": [
+      82
+    ]
+  },
+  "crates/tiechui-providers/src/anthropic/stream.rs": {
+    "accept": [
+      58
+    ]
+  },
+  "crates/tiechui-providers/src/estimate.rs": {
+    "jpeg_dimensions_from_base64": [
+      20
+    ]
+  },
+  "crates/tiechui-providers/src/openai/request.rs": {
+    "encode": [
+      79
+    ]
+  },
+  "crates/tiechui-providers/src/openai/stream.rs": {
+    "accept": [
+      41
+    ]
+  },
+  "crates/tiechui-providers/src/pricing.rs": {
+    "strip_prefixes_and_annotations": [
+      21
+    ]
+  },
+  "crates/tiechui-providers/src/responses/request.rs": {
+    "encode": [
+      59
+    ]
+  },
+  "crates/tiechui-providers/src/responses/stream.rs": {
+    "accept": [
+      39
+    ]
+  },
+  "crates/tiechui-providers/src/tests/recovery.rs": {
+    "output_clamps_at_context_edge_and_refits_thinking": [
+      14
+    ]
+  },
+  "crates/tiechui-providers/src/tests/streams.rs": {
+    "chunked_sse_drains_late_terminator_and_reuses_keepalive_connection": [
+      11
+    ]
+  },
+  "crates/tiechui-providers/src/tests/usage_caching.rs": {
+    "missing_required_usage_fields_are_partial_but_explicit_zero_is_complete": [
+      11
+    ]
+  },
+  "crates/tiechui-providers/src/transport.rs": {
+    "new": [
+      20
+    ],
+    "stream": [
+      16
+    ]
+  },
+  "crates/tiechui-runtime/src/acp/items.rs": {
+    "plan_update": [
+      14
+    ]
+  },
+  "crates/tiechui-runtime/src/acp/translate.rs": {
+    "finish_turn_tools": [
+      11
+    ],
+    "on_prompt_finished": [
+      10
+    ],
+    "subagent_tool": [
+      12
+    ]
+  },
+  "crates/tiechui-runtime/src/claude/mod.rs": {
+    "apply_options": [
+      11
+    ],
+    "change_effort": [
+      13
+    ],
+    "set_model": [
+      10
+    ],
+    "spawn_process": [
+      10
+    ],
+    "switch_permissions": [
+      11
+    ]
+  },
+  "crates/tiechui-runtime/src/claude/translate.rs": {
+    "frame": [
+      16
+    ],
+    "permission_request": [
+      10
+    ],
+    "result": [
+      15
+    ],
+    "system": [
+      17
+    ]
+  },
+  "crates/tiechui-runtime/src/claude/translate/agents.rs": {
+    "child_results": [
+      10
+    ],
+    "task": [
+      10
+    ]
+  },
+  "crates/tiechui-runtime/src/codex/goal.rs": {
+    "goal_command": [
+      10
+    ],
+    "read": [
+      10
+    ]
+  },
+  "crates/tiechui-runtime/src/codex/mod.rs": {
+    "initialize": [
+      12
+    ]
+  },
+  "crates/tiechui-runtime/src/codex/translate.rs": {
+    "notification": [
+      12
+    ],
+    "on_item": [
+      12
+    ],
+    "root_started": [
+      12
+    ]
+  },
+  "crates/tiechui-runtime/src/codex/translate/agents.rs": {
+    "apply_agents_states": [
+      16
+    ],
+    "sub_agent_activity": [
+      11
+    ],
+    "transition": [
+      14
+    ]
+  },
+  "crates/tiechui-runtime/src/handoff.rs": {
+    "build_handoff_with_cap": [
+      20
+    ],
+    "extract_turns": [
+      39
+    ],
+    "pending_handoff_for": [
+      17
+    ]
+  },
+  "crates/tiechui-runtime/src/history.rs": {
+    "emit_turns": [
+      25
+    ],
+    "push_custom": [
+      13
+    ],
+    "push_message": [
+      11
+    ],
+    "record_turn_end": [
+      10
+    ]
+  },
+  "crates/tiechui-runtime/src/session.rs": {
+    "drain_queue": [
+      10
+    ],
+    "finish_starting_turn": [
+      12
+    ],
+    "handle_flow": [
+      14
+    ],
+    "handle_meta": [
+      13
+    ],
+    "handle_op": [
+      18
+    ],
+    "handle_turn_start_failed": [
+      16
+    ],
+    "persist_initial_entries": [
+      14
+    ],
+    "send_delivery": [
+      13
+    ],
+    "steer_queued": [
+      11
+    ],
+    "user_input": [
+      15
+    ]
+  },
+  "crates/tiechui-runtime/src/session/idle_compaction.rs": {
+    "ineligible_reason": [
+      12
+    ]
+  },
+  "crates/tiechui-session/src/browse.rs": {
+    "apply": [
+      11
+    ],
+    "preview": [
+      14
+    ]
+  },
+  "crates/tiechui-session/src/lib.rs": {
+    "fork": [
+      10
+    ],
+    "validate_entry": [
+      12
+    ],
+    "write_private_file": [
+      14
+    ]
+  },
+  "crates/tiechui-session/src/relocate.rs": {
+    "plan_single_dir_rename": [
+      12
+    ],
+    "relocate_session_jsonl": [
+      15
+    ],
+    "relocate_sessions": [
+      16
+    ],
+    "rename_or_merge_dir": [
+      11
+    ],
+    "rewrite_sessions_segment": [
+      14
+    ]
+  },
+  "crates/tiechui-session/src/storage.rs": {
+    "list_in": [
+      15
+    ],
+    "load_file": [
+      14
+    ],
+    "write_entry": [
+      13
+    ]
+  },
+  "crates/tiechui-session/src/tests.rs": {
+    "compaction_anchor_table_includes_non_message_and_self_ids": [
+      10
+    ]
+  },
+  "crates/tiechui-tools/src/bash.rs": {
+    "run_bash_with_env": [
+      33
+    ]
+  },
+  "crates/tiechui-tools/src/image.rs": {
+    "decode_oriented": [
+      11
+    ],
+    "encode_fit_loop": [
+      18
+    ],
+    "encode_under_limit": [
+      13
+    ],
+    "estimated_peak_decode_bytes_for_target": [
+      11
+    ],
+    "inspect_header": [
+      13
+    ],
+    "parse_jpeg_header": [
+      33
+    ],
+    "process_image_bytes": [
+      11
+    ],
+    "reencode_decoded": [
+      12
+    ],
+    "transparent_image_preserves_alpha_and_white_composite_never_exposes_hidden_rgb": [
+      11
+    ]
+  },
+  "crates/tiechui-tools/src/output.rs": {
+    "drain_fallback_chunks": [
+      11
+    ],
+    "full_output": [
+      10
+    ],
+    "truncate": [
+      14
+    ]
+  },
+  "crates/tiechui-tui/src/activity.rs": {
+    "reasoning": [
+      12
+    ]
+  },
+  "crates/tiechui-tui/src/app.rs": {
+    "apply_event": [
+      93
+    ],
+    "bottom": [
+      27
+    ],
+    "clipboard_received": [
+      13
+    ],
+    "handle_composer_mouse": [
+      16
+    ],
+    "mention_key": [
+      35
+    ],
+    "menu_key": [
+      16
+    ],
+    "mouse_doc": [
+      11
+    ],
+    "page_inner": [
+      17
+    ],
+    "paste_inner": [
+      13
+    ],
+    "refresh_mention": [
+      21
+    ],
+    "run_command": [
+      17
+    ]
+  },
+  "crates/tiechui-tui/src/app/key_dispatch.rs": {
+    "normalize_ctrl_key": [
+      11
+    ]
+  },
+  "crates/tiechui-tui/src/ask.rs": {
+    "hints": [
+      11
+    ],
+    "key": [
+      77
+    ],
+    "render": [
+      28
+    ]
+  },
+  "crates/tiechui-tui/src/btw.rs": {
+    "handle_composer_mouse": [
+      14
+    ],
+    "key": [
+      122
+    ],
+    "mouse": [
+      10
+    ],
+    "render": [
+      32
+    ]
+  },
+  "crates/tiechui-tui/src/cells.rs": {
+    "folded": [
+      17
+    ],
+    "render": [
+      27
+    ]
+  },
+  "crates/tiechui-tui/src/composer.rs": {
+    "layout": [
+      11
+    ],
+    "mouse_up": [
+      12
+    ],
+    "resource_token": [
+      26
+    ],
+    "unit_range": [
+      13
+    ]
+  },
+  "crates/tiechui-tui/src/consent.rs": {
+    "key": [
+      31
+    ],
+    "render": [
+      21
+    ],
+    "run": [
+      11
+    ]
+  },
+  "crates/tiechui-tui/src/context.rs": {
+    "key": [
+      35
+    ],
+    "list_lines": [
+      26
+    ],
+    "message_lines": [
+      17
+    ],
+    "mouse": [
+      12
+    ],
+    "movement": [
+      11
+    ],
+    "render": [
+      40
+    ]
+  },
+  "crates/tiechui-tui/src/diff.rs": {
+    "background": [
+      10
+    ],
+    "block": [
+      16
+    ]
+  },
+  "crates/tiechui-tui/src/editor.rs": {
+    "key": [
+      34
+    ]
+  },
+  "crates/tiechui-tui/src/elicitation.rs": {
+    "field": [
+      15
+    ],
+    "key": [
+      33
+    ],
+    "render": [
+      15
+    ]
+  },
+  "crates/tiechui-tui/src/history.rs": {
+    "read": [
+      13
+    ]
+  },
+  "crates/tiechui-tui/src/lib.rs": {
+    "alternate": [
+      10
+    ],
+    "session": [
+      67
+    ]
+  },
+  "crates/tiechui-tui/src/markdown.rs": {
+    "end": [
+      16
+    ],
+    "event": [
+      11
+    ],
+    "start": [
+      23
+    ],
+    "table_block": [
+      20
+    ]
+  },
+  "crates/tiechui-tui/src/mentions.rs": {
+    "popup": [
+      17
+    ],
+    "walk": [
+      21
+    ]
+  },
+  "crates/tiechui-tui/src/palette.rs": {
+    "mist_rgb": [
+      18
+    ]
+  },
+  "crates/tiechui-tui/src/paste.rs": {
+    "image_file_with_options": [
+      13
+    ],
+    "images_with_options": [
+      11
+    ],
+    "path": [
+      18
+    ],
+    "split_path_tokens": [
+      18
+    ]
+  },
+  "crates/tiechui-tui/src/permission.rs": {
+    "evidence": [
+      12
+    ],
+    "key": [
+      16
+    ],
+    "new": [
+      11
+    ],
+    "render": [
+      13
+    ]
+  },
+  "crates/tiechui-tui/src/program.rs": {
+    "render": [
+      18
+    ]
+  },
+  "crates/tiechui-tui/src/prompt.rs": {
+    "key": [
+      31
+    ]
+  },
+  "crates/tiechui-tui/src/render.rs": {
+    "color": [
+      19
+    ],
+    "draw": [
+      18
+    ],
+    "frame": [
+      17
+    ]
+  },
+  "crates/tiechui-tui/src/resume.rs": {
+    "conversation": [
+      12
+    ],
+    "key": [
+      35
+    ],
+    "loaded": [
+      11
+    ],
+    "render": [
+      10
+    ]
+  },
+  "crates/tiechui-tui/src/rewind.rs": {
+    "key": [
+      25
+    ],
+    "render": [
+      24
+    ]
+  },
+  "crates/tiechui-tui/src/select.rs": {
+    "key": [
+      24
+    ],
+    "render": [
+      14
+    ]
+  },
+  "crates/tiechui-tui/src/selection.rs": {
+    "selected_text": [
+      13
+    ]
+  },
+  "crates/tiechui-tui/src/sheet.rs": {
+    "row": [
+      10
+    ]
+  },
+  "crates/tiechui-tui/src/shells.rs": {
+    "key": [
+      15
+    ],
+    "list": [
+      11
+    ]
+  },
+  "crates/tiechui-tui/src/status.rs": {
+    "collect": [
+      15
+    ],
+    "description": [
+      21
+    ],
+    "glyph": [
+      20
+    ],
+    "icon": [
+      15
+    ],
+    "style": [
+      17
+    ],
+    "text": [
+      42
+    ]
+  },
+  "crates/tiechui-tui/src/status_picker.rs": {
+    "key": [
+      28
+    ],
+    "render": [
+      38
+    ]
+  },
+  "crates/tiechui-tui/src/syntax.rs": {
+    "highlight": [
+      15
+    ]
+  },
+  "crates/tiechui-tui/src/terminal.rs": {
+    "drain_exit_reports_fd": [
+      11
+    ],
+    "key_at": [
+      22
+    ],
+    "read_probe_bytes": [
+      10
+    ]
+  },
+  "crates/tiechui-tui/src/theme_picker.rs": {
+    "catalog": [
+      11
+    ],
+    "key": [
+      11
+    ]
+  },
+  "crates/tiechui-tui/src/tools.rs": {
+    "custom": [
+      10
+    ],
+    "explored": [
+      20
+    ],
+    "label": [
+      16
+    ],
+    "maintained": [
+      21
+    ],
+    "of": [
+      11
+    ],
+    "preview": [
+      18
+    ],
+    "questions": [
+      15
+    ],
+    "single": [
+      40
+    ]
+  },
+  "crates/tiechui-tui/src/transcript.rs": {
+    "completed": [
+      15
+    ],
+    "delta": [
+      12
+    ]
+  },
+  "crates/tiechui-tui/src/windows_tests.rs": {
+    "setup_initializes_console_modes": [
+      16
+    ]
+  },
+  "crates/tiechui-tui/src/wrap.rs": {
+    "fit": [
+      11
+    ],
+    "wrap": [
+      16
+    ]
+  },
+  "crates/tiechui-workspace/src/bot_groups.rs": {
+    "scan_mentions": [
+      10
+    ]
+  },
+  "crates/tiechui-workspace/src/bots.rs": {
+    "create": [
+      10
+    ],
+    "forget_bot_memory_fact": [
+      19
+    ],
+    "mark_first_run_complete": [
+      11
+    ],
+    "restore_missing_memory_facts": [
+      15
+    ],
+    "update": [
+      10
+    ]
+  },
+  "crates/tiechui-workspace/src/fs.rs": {
+    "tree_with_home": [
+      13
+    ]
+  },
+  "crates/tiechui-workspace/src/git.rs": {
+    "check_checkout_status": [
+      14
+    ],
+    "run": [
+      68
+    ],
+    "status_with_env": [
+      16
+    ]
+  },
+  "crates/tiechui-workspace/src/github.rs": {
+    "resolve": [
+      11
+    ]
+  },
+  "crates/tiechui-workspace/src/github/evidence.rs": {
+    "branch_update": [
+      11
+    ],
+    "create_repo": [
+      11
+    ],
+    "inspect": [
+      10
+    ],
+    "invocation": [
+      10
+    ]
+  },
+  "crates/tiechui-workspace/src/github/runs.rs": {
+    "runs": [
+      11
+    ],
+    "verified_details": [
+      10
+    ]
+  },
+  "crates/tiechui-workspace/src/ports.rs": {
+    "attribute_process": [
+      11
+    ],
+    "candidate_arg_tokens": [
+      11
+    ],
+    "collect_listeners": [
+      34,
+      28
+    ],
+    "list": [
+      13
+    ],
+    "should_ignore_process": [
+      13
+    ],
+    "spawn_watcher": [
+      12
+    ],
+    "stop": [
+      13
+    ],
+    "terminate_process": [
+      12
+    ]
+  },
+  "crates/tiechui-workspace/src/project_tasks.rs": {
+    "apply_metadata_patch": [
+      11
+    ],
+    "apply_reorder": [
+      11
+    ],
+    "convert_legacy_bot_item": [
+      12
+    ],
+    "decode_disk_file": [
+      13
+    ],
+    "delete": [
+      10
+    ],
+    "link_session_at": [
+      10
+    ],
+    "list": [
+      14
+    ],
+    "mutate_scope_inner": [
+      14
+    ],
+    "reorder_at": [
+      13
+    ],
+    "update_at": [
+      10
+    ],
+    "validate_create_fields": [
+      12
+    ]
+  },
+  "crates/tiechui-workspace/src/relocate.rs": {
+    "relocate_group_json": [
+      15
+    ],
+    "relocate_group_log": [
+      14
+    ],
+    "relocate_rewind_workspace_dir": [
+      10
+    ],
+    "relocate_single_bot_group": [
+      11
+    ],
+    "relocate_single_manifest": [
+      13
+    ],
+    "relocate_worktree_registry": [
+      15
+    ]
+  },
+  "crates/tiechui-workspace/src/search.rs": {
+    "search_with_home_cancellable": [
+      22
+    ]
+  },
+  "crates/tiechui-workspace/src/terminal.rs": {
+    "spawn": [
+      10
+    ]
+  },
+  "crates/tiechui-workspace/src/watch.rs": {
+    "start": [
+      14
+    ]
+  },
+  "crates/tiechui-workspace/src/worktree.rs": {
+    "remove_with_readonly_retry": [
+      15
+    ]
+  },
+  "modules/ask/src/lib.rs": {
+    "questions": [
+      20
+    ],
+    "run": [
+      17
+    ]
+  },
+  "modules/btw/src/lib.rs": {
+    "answer": [
+      39
+    ],
+    "input": [
+      16
+    ],
+    "session_run": [
+      21
+    ]
+  },
+  "modules/compaction/src/engine.rs": {
+    "candidates": [
+      27
+    ],
+    "changed": [
+      10
+    ],
+    "prepare": [
+      23
+    ],
+    "view": [
+      45
+    ]
+  },
+  "modules/compaction/src/history.rs": {
+    "compact": [
+      30
+    ],
+    "describe": [
+      10
+    ],
+    "execute": [
+      14
+    ],
+    "read": [
+      23
+    ],
+    "search": [
+      18
+    ],
+    "status": [
+      21
+    ]
+  },
+  "modules/compaction/src/lib.rs": {
+    "event": [
+      10
+    ],
+    "maintain": [
+      11
+    ],
+    "project": [
+      24
+    ]
+  },
+  "modules/compaction/src/messages.rs": {
+    "integrity": [
+      26
+    ],
+    "project": [
+      20
+    ]
+  },
+  "modules/compaction/src/nudge.rs": {
+    "hint": [
+      27
+    ]
+  },
+  "modules/compaction/src/outputs.rs": {
+    "apply": [
+      11
+    ],
+    "eligible": [
+      21
+    ]
+  },
+  "modules/compaction/src/search.rs": {
+    "search": [
+      21
+    ]
+  },
+  "modules/compaction/src/state.rs": {
+    "validate": [
+      32
+    ]
+  },
+  "modules/compaction/src/tests.rs": {
+    "output_references_keep_current_turn_read_errors_signatures_and_raw_history": [
+      10
+    ]
+  },
+  "modules/context-files/src/discovery.rs": {
+    "load": [
+      17
+    ],
+    "read": [
+      14
+    ],
+    "shadowed_file": [
+      12
+    ]
+  },
+  "modules/context/src/lib.rs": {
+    "snapshot": [
+      22
+    ]
+  },
+  "modules/editing/src/edit.rs": {
+    "arguments": [
+      10
+    ],
+    "diff_details": [
+      19
+    ],
+    "missing": [
+      10
+    ],
+    "overlay": [
+      10
+    ],
+    "prepare": [
+      37
+    ],
+    "representations": [
+      18
+    ]
+  },
+  "modules/editing/src/lib.rs": {
+    "preview": [
+      20
+    ]
+  },
+  "modules/editing/src/list.rs": {
+    "run": [
+      14
+    ]
+  },
+  "modules/editing/src/mutation.rs": {
+    "capture": [
+      22
+    ],
+    "copy_command": [
+      14
+    ],
+    "copy_metadata": [
+      14
+    ],
+    "publish": [
+      51
+    ],
+    "run": [
+      24
+    ]
+  },
+  "modules/editing/src/read.rs": {
+    "character_window": [
+      20
+    ],
+    "run": [
+      45
+    ],
+    "scan": [
+      12
+    ]
+  },
+  "modules/editing/src/search.rs": {
+    "event": [
+      30
+    ],
+    "find_paths": [
+      26
+    ],
+    "grep": [
+      42
+    ],
+    "scan_command": [
+      37
+    ]
+  },
+  "modules/exec/src/lib.rs": {
+    "run": [
+      21,
+      21
+    ],
+    "text": [
+      16
+    ]
+  },
+  "modules/exec/src/shells.rs": {
+    "read": [
+      13
+    ]
+  },
+  "modules/goal/src/lib.rs": {
+    "event": [
+      51
+    ],
+    "run": [
+      19
+    ],
+    "session_run": [
+      49
+    ]
+  },
+  "modules/goal/src/presentation.rs": {
+    "safe": [
+      14
+    ]
+  },
+  "modules/goal/src/state.rs": {
+    "finish": [
+      11
+    ],
+    "read": [
+      11
+    ],
+    "valid_date": [
+      20
+    ]
+  },
+  "modules/hooks/src/config.rs": {
+    "discover": [
+      28
+    ],
+    "edit": [
+      32
+    ],
+    "remove": [
+      11
+    ],
+    "update_state": [
+      16
+    ]
+  },
+  "modules/hooks/src/lib.rs": {
+    "after": [
+      11
+    ],
+    "before": [
+      10
+    ],
+    "dispatch": [
+      15
+    ],
+    "on_event": [
+      23
+    ]
+  },
+  "modules/hooks/src/output.rs": {
+    "apply": [
+      56
+    ],
+    "parse": [
+      17
+    ]
+  },
+  "modules/hooks/src/runner.rs": {
+    "execute": [
+      14
+    ]
+  },
+  "modules/loop/src/cron.rs": {
+    "describe": [
+      28
+    ],
+    "field": [
+      21
+    ],
+    "interval": [
+      12
+    ],
+    "request": [
+      19
+    ]
+  },
+  "modules/loop/src/lib.rs": {
+    "create": [
+      20
+    ],
+    "delete": [
+      12
+    ],
+    "drive": [
+      16
+    ],
+    "event": [
+      13
+    ],
+    "run": [
+      11
+    ]
+  },
+  "modules/loop/src/store.rs": {
+    "update": [
+      18
+    ]
+  },
+  "modules/mcp/src/client.rs": {
+    "connect": [
+      24
+    ],
+    "ensure_connected": [
+      14
+    ],
+    "run_loop": [
+      10
+    ]
+  },
+  "modules/mcp/src/http.rs": {
+    "event_stream": [
+      10
+    ],
+    "post_message_with_max_sse_event_size": [
+      14
+    ]
+  },
+  "modules/mcp/src/lib.rs": {
+    "resolve_for_servers": [
+      12
+    ]
+  },
+  "modules/mcp/src/oauth.rs": {
+    "access_token": [
+      13
+    ],
+    "begin": [
+      15
+    ],
+    "discover": [
+      24
+    ],
+    "save": [
+      11
+    ],
+    "validate_base": [
+      10
+    ]
+  },
+  "modules/mcp/src/output.rs": {
+    "block": [
+      21
+    ]
+  },
+  "modules/mcp/src/resources.rs": {
+    "run": [
+      34
+    ]
+  },
+  "modules/permissions/src/agents.rs": {
+    "load": [
+      16
+    ]
+  },
+  "modules/permissions/src/bash.rs": {
+    "apply_bash_cd": [
+      12
+    ],
+    "apply_bash_pushd": [
+      11
+    ],
+    "chdir": [
+      12
+    ],
+    "decode": [
+      23
+    ],
+    "extract_operands": [
+      16
+    ],
+    "file_redirect": [
+      10
+    ],
+    "git_config_scope_access": [
+      47
+    ],
+    "git_read_input_flags": [
+      12
+    ],
+    "resolve_git_local_config": [
+      23
+    ],
+    "sed_flag": [
+      10
+    ],
+    "walk": [
+      25
+    ],
+    "walk_list": [
+      21
+    ],
+    "words": [
+      11
+    ]
+  },
+  "modules/permissions/src/lib.rs": {
+    "access_gates": [
+      16
+    ],
+    "decide": [
+      81
+    ],
+    "denial": [
+      15
+    ],
+    "gates": [
+      29
+    ],
+    "mcp_targets": [
+      17
+    ],
+    "resolve_session_grant": [
+      10
+    ]
+  },
+  "modules/permissions/src/path.rs": {
+    "new": [
+      15
+    ]
+  },
+  "modules/permissions/src/policy.rs": {
+    "compose": [
+      27
+    ]
+  },
+  "modules/permissions/src/powershell.rs": {
+    "chdir": [
+      13
+    ],
+    "consume_read_only_flag": [
+      10
+    ],
+    "dispatch_write_cmdlet": [
+      11
+    ],
+    "emit_copy_dest": [
+      27
+    ],
+    "emit_copy_source": [
+      19
+    ],
+    "emit_new_item_name": [
+      15
+    ],
+    "emit_read_path": [
+      11
+    ],
+    "emit_renamed_targets": [
+      13
+    ],
+    "emit_write_target": [
+      16
+    ],
+    "extract_all_write_paths": [
+      10
+    ],
+    "extract_copy_or_move": [
+      11
+    ],
+    "extract_flag_targets": [
+      10
+    ],
+    "extract_git_config_paths": [
+      46
+    ],
+    "extract_git_paths": [
+      13
+    ],
+    "extract_git_positionals": [
+      22
+    ],
+    "extract_git_subcommand_flag": [
+      14
+    ],
+    "extract_git_subcommand_paths": [
+      17
+    ],
+    "extract_location_change": [
+      12
+    ],
+    "extract_new_item": [
+      18
+    ],
+    "extract_read_cmdlet_paths": [
+      29
+    ],
+    "extract_rename_item": [
+      19
+    ],
+    "extract_single_target_write": [
+      16
+    ],
+    "extract_statement_paths": [
+      12
+    ],
+    "find_safe_dotnet_quote_end": [
+      12
+    ],
+    "git_flag_value": [
+      12
+    ],
+    "infer_statement_pipeline_output": [
+      16
+    ],
+    "inspect_script_with_result": [
+      13
+    ],
+    "parse_location_target": [
+      21
+    ],
+    "property_filter_may_read_file_object": [
+      13
+    ],
+    "record_statement": [
+      15
+    ],
+    "scan_dotnet_quoted_call": [
+      10
+    ],
+    "stage_read_only_output": [
+      23
+    ],
+    "step_statement_token": [
+      13
+    ],
+    "validate_read_only_args": [
+      14
+    ]
+  },
+  "modules/permissions/src/readonly.rs": {
+    "git": [
+      20
+    ],
+    "git_config_read_only": [
+      33
+    ],
+    "read_only": [
+      15
+    ]
+  },
+  "modules/prompts/src/lib.rs": {
+    "load": [
+      12
+    ]
+  },
+  "modules/ptc/src/engine.rs": {
+    "run": [
+      33
+    ]
+  },
+  "modules/ptc/src/lib.rs": {
+    "run": [
+      19
+    ]
+  },
+  "modules/ptc/src/output.rs": {
+    "finish": [
+      12
+    ]
+  },
+  "modules/rewind/src/lib.rs": {
+    "before": [
+      11
+    ],
+    "storage": [
+      13
+    ]
+  },
+  "modules/rewind/src/store.rs": {
+    "before": [
+      13
+    ],
+    "bytes": [
+      12
+    ],
+    "capture": [
+      33
+    ],
+    "inherit": [
+      16
+    ],
+    "plan": [
+      10
+    ],
+    "put": [
+      23
+    ],
+    "recover": [
+      12
+    ],
+    "rewind": [
+      11
+    ],
+    "safe_path": [
+      15
+    ]
+  },
+  "modules/skills/src/discovery.rs": {
+    "directory": [
+      11
+    ],
+    "entries": [
+      28
+    ],
+    "file": [
+      19
+    ],
+    "matcher": [
+      13
+    ],
+    "verify_root_path": [
+      11
+    ],
+    "verify_skill_path_allowed": [
+      10
+    ]
+  },
+  "modules/skills/src/frontmatter.rs": {
+    "load": [
+      23
+    ],
+    "repair_scalars": [
+      18
+    ]
+  },
+  "modules/skills/src/lib.rs": {
+    "restore_skills": [
+      16
+    ],
+    "scan_live": [
+      15
+    ]
+  },
+  "modules/subagents/src/collector.rs": {
+    "complete_item": [
+      11
+    ]
+  },
+  "modules/subagents/src/dispatch.rs": {
+    "prepare_dispatch": [
+      12
+    ],
+    "send_direct": [
+      11
+    ],
+    "wait_foreground": [
+      10
+    ]
+  },
+  "modules/subagents/src/output.rs": {
+    "prune_expired_entries": [
+      11
+    ],
+    "prune_output_archives_in_dir": [
+      11
+    ],
+    "scan_output_dir": [
+      12
+    ]
+  },
+  "modules/subagents/src/params.rs": {
+    "prepare_task": [
+      10
+    ]
+  },
+  "modules/subagents/src/state.rs": {
+    "format_children_summary": [
+      10
+    ]
+  },
+  "modules/subagents/src/tests.rs": {
+    "run": [
+      16
+    ]
+  },
+  "modules/tool-search/src/lib.rs": {
+    "compute_presentation": [
+      14
+    ],
+    "resolve_exact": [
+      10
+    ],
+    "run": [
+      14,
+      12
+    ],
+    "trim_metadata_for_first_hit": [
+      17
+    ]
+  },
+  "modules/tool-search/src/search.rs": {
+    "parameters": [
+      10
+    ],
+    "tokens": [
+      16
+    ]
+  },
+  "scripts/release.py": {
+    "npm": [
+      13
+    ],
+    "package": [
+      10
+    ],
+    "recover": [
+      14
+    ],
+    "source": [
+      10
+    ],
+    "transact": [
+      13
+    ],
+    "unpack": [
+      14
+    ]
+  },
+  "xtask/src/packaging.rs": {
+    "run": [
+      10
+    ]
+  }
+}
