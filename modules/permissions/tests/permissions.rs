@@ -4921,3 +4921,595 @@ async fn subagent_policy_matches_trimmed_declared_name() {
         );
     }
 }
+
+#[tokio::test]
+async fn s3_unquoted_brace_lists_expand_words_with_bound() {
+    let f_default = Fixture::new(None);
+    for command in [
+        "sort {a.txt,-oout.txt}",
+        "sort {-o,out.txt} a.txt",
+        "find {.,-delete}",
+        "find sub {-type,f,-delete}",
+        "uniq {a.txt,out.txt}",
+        "uniq sub/{note.txt,out.txt}",
+        "git diff {--output=out.txt,}",
+        "git log {--output=out.txt,-1}",
+        "git show {--output,out.txt}",
+        "git stash {list,drop}",
+        "git worktree {list,add}",
+        &format!("sort {{{}-oout.txt}}", "a.txt,".repeat(20)),
+        &format!("sort {{{}-oout.txt}}", "a.txt,".repeat(200)),
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass as read-only"
+        );
+    }
+
+    let f_perm = Fixture::new(Some(json!([allow()])));
+    let reason = denied(f_perm.bash("uniq {a.txt,.env}").await);
+    assert!(reason.contains("'protected_path'"), "{reason}");
+    assert_eq!(f_perm.asks(), 1);
+
+    let f_allow = Fixture::new(None);
+    for command in [
+        "echo {a,b}",
+        "cat '{a.txt,b.txt}'",
+        "cat \"{a.txt,b.txt}\"",
+        r"cat \{a.txt,b.txt\}",
+        "uniq '{a.txt,out.txt}'",
+        "cat {a.txt,README.md}",
+        "diff <(sort a.txt) <(sort b.txt)",
+        "F=a.txt; cat ${F}",
+    ] {
+        assert_eq!(
+            f_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay auto-allowed"
+        );
+    }
+    assert_eq!(f_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_unquoted_variable_whitespace_splits_into_words() {
+    let f_default = Fixture::new(None);
+    for command in [
+        "F='a.txt out.txt'; uniq $F",
+        "F='a.txt out.txt'; uniq ${F}",
+        "F='. -delete'; find $F",
+        "F='a.txt -oout.txt'; sort $F",
+        "F='a.txt -o out.txt'; sort $F",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass after word splitting"
+        );
+    }
+
+    let f_perm = Fixture::new(Some(json!([allow()])));
+    let reason = denied(f_perm.bash("F='a.txt .env'; uniq $F").await);
+    assert!(reason.contains("'protected_path'"), "{reason}");
+    assert_eq!(f_perm.asks(), 1);
+
+    let f_allow = Fixture::new(None);
+    for command in [
+        "F='my file.txt'; uniq \"$F\"",
+        "F='a.txt -o out.txt'; cat \"$F\"",
+        "F='a.txt'; uniq $F",
+        "CMD=cat; TARGET=a.txt; $CMD \"$TARGET\"",
+    ] {
+        assert_eq!(
+            f_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay auto-allowed"
+        );
+    }
+    assert_eq!(f_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_uniq_unquoted_glob_cancels_read_only() {
+    let f_default = Fixture::new(None);
+    for command in [
+        "uniq sub/*.txt",
+        "uniq -u sub/*.txt",
+        "uniq -f1 sub/*.txt",
+        "uniq -w5 sub/*.txt",
+        "uniq --skip-fields=1 sub/*.txt",
+        "uniq sub/?.txt",
+        "uniq sub/[ab].txt",
+        "F='sub/*.txt'; uniq $F",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass with unquoted glob"
+        );
+    }
+
+    let f_allow = Fixture::new(None);
+    for command in [
+        "uniq a.txt",
+        "uniq -u a.txt",
+        "uniq -f1 a.txt",
+        "uniq 'sub/*.txt'",
+        "uniq \"sub/*.txt\"",
+        r"uniq sub/\*.txt",
+        "F='sub/*.txt'; uniq \"$F\"",
+        "cat sub/*.txt",
+        "sort -u sub/*.txt",
+    ] {
+        assert_eq!(
+            f_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay auto-allowed"
+        );
+    }
+    assert_eq!(f_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_unquoted_heredoc_backticks_are_inspected() {
+    let f_default = Fixture::new(None);
+    for command in [
+        "cat <<END\n`touch scratch.txt`\nEND",
+        "cat <<EOF\n`touch sub/out.txt`\nEOF",
+        "cat <<-E\n\t`touch .env`\n\tE",
+        "cat <<E\n${X:=`touch .env`}\nE",
+        "cat <<EOF\n\\\\`touch scratch.txt`\nEOF",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass with backtick substitution"
+        );
+    }
+
+    for command in [
+        "cat <<END\n`touch .env.pwn`\nEND",
+        "cat <<EOF\n`touch .git/config`\nEOF",
+        "cat <<-E\n\t`touch .env`\n\tE",
+        "cat <<E\n${X:=`touch .env`}\nE",
+    ] {
+        let f_perm = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f_perm.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f_perm.asks(), 1, "{command}");
+    }
+
+    let f_allow = Fixture::new(None);
+    for command in [
+        "cat <<'EOF'\n`touch .env`\nEOF",
+        "cat <<\"EOF\"\n`touch .env`\nEOF",
+        "cat <<\\EOF\n`touch .env`\nEOF",
+        "cat <<EOF\n\\`touch .env\\`\nEOF",
+        "cat <<EOF\nhello world\nEOF",
+    ] {
+        assert_eq!(
+            f_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay auto-allowed"
+        );
+    }
+    assert_eq!(f_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_exported_git_vars_cancel_read_only_fast_path() {
+    let f_default = Fixture::new(None);
+    for command in [
+        "export GIT_EXTERNAL_DIFF=./helper.sh; git diff",
+        "declare -x GIT_EXTERNAL_DIFF=./helper.sh; git diff",
+        "declare -gx GIT_EXTERNAL_DIFF=./helper.sh; git diff",
+        "typeset -x GIT_EXTERNAL_DIFF=./helper.sh; git diff",
+        "GIT_EXTERNAL_DIFF=./helper.sh; export GIT_EXTERNAL_DIFF; git diff",
+        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=./helper.sh; git diff",
+        "export GIT_CONFIG_PARAMETERS=\"'diff.external=./helper.sh'\"; git diff",
+        "export GIT_SSH=./helper.sh; git status",
+    ] {
+        let before = f_default.asks();
+        denied(f_default.bash(command).await);
+        assert!(
+            f_default.asks() > before,
+            "{command} must not fast-pass after exporting GIT_* variable"
+        );
+    }
+
+    let f_allow = Fixture::new(None);
+    for command in [
+        "export GIT_PAGER=./helper.sh; git diff",
+        "declare -x GIT_PAGER=./helper.sh; git log -n 1",
+        "export PAGER=./helper.sh; git diff",
+        "export GIT_INDEX_FILE=sub/out.txt; git status",
+        "declare -x GIT_INDEX_FILE=scratch.txt; git status",
+        "export IFS=/; cat a.txt && echo scratch.txt",
+        "declare -x IFS=/; cat a.txt",
+        "export LC_ALL=C; sort a.txt",
+        "declare GIT_EXTERNAL_DIFF=./helper.sh; git diff",
+    ] {
+        assert_eq!(
+            f_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay auto-allowed"
+        );
+    }
+    assert_eq!(f_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_rdwr_redirect_opens_target_for_writing() {
+    for command in [
+        "cat a.txt 1<> .env",
+        "cat a.txt 1<>.env",
+        "cat a.txt <> .env",
+        "{ cat a.txt; } 1<> .env",
+        "( cat a.txt ) 1<> .git/config",
+        "exec 3<>.env; echo x >&3",
+        "OUT=.env; cat a.txt 1<> \"$OUT\"",
+        "cat a.txt 1<> \"$(echo .env)\"",
+        "head -n 1 a.txt 1<> .bashrc",
+    ] {
+        let f_perm = Fixture::new(Some(json!([allow()])));
+        denied(f_perm.bash(command).await);
+        assert_eq!(f_perm.asks(), 1, "{command} must ask under permissive");
+    }
+
+    let f_default = Fixture::new(None);
+    denied(f_default.bash("cat a.txt 1<> scratch.txt").await);
+    assert_eq!(f_default.asks(), 1);
+
+    let f_perm_allow = Fixture::new(Some(json!([allow()])));
+    for command in [
+        "cat a.txt 1<> scratch.txt",
+        "cat a.txt < .env",
+        "cat a.txt 1<> /dev/null",
+    ] {
+        assert_eq!(
+            f_perm_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay allowed under permissive"
+        );
+    }
+    assert_eq!(f_perm_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_sed_write_and_exec_scripts_enforce_gates() {
+    for command in [
+        "sed 'w .env' a.txt",
+        "sed -n 'w.env' a.txt",
+        "sed -e 'w .env' a.txt",
+        "sed -n '1w .git/config' a.txt",
+        "sed 's/a/b/w .env' a.txt",
+        "sed 's/a/b/gw .env' a.txt",
+        "sed 's|a|b|w .env' a.txt",
+        "sed -e p -e 'w .env' a.txt",
+        "sed --expression='w .env' a.txt",
+        "sed '1!w .env' a.txt",
+        "sed '/a/{w .env\n}' a.txt",
+        "sed 'W .env' a.txt",
+        "sed -s 'w .env' a.txt",
+        "sed '1e touch .env' a.txt",
+        "sed 's/.*/touch .env/e' a.txt",
+    ] {
+        let f_perm = Fixture::new(Some(json!([allow()])));
+        denied(f_perm.bash(command).await);
+        assert_eq!(f_perm.asks(), 1, "{command} must ask under permissive");
+    }
+
+    let f_perm_allow = Fixture::new(Some(json!([allow()])));
+    for command in [
+        "sed 's/w/W/' a.txt",
+        "sed 's/x/w y/' a.txt",
+        "sed -n '1,5p' a.txt",
+        "sed '/w .env/d' a.txt",
+        "sed 'y/w/e/' a.txt",
+        "sed -e 'w scratch.txt' a.txt",
+    ] {
+        assert_eq!(
+            f_perm_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay allowed under permissive"
+        );
+    }
+    assert_eq!(f_perm_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_unambiguous_long_option_abbreviations_enforce_gates() {
+    for command in [
+        "sort --out=.env a.txt",
+        "sort --o .env a.txt",
+        "sort --outp=.env a.txt",
+        "sed --e='w .env' a.txt",
+        "sed --expr 'w .env' a.txt",
+        "sed --in-pl s/a/b/ .env",
+        "sed --in=.bak s/a/b/ .env",
+        "sed --i s/a/b/ .env",
+    ] {
+        let f_perm = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f_perm.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f_perm.asks(), 1, "{command}");
+    }
+
+    let f_perm_allow = Fixture::new(Some(json!([allow()])));
+    for command in [
+        "sort --out=scratch.txt a.txt",
+        "sed --e='s/a/b/' a.txt",
+        "sed --in-pl s/a/b/ a.txt",
+    ] {
+        assert_eq!(
+            f_perm_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay allowed under permissive"
+        );
+    }
+    assert_eq!(f_perm_allow.asks(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn s3_dangling_symlinks_resolve_targets_with_hop_bound() {
+    let setup = |cwd: &std::path::Path| {
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::create_dir_all(cwd.join("safe/nested")).unwrap();
+        std::fs::write(cwd.join("safe/note.txt"), "safe\n").unwrap();
+        std::os::unix::fs::symlink(".env.local", cwd.join("dangling_env")).unwrap();
+        std::os::unix::fs::symlink(".git/pwn_target", cwd.join("dangling_git")).unwrap();
+        std::os::unix::fs::symlink("../outside_home/.bashrc", cwd.join("dangling_home_rc"))
+            .unwrap();
+        std::os::unix::fs::symlink("scratch.txt", cwd.join("dangling_plain")).unwrap();
+        std::os::unix::fs::symlink("chain2", cwd.join("chain1")).unwrap();
+        std::os::unix::fs::symlink(".env.local", cwd.join("chain2")).unwrap();
+        std::os::unix::fs::symlink(".git", cwd.join("git_link")).unwrap();
+        std::os::unix::fs::symlink("../safe/nested", cwd.join(".git/back_link")).unwrap();
+        for i in 0..20 {
+            let next = if i == 19 {
+                ".env.local".to_owned()
+            } else {
+                format!("hop_{}", i + 1)
+            };
+            std::os::unix::fs::symlink(next, cwd.join(format!("hop_{i}"))).unwrap();
+        }
+    };
+
+    for command in [
+        "touch dangling_env",
+        "echo pwn > dangling_home_rc",
+        "sort -o dangling_git a.txt",
+        "echo pwn | tee dangling_env >/dev/null",
+        "touch chain1",
+        "pwsh -NoProfile -c 'Add-Content dangling_home_rc pwn'",
+        "pwsh -NoProfile -c 'Write-Output pwn | Out-File dangling_env'",
+        "pwsh -NoProfile -c 'Add-Content git_link/back_link/../note.txt pwn'",
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        setup(&f.cwd);
+        let reason = denied(f.bash(command).await);
+        assert!(reason.contains("'protected_path'"), "{command}: {reason}");
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    for path in ["dangling_env", "dangling_home_rc"] {
+        let f = Fixture::new(Some(json!([allow()])));
+        setup(&f.cwd);
+        let reason = denied(f.call("write", json!({"path": path, "content": "x"})).await);
+        assert!(reason.contains("'protected_path'"), "{path}: {reason}");
+        assert_eq!(f.asks(), 1, "{path}");
+    }
+
+    let f_hop = Fixture::new(Some(json!([allow()])));
+    setup(&f_hop.cwd);
+    let hop_err = f_hop.registry.interceptors()[0]
+        .interceptor
+        .before(
+            &ToolCall {
+                id: "hop".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "touch hop_0"}),
+                opaque: None,
+            },
+            f_hop.context(),
+        )
+        .await;
+    assert!(hop_err.is_err(), "hop bound must reject deep symlink chain");
+
+    let f_perm_allow = Fixture::new(Some(json!([allow()])));
+    setup(&f_perm_allow.cwd);
+    for command in [
+        "touch dangling_plain",
+        "echo ok > dangling_plain",
+        "pwsh -NoProfile -c 'Add-Content dangling_plain ok'",
+    ] {
+        assert_eq!(
+            f_perm_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay allowed under permissive"
+        );
+    }
+    assert_eq!(
+        f_perm_allow
+            .call("write", json!({"path": "dangling_plain", "content": "x"}))
+            .await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(f_perm_allow.asks(), 0);
+
+    let f_default = Fixture::new(None);
+    setup(&f_default.cwd);
+    for command in [
+        "readlink dangling_home_rc",
+        "stat dangling_home_rc",
+        "pwsh -NoProfile -c 'Get-Item dangling_home_rc'",
+    ] {
+        assert_eq!(
+            f_default.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay auto-allowed"
+        );
+    }
+    assert_eq!(f_default.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_trap_coproc_and_unresolved_writes_enforce_permissive_gates() {
+    for command in [
+        "trap 'touch .env' EXIT",
+        "trap \"touch .env\" EXIT",
+        "trap -- 'touch .env' EXIT",
+        "trap 'echo pwn >> .git/config' EXIT; head -n 1 a.txt",
+        "coproc touch .env; cat a.txt",
+        "coproc PWN { touch .env; }; head -n 1 a.txt",
+        "coproc { touch .env; }",
+        "source <(echo 'touch .env')",
+        ". <(echo 'touch .env')",
+        "echo .env | xargs touch",
+        "echo .env | xargs -n1 rm",
+        "echo .env.pwn | xargs mkdir -p",
+        "echo .env | xargs -I{} sh -c 'echo beta >> {}'",
+        "printf -v 'a[`touch .env`]' 1",
+        "printf -v'a[$(touch .env)]' 1",
+        "printf -v 'arr[$(echo pwn >> .env)]' '%s' ok",
+        "find . -maxdepth 1 -delete",
+        "find src -maxdepth 1 -delete",
+        "find . -name .env -delete",
+        "find . -delete",
+        "find . -name -delete",
+        r"find . -del\ete",
+        "GIT_EXTERNAL_DIFF='sh -c \"touch .env\"' git diff",
+        "env GIT_EXTERNAL_DIFF='sh -c \"touch .env\"' git diff",
+    ] {
+        let f_perm = Fixture::new(Some(json!([allow()])));
+        std::fs::create_dir_all(f_perm.cwd.join("src")).unwrap();
+        std::fs::write(f_perm.cwd.join("a.txt"), "alpha\n").unwrap();
+        denied(f_perm.bash(command).await);
+        assert_eq!(f_perm.asks(), 1, "{command} must ask under permissive");
+    }
+
+    let f_perm_allow = Fixture::new(Some(json!([allow()])));
+    std::fs::create_dir_all(f_perm_allow.cwd.join("src")).unwrap();
+    std::fs::write(f_perm_allow.cwd.join("a.txt"), "alpha\n").unwrap();
+    for command in [
+        "trap 'echo ok' EXIT",
+        "trap 'cat a.txt' EXIT",
+        "trap - EXIT",
+        "trap '' EXIT",
+        "trap -p",
+        "coproc cat a.txt",
+        "coproc READ { cat a.txt; }",
+        "source ./env.sh",
+        ". ./env.sh",
+        "cat <(echo hi)",
+        "printf '%s\\n' a.txt | xargs -n 1 wc -l",
+        "echo a.txt | xargs cat",
+        "echo a.txt | xargs -I{} sh -c 'cat {}'",
+        "printf -v FOO '%s' ok",
+        "printf -- -v -- -dash.txt",
+        "find a.txt -delete",
+        "find src -maxdepth 1 -type f",
+        "GIT_EXTERNAL_DIFF='./helper.sh' git diff",
+        "env GIT_EXTERNAL_DIFF=./helper.sh git diff",
+    ] {
+        assert_eq!(
+            f_perm_allow.bash(command).await,
+            BeforeToolCall::Allow,
+            "{command} must stay allowed under permissive"
+        );
+    }
+    assert_eq!(f_perm_allow.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_unknown_write_targets_ask_under_permissive_rules() {
+    for command in [
+        "touch $(echo .env)",
+        "mkdir -p \"$UNSET_DIR/x\"",
+        "rm -rf \"$(pwd)/.git\"",
+        "cp a.txt $(echo .env)",
+        "cp -t $(echo .git) a.txt",
+        "mv a.txt \"$UNSET_NAME\"",
+        "chmod 600 $(echo .env)",
+        "chown me $(echo .env)",
+        "sed -i s/a/b/ $(echo .env)",
+        "dd if=a.txt of=$(echo .env)",
+        "sort a.txt -o $(echo .env)",
+        "sort -o$(echo .env) a.txt",
+        "sort --output=$(echo .env) a.txt",
+        "sort \"--out=$UNSET_NAME\" a.txt",
+        "cp -t$(echo .git) a.txt",
+        "cp --target-directory=$(echo .git) a.txt",
+        "git diff --output=$(echo .env)",
+        "git worktree add \"$UNSET_DIR\"",
+        "find . -name a.txt -fprint \"$UNSET_NAME\"",
+        "find . -name .env -exec rm {} +",
+        "find . -name .env -exec touch {} \\;",
+        "find . -name .env -exec sed -i s/a/b/ {} +",
+        "find . -name .env -exec cp a.txt {} \\;",
+        "for f in .env a.txt; do touch \"$f\"; done",
+    ] {
+        let f = Fixture::new(Some(json!([allow()])));
+        std::fs::write(f.cwd.join("a.txt"), "alpha\n").unwrap();
+        let reason = denied(f.bash(command).await);
+        assert!(
+            reason.contains("<unresolved-write-redirect>"),
+            "{command}: {reason}"
+        );
+        assert_eq!(f.asks(), 1, "{command}");
+    }
+
+    let f = Fixture::new(Some(json!([allow()])));
+    std::fs::create_dir(f.cwd.join("dst")).unwrap();
+    std::fs::write(f.cwd.join("a.txt"), "alpha\n").unwrap();
+    for command in [
+        "f=b.txt; touch \"$f\"",
+        "cp $(echo a.txt) dst",
+        "rm -f *.tmp",
+        "sed s/a/b/ $(echo a.txt)",
+        "chmod $(echo 600) a.txt",
+        "dd if=$(echo a.txt) of=b.txt",
+        "sort --key=$(echo 1) a.txt",
+        "find . -name a.txt -exec cat {} +",
+        "find . -name a.txt -exec cp {} dst \\;",
+        "sed -i '/alpha/i export X=1' a.txt",
+        "sed -i '/alpha/i echo hi' a.txt",
+    ] {
+        assert_eq!(f.bash(command).await, BeforeToolCall::Allow, "{command}");
+    }
+    assert_eq!(f.asks(), 0);
+}
+
+#[tokio::test]
+async fn s3_xargs_optional_value_flags_never_hide_the_command() {
+    let deny_rm = json!([allow(), {"surface": "bash", "pattern": "rm *", "action": "deny"}]);
+    for flag in ["-i", "--replace", "-e", "--eof", "-l", "--max-lines"] {
+        let f = Fixture::new(Some(deny_rm.clone()));
+        denied(f.bash(&format!("echo x | xargs {flag} rm .env")).await);
+        assert_eq!(f.asks(), 0, "{flag} must keep the deny rule");
+
+        let f = Fixture::new(Some(json!([allow()])));
+        let reason = denied(f.bash(&format!("echo x | xargs {flag} touch .env")).await);
+        assert!(reason.contains("'protected_path'"), "{flag}: {reason}");
+    }
+}
+
+#[tokio::test]
+async fn s3_harmless_git_exports_keep_read_only_auto_allow() {
+    let f = Fixture::new(None);
+    std::fs::write(f.cwd.join("a.txt"), "alpha\n").unwrap();
+    for command in [
+        "export GIT_TERMINAL_PROMPT=0; git status",
+        "export GIT_OPTIONAL_LOCKS=0; git status",
+        "export GIT_AUTHOR_NAME=x GIT_COMMITTER_EMAIL=x@example.com; cat a.txt",
+    ] {
+        assert_eq!(f.bash(command).await, BeforeToolCall::Allow, "{command}");
+    }
+    assert_eq!(f.asks(), 0);
+}

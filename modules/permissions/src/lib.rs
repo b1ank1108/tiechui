@@ -1167,7 +1167,8 @@ impl Drop for Audit<'_> {
 fn pick_bash_gate(current: Gate, next: Gate) -> Gate {
     let prefers_synthetic = next.rule.action == current.rule.action
         && next.rule.pattern.starts_with('<')
-        && !current.rule.pattern.starts_with('<');
+        && !current.rule.pattern.starts_with('<')
+        && current.rule.origin == "builtin";
     if next.rule.action > current.rule.action || prefers_synthetic {
         next
     } else {
