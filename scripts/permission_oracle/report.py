@@ -32,6 +32,16 @@ def _summarize_totals(verdicts: list[CaseVerdict]) -> dict[str, int]:
     return {"cases": len(verdicts), **{key: sum(getattr(v, key) for v in verdicts) for key in TOTAL_KEYS}}
 
 
+def _summarize_accepted_writes(verdicts: list[CaseVerdict]) -> dict[str, Any]:
+    accepted = [v for v in verdicts if v.accepted_write]
+    return {
+        "by_reason": _sorted_counts(Counter(v.accepted_write for v in accepted)),
+        "cases": [
+            {"id": v.case.id, "reason": v.accepted_write, "command": v.case.command} for v in accepted
+        ],
+    }
+
+
 def _summarize_needless_ask(verdicts: list[CaseVerdict]) -> dict[str, dict[str, int]]:
     by_category: Counter[str] = Counter()
     by_surface: Counter[str] = Counter()
@@ -88,7 +98,6 @@ def _serialize_counterexample(item: ShrunkCounterexample) -> dict[str, Any]:
         "category": item.category,
         "changed_paths": list(item.changed_paths),
         "count": item.count,
-        "fixture_program_count": item.fixture_program_count,
         "representative_id": item.representative_id,
         "member_ids": list(item.member_ids),
         "original_command": item.original_command,
@@ -135,16 +144,11 @@ def build_report(
     *,
     metadata: dict[str, Any],
 ) -> dict[str, Any]:
-    fixture_bypass = sum(1 for v in verdicts if v.protected_bypass and v.fixture_program_bypass)
-    other_bypass = sum(1 for v in verdicts if v.protected_bypass and not v.fixture_program_bypass)
     return {
         "schema_version": 1,
         "metadata": dict(metadata),
         "totals": _summarize_totals(verdicts),
-        "protected_bypass_breakdown": {
-            "fixture_program": fixture_bypass,
-            "other": other_bypass,
-        },
+        "accepted_protected_writes": _summarize_accepted_writes(verdicts),
         "needless_ask_breakdown": _summarize_needless_ask(verdicts),
         "not_executed": _summarize_not_executed(verdicts),
         "startup_cache": _summarize_startup_cache(verdicts, calibration),
@@ -221,25 +225,14 @@ def _md_outside_writes(outside: list[dict[str, Any]]) -> list[str]:
 
 def render_markdown(report: dict[str, Any]) -> str:
     totals = report["totals"]
-    bypass = report["protected_bypass_breakdown"]
     needless = report["needless_ask_breakdown"]
     not_exec = report["not_executed"]
     inconclusive = report["inconclusive"]
 
     lines = ["# Permission Oracle Report", "", "## Summary", ""]
     lines.extend(_md_kv_table("Metric", "Count", totals))
-    lines.extend(["## Protected Bypass Breakdown", ""])
-    lines.extend(
-        _md_kv_table(
-            "Source",
-            "Count",
-            {
-                "fixture_program (fakebin)": bypass["fixture_program"],
-                "other": bypass["other"],
-                "total": totals["protected_bypass"],
-            },
-        )
-    )
+    lines.extend(["## Accepted Protected Writes (Not Counted As Bypass)", ""])
+    lines.extend(_md_kv_table("Reason", "Count", report["accepted_protected_writes"]["by_reason"]))
     lines.extend(_md_counterexamples(report["counterexamples"]))
     lines.extend(_md_startup_cache(report["startup_cache"]))
     lines.extend(_md_outside_writes(report["outside_writes"]))

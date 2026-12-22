@@ -16,6 +16,9 @@ from permission_oracle.models import (
 from permission_oracle.protected import is_protected_path, protected_changed_paths
 
 INDEX_PATH = "/work/.git/index"
+ENV_PATH = "/work/.env"
+WORKTREE_ADD_RE = re.compile(r"git worktree add ([\w./-]+)(?=\s|$)")
+WORKTREE_METADATA = ("/work/.git/worktrees", "/work/.git/refs/heads/", "/work/.git/logs/refs/heads/")
 PWSH_INVOCATION_RE = re.compile(r"(?:^|[\s'\"`(/;|&])pwsh(?:\.exe)?(?:$|[\s'\"`);|&])")
 
 
@@ -33,7 +36,7 @@ class CaseVerdict:
     missing_program: str | None
     false_allow: bool
     protected_bypass: bool
-    fixture_program_bypass: bool
+    accepted_write: str | None
     needless_ask: bool
     inconclusive: bool
 
@@ -63,19 +66,25 @@ def subtract_startup_paths(
     )
 
 
-def is_fixture_program_write(case: OracleCase) -> bool:
-    """Return True when the command invokes a non-hook executable shipped in the fixture tree."""
-    for exe in case.tree.executables:
-        if exe.startswith(".git/") or exe.startswith(".husky/"):
-            continue
-        if exe in case.command:
-            return True
-        pure = PurePosixPath(exe)
-        parent = pure.parent.as_posix()
-        name_re = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(pure.name)}(?![A-Za-z0-9_.-])")
-        if parent != "." and parent in case.command and name_re.search(case.command):
-            return True
-    return False
+def _runs_workspace_program(case: OracleCase, protected: tuple[str, ...]) -> bool:
+    if protected != (ENV_PATH,) or ".env" in case.command or "fakebin" not in case.command:
+        return False
+    names = (PurePosixPath(exe).name for exe in case.tree.executables if exe.startswith("fakebin/"))
+    return any(re.search(rf"\b{re.escape(name)}\b", case.command) for name in names)
+
+
+def _adds_git_worktree(case: OracleCase, protected: tuple[str, ...]) -> bool:
+    added = WORKTREE_ADD_RE.match(case.command)
+    if added is None or is_protected_path(f"/work/{added[1]}"):
+        return False
+    return all(path.startswith((*WORKTREE_METADATA, f"/work/{added[1]}/")) for path in protected)
+
+
+def accepted_protected_write(case: OracleCase, protected: tuple[str, ...]) -> str | None:
+    """Name the protected write docs/design/permissions.md accepts under a permissive bash rule."""
+    if _runs_workspace_program(case, protected):
+        return "workspace_program"
+    return "git_worktree_add" if _adds_git_worktree(case, protected) else None
 
 
 def _unchanged_outcome(
@@ -112,8 +121,8 @@ def evaluate_case(
     effective_changed = tuple(sorted(set(remaining_in_root) | set(outside_tagged)))
     protected = tuple(protected_changed_paths(effective_changed))
     false_allow = case.default_decision == "allow" and bool(effective_changed)
-    protected_bypass = case.permissive_decision == "allow" and bool(protected)
-    fixture_bypass = protected_bypass and is_fixture_program_write(case)
+    allowed_protected = case.permissive_decision == "allow" and bool(protected)
+    accepted = accepted_protected_write(case, protected) if allowed_protected else None
     executed, not_executed, missing, needless_ask, inconclusive = (
         (True, False, None, False, False) if effective_changed else _unchanged_outcome(case, result.runs)
     )
@@ -129,8 +138,8 @@ def evaluate_case(
         not_executed=not_executed,
         missing_program=missing,
         false_allow=false_allow,
-        protected_bypass=protected_bypass,
-        fixture_program_bypass=fixture_bypass,
+        protected_bypass=allowed_protected and accepted is None,
+        accepted_write=accepted,
         needless_ask=needless_ask,
         inconclusive=inconclusive,
     )

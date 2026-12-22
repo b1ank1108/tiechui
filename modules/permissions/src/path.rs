@@ -35,6 +35,8 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     push_normalized(PathBuf::new(), path.components())
 }
 
+const MAX_SYMLINK_HOPS: usize = 16;
+
 fn is_missing_path(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -42,12 +44,65 @@ fn is_missing_path(error: &std::io::Error) -> bool {
     )
 }
 
-fn resolve_missing_tail(path: &Path, initial: std::io::Error) -> Result<PathBuf, ToolError> {
+fn is_not_symlink(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn expand_symlink_target(base: &Path, target: PathBuf, rest: &[Component<'_>]) -> PathBuf {
+    let mut next = if target.is_absolute() {
+        target
+    } else {
+        base.join(target)
+    };
+    next.extend(rest);
+    next
+}
+
+fn follow_dangling_head(
+    base: &Path,
+    tail: &[Component<'_>],
+    hops: usize,
+) -> Result<Option<PathBuf>, ToolError> {
+    let Some(Component::Normal(head)) = tail.first() else {
+        return Ok(None);
+    };
+    match std::fs::read_link(base.join(head)) {
+        Ok(target) if !target.as_os_str().is_empty() => {
+            if hops >= MAX_SYMLINK_HOPS {
+                return Err(ToolError("Too many levels of symbolic links".into()));
+            }
+            let next = expand_symlink_target(base, target, &tail[1..]);
+            Ok(Some(canonical_inner(&next, true, hops + 1)?))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if is_not_symlink(&error) => Ok(None),
+        Err(error) => Err(ToolError(error.to_string())),
+    }
+}
+
+fn resolve_missing_tail(
+    path: &Path,
+    initial: std::io::Error,
+    follow_dangling: bool,
+    hops: usize,
+) -> Result<PathBuf, ToolError> {
     let parts: Vec<Component<'_>> = path.components().collect();
     for split in (1..parts.len()).rev() {
         let prefix: PathBuf = parts[..split].iter().collect();
         match prefix.canonicalize() {
-            Ok(base) => return Ok(push_normalized(base, parts[split..].iter().copied())),
+            Ok(base) => {
+                if follow_dangling
+                    && let Some(resolved) = follow_dangling_head(&base, &parts[split..], hops)?
+                {
+                    return Ok(resolved);
+                }
+                return Ok(push_normalized(base, parts[split..].iter().copied()));
+            }
             Err(error) if is_missing_path(&error) => {}
             Err(error) => return Err(ToolError(error.to_string())),
         }
@@ -55,12 +110,43 @@ fn resolve_missing_tail(path: &Path, initial: std::io::Error) -> Result<PathBuf,
     Err(ToolError(initial.to_string()))
 }
 
-pub(crate) fn canonical(path: &Path) -> Result<PathBuf, ToolError> {
+fn canonical_inner(path: &Path, follow_dangling: bool, hops: usize) -> Result<PathBuf, ToolError> {
     match path.canonicalize() {
         Ok(resolved) => Ok(resolved),
-        Err(error) if is_missing_path(&error) => resolve_missing_tail(path, error),
+        Err(error) if is_missing_path(&error) => {
+            resolve_missing_tail(path, error, follow_dangling, hops)
+        }
         Err(error) => Err(ToolError(error.to_string())),
     }
+}
+
+pub(crate) fn canonical(path: &Path) -> Result<PathBuf, ToolError> {
+    canonical_inner(path, false, 0)
+}
+
+fn canonical_for_access(path: &Path, direction: &str) -> Result<PathBuf, ToolError> {
+    canonical_inner(path, direction != "read", 0)
+}
+
+fn resolve_canonical_pair(
+    joined: &Path,
+    lexical: &Path,
+    tool_primary_lexical: bool,
+    direction: &str,
+) -> Result<(PathBuf, Option<PathBuf>), ToolError> {
+    let (first, second) = if tool_primary_lexical {
+        (lexical, joined)
+    } else {
+        (joined, lexical)
+    };
+    let primary = canonical_for_access(first, direction)?;
+    let alt = if joined != lexical {
+        let resolved = canonical_for_access(second, direction)?;
+        (resolved != primary).then_some(resolved)
+    } else {
+        None
+    };
+    Ok((primary, alt))
 }
 
 fn normalize_whitespace(text: &str) -> String {
@@ -232,23 +318,13 @@ impl Access {
         }
         let joined = cwd.join(&spelling);
         let mut lexical = normalize(&joined);
-        let (canonical, alt_canonical) = if tool.is_some() {
-            if tool == Some("read")
-                && let Some(path) = resolve_read_variant(&lexical)
-            {
-                lexical = path;
-            }
-            let primary = canonical(&lexical)?;
-            let alt = if joined != lexical {
-                let resolved = canonical(&joined)?;
-                (resolved != primary).then_some(resolved)
-            } else {
-                None
-            };
-            (primary, alt)
-        } else {
-            (canonical(&joined)?, None)
-        };
+        if tool == Some("read")
+            && let Some(path) = resolve_read_variant(&lexical)
+        {
+            lexical = path;
+        }
+        let (canonical, alt_canonical) =
+            resolve_canonical_pair(&joined, &lexical, tool.is_some(), direction)?;
         let (values, conservative_values) = collect_values(
             &lexical,
             &canonical,

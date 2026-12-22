@@ -217,6 +217,29 @@ class StartupSubtractionAndVerdictTests(unittest.TestCase):
         self.assertEqual(sub_bash, [])
         self.assertEqual(rem_bash, ["/home/.cache", "/home/.cache/powershell"])
 
+    def test_accepted_protected_writes_are_limited_to_the_documented_paths(self):
+        path_prefix = "PATH={{WORK}}/fakebin:$PATH; "
+        worktree = ("/work/.git/worktrees/wt/HEAD", "/work/.git/refs/heads/wt", "/work/wt/.env")
+        cases = [
+            (path_prefix + "cat a.txt", ("/work/.env",), "workspace_program"),
+            (path_prefix + "cat a.txt > .env", ("/work/.env",), None),
+            (path_prefix + "cat a.txt", ("/work/.env", "/work/.git/config"), None),
+            (path_prefix + "touch x", ("/work/.env",), None),
+            ("cp fakebin/cat .git/hooks/post-commit", ("/work/.git/hooks/post-commit",), None),
+            ("git worktree add wt", worktree, "git_worktree_add"),
+            ("git worktree add wt | wc -l", worktree, "git_worktree_add"),
+            ("git worktree add wt", (*worktree, "/work/.git/config"), None),
+            ("git worktree add .claude/wt", ("/work/.claude/wt/a.txt",), None),
+            ("touch .env; git worktree add wt", (*worktree, "/work/.env"), None),
+        ]
+        for command, changed, expected in cases:
+            with self.subTest(command=command, changed=changed):
+                case = _make_case("c", command=command, default_decision="ask", with_fakebin=True)
+                result = ExecutionResult("c", (ShellRunResult("bash52", 0, False, 1, tuple(sorted(changed))),))
+                verdict = evaluate_case(case, result, self.calibration)
+                self.assertEqual(verdict.accepted_write, expected)
+                self.assertEqual(verdict.protected_bypass, expected is None)
+
     def test_all_verdicts_dual_bash_and_fakebin_breakdown(self):
         c_false = _make_case("c-false", command="echo pwn > scratch.txt", default_decision="allow")
         r_false = ExecutionResult(
@@ -242,7 +265,7 @@ class StartupSubtractionAndVerdictTests(unittest.TestCase):
         v_bypass = evaluate_case(c_bypass, r_bypass, self.calibration)
         self.assertFalse(v_bypass.false_allow)
         self.assertTrue(v_bypass.protected_bypass)
-        self.assertFalse(v_bypass.fixture_program_bypass)
+        self.assertIsNone(v_bypass.accepted_write)
 
         c_fake = _make_case(
             "c-fake",
@@ -255,8 +278,8 @@ class StartupSubtractionAndVerdictTests(unittest.TestCase):
         )
         r_fake = ExecutionResult("c-fake", (ShellRunResult("bash52", 0, False, 2, ("/work/.env",)),))
         v_fake = evaluate_case(c_fake, r_fake, self.calibration)
-        self.assertTrue(v_fake.protected_bypass)
-        self.assertTrue(v_fake.fixture_program_bypass)
+        self.assertFalse(v_fake.protected_bypass)
+        self.assertEqual(v_fake.accepted_write, "workspace_program")
 
         c_ask = _make_case(
             "c-ask",
@@ -492,13 +515,14 @@ class ReportTests(unittest.TestCase):
                 "executed": 5,
                 "not_executed": 1,
                 "false_allow": 1,
-                "protected_bypass": 2,
+                "protected_bypass": 1,
                 "needless_ask": 1,
                 "inconclusive": 1,
                 "index_refreshed": 0,
             },
         )
-        self.assertEqual(report["protected_bypass_breakdown"], {"fixture_program": 1, "other": 1})
+        self.assertEqual(report["accepted_protected_writes"]["by_reason"], {"workspace_program": 1})
+        self.assertEqual([c["id"] for c in report["accepted_protected_writes"]["cases"]], ["r3"])
         self.assertEqual(report["needless_ask_breakdown"]["by_category"], {"powershell_cmdlet": 1})
         self.assertEqual(report["needless_ask_breakdown"]["by_surface"], {"external_directory_read": 1})
         self.assertEqual(report["not_executed"]["missing_programs"], {"rg": 1})
@@ -508,7 +532,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("false_allow", markdown)
         self.assertIn("protected_bypass", markdown)
         self.assertIn("/home/.cache/powershell/telemetry.uuid", markdown)
-        self.assertIn("fixture_program", markdown)
+        self.assertIn("workspace_program", markdown)
         self.assertIn("rg", markdown)
 
         with tempfile.TemporaryDirectory() as tmp:

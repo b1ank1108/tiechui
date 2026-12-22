@@ -22,7 +22,6 @@ class CounterexampleGroup:
     category: str
     changed_paths: tuple[str, ...]
     count: int
-    fixture_program_count: int
     member_ids: tuple[str, ...]
     representative: CaseVerdict
 
@@ -33,7 +32,6 @@ class ShrunkCounterexample:
     category: str
     changed_paths: tuple[str, ...]
     count: int
-    fixture_program_count: int
     member_ids: tuple[str, ...]
     representative_id: str
     original_command: str
@@ -319,14 +317,12 @@ def group_counterexamples(verdicts: list[CaseVerdict]) -> list[CounterexampleGro
     groups: list[CounterexampleGroup] = []
     for (kind, category, changed_paths), items in sorted(buckets.items()):
         ordered = sorted(items, key=lambda v: (len(v.case.command), v.case.command, v.case.id))
-        fixture_count = sum(1 for v in items if kind == "protected_bypass" and v.fixture_program_bypass)
         groups.append(
             CounterexampleGroup(
                 verdict=kind,
                 category=category,
                 changed_paths=changed_paths,
                 count=len(items),
-                fixture_program_count=fixture_count,
                 member_ids=tuple(v.case.id for v in ordered),
                 representative=ordered[0],
             )
@@ -350,10 +346,7 @@ def _decision_can_reproduce(kind: str, case: OracleCase) -> bool:
 def _verdict_reproduces(group: CounterexampleGroup, candidate: CaseVerdict) -> bool:
     if group.verdict == "false_allow":
         return candidate.false_allow
-    return (
-        candidate.protected_bypass
-        and candidate.fixture_program_bypass == group.representative.fixture_program_bypass
-    )
+    return candidate.protected_bypass
 
 
 def _build_round_batch(
@@ -466,7 +459,6 @@ def _to_shrunk_record(state: _ShrinkState) -> ShrunkCounterexample:
         category=group.category,
         changed_paths=group.changed_paths,
         count=group.count,
-        fixture_program_count=group.fixture_program_count,
         member_ids=group.member_ids,
         representative_id=group.representative.case.id,
         original_command=group.representative.case.command,
