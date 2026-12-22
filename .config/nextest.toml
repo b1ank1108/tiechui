@@ -1,4 +1,17 @@
-# Only the Windows CI job selects this profile; local runs and the Unix jobs keep nextest's defaults.
+[test-groups.macos-pasteboard]
+max-threads = 1
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = '''
+  package(tiechui-tui) & (
+    test(=paste::tests::macos_jxa_probe_collects_multiple_pasteboard_file_urls) |
+    test(=paste::tests::macos_jxa_probe_handles_png_tiff_file_url_fallback_and_lone_surrogates)
+  )
+'''
+test-group = "macos-pasteboard"
+
+# Only the Windows CI job selects this profile; local runs and the Unix jobs use [profile.default].
 [profile.ci]
 # A retried pass is still reported as flaky, so one runner stall does not hide or fail the run.
 retries = 1
