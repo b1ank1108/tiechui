@@ -211,43 +211,51 @@ fn decode_disk_file(bytes: &[u8]) -> Result<ProjectTasksDiskFile, String> {
         (None, None) => return Err("任务文件缺少有效的 scope 或 project_path".into()),
     };
     let project_path = scope.project_path().map(str::to_owned);
-    let mut tasks = Vec::with_capacity(raw.tasks.len());
-    for raw_task in raw.tasks {
-        let task_scope = match (raw_task.scope, raw_task.project_path) {
-            (Some(s), _) => validate_disk_scope(&s)?,
-            (None, Some(p)) if !p.trim().is_empty() => {
-                validate_disk_scope(&TaskScope::Project { project_path: p })?
-            }
-            _ => scope.clone(),
-        };
-        let task_project_path = task_scope.project_path().map(str::to_owned);
-        tasks.push(ProjectTask {
-            id: raw_task.id,
-            number: raw_task.number,
-            scope: task_scope,
-            project_path: task_project_path,
-            order: raw_task.order,
-            title: raw_task.title,
-            description: raw_task.description,
-            status: raw_task.status,
-            priority: raw_task.priority,
-            labels: raw_task.labels,
-            steps: raw_task.steps,
-            linked_sessions: raw_task.linked_sessions,
-            group_origin: raw_task.group_origin,
-            created_by: raw_task.created_by,
-            source: raw_task.source,
-            external_ref: raw_task.external_ref,
-            created_at: raw_task.created_at,
-            updated_at: raw_task.updated_at,
-        });
-    }
+    let tasks = raw
+        .tasks
+        .into_iter()
+        .map(|raw_task| decode_disk_task(raw_task, &scope))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ProjectTasksDiskFile {
         format_version: raw.format_version,
         scope,
         project_path,
         next_number: raw.next_number,
         tasks,
+    })
+}
+
+fn decode_disk_task(
+    raw_task: RawProjectTask,
+    default_scope: &TaskScope,
+) -> Result<ProjectTask, String> {
+    let task_scope = match (raw_task.scope, raw_task.project_path) {
+        (Some(s), _) => validate_disk_scope(&s)?,
+        (None, Some(p)) if !p.trim().is_empty() => {
+            validate_disk_scope(&TaskScope::Project { project_path: p })?
+        }
+        _ => default_scope.clone(),
+    };
+    let task_project_path = task_scope.project_path().map(str::to_owned);
+    Ok(ProjectTask {
+        id: raw_task.id,
+        number: raw_task.number,
+        scope: task_scope,
+        project_path: task_project_path,
+        order: raw_task.order,
+        title: raw_task.title,
+        description: raw_task.description,
+        status: raw_task.status,
+        priority: raw_task.priority,
+        labels: raw_task.labels,
+        steps: raw_task.steps,
+        linked_sessions: raw_task.linked_sessions,
+        group_origin: raw_task.group_origin,
+        created_by: raw_task.created_by,
+        source: raw_task.source,
+        external_ref: raw_task.external_ref,
+        created_at: raw_task.created_at,
+        updated_at: raw_task.updated_at,
     })
 }
 
@@ -571,48 +579,32 @@ impl ProjectTaskStore {
 
     pub fn list(&self, params: &ProjectTaskListParams) -> ProjectTaskResult<Vec<ProjectTask>> {
         self.ensure_migrated();
-        if params.scope.is_none()
-            && params.scopes.is_none()
-            && params.project_path.is_none()
-            && params.project_paths.is_none()
-        {
+        let Some(raw_scopes) = collect_raw_list_scopes(params) else {
             return self.list_all_scopes();
-        }
-        let mut raw_scopes: Vec<TaskScope> = Vec::new();
-        if let Some(single) = &params.scope {
-            raw_scopes.push(single.clone());
-        }
-        if let Some(many) = &params.scopes {
-            raw_scopes.extend(many.iter().cloned());
-        }
-        if let Some(single_path) = &params.project_path {
-            raw_scopes.push(TaskScope::Project {
-                project_path: single_path.clone(),
-            });
-        }
-        if let Some(many_paths) = &params.project_paths {
-            raw_scopes.extend(
-                many_paths
-                    .iter()
-                    .cloned()
-                    .map(|project_path| TaskScope::Project { project_path }),
-            );
-        }
-        let mut seen = HashSet::new();
-        let mut canonical_scopes = Vec::with_capacity(raw_scopes.len());
-        for raw in &raw_scopes {
-            let canonical = self.normalize_scope(raw)?;
-            let key = scope_storage_key(&canonical);
-            if seen.insert(key) {
-                canonical_scopes.push(canonical);
-            }
-        }
+        };
+        let canonical_scopes = self.dedup_canonical_scopes(&raw_scopes)?;
         let mut combined = Vec::new();
         for canonical in &canonical_scopes {
             combined.extend(self.read_scope_tasks_by_canonical(canonical)?);
         }
         sort_tasks(&mut combined);
         Ok(combined)
+    }
+
+    fn dedup_canonical_scopes(
+        &self,
+        raw_scopes: &[TaskScope],
+    ) -> ProjectTaskResult<Vec<TaskScope>> {
+        let mut seen = HashSet::new();
+        let mut canonical_scopes = Vec::with_capacity(raw_scopes.len());
+        for raw in raw_scopes {
+            let canonical = self.normalize_scope(raw)?;
+            let key = scope_storage_key(&canonical);
+            if seen.insert(key) {
+                canonical_scopes.push(canonical);
+            }
+        }
+        Ok(canonical_scopes)
     }
 
     pub fn list_scope(
@@ -739,26 +731,16 @@ impl ProjectTaskStore {
             if let Some(next_status) = patch.status
                 && next_status != old_status
             {
-                let next_order = next_order_for_status(&disk.tasks, next_status);
-                disk.tasks[idx].status = next_status;
-                disk.tasks[idx].order = next_order;
+                move_task_to_status(&mut disk.tasks, idx, next_status);
                 changed = true;
-                densify_status_column(&mut disk.tasks, old_status);
-                densify_status_column(&mut disk.tasks, next_status);
             }
-            if changed {
-                if let Some(task) = disk.tasks.iter_mut().find(|item| item.id == task_id) {
-                    task.updated_at = now.max(task.updated_at);
-                }
-                sort_tasks(&mut disk.tasks);
-            }
-            let updated_task = disk
-                .tasks
-                .iter()
-                .find(|item| item.id == task_id)
-                .cloned()
-                .ok_or_else(|| ProjectTaskError::internal("updated task missing after sort"))?;
-            Ok((updated_task, changed))
+            finalize_mutated_task(
+                &mut disk.tasks,
+                &task_id,
+                changed,
+                now,
+                "updated task missing after sort",
+            )
         })
     }
 
@@ -785,37 +767,11 @@ impl ProjectTaskStore {
         let root = tasks_root(&self.home)?;
         let json_path = scope_json_path(&root, &canonical);
         if !regular_file_exists(&json_path)? {
-            if lookups.is_empty() {
-                return Ok(ProjectTaskReorderResult {
-                    scope: canonical,
-                    tasks: Vec::new(),
-                    changed: false,
-                });
-            }
-            return Err(not_found_error(lookups[0]));
+            return missing_reorder_result(canonical, &lookups);
         }
         let lock_path = scope_lock_path(&root, &canonical);
         with_task_file_lock(&lock_path, || {
-            let Some(mut disk) = read_tasks_file(&json_path)? else {
-                if lookups.is_empty() {
-                    return Ok(ProjectTaskReorderResult {
-                        scope: canonical.clone(),
-                        tasks: Vec::new(),
-                        changed: false,
-                    });
-                }
-                return Err(not_found_error(lookups[0]));
-            };
-            let changed = apply_reorder(&mut disk.tasks, params.status, &lookups, now)?;
-            sort_tasks(&mut disk.tasks);
-            if changed {
-                write_tasks_file(&json_path, &disk)?;
-            }
-            Ok(ProjectTaskReorderResult {
-                scope: canonical.clone(),
-                tasks: disk.tasks,
-                changed,
-            })
+            reorder_scope_locked(&json_path, &canonical, params.status, &lookups, now)
         })
     }
 
@@ -834,21 +790,7 @@ impl ProjectTaskStore {
         }
         let lock_path = scope_lock_path(&root, &canonical);
         with_task_file_lock(&lock_path, || {
-            let mut disk = read_tasks_file(&json_path)?.ok_or_else(|| not_found_error(lookup))?;
-            let idx = find_task_index(&disk.tasks, lookup)?;
-            let removed = disk.tasks.remove(idx);
-            densify_status_column(&mut disk.tasks, removed.status);
-            sort_tasks(&mut disk.tasks);
-            write_tasks_file(&json_path, &disk)?;
-            Ok((
-                ProjectTaskDeleteResult {
-                    scope: canonical.clone(),
-                    project_path: canonical.project_path().map(str::to_owned),
-                    task_id: removed.id,
-                    number: removed.number,
-                },
-                disk.tasks,
-            ))
+            delete_task_locked(&json_path, &canonical, lookup)
         })
     }
 
@@ -880,26 +822,16 @@ impl ProjectTaskStore {
             let task_id = disk.tasks[idx].id.clone();
             let mut changed = upsert_linked_session(&mut disk.tasks[idx].linked_sessions, session);
             if advance && disk.tasks[idx].status == ProjectTaskStatus::Todo {
-                let next_order = next_order_for_status(&disk.tasks, ProjectTaskStatus::InProgress);
-                disk.tasks[idx].status = ProjectTaskStatus::InProgress;
-                disk.tasks[idx].order = next_order;
+                move_task_to_status(&mut disk.tasks, idx, ProjectTaskStatus::InProgress);
                 changed = true;
-                densify_status_column(&mut disk.tasks, ProjectTaskStatus::Todo);
-                densify_status_column(&mut disk.tasks, ProjectTaskStatus::InProgress);
             }
-            if changed {
-                if let Some(task) = disk.tasks.iter_mut().find(|item| item.id == task_id) {
-                    task.updated_at = now.max(task.updated_at);
-                }
-                sort_tasks(&mut disk.tasks);
-            }
-            let updated_task = disk
-                .tasks
-                .iter()
-                .find(|item| item.id == task_id)
-                .cloned()
-                .ok_or_else(|| ProjectTaskError::internal("linked task missing after sort"))?;
-            Ok((updated_task, changed))
+            finalize_mutated_task(
+                &mut disk.tasks,
+                &task_id,
+                changed,
+                now,
+                "linked task missing after sort",
+            )
         })
     }
 
@@ -1042,12 +974,11 @@ impl ProjectTaskStore {
         self.mutate_scope_inner(canonical, false, work)
     }
 
-    fn mutate_scope_inner(
+    fn prepare_scope_paths(
         &self,
         canonical: &TaskScope,
         create_if_missing: bool,
-        work: impl FnOnce(&mut ProjectTasksDiskFile) -> ProjectTaskResult<(ProjectTask, bool)>,
-    ) -> ProjectTaskResult<ProjectTaskMutation> {
+    ) -> ProjectTaskResult<(PathBuf, PathBuf)> {
         let root = if create_if_missing {
             ensure_tasks_root(&self.home)?
         } else {
@@ -1055,23 +986,20 @@ impl ProjectTaskStore {
         };
         let json_path = scope_json_path(&root, canonical);
         if !create_if_missing && !regular_file_exists(&json_path)? {
-            return Err(ProjectTaskError::not_found(format!(
-                "归属 {} 下不存在任务",
-                scope_display(canonical)
-            )));
+            return Err(scope_not_found_error(canonical));
         }
-        let lock_path = scope_lock_path(&root, canonical);
+        Ok((json_path, scope_lock_path(&root, canonical)))
+    }
+
+    fn mutate_scope_inner(
+        &self,
+        canonical: &TaskScope,
+        create_if_missing: bool,
+        work: impl FnOnce(&mut ProjectTasksDiskFile) -> ProjectTaskResult<(ProjectTask, bool)>,
+    ) -> ProjectTaskResult<ProjectTaskMutation> {
+        let (json_path, lock_path) = self.prepare_scope_paths(canonical, create_if_missing)?;
         with_task_file_lock(&lock_path, || {
-            let mut disk = match read_tasks_file(&json_path)? {
-                Some(disk) => disk,
-                None if create_if_missing => ProjectTasksDiskFile::empty(canonical.clone()),
-                None => {
-                    return Err(ProjectTaskError::not_found(format!(
-                        "归属 {} 下不存在任务",
-                        scope_display(canonical)
-                    )));
-                }
-            };
+            let mut disk = load_scope_for_mutation(&json_path, canonical, create_if_missing)?;
             let (task, changed) = work(&mut disk)?;
             if changed {
                 write_tasks_file(&json_path, &disk)?;
@@ -1085,6 +1013,142 @@ impl ProjectTaskStore {
             })
         })
     }
+}
+
+fn collect_raw_list_scopes(params: &ProjectTaskListParams) -> Option<Vec<TaskScope>> {
+    if params.scope.is_none()
+        && params.scopes.is_none()
+        && params.project_path.is_none()
+        && params.project_paths.is_none()
+    {
+        return None;
+    }
+    let mut raw_scopes = Vec::new();
+    if let Some(single) = &params.scope {
+        raw_scopes.push(single.clone());
+    }
+    if let Some(many) = &params.scopes {
+        raw_scopes.extend(many.iter().cloned());
+    }
+    if let Some(single_path) = &params.project_path {
+        raw_scopes.push(TaskScope::Project {
+            project_path: single_path.clone(),
+        });
+    }
+    if let Some(many_paths) = &params.project_paths {
+        raw_scopes.extend(
+            many_paths
+                .iter()
+                .cloned()
+                .map(|project_path| TaskScope::Project { project_path }),
+        );
+    }
+    Some(raw_scopes)
+}
+
+fn scope_not_found_error(canonical: &TaskScope) -> ProjectTaskError {
+    ProjectTaskError::not_found(format!("归属 {} 下不存在任务", scope_display(canonical)))
+}
+
+fn load_scope_for_mutation(
+    json_path: &Path,
+    canonical: &TaskScope,
+    create_if_missing: bool,
+) -> ProjectTaskResult<ProjectTasksDiskFile> {
+    match read_tasks_file(json_path)? {
+        Some(disk) => Ok(disk),
+        None if create_if_missing => Ok(ProjectTasksDiskFile::empty(canonical.clone())),
+        None => Err(scope_not_found_error(canonical)),
+    }
+}
+
+fn move_task_to_status(tasks: &mut [ProjectTask], idx: usize, next_status: ProjectTaskStatus) {
+    let old_status = tasks[idx].status;
+    let next_order = next_order_for_status(tasks, next_status);
+    tasks[idx].status = next_status;
+    tasks[idx].order = next_order;
+    densify_status_column(tasks, old_status);
+    densify_status_column(tasks, next_status);
+}
+
+fn finalize_mutated_task(
+    tasks: &mut [ProjectTask],
+    task_id: &str,
+    changed: bool,
+    now: u64,
+    missing_msg: &str,
+) -> ProjectTaskResult<(ProjectTask, bool)> {
+    if changed {
+        if let Some(task) = tasks.iter_mut().find(|item| item.id == task_id) {
+            task.updated_at = now.max(task.updated_at);
+        }
+        sort_tasks(tasks);
+    }
+    let updated_task = tasks
+        .iter()
+        .find(|item| item.id == task_id)
+        .cloned()
+        .ok_or_else(|| ProjectTaskError::internal(missing_msg))?;
+    Ok((updated_task, changed))
+}
+
+fn missing_reorder_result(
+    canonical: TaskScope,
+    lookups: &[ProjectTaskLookup<'_>],
+) -> ProjectTaskResult<ProjectTaskReorderResult> {
+    if lookups.is_empty() {
+        Ok(ProjectTaskReorderResult {
+            scope: canonical,
+            tasks: Vec::new(),
+            changed: false,
+        })
+    } else {
+        Err(not_found_error(lookups[0]))
+    }
+}
+
+fn reorder_scope_locked(
+    json_path: &Path,
+    canonical: &TaskScope,
+    status: ProjectTaskStatus,
+    lookups: &[ProjectTaskLookup<'_>],
+    now: u64,
+) -> ProjectTaskResult<ProjectTaskReorderResult> {
+    let Some(mut disk) = read_tasks_file(json_path)? else {
+        return missing_reorder_result(canonical.clone(), lookups);
+    };
+    let changed = apply_reorder(&mut disk.tasks, status, lookups, now)?;
+    sort_tasks(&mut disk.tasks);
+    if changed {
+        write_tasks_file(json_path, &disk)?;
+    }
+    Ok(ProjectTaskReorderResult {
+        scope: canonical.clone(),
+        tasks: disk.tasks,
+        changed,
+    })
+}
+
+fn delete_task_locked(
+    json_path: &Path,
+    canonical: &TaskScope,
+    lookup: ProjectTaskLookup<'_>,
+) -> ProjectTaskResult<(ProjectTaskDeleteResult, Vec<ProjectTask>)> {
+    let mut disk = read_tasks_file(json_path)?.ok_or_else(|| not_found_error(lookup))?;
+    let idx = find_task_index(&disk.tasks, lookup)?;
+    let removed = disk.tasks.remove(idx);
+    densify_status_column(&mut disk.tasks, removed.status);
+    sort_tasks(&mut disk.tasks);
+    write_tasks_file(json_path, &disk)?;
+    Ok((
+        ProjectTaskDeleteResult {
+            scope: canonical.clone(),
+            project_path: canonical.project_path().map(str::to_owned),
+            task_id: removed.id,
+            number: removed.number,
+        },
+        disk.tasks,
+    ))
 }
 
 fn collect_legacy_bot_dirs(bots_dir: &Path) -> ProjectTaskResult<Vec<PathBuf>> {
@@ -1333,15 +1397,12 @@ fn merge_legacy_description(item: &LegacyBotItem) -> String {
     truncate_chars(&parts.join("\n\n"), PROJECT_TASK_DESCRIPTION_MAX_CHARS)
 }
 
-fn convert_legacy_bot_item(
+fn legacy_item_scope(
     bot_id: &str,
     item: &LegacyBotItem,
-    index: usize,
-    id_counts: &mut HashMap<String, usize>,
     valid_group_ids: &HashSet<String>,
-) -> MigratedTaskSeed {
-    let id = migrated_task_id(bot_id, item, index, id_counts);
-    let (scope, group_origin) = match &item.group_origin {
+) -> (TaskScope, Option<TaskGroupOrigin>) {
+    match &item.group_origin {
         Some(origin) if valid_group_ids.contains(origin.group_id.trim()) => {
             let group_id = origin.group_id.trim().to_owned();
             let thread_id = origin
@@ -1366,15 +1427,13 @@ fn convert_legacy_bot_item(
             },
             None,
         ),
-    };
-    let trimmed_title = item.title.trim();
-    let title = if trimmed_title.is_empty() {
-        "未命名事项".to_owned()
-    } else {
-        truncate_chars(trimmed_title, PROJECT_TASK_TITLE_MAX_CHARS)
-    };
-    let description = merge_legacy_description(item);
-    let status = map_legacy_status(&item.status);
+    }
+}
+
+fn legacy_item_linked_sessions(
+    scope: &TaskScope,
+    item: &LegacyBotItem,
+) -> Vec<ProjectTaskLinkedSession> {
     let mut linked_sessions: Vec<ProjectTaskLinkedSession> = Vec::new();
     let mut push_session = |raw_sid: &str| {
         let trimmed = raw_sid.trim();
@@ -1400,6 +1459,27 @@ fn convert_legacy_bot_item(
             push_session(&link.target);
         }
     }
+    linked_sessions
+}
+
+fn convert_legacy_bot_item(
+    bot_id: &str,
+    item: &LegacyBotItem,
+    index: usize,
+    id_counts: &mut HashMap<String, usize>,
+    valid_group_ids: &HashSet<String>,
+) -> MigratedTaskSeed {
+    let id = migrated_task_id(bot_id, item, index, id_counts);
+    let (scope, group_origin) = legacy_item_scope(bot_id, item, valid_group_ids);
+    let trimmed_title = item.title.trim();
+    let title = if trimmed_title.is_empty() {
+        "未命名事项".to_owned()
+    } else {
+        truncate_chars(trimmed_title, PROJECT_TASK_TITLE_MAX_CHARS)
+    };
+    let description = merge_legacy_description(item);
+    let status = map_legacy_status(&item.status);
+    let linked_sessions = legacy_item_linked_sessions(&scope, item);
     let created_by = match item
         .chat_session_id
         .as_deref()
@@ -1480,24 +1560,34 @@ fn validate_create_fields(params: &ProjectTaskCreateParams) -> ProjectTaskResult
     let description =
         validate_project_task_description(params.description.as_deref().unwrap_or(""))
             .map_err(ProjectTaskError::invalid)?;
-    let labels = match &params.labels {
-        Some(raw) => validate_project_task_labels(raw).map_err(ProjectTaskError::invalid)?,
-        None => Vec::new(),
-    };
-    let steps = match &params.steps {
-        Some(raw) => validate_project_task_step_inputs(raw).map_err(ProjectTaskError::invalid)?,
-        None => Vec::new(),
-    };
-    let created_by = match &params.created_by {
-        Some(raw) => validate_project_task_creator(raw).map_err(ProjectTaskError::invalid)?,
-        None => ProjectTaskCreator::User,
-    };
-    let linked_sessions = match &params.linked_sessions {
-        Some(raw) => {
-            validate_project_task_linked_sessions(raw).map_err(ProjectTaskError::invalid)?
-        }
-        None => Vec::new(),
-    };
+    let labels = params
+        .labels
+        .as_deref()
+        .map(validate_project_task_labels)
+        .transpose()
+        .map_err(ProjectTaskError::invalid)?
+        .unwrap_or_default();
+    let steps = params
+        .steps
+        .as_deref()
+        .map(validate_project_task_step_inputs)
+        .transpose()
+        .map_err(ProjectTaskError::invalid)?
+        .unwrap_or_default();
+    let created_by = params
+        .created_by
+        .as_ref()
+        .map(validate_project_task_creator)
+        .transpose()
+        .map_err(ProjectTaskError::invalid)?
+        .unwrap_or(ProjectTaskCreator::User);
+    let linked_sessions = params
+        .linked_sessions
+        .as_deref()
+        .map(validate_project_task_linked_sessions)
+        .transpose()
+        .map_err(ProjectTaskError::invalid)?
+        .unwrap_or_default();
     let group_origin = params
         .group_origin
         .as_ref()
@@ -1552,32 +1642,22 @@ fn validate_update_fields(params: &ProjectTaskUpdateParams) -> ProjectTaskResult
     })
 }
 
+fn replace_if_changed<T: PartialEq + Clone>(slot: &mut T, next: Option<&T>) -> bool {
+    if let Some(value) = next
+        && slot != value
+    {
+        *slot = value.clone();
+        return true;
+    }
+    false
+}
+
 fn apply_metadata_patch(task: &mut ProjectTask, patch: &ValidatedUpdate) -> bool {
     let mut changed = false;
-    if let Some(title) = &patch.title
-        && &task.title != title
-    {
-        task.title = title.clone();
-        changed = true;
-    }
-    if let Some(description) = &patch.description
-        && &task.description != description
-    {
-        task.description = description.clone();
-        changed = true;
-    }
-    if let Some(priority) = patch.priority
-        && task.priority != priority
-    {
-        task.priority = priority;
-        changed = true;
-    }
-    if let Some(labels) = &patch.labels
-        && &task.labels != labels
-    {
-        task.labels = labels.clone();
-        changed = true;
-    }
+    changed |= replace_if_changed(&mut task.title, patch.title.as_ref());
+    changed |= replace_if_changed(&mut task.description, patch.description.as_ref());
+    changed |= replace_if_changed(&mut task.priority, patch.priority.as_ref());
+    changed |= replace_if_changed(&mut task.labels, patch.labels.as_ref());
     if let Some(raw_steps) = &patch.steps {
         let next_steps = materialize_steps(raw_steps);
         if task.steps != next_steps {
@@ -1588,12 +1668,10 @@ fn apply_metadata_patch(task: &mut ProjectTask, patch: &ValidatedUpdate) -> bool
     changed
 }
 
-fn apply_reorder(
-    tasks: &mut [ProjectTask],
-    target_status: ProjectTaskStatus,
+fn resolve_unique_reorder_indices(
+    tasks: &[ProjectTask],
     lookups: &[ProjectTaskLookup<'_>],
-    now: u64,
-) -> ProjectTaskResult<bool> {
+) -> ProjectTaskResult<(Vec<usize>, HashSet<usize>)> {
     let mut selected_indices = Vec::with_capacity(lookups.len());
     let mut selected_set = HashSet::with_capacity(lookups.len());
     for &lookup in lookups {
@@ -1606,18 +1684,17 @@ fn apply_reorder(
         }
         selected_indices.push(idx);
     }
+    Ok((selected_indices, selected_set))
+}
 
-    let mut remaining_in_target: Vec<usize> = tasks
-        .iter()
-        .enumerate()
-        .filter(|(idx, task)| task.status == target_status && !selected_set.contains(idx))
-        .map(|(idx, _)| idx)
-        .collect();
-    remaining_in_target.sort_by(|&a, &b| task_column_cmp(&tasks[a], &tasks[b]));
-
+fn apply_selected_reorder(
+    tasks: &mut [ProjectTask],
+    target_status: ProjectTaskStatus,
+    selected_indices: &[usize],
+    now: u64,
+) -> (HashSet<ProjectTaskStatus>, bool) {
     let mut touched_source_statuses = HashSet::new();
     let mut changed = false;
-
     for (pos, &idx) in selected_indices.iter().enumerate() {
         let new_order = pos as u64;
         let prev_status = tasks[idx].status;
@@ -1633,6 +1710,27 @@ fn apply_reorder(
             changed = true;
         }
     }
+    (touched_source_statuses, changed)
+}
+
+fn apply_reorder(
+    tasks: &mut [ProjectTask],
+    target_status: ProjectTaskStatus,
+    lookups: &[ProjectTaskLookup<'_>],
+    now: u64,
+) -> ProjectTaskResult<bool> {
+    let (selected_indices, selected_set) = resolve_unique_reorder_indices(tasks, lookups)?;
+
+    let mut remaining_in_target: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(idx, task)| task.status == target_status && !selected_set.contains(idx))
+        .map(|(idx, _)| idx)
+        .collect();
+    remaining_in_target.sort_by(|&a, &b| task_column_cmp(&tasks[a], &tasks[b]));
+
+    let (touched_source_statuses, mut changed) =
+        apply_selected_reorder(tasks, target_status, &selected_indices, now);
 
     for (offset, &idx) in remaining_in_target.iter().enumerate() {
         let new_order = (selected_indices.len() + offset) as u64;

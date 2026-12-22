@@ -150,44 +150,43 @@ impl GitHub {
     ) -> Result<Option<PullRequestDetails>, GitHubUnavailable> {
         match source {
             Change::Created(id) => Ok(Some(self.details(id).await)),
-            Change::Pushed { repo, branch, sha } => {
-                let prs: Vec<PullRequestResponse> = self
-                    .query(&[
-                        "pr",
-                        "list",
-                        "--repo",
-                        repo,
-                        "--head",
-                        branch,
-                        "--state",
-                        "open",
-                        "--json",
-                        &format!("{PR_FIELDS},isCrossRepository"),
-                    ])
-                    .await?;
-                let mut matching = prs.into_iter().filter(|pr| {
-                    pr.head_ref_name.as_ref() == Some(branch)
-                        && pr.is_cross_repository == Some(false)
-                });
-                let Some(mut pr) = matching.next() else {
-                    return Ok(None);
-                };
-                if matching.next().is_some() {
-                    return Ok(None);
-                }
-                let id = PullRequestId::new(repo, pr.number)
-                    .ok_or(GitHubUnavailable::InvalidResponse)?;
-                if !pr.head_ref_oid.starts_with(sha) {
-                    let Some(earlier) = self.earlier_commit(&id, branch, sha).await? else {
-                        return Ok(None);
-                    };
-                    pr.head_ref_oid = earlier;
-                    pr.additions = None;
-                    pr.deletions = None;
-                }
-                Ok(Some(id.details(pr.info(&id)?)))
-            }
+            Change::Pushed { repo, branch, sha } => self.resolve_pushed(repo, branch, sha).await,
         }
+    }
+
+    async fn resolve_pushed(
+        &self,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<Option<PullRequestDetails>, GitHubUnavailable> {
+        let prs: Vec<PullRequestResponse> = self
+            .query(&[
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--head",
+                branch,
+                "--state",
+                "open",
+                "--json",
+                &format!("{PR_FIELDS},isCrossRepository"),
+            ])
+            .await?;
+        let Some(mut pr) = single_open_branch_pr(prs, branch) else {
+            return Ok(None);
+        };
+        let id = PullRequestId::new(repo, pr.number).ok_or(GitHubUnavailable::InvalidResponse)?;
+        if !pr.head_ref_oid.starts_with(sha) {
+            let Some(earlier) = self.earlier_commit(&id, branch, sha).await? else {
+                return Ok(None);
+            };
+            pr.head_ref_oid = earlier;
+            pr.additions = None;
+            pr.deletions = None;
+        }
+        Ok(Some(id.details(pr.info(&id)?)))
     }
 
     async fn earlier_commit(
@@ -244,6 +243,17 @@ impl GitHub {
         }
         serde_json::from_slice(&output.stdout).map_err(|_| GitHubUnavailable::InvalidResponse)
     }
+}
+
+fn single_open_branch_pr(
+    prs: Vec<PullRequestResponse>,
+    branch: &str,
+) -> Option<PullRequestResponse> {
+    let mut matching = prs.into_iter().filter(|pr| {
+        pr.head_ref_name.as_deref() == Some(branch) && pr.is_cross_repository == Some(false)
+    });
+    let pr = matching.next()?;
+    matching.next().is_none().then_some(pr)
 }
 
 fn gh_error(code: Option<i32>, stderr: &[u8]) -> GitHubUnavailable {

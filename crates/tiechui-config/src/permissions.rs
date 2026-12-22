@@ -60,6 +60,17 @@ impl PermissionRule {
     }
 
     pub(crate) fn validate_field(&self) -> Result<(), (&'static str, &'static str)> {
+        self.validate_surface()?;
+        self.validate_pattern()?;
+        if let Some(reason) = &self.reason
+            && (self.action != PermissionAction::Deny || reason.trim().is_empty())
+        {
+            return Err(("reason", "reason requires a deny rule and nonempty text"));
+        }
+        Ok(())
+    }
+
+    fn validate_surface(&self) -> Result<(), (&'static str, &'static str)> {
         if self.surface.is_empty()
             || self.surface.trim() != self.surface
             || self.surface.chars().any(|c| c < ' ')
@@ -76,16 +87,15 @@ impl PermissionRule {
         {
             return Err(("surface", "surface has an unknown path direction"));
         }
+        Ok(())
+    }
+
+    fn validate_pattern(&self) -> Result<(), (&'static str, &'static str)> {
         if self.pattern.is_empty() || self.pattern.chars().any(|c| c < ' ') {
             return Err(("pattern", "pattern must be a nonempty pattern"));
         }
         if self.surface == "*" && self.pattern != "*" {
             return Err(("pattern", "the universal surface requires pattern = \"*\""));
-        }
-        if let Some(reason) = &self.reason
-            && (self.action != PermissionAction::Deny || reason.trim().is_empty())
-        {
-            return Err(("reason", "reason requires a deny rule and nonempty text"));
         }
         Ok(())
     }

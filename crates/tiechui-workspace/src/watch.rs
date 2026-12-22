@@ -69,22 +69,78 @@ pub(crate) struct Watch {
     _watcher: RecommendedWatcher,
 }
 
+fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    let mut git_cmd = crate::git::command(
+        "git",
+        root,
+        &["rev-parse", "--absolute-git-dir"],
+        &std::collections::BTreeMap::new(),
+    );
+    git_cmd
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|dir| PathBuf::from(dir.trim()).canonicalize().ok())
+}
+
+fn drain_event_batch(
+    first: notify::Result<notify::Event>,
+    received: &mpsc::Receiver<notify::Result<notify::Event>>,
+) -> Vec<notify::Result<notify::Event>> {
+    let mut batch = vec![first];
+    let deadline = Instant::now() + BATCH;
+    while Instant::now() < deadline
+        && let Ok(event) = received.recv_timeout(SETTLE)
+    {
+        batch.push(event);
+    }
+    batch
+}
+
+fn dispatch_watch_batch(
+    batch: Vec<notify::Result<notify::Event>>,
+    name: &str,
+    canonical: &Path,
+    git_dir: Option<&Path>,
+    excluded_wt: &[PathBuf],
+    ignores: &Gitignore,
+    sink: &Sink,
+) {
+    let mut paths = BTreeSet::new();
+    let mut git = false;
+    for path in batch.into_iter().flatten().flat_map(|event| event.paths) {
+        if let Some(inner) = git_dir.and_then(|dir| path.strip_prefix(dir).ok()) {
+            git |= tracked_git_state(inner);
+        } else if let Some(relative) = reported_path(canonical, &path, excluded_wt, ignores) {
+            paths.insert(relative);
+        }
+    }
+    if !paths.is_empty() {
+        let paths = paths.into_iter().collect();
+        sink(
+            "fs/changed",
+            json!(FsChanged {
+                root: name.to_owned(),
+                paths
+            }),
+        );
+    }
+    if git {
+        sink(
+            "git/changed",
+            json!(GitChanged {
+                root: name.to_owned()
+            }),
+        );
+    }
+}
+
 impl Watch {
     pub(crate) fn start(root: &Path, home: Option<&Path>, sink: Sink) -> Result<Self> {
         let canonical = root.canonicalize()?;
         let excluded_wt = crate::fs::excluded_managed_worktrees(home, &canonical);
-        let mut git_cmd = crate::git::command(
-            "git",
-            root,
-            &["rev-parse", "--absolute-git-dir"],
-            &std::collections::BTreeMap::new(),
-        );
-        let git_dir = git_cmd
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .and_then(|dir| PathBuf::from(dir.trim()).canonicalize().ok());
+        let git_dir = resolve_git_dir(root);
         let ignores = workspace_ignores(&canonical, git_dir.as_deref());
         let (events, received) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(events)?;
@@ -96,39 +152,16 @@ impl Watch {
         std::thread::spawn(move || {
             // Ends when the watcher drops its sender.
             while let Ok(first) = received.recv() {
-                let mut batch = vec![first];
-                let deadline = Instant::now() + BATCH;
-                while Instant::now() < deadline
-                    && let Ok(event) = received.recv_timeout(SETTLE)
-                {
-                    batch.push(event);
-                }
-                let mut paths = BTreeSet::new();
-                let mut git = false;
-                for path in batch.into_iter().flatten().flat_map(|event| event.paths) {
-                    if let Some(inner) =
-                        git_dir.as_ref().and_then(|dir| path.strip_prefix(dir).ok())
-                    {
-                        git |= tracked_git_state(inner);
-                    } else if let Some(relative) =
-                        reported_path(&canonical, &path, &excluded_wt, &ignores)
-                    {
-                        paths.insert(relative);
-                    }
-                }
-                if !paths.is_empty() {
-                    let paths = paths.into_iter().collect();
-                    sink(
-                        "fs/changed",
-                        json!(FsChanged {
-                            root: name.clone(),
-                            paths
-                        }),
-                    );
-                }
-                if git {
-                    sink("git/changed", json!(GitChanged { root: name.clone() }));
-                }
+                let batch = drain_event_batch(first, &received);
+                dispatch_watch_batch(
+                    batch,
+                    &name,
+                    &canonical,
+                    git_dir.as_deref(),
+                    &excluded_wt,
+                    &ignores,
+                    &sink,
+                );
             }
         });
         Ok(Self { _watcher: watcher })

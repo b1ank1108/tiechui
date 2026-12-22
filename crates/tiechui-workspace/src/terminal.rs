@@ -521,6 +521,22 @@ fn drive_pty_reader(
     publish_exit(&output, &sink, id, code);
 }
 
+fn spawn_configured_shell(
+    slave: &dyn portable_pty::SlavePty,
+    configured_shell: Option<&str>,
+    params: &TerminalCreateParams,
+) -> Result<(Box<dyn portable_pty::Child + Send + Sync>, String)> {
+    let (primary, fallback) = crate::shell::resolve_shell(configured_shell);
+    match slave.spawn_command(build_command(&primary, params)) {
+        Ok(child) => Ok((child, primary.name)),
+        Err(_) if primary != fallback => Ok((
+            slave.spawn_command(build_command(&fallback, params))?,
+            fallback.name,
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
 impl Terminal {
     pub(crate) fn spawn(
         params: &TerminalCreateParams,
@@ -536,16 +552,8 @@ impl Terminal {
         unsafe {
             windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
         }
-        let (primary, fallback) = crate::shell::resolve_shell(configured_shell);
-        let (child, launched_name) = match pair.slave.spawn_command(build_command(&primary, params))
-        {
-            Ok(child) => (child, primary.name),
-            Err(_) if primary != fallback => (
-                pair.slave.spawn_command(build_command(&fallback, params))?,
-                fallback.name,
-            ),
-            Err(err) => return Err(err.into()),
-        };
+        let (child, launched_name) =
+            spawn_configured_shell(&*pair.slave, configured_shell, params)?;
         drop(pair.slave);
         let reader = pair.master.try_clone_reader()?;
         let terminal = Arc::new(Self {

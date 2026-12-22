@@ -336,50 +336,43 @@ impl BotRegistry {
             .ok_or_else(|| BotError::invalid(format!("bot {bot_id} does not exist")))
     }
 
+    fn persist_bot_managed_files(&self, bot: &BotRecord, chui_exe: &Path) -> BotResult<()> {
+        let projects = load_bot_projects(&self.home)?;
+        let open_projects = load_bot_open_projects(&self.home)?;
+        tiechui_config::private::create_dir_all(&bot.path)?;
+        write_managed_files(&bot.path, bot, chui_exe, &projects, &open_projects)?;
+        Ok(())
+    }
+
+    fn init_bot_with_projects(
+        &self,
+        description: Option<&str>,
+        record: &BotRecord,
+        chui_exe: &Path,
+    ) -> BotResult<()> {
+        let projects = load_bot_projects(&self.home)?;
+        let open_projects = load_bot_open_projects(&self.home)?;
+        init_bot_directory(
+            &record.path,
+            description,
+            record,
+            chui_exe,
+            &projects,
+            &open_projects,
+        )?;
+        Ok(())
+    }
+
     pub fn create(&self, params: &BotCreateParams, chui_exe: &Path) -> BotResult<BotRecord> {
         let name = validate_bot_name_str(&params.name).map_err(BotError::invalid)?;
-        let avatar = clean_opt_str(params.avatar.as_deref());
         let description = clean_opt_str(params.description.as_deref());
-        let runtime = normalize_runtime(params.runtime.as_deref());
-        let model = clean_opt_str(params.model.as_deref());
         let permission_mode = validate_opt_mode(params.permission_mode.as_deref())?;
         let root = ensure_bots_root(&self.home)?;
         let created = with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
             let existing = list_bots(&self.home)?;
             ensure_unique_name(&existing, &name, None)?;
-            let slug = allocate_slug(&root, &name);
-            let bot_dir = root.join(&slug);
-            let now = now_ms();
-            let record = BotRecord {
-                id: format!("bot-{}{}", random_short_id(0), random_short_id(1)),
-                name,
-                slug,
-                path: bot_dir.clone(),
-                avatar,
-                runtime,
-                model,
-                thinking: params.thinking,
-                runtime_options: params.runtime_options.clone(),
-                permission_mode,
-                paused: false,
-                first_run: true,
-                chat_session_id: None,
-                sidebar_order: params
-                    .sidebar_order
-                    .unwrap_or_else(|| next_sidebar_order(&existing)),
-                created_at: now,
-                updated_at: now,
-            };
-            let projects = load_bot_projects(&self.home)?;
-            let open_projects = load_bot_open_projects(&self.home)?;
-            init_bot_directory(
-                &bot_dir,
-                description.as_deref(),
-                &record,
-                chui_exe,
-                &projects,
-                &open_projects,
-            )?;
+            let record = build_new_bot_record(&root, &existing, name, permission_mode, params);
+            self.init_bot_with_projects(description.as_deref(), &record, chui_exe)?;
             Ok(record)
         })?;
         self.remember(std::slice::from_ref(&created));
@@ -399,10 +392,7 @@ impl BotRegistry {
                     BotError::invalid(format!("bot {} does not exist", params.bot_id))
                 })?;
             apply_bot_update(&mut bot, params, &existing)?;
-            let projects = load_bot_projects(&self.home)?;
-            let open_projects = load_bot_open_projects(&self.home)?;
-            tiechui_config::private::create_dir_all(&bot.path)?;
-            write_managed_files(&bot.path, &bot, chui_exe, &projects, &open_projects)?;
+            self.persist_bot_managed_files(&bot, chui_exe)?;
             Ok(bot)
         })?;
         self.remember(std::slice::from_ref(&updated));
@@ -426,10 +416,7 @@ impl BotRegistry {
             }
             bot.first_run = false;
             bot.updated_at = now_ms().max(bot.updated_at);
-            let projects = load_bot_projects(&self.home)?;
-            let open_projects = load_bot_open_projects(&self.home)?;
-            tiechui_config::private::create_dir_all(&bot.path)?;
-            write_managed_files(&bot.path, &bot, chui_exe, &projects, &open_projects)?;
+            self.persist_bot_managed_files(&bot, chui_exe)?;
             Ok(Some(bot))
         })?;
         if let Some(bot) = &updated {
@@ -609,6 +596,37 @@ pub(crate) fn allocate_slug_with_fallback(root: &Path, name: &str, fallback: &st
 
 fn allocate_slug(root: &Path, name: &str) -> String {
     allocate_slug_with_fallback(root, name, "bot")
+}
+
+fn build_new_bot_record(
+    root: &Path,
+    existing: &[BotRecord],
+    name: String,
+    permission_mode: Option<String>,
+    params: &BotCreateParams,
+) -> BotRecord {
+    let slug = allocate_slug(root, &name);
+    let now = now_ms();
+    BotRecord {
+        id: format!("bot-{}{}", random_short_id(0), random_short_id(1)),
+        name,
+        path: root.join(&slug),
+        slug,
+        avatar: clean_opt_str(params.avatar.as_deref()),
+        runtime: normalize_runtime(params.runtime.as_deref()),
+        model: clean_opt_str(params.model.as_deref()),
+        thinking: params.thinking,
+        runtime_options: params.runtime_options.clone(),
+        permission_mode,
+        paused: false,
+        first_run: true,
+        chat_session_id: None,
+        sidebar_order: params
+            .sidebar_order
+            .unwrap_or_else(|| next_sidebar_order(existing)),
+        created_at: now,
+        updated_at: now,
+    }
 }
 
 fn apply_bot_update(
@@ -1012,27 +1030,33 @@ fn normalize_memory_fact_key(line: &str) -> String {
     stripped.to_lowercase()
 }
 
+fn is_memory_fact_line(raw: &str, in_html_comment: &mut bool) -> bool {
+    let trimmed = raw.trim();
+    if *in_html_comment {
+        if trimmed.contains("-->") {
+            *in_html_comment = false;
+        }
+        return false;
+    }
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    if trimmed.starts_with("<!--") {
+        if !trimmed.contains("-->") {
+            *in_html_comment = true;
+        }
+        return false;
+    }
+    true
+}
+
 pub fn extract_memory_fact_lines(text: &str) -> Vec<String> {
     let mut facts = Vec::new();
     let mut in_html_comment = false;
     for raw in text.lines() {
-        let trimmed = raw.trim();
-        if in_html_comment {
-            if trimmed.contains("-->") {
-                in_html_comment = false;
-            }
-            continue;
+        if is_memory_fact_line(raw, &mut in_html_comment) {
+            facts.push(raw.trim_end().to_owned());
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with("<!--") {
-            if !trimmed.contains("-->") {
-                in_html_comment = true;
-            }
-            continue;
-        }
-        facts.push(raw.trim_end().to_owned());
     }
     facts
 }
@@ -1045,6 +1069,59 @@ pub fn snapshot_bot_memory_facts(bot_dir: &Path) -> Vec<String> {
     }
 }
 
+fn read_memory_file_optional(path: &Path) -> BotResult<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn collect_missing_memory_facts(
+    current_text: &str,
+    baseline_facts: &[String],
+    forgotten_facts: &[String],
+) -> Vec<String> {
+    let current_keys: HashSet<String> = extract_memory_fact_lines(current_text)
+        .into_iter()
+        .map(|line| normalize_memory_fact_key(&line))
+        .collect();
+    let forgotten_keys: HashSet<String> = forgotten_facts
+        .iter()
+        .map(|line| normalize_memory_fact_key(line))
+        .collect();
+    let mut missing = Vec::new();
+    let mut seen_missing = HashSet::new();
+    for fact in baseline_facts {
+        let key = normalize_memory_fact_key(fact);
+        if key.is_empty()
+            || current_keys.contains(&key)
+            || forgotten_keys.contains(&key)
+            || !seen_missing.insert(key)
+        {
+            continue;
+        }
+        missing.push(fact.clone());
+    }
+    missing
+}
+
+fn append_memory_facts(current_text: String, missing: &[String]) -> String {
+    let mut next = if current_text.trim().is_empty() {
+        MEMORY_SEED.to_owned()
+    } else {
+        current_text
+    };
+    if !next.ends_with('\n') {
+        next.push('\n');
+    }
+    for line in missing {
+        next.push_str(line);
+        next.push('\n');
+    }
+    next
+}
+
 pub fn restore_missing_memory_facts(
     bot_dir: &Path,
     baseline_facts: &[String],
@@ -1055,50 +1132,47 @@ pub fn restore_missing_memory_facts(
     }
     let memory_path = bot_dir.join("MEMORY.md");
     with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
-        let current_text = match fs::read_to_string(&memory_path) {
-            Ok(t) => t,
-            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err.into()),
-        };
-        let current_keys: HashSet<String> = extract_memory_fact_lines(&current_text)
-            .into_iter()
-            .map(|line| normalize_memory_fact_key(&line))
-            .collect();
-        let forgotten_keys: HashSet<String> = forgotten_facts
-            .iter()
-            .map(|line| normalize_memory_fact_key(line))
-            .collect();
-        let mut missing = Vec::new();
-        let mut seen_missing = HashSet::new();
-        for fact in baseline_facts {
-            let key = normalize_memory_fact_key(fact);
-            if key.is_empty()
-                || current_keys.contains(&key)
-                || forgotten_keys.contains(&key)
-                || !seen_missing.insert(key)
-            {
-                continue;
-            }
-            missing.push(fact.clone());
-        }
+        let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
+        let missing = collect_missing_memory_facts(&current_text, baseline_facts, forgotten_facts);
         if missing.is_empty() {
             return Ok(Vec::new());
         }
-        let mut next = if current_text.trim().is_empty() {
-            MEMORY_SEED.to_owned()
-        } else {
-            current_text
-        };
-        if !next.ends_with('\n') {
-            next.push('\n');
-        }
-        for line in &missing {
-            next.push_str(line);
-            next.push('\n');
-        }
+        let next = append_memory_facts(current_text, &missing);
         write_atomic_file(&memory_path, next.as_bytes(), false)?;
         Ok(missing)
     })
+}
+
+fn filter_forgotten_memory_lines<'a>(
+    current_text: &'a str,
+    query_key: &str,
+    query_lower: &str,
+) -> (Vec<&'a str>, Vec<String>, usize) {
+    let facts = extract_memory_fact_lines(current_text);
+    let exact_matches: HashSet<String> = facts
+        .iter()
+        .filter(|line| normalize_memory_fact_key(line) == query_key)
+        .map(|line| normalize_memory_fact_key(line))
+        .collect();
+    let mut kept_lines = Vec::new();
+    let mut removed = Vec::new();
+    let mut in_html_comment = false;
+    for raw in current_text.lines() {
+        if is_memory_fact_line(raw, &mut in_html_comment) {
+            let key = normalize_memory_fact_key(raw);
+            let matched = if !exact_matches.is_empty() {
+                exact_matches.contains(&key)
+            } else {
+                raw.to_lowercase().contains(query_lower)
+            };
+            if matched {
+                removed.push(raw.trim_end().to_owned());
+                continue;
+            }
+        }
+        kept_lines.push(raw);
+    }
+    (kept_lines, removed, facts.len())
 }
 
 pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMemoryForgetResult> {
@@ -1110,56 +1184,14 @@ pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMe
     let query_lower = query.to_lowercase();
     let memory_path = bot_dir.join("MEMORY.md");
     with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
-        let current_text = match fs::read_to_string(&memory_path) {
-            Ok(t) => t,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(BotMemoryForgetResult {
-                    removed: Vec::new(),
-                    remaining_facts: 0,
-                });
-            }
-            Err(err) => return Err(err.into()),
+        let Some(current_text) = read_memory_file_optional(&memory_path)? else {
+            return Ok(BotMemoryForgetResult {
+                removed: Vec::new(),
+                remaining_facts: 0,
+            });
         };
-        let facts = extract_memory_fact_lines(&current_text);
-        let exact_matches: HashSet<String> = facts
-            .iter()
-            .filter(|line| normalize_memory_fact_key(line) == query_key)
-            .map(|line| normalize_memory_fact_key(line))
-            .collect();
-        let mut kept_lines = Vec::new();
-        let mut removed = Vec::new();
-        let mut in_html_comment = false;
-        for raw in current_text.lines() {
-            let trimmed = raw.trim();
-            let is_fact = if in_html_comment {
-                if trimmed.contains("-->") {
-                    in_html_comment = false;
-                }
-                false
-            } else if trimmed.is_empty() || trimmed.starts_with('#') {
-                false
-            } else if trimmed.starts_with("<!--") {
-                if !trimmed.contains("-->") {
-                    in_html_comment = true;
-                }
-                false
-            } else {
-                true
-            };
-            if is_fact {
-                let key = normalize_memory_fact_key(raw);
-                let matched = if !exact_matches.is_empty() {
-                    exact_matches.contains(&key)
-                } else {
-                    raw.to_lowercase().contains(&query_lower)
-                };
-                if matched {
-                    removed.push(raw.trim_end().to_owned());
-                    continue;
-                }
-            }
-            kept_lines.push(raw);
-        }
+        let (kept_lines, removed, total_facts) =
+            filter_forgotten_memory_lines(&current_text, &query_key, &query_lower);
         if !removed.is_empty() {
             let mut next = kept_lines.join("\n");
             if !next.is_empty() && !next.ends_with('\n') {
@@ -1167,7 +1199,7 @@ pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMe
             }
             write_atomic_file(&memory_path, next.as_bytes(), false)?;
         }
-        let remaining_facts = facts.len().saturating_sub(removed.len());
+        let remaining_facts = total_facts.saturating_sub(removed.len());
         Ok(BotMemoryForgetResult {
             removed,
             remaining_facts,

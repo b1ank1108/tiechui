@@ -353,57 +353,17 @@
       21
     ]
   },
-  "crates/tiechui-config/src/load.rs": {
-    "parse_providers": [
-      17
-    ]
-  },
-  "crates/tiechui-config/src/paths.rs": {
-    "discover_with_env": [
-      15
-    ]
-  },
-  "crates/tiechui-config/src/permissions.rs": {
-    "validate_field": [
-      13
-    ]
-  },
   "crates/tiechui-config/src/private.rs": {
     "create_dir_all": [
       13
     ],
     "unlink_verified_file": [
-      13,
       13
-    ]
-  },
-  "crates/tiechui-config/src/range.rs": {
-    "validate_range_field": [
-      10
-    ]
-  },
-  "crates/tiechui-config/src/save.rs": {
-    "save_mcp_server": [
-      11
-    ],
-    "save_model": [
-      14
-    ],
-    "save_preference_checked": [
-      15
-    ],
-    "save_provider": [
-      10
     ]
   },
   "crates/tiechui-config/src/tests.rs": {
     "completions_compat_defaults_and_strict_values_survive_loading": [
       10
-    ]
-  },
-  "crates/tiechui-config/src/trust.rs": {
-    "set_many": [
-      13
     ]
   },
   "crates/tiechui-core/src/commands.rs": {
@@ -898,53 +858,6 @@
       12
     ]
   },
-  "crates/tiechui-session/src/browse.rs": {
-    "apply": [
-      11
-    ],
-    "preview": [
-      14
-    ]
-  },
-  "crates/tiechui-session/src/lib.rs": {
-    "fork": [
-      10
-    ],
-    "validate_entry": [
-      12
-    ],
-    "write_private_file": [
-      14
-    ]
-  },
-  "crates/tiechui-session/src/relocate.rs": {
-    "plan_single_dir_rename": [
-      12
-    ],
-    "relocate_session_jsonl": [
-      15
-    ],
-    "relocate_sessions": [
-      16
-    ],
-    "rename_or_merge_dir": [
-      11
-    ],
-    "rewrite_sessions_segment": [
-      14
-    ]
-  },
-  "crates/tiechui-session/src/storage.rs": {
-    "list_in": [
-      15
-    ],
-    "load_file": [
-      14
-    ],
-    "write_entry": [
-      13
-    ]
-  },
   "crates/tiechui-session/src/tests.rs": {
     "compaction_anchor_table_includes_non_message_and_self_ids": [
       10
@@ -1174,166 +1087,14 @@
       16
     ]
   },
-  "crates/tiechui-workspace/src/bot_groups.rs": {
-    "scan_mentions": [
-      10
-    ]
-  },
-  "crates/tiechui-workspace/src/bots.rs": {
-    "create": [
-      10
-    ],
-    "forget_bot_memory_fact": [
-      19
-    ],
-    "mark_first_run_complete": [
-      11
-    ],
-    "restore_missing_memory_facts": [
-      15
-    ],
-    "update": [
-      10
-    ]
-  },
-  "crates/tiechui-workspace/src/fs.rs": {
-    "tree_with_home": [
-      13
-    ]
-  },
   "crates/tiechui-workspace/src/git.rs": {
-    "check_checkout_status": [
-      14
-    ],
     "run": [
-      68
-    ],
-    "status_with_env": [
-      16
-    ]
-  },
-  "crates/tiechui-workspace/src/github.rs": {
-    "resolve": [
-      11
-    ]
-  },
-  "crates/tiechui-workspace/src/github/evidence.rs": {
-    "branch_update": [
-      11
-    ],
-    "create_repo": [
-      11
-    ],
-    "inspect": [
-      10
-    ],
-    "invocation": [
-      10
-    ]
-  },
-  "crates/tiechui-workspace/src/github/runs.rs": {
-    "runs": [
-      11
-    ],
-    "verified_details": [
-      10
+      26
     ]
   },
   "crates/tiechui-workspace/src/ports.rs": {
-    "attribute_process": [
-      11
-    ],
-    "candidate_arg_tokens": [
-      11
-    ],
     "collect_listeners": [
-      34,
-      28
-    ],
-    "list": [
-      13
-    ],
-    "should_ignore_process": [
-      13
-    ],
-    "spawn_watcher": [
-      12
-    ],
-    "stop": [
-      13
-    ],
-    "terminate_process": [
-      12
-    ]
-  },
-  "crates/tiechui-workspace/src/project_tasks.rs": {
-    "apply_metadata_patch": [
-      11
-    ],
-    "apply_reorder": [
-      11
-    ],
-    "convert_legacy_bot_item": [
-      12
-    ],
-    "decode_disk_file": [
-      13
-    ],
-    "delete": [
-      10
-    ],
-    "link_session_at": [
-      10
-    ],
-    "list": [
-      14
-    ],
-    "mutate_scope_inner": [
-      14
-    ],
-    "reorder_at": [
-      13
-    ],
-    "update_at": [
-      10
-    ],
-    "validate_create_fields": [
-      12
-    ]
-  },
-  "crates/tiechui-workspace/src/relocate.rs": {
-    "relocate_group_json": [
-      15
-    ],
-    "relocate_group_log": [
-      14
-    ],
-    "relocate_rewind_workspace_dir": [
-      10
-    ],
-    "relocate_single_bot_group": [
-      11
-    ],
-    "relocate_single_manifest": [
-      13
-    ],
-    "relocate_worktree_registry": [
-      15
-    ]
-  },
-  "crates/tiechui-workspace/src/search.rs": {
-    "search_with_home_cancellable": [
-      22
-    ]
-  },
-  "crates/tiechui-workspace/src/terminal.rs": {
-    "spawn": [
-      10
-    ]
-  },
-  "crates/tiechui-workspace/src/watch.rs": {
-    "start": [
-      14
+      34
     ]
   },
   "crates/tiechui-workspace/src/worktree.rs": {

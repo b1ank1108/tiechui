@@ -67,26 +67,41 @@ impl Change {
     pub fn verified_details(&self, pr: PullRequestDetails) -> Option<PullRequestDetails> {
         let id = PullRequestId::new(&pr.repo, pr.number)?;
         match self {
-            Self::Created(expected) => {
-                if id != *expected {
-                    return None;
-                }
-                if !matches!(pr.info, PullRequestInfo::Unavailable { .. }) {
-                    Head::of(&pr)?;
-                }
-            }
+            Self::Created(expected) => verify_created_details(expected, &id, &pr)?,
             Self::Pushed { repo, branch, sha } => {
-                let head = Head::of(&pr)?;
-                if id.repo != *repo
-                    || head.branch.as_ref() != Some(branch)
-                    || !head.sha.starts_with(sha)
-                {
-                    return None;
-                }
+                verify_pushed_details(repo, branch, sha, &id, &pr)?;
             }
         }
         Some(id.details(pr.info))
     }
+}
+
+fn verify_created_details(
+    expected: &PullRequestId,
+    id: &PullRequestId,
+    pr: &PullRequestDetails,
+) -> Option<()> {
+    if id != expected {
+        return None;
+    }
+    if !matches!(pr.info, PullRequestInfo::Unavailable { .. }) {
+        Head::of(pr)?;
+    }
+    Some(())
+}
+
+fn verify_pushed_details(
+    repo: &str,
+    branch: &str,
+    sha: &str,
+    id: &PullRequestId,
+    pr: &PullRequestDetails,
+) -> Option<()> {
+    let head = Head::of(pr)?;
+    if id.repo != repo || head.branch.as_deref() != Some(branch) || !head.sha.starts_with(sha) {
+        return None;
+    }
+    Some(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,20 +205,20 @@ impl GitHub {
             .await?;
         let mut batch = RunBatch::default();
         let mut seen: HashSet<_> = known.iter().map(|run| (run.id, run.attempt)).collect();
-        let mut reruns = Vec::new();
-        for run in pages
-            .into_iter()
-            .flat_map(|page| page.workflow_runs)
-            .filter_map(|run| serde_json::from_value::<WorkflowRun>(run).ok())
-            .filter(|run| run.matches(head))
-        {
-            batch.pending |= run.status != "completed";
-            seen.insert((run.id, run.run_attempt));
-            if run.id > 0 && run.run_attempt > 1 {
-                reruns.push((run.id, run.run_attempt));
-            }
-            batch.completed.extend(run.completed());
-        }
+        let reruns = collect_matching_runs(pages, head, &mut seen, &mut batch);
+        self.fetch_missing_attempts(head, reruns, &mut seen, &mut batch)
+            .await;
+        batch.completed.sort_by_key(|run| (run.id, run.attempt));
+        Ok(batch)
+    }
+
+    async fn fetch_missing_attempts(
+        &self,
+        head: &Head,
+        reruns: Vec<(u64, u32)>,
+        seen: &mut HashSet<(u64, u32)>,
+        batch: &mut RunBatch,
+    ) {
         let missing = reruns
             .into_iter()
             .flat_map(|(id, attempt)| (1..attempt).map(move |n| (id, n)))
@@ -227,7 +242,28 @@ impl GitHub {
                 }
             }
         }
-        batch.completed.sort_by_key(|run| (run.id, run.attempt));
-        Ok(batch)
     }
+}
+
+fn collect_matching_runs(
+    pages: Vec<RunPage>,
+    head: &Head,
+    seen: &mut HashSet<(u64, u32)>,
+    batch: &mut RunBatch,
+) -> Vec<(u64, u32)> {
+    let mut reruns = Vec::new();
+    for run in pages
+        .into_iter()
+        .flat_map(|page| page.workflow_runs)
+        .filter_map(|run| serde_json::from_value::<WorkflowRun>(run).ok())
+        .filter(|run| run.matches(head))
+    {
+        batch.pending |= run.status != "completed";
+        seen.insert((run.id, run.run_attempt));
+        if run.id > 0 && run.run_attempt > 1 {
+            reruns.push((run.id, run.run_attempt));
+        }
+        batch.completed.extend(run.completed());
+    }
+    reruns
 }

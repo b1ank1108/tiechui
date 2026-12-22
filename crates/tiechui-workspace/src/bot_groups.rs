@@ -2271,6 +2271,20 @@ struct ScannedMention {
     kind: ScannedMentionKind,
 }
 
+fn is_leading_mention_gap(
+    text: &str,
+    body_start: usize,
+    leading_end: Option<usize>,
+    byte_idx: usize,
+) -> bool {
+    leading_end.is_some_and(|end| {
+        text[end..byte_idx].chars().all(|ch| {
+            ch.is_whitespace()
+                || (end != body_start && matches!(ch, ',' | '，' | '、' | ':' | '：'))
+        })
+    })
+}
+
 fn scan_mentions(
     text: &str,
     members: &[BotGroupNamedMember],
@@ -2293,12 +2307,7 @@ fn scan_mentions(
         if !is_start {
             continue;
         }
-        let leading = leading_end.is_some_and(|end| {
-            text[end..byte_idx].chars().all(|ch| {
-                ch.is_whitespace()
-                    || (end != body_start && matches!(ch, ',' | '，' | '、' | ':' | '：'))
-            })
-        });
+        let leading = is_leading_mention_gap(text, body_start, leading_end, byte_idx);
         let matched = match_mention_at(text, &masked, byte_idx, members, allow_all)
             .or_else(|| leading.then(|| unknown_mention_at(text, byte_idx)));
         if let Some(matched) = matched {

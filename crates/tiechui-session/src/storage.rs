@@ -186,38 +186,7 @@ pub(crate) fn list_in(
     let mut result = SessionList::default();
     for file in files {
         check_cancel(directory, cancel)?;
-        let file = match file {
-            Ok(file) => file,
-            Err(error) => {
-                result.diagnostics.push(SessionError::new(directory, error));
-                continue;
-            }
-        };
-        let path = file.path();
-        if path.extension().is_none_or(|ext| ext != "jsonl") {
-            continue;
-        }
-        let header = (|| {
-            if !file
-                .file_type()
-                .map_err(|error| SessionError::new(&path, error))?
-                .is_file()
-            {
-                return Ok(None);
-            }
-            let mut reader =
-                BufReader::new(File::open(&path).map_err(|error| SessionError::new(&path, error))?);
-            let mut line = Vec::new();
-            reader
-                .read_until(b'\n', &mut line)
-                .map_err(|error| SessionError::at_line(&path, 1, error))?;
-            parse_header(&path, &line).map(Some)
-        })();
-        match header {
-            Ok(Some(header)) => result.sessions.push(SessionInfo { header, path }),
-            Ok(None) => {}
-            Err(error) => result.diagnostics.push(error),
-        }
+        collect_dir_entry(directory, file, &mut result);
     }
     result
         .sessions
@@ -226,6 +195,47 @@ pub(crate) fn list_in(
         .diagnostics
         .sort_by(|left, right| left.path.cmp(&right.path));
     Ok(result)
+}
+
+fn collect_dir_entry(
+    directory: &Path,
+    entry: std::io::Result<fs::DirEntry>,
+    result: &mut SessionList,
+) {
+    let entry = match entry {
+        Ok(entry) => entry,
+        Err(error) => {
+            result.diagnostics.push(SessionError::new(directory, error));
+            return;
+        }
+    };
+    match read_dir_entry_header(entry) {
+        Ok(Some(info)) => result.sessions.push(info),
+        Ok(None) => {}
+        Err(error) => result.diagnostics.push(error),
+    }
+}
+
+fn read_dir_entry_header(entry: fs::DirEntry) -> Result<Option<SessionInfo>, SessionError> {
+    let path = entry.path();
+    if path.extension().is_none_or(|ext| ext != "jsonl") {
+        return Ok(None);
+    }
+    if !entry
+        .file_type()
+        .map_err(|error| SessionError::new(&path, error))?
+        .is_file()
+    {
+        return Ok(None);
+    }
+    let mut reader =
+        BufReader::new(File::open(&path).map_err(|error| SessionError::new(&path, error))?);
+    let mut line = Vec::new();
+    reader
+        .read_until(b'\n', &mut line)
+        .map_err(|error| SessionError::at_line(&path, 1, error))?;
+    let header = parse_header(&path, &line)?;
+    Ok(Some(SessionInfo { header, path }))
 }
 
 fn validate_explicit_path(path: &Path) -> Result<(&Path, &std::ffi::OsStr), SessionError> {
@@ -472,39 +482,55 @@ impl SessionStore {
             needs_newline,
             write_failed: false,
         };
+        store.read_entries(&mut reader, cancel)?;
+        Ok(store)
+    }
+
+    fn read_entries(
+        &mut self,
+        reader: &mut BufReader<&File>,
+        cancel: &CancellationToken,
+    ) -> Result<(), SessionError> {
+        let mut line = Vec::new();
         let mut number = 1;
         loop {
-            check_cancel(&path, cancel)?;
+            check_cancel(&self.path, cancel)?;
             line.clear();
             let count = reader
                 .read_until(b'\n', &mut line)
-                .map_err(|error| SessionError::new(&path, error))?;
+                .map_err(|error| SessionError::new(&self.path, error))?;
             if count == 0 {
                 break;
             }
             number += 1;
-            // Only malformed JSON at an unterminated EOF is a recoverable torn line.
-            let value = match serde_json::from_slice::<serde_json::Value>(&line) {
-                Ok(value) => value,
-                Err(error) if !line.ends_with(b"\n") => {
-                    store.diagnostics.push(Diagnostic {
-                        line: number,
-                        message: format!("ignored torn last line: {error}"),
-                    });
-                    break;
-                }
-                Err(error) => return Err(SessionError::at_line(&path, number, error)),
-            };
-            let entry: Entry = serde_json::from_value(value)
-                .map_err(|error| SessionError::at_line(&path, number, error))?;
-            store
-                .validate_entry(&entry)
-                .map_err(|error| SessionError::at_line(&path, number, error))?;
-            store.valid_len += count as u64;
-            store.needs_newline = !line.ends_with(b"\n");
-            store.remember(entry, line.clone());
+            if !self.load_entry_line(&line, number)? {
+                break;
+            }
         }
-        Ok(store)
+        Ok(())
+    }
+
+    fn load_entry_line(&mut self, line: &[u8], number: usize) -> Result<bool, SessionError> {
+        // Only malformed JSON at an unterminated EOF is a recoverable torn line.
+        let value = match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(value) => value,
+            Err(error) if !line.ends_with(b"\n") => {
+                self.diagnostics.push(Diagnostic {
+                    line: number,
+                    message: format!("ignored torn last line: {error}"),
+                });
+                return Ok(false);
+            }
+            Err(error) => return Err(SessionError::at_line(&self.path, number, error)),
+        };
+        let entry: Entry = serde_json::from_value(value)
+            .map_err(|error| SessionError::at_line(&self.path, number, error))?;
+        self.validate_entry(&entry)
+            .map_err(|error| SessionError::at_line(&self.path, number, error))?;
+        self.valid_len += line.len() as u64;
+        self.needs_newline = !line.ends_with(b"\n");
+        self.remember(entry, line.to_vec());
+        Ok(true)
     }
 
     pub(crate) fn write_entry(
@@ -514,6 +540,19 @@ impl SessionStore {
         cancel: &CancellationToken,
     ) -> Result<(), SessionError> {
         check_cancel(&self.path, cancel)?;
+        self.check_writable(&entry)?;
+        // An I/O failure may leave a partial commit. Reject further writes from this snapshot.
+        self.write_failed = true;
+        let written = self.commit_entry_bytes(line)?;
+        self.file_len = self.valid_len + written;
+        self.valid_len = self.file_len;
+        self.needs_newline = false;
+        self.write_failed = false;
+        self.remember(entry, line.to_vec());
+        Ok(())
+    }
+
+    fn check_writable(&self, entry: &Entry) -> Result<(), SessionError> {
         if !self.writable {
             return Err(SessionError::new(&self.path, "session is read-only"));
         }
@@ -523,7 +562,7 @@ impl SessionStore {
                 "previous write failed; reopen before appending",
             ));
         }
-        self.validate_entry(&entry)
+        self.validate_entry(entry)
             .map_err(|error| SessionError::new(&self.path, error))?;
         let metadata = self
             .file
@@ -535,8 +574,10 @@ impl SessionStore {
                 "session changed outside this writer; reopen before appending",
             ));
         }
-        // An I/O failure may leave a partial commit. Reject further writes from this snapshot.
-        self.write_failed = true;
+        Ok(())
+    }
+
+    fn commit_entry_bytes(&mut self, line: &[u8]) -> Result<u64, SessionError> {
         if self.valid_len != self.file_len {
             self.file
                 .set_len(self.valid_len)
@@ -561,12 +602,7 @@ impl SessionStore {
             .write_all(&committed)
             .and_then(|()| self.file.sync_data())
             .map_err(|error| SessionError::new(&self.path, error))?;
-        self.file_len = self.valid_len + committed.len() as u64;
-        self.valid_len = self.file_len;
-        self.needs_newline = false;
-        self.write_failed = false;
-        self.remember(entry, line.to_vec());
-        Ok(())
+        Ok(committed.len() as u64)
     }
 }
 

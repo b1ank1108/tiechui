@@ -87,38 +87,48 @@ impl ConfigPaths {
         }
         .join("config.toml");
         let canonical_user = user.canonicalize().ok();
-        let mut root = cwd.as_path();
-        for ancestor in cwd.ancestors() {
-            if ancestor
-                .join(".git")
-                .try_exists()
-                .map_err(|error| ConfigError::new(ancestor, ".git", error.to_string()))?
-            {
-                root = ancestor;
-                break;
-            }
-        }
-        let mut project = None;
-        'ancestors: for ancestor in cwd.ancestors() {
-            for name in [".agents/config.toml", ".claude/config.toml"] {
-                let path = ancestor.join(name);
-                if path
-                    .try_exists()
-                    .map_err(|error| ConfigError::new(&path, "<file>", error.to_string()))?
-                {
-                    let canonical = path
-                        .canonicalize()
-                        .map_err(|error| ConfigError::new(&path, "<file>", error.to_string()))?;
-                    if canonical_user.as_ref() != Some(&canonical) {
-                        project = Some(path);
-                        break 'ancestors;
-                    }
-                }
-            }
-            if ancestor == root {
-                break;
-            }
-        }
+        let root = find_git_root(&cwd)?;
+        let project = find_project_config(&cwd, root, canonical_user.as_deref())?;
         Ok(Self { user, project })
     }
+}
+
+fn find_git_root(cwd: &Path) -> Result<&Path, ConfigError> {
+    for ancestor in cwd.ancestors() {
+        if ancestor
+            .join(".git")
+            .try_exists()
+            .map_err(|error| ConfigError::new(ancestor, ".git", error.to_string()))?
+        {
+            return Ok(ancestor);
+        }
+    }
+    Ok(cwd)
+}
+
+fn find_project_config(
+    cwd: &Path,
+    root: &Path,
+    canonical_user: Option<&Path>,
+) -> Result<Option<PathBuf>, ConfigError> {
+    for ancestor in cwd.ancestors() {
+        for name in [".agents/config.toml", ".claude/config.toml"] {
+            let path = ancestor.join(name);
+            if path
+                .try_exists()
+                .map_err(|error| ConfigError::new(&path, "<file>", error.to_string()))?
+            {
+                let canonical = path
+                    .canonicalize()
+                    .map_err(|error| ConfigError::new(&path, "<file>", error.to_string()))?;
+                if canonical_user != Some(canonical.as_path()) {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    Ok(None)
 }
