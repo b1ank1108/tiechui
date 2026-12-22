@@ -31,6 +31,8 @@ mod prompts;
 mod providers;
 mod retention;
 mod runtime_models;
+#[cfg(all(test, feature = "fake-runtime"))]
+mod session_model;
 mod skills;
 mod subagents;
 #[cfg(test)]
