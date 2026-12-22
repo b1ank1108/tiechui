@@ -256,79 +256,151 @@ pub fn glyph(item: Item) -> &'static str {
     }
 }
 
-/// The text form, or `None` when there is no real value.
-pub fn text(item: Item, s: &Snapshot<'_>) -> Option<String> {
-    let model = || s.model.map(|model| single_line(&model.id));
-    let reasoning = s.model.is_some_and(|model| model.reasoning);
-    let value = match item {
-        Item::Model => model()?,
-        Item::ModelWithReasoning if reasoning => format!("{} ({})", model()?, s.thinking()),
-        Item::ModelWithReasoning => model()?,
-        Item::Reasoning => {
-            s.model?;
-            if reasoning { s.thinking() } else { "none" }.into()
+fn model_text(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    let model = s.model?;
+    match item {
+        Item::Model => Some(single_line(&model.id)),
+        Item::ModelWithReasoning => {
+            let name = single_line(&model.id);
+            Some(if model.reasoning {
+                format!("{name} ({})", s.thinking())
+            } else {
+                name
+            })
         }
-        Item::CurrentDir => single_line(&compact_path(s.cwd, s.home)),
-        Item::ProjectName => s.git.project.clone()?,
-        Item::Hostname => single_line(s.hostname?),
-        Item::GitBranch => s.git.branch.clone()?,
-        Item::BranchChanges => s.git.changes.clone()?,
-        Item::RunState => s.phase.label().into(),
+        Item::Reasoning => Some(
+            if model.reasoning {
+                s.thinking()
+            } else {
+                "none"
+            }
+            .into(),
+        ),
+        _ => None,
+    }
+}
+
+fn environment_text(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    match item {
+        Item::CurrentDir => Some(single_line(&compact_path(s.cwd, s.home))),
+        Item::ProjectName => s.git.project.clone(),
+        Item::Hostname => s.hostname.map(single_line),
+        Item::GitBranch => s.git.branch.clone(),
+        Item::BranchChanges => s.git.changes.clone(),
+        _ => None,
+    }
+}
+
+fn session_text(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    match item {
+        Item::RunState => Some(s.phase.label().into()),
         Item::PermissionMode => match s.permission {
-            PermissionMode::Rules => return None,
-            PermissionMode::Auto => "⏵⏵ auto".into(),
-            PermissionMode::Yolo => "⏵⏵ yolo".into(),
+            PermissionMode::Rules => None,
+            PermissionMode::Auto => Some("⏵⏵ auto".into()),
+            PermissionMode::Yolo => Some("⏵⏵ yolo".into()),
         },
-        Item::ContextRemaining | Item::ContextUsed if s.compacted => "compacted".into(),
-        Item::ContextRemaining => format!("{}% left", 100 - s.used()?),
-        Item::ContextUsed => format!("{}% used", s.used()?),
-        Item::Version => env!("CARGO_PKG_VERSION").into(),
-        Item::ContextWindowSize => compact_tokens(s.window()?),
+        Item::Version => Some(env!("CARGO_PKG_VERSION").into()),
+        Item::ThreadId | Item::ThreadTitle => s.thread.map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn context_text(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    match item {
+        Item::ContextRemaining | Item::ContextUsed if s.compacted => Some("compacted".into()),
+        Item::ContextRemaining => s.used().map(|used| format!("{}% left", 100 - used)),
+        Item::ContextUsed => s.used().map(|used| format!("{used}% used")),
+        Item::ContextWindowSize => s.window().map(compact_tokens),
+        _ => None,
+    }
+}
+
+fn token_usage_text(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    match item {
         Item::UsedTokens => {
             let total = s.input() + s.total.output;
-            (total > 0).then(|| format!("{} used", compact_tokens(total)))?
+            (total > 0).then(|| format!("{} used", compact_tokens(total)))
         }
-        Item::TotalInputTokens => format!("{} in", compact_tokens(s.input())),
-        Item::TotalOutputTokens => format!("{} out", compact_tokens(s.total.output)),
-        Item::CacheHitRate => format!("{} cache", s.cache_rate()?),
-        Item::EstimatedThreadCost => {
-            format!("~${:.2}", s.total.cost_nano_usd? as f64 / 1_000_000_000.0)
+        Item::TotalInputTokens => Some(format!("{} in", compact_tokens(s.input()))),
+        Item::TotalOutputTokens => Some(format!("{} out", compact_tokens(s.total.output))),
+        Item::CacheHitRate => s.cache_rate().map(|rate| format!("{rate} cache")),
+        Item::EstimatedThreadCost => s
+            .total
+            .cost_nano_usd
+            .map(|cost| format!("~${:.2}", cost as f64 / 1_000_000_000.0)),
+        _ => None,
+    }
+}
+
+/// The text form, or `None` when there is no real value.
+pub fn text(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    let value = match item {
+        Item::Model | Item::ModelWithReasoning | Item::Reasoning => model_text(item, s),
+        Item::CurrentDir
+        | Item::ProjectName
+        | Item::Hostname
+        | Item::GitBranch
+        | Item::BranchChanges => environment_text(item, s),
+        Item::RunState
+        | Item::PermissionMode
+        | Item::Version
+        | Item::ThreadId
+        | Item::ThreadTitle => session_text(item, s),
+        Item::ContextRemaining | Item::ContextUsed | Item::ContextWindowSize => {
+            context_text(item, s)
         }
-        Item::ThreadId | Item::ThreadTitle => s.thread?.to_owned(),
-    };
+        Item::UsedTokens
+        | Item::TotalInputTokens
+        | Item::TotalOutputTokens
+        | Item::CacheHitRate
+        | Item::EstimatedThreadCost => token_usage_text(item, s),
+    }?;
     (!value.is_empty()).then_some(value)
+}
+
+fn context_icon(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    if s.compacted {
+        return Some(format!("{COMPACTED_GLYPH} compacted"));
+    }
+    match item {
+        Item::ContextRemaining => {
+            let remaining = s.used().map(|used| 100 - used);
+            let value = remaining.map_or_else(|| "--%".into(), |r| format!("{r}%"));
+            Some(format!("{} {value}", battery(remaining)))
+        }
+        Item::ContextUsed => Some(format!("{} {}%", glyph(item), s.used()?)),
+        _ => None,
+    }
+}
+
+fn compact_icon_value(item: Item, s: &Snapshot<'_>) -> Option<String> {
+    match item {
+        Item::UsedTokens => {
+            text(item, s)?;
+            Some(compact_tokens(s.input() + s.total.output))
+        }
+        Item::TotalInputTokens => Some(compact_tokens(s.input())),
+        Item::TotalOutputTokens => Some(compact_tokens(s.total.output)),
+        Item::CacheHitRate => s.cache_rate(),
+        _ => text(item, s),
+    }
 }
 
 /// The glyph form; the battery shows `--%` while the context is unknown.
 fn icon(item: Item, s: &Snapshot<'_>) -> Option<String> {
-    let compact = match item {
-        Item::ContextRemaining | Item::ContextUsed if s.compacted => {
-            return Some(format!("{COMPACTED_GLYPH} compacted"));
-        }
-        Item::ContextRemaining => {
-            let remaining = s.used().map(|used| 100 - used);
-            let value = remaining.map_or_else(|| "--%".into(), |r| format!("{r}%"));
-            return Some(format!("{} {value}", battery(remaining)));
-        }
-        Item::RunState => return Some(format!("{} {}", s.phase.glyph(), s.phase.label())),
-        Item::PermissionMode => return text(item, s),
-        Item::ContextUsed => format!("{}%", s.used()?),
-        Item::UsedTokens => {
-            text(item, s)?;
-            compact_tokens(s.input() + s.total.output)
-        }
-        Item::TotalInputTokens => compact_tokens(s.input()),
-        Item::TotalOutputTokens => compact_tokens(s.total.output),
-        Item::CacheHitRate => s.cache_rate()?,
-        _ => text(item, s)?,
-    };
-    Some(format!("{} {compact}", glyph(item)))
+    match item {
+        Item::ContextRemaining | Item::ContextUsed => context_icon(item, s),
+        Item::RunState => Some(format!("{} {}", s.phase.glyph(), s.phase.label())),
+        Item::PermissionMode => text(item, s),
+        _ => compact_icon_value(item, s).map(|compact| format!("{} {compact}", glyph(item))),
+    }
 }
 
-/// The Mist role of an item's value; low context and failures take the alert tones.
-fn style(item: Item, s: &Snapshot<'_>, theme: &Theme) -> Style {
+fn context_style(item: Item, s: &Snapshot<'_>, theme: &Theme) -> Style {
+    if s.compacted {
+        return theme.accent2;
+    }
     match item {
-        Item::ContextRemaining | Item::ContextUsed if s.compacted => theme.accent2,
         Item::ContextRemaining => match s.used().map(|used| 100 - used) {
             Some(0..=10) => theme.error,
             Some(11..=20) => theme.warning,
@@ -339,12 +411,24 @@ fn style(item: Item, s: &Snapshot<'_>, theme: &Theme) -> Style {
             Some(80..=89) => theme.warning,
             _ => theme.secondary,
         },
-        Item::RunState => match s.phase {
-            Phase::Error => theme.error,
-            Phase::Waiting => theme.warning,
-            Phase::Thinking | Phase::Working | Phase::Compacting => theme.accent2,
-            Phase::Ready | Phase::Cancelled => theme.dim,
-        },
+        _ => theme.secondary,
+    }
+}
+
+fn phase_style(phase: Phase, theme: &Theme) -> Style {
+    match phase {
+        Phase::Error => theme.error,
+        Phase::Waiting => theme.warning,
+        Phase::Thinking | Phase::Working | Phase::Compacting => theme.accent2,
+        Phase::Ready | Phase::Cancelled => theme.dim,
+    }
+}
+
+/// The Mist role of an item's value; low context and failures take the alert tones.
+fn style(item: Item, s: &Snapshot<'_>, theme: &Theme) -> Style {
+    match item {
+        Item::ContextRemaining | Item::ContextUsed => context_style(item, s, theme),
+        Item::RunState => phase_style(s.phase, theme),
         Item::PermissionMode => match s.permission {
             PermissionMode::Yolo => theme.error.add_modifier(Modifier::BOLD),
             _ => theme.warning,
@@ -641,6 +725,81 @@ pub(crate) fn line_with_right(
     (wrap::fit(spans, width, true), overflow)
 }
 
+async fn collect_root_and_branch<F, R>(
+    fields: GitFields,
+    run: &F,
+) -> (Option<String>, Option<String>)
+where
+    F: Fn(&[&str]) -> R,
+    R: Future<Output = Option<String>>,
+{
+    if fields.project && fields.branch {
+        if let Some(combined) = run(&["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]).await
+        {
+            let mut lines = combined.lines();
+            return (
+                lines.next().map(str::to_owned),
+                lines.next().map(str::to_owned),
+            );
+        }
+        let top = run(&["rev-parse", "--show-toplevel"]).await;
+        let branch = if top.is_some() {
+            run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await
+        } else {
+            None
+        };
+        (top, branch)
+    } else if fields.project {
+        (run(&["rev-parse", "--show-toplevel"]).await, None)
+    } else if fields.branch {
+        (None, run(&["rev-parse", "--abbrev-ref", "HEAD"]).await)
+    } else {
+        (None, None)
+    }
+}
+
+fn summarize_numstat(numstat: &str) -> String {
+    let (mut added, mut removed) = (0u64, 0u64);
+    for row in numstat.lines() {
+        let mut columns = row.split('\t');
+        let mut count = || {
+            columns
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        added += count();
+        removed += count();
+    }
+    if added == 0 && removed == 0 {
+        "No changes".into()
+    } else {
+        format!("+{added} -{removed}")
+    }
+}
+
+async fn collect_branch_changes<F, R>(base: Option<String>, run: &F) -> Option<String>
+where
+    F: Fn(&[&str]) -> R,
+    R: Future<Output = Option<String>>,
+{
+    let references = base.map_or_else(
+        || {
+            ["origin/main", "origin/master", "main", "master"]
+                .map(String::from)
+                .to_vec()
+        },
+        |base| vec![base],
+    );
+    for reference in references {
+        let range = format!("{reference}...HEAD");
+        if let Some(numstat) = run(&["diff", "--numstat", &range, "--"]).await {
+            return Some(summarize_numstat(&numstat));
+        }
+    }
+    None
+}
+
 /// Runs only the git commands `fields` needs, through `run` (the arguments after `git -C`).
 pub async fn collect<F, R>(fields: GitFields, run: F) -> Git
 where
@@ -648,80 +807,24 @@ where
     R: Future<Output = Option<String>>,
 {
     let run = |args: &[&str]| run(args.iter().map(|arg| (*arg).to_owned()).collect());
-    let ((root, head), base) = tokio::join!(
-        async {
-            if fields.project && fields.branch {
-                if let Some(combined) =
-                    run(&["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"]).await
-                {
-                    let mut lines = combined.lines();
-                    let top = lines.next().map(str::to_owned);
-                    let branch = lines.next().map(str::to_owned);
-                    return (top, branch);
-                }
-                let top = run(&["rev-parse", "--show-toplevel"]).await;
-                let branch = if top.is_some() {
-                    run(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await
-                } else {
-                    None
-                };
-                (top, branch)
-            } else if fields.project {
-                (run(&["rev-parse", "--show-toplevel"]).await, None)
-            } else if fields.branch {
-                (None, run(&["rev-parse", "--abbrev-ref", "HEAD"]).await)
-            } else {
-                (None, None)
-            }
-        },
-        async {
-            if fields.changes {
-                run(&[
-                    "symbolic-ref",
-                    "--quiet",
-                    "--short",
-                    "refs/remotes/origin/HEAD",
-                ])
-                .await
-            } else {
-                None
-            }
-        },
-    );
-    let mut changes = None;
-    if fields.changes {
-        let references = base.map_or_else(
-            || {
-                ["origin/main", "origin/master", "main", "master"]
-                    .map(String::from)
-                    .to_vec()
-            },
-            |base| vec![base],
-        );
-        for reference in references {
-            let range = format!("{reference}...HEAD");
-            if let Some(numstat) = run(&["diff", "--numstat", &range, "--"]).await {
-                let (mut added, mut removed) = (0u64, 0u64);
-                for row in numstat.lines() {
-                    let mut columns = row.split('\t');
-                    let mut count = || {
-                        columns
-                            .next()
-                            .and_then(|n| n.parse::<u64>().ok())
-                            .unwrap_or(0)
-                    };
-                    added += count();
-                    removed += count();
-                }
-                changes = Some(if added == 0 && removed == 0 {
-                    "No changes".into()
-                } else {
-                    format!("+{added} -{removed}")
-                });
-                break;
-            }
+    let ((root, head), base) = tokio::join!(collect_root_and_branch(fields, &run), async {
+        if fields.changes {
+            run(&[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ])
+            .await
+        } else {
+            None
         }
-    }
+    },);
+    let changes = if fields.changes {
+        collect_branch_changes(base, &run).await
+    } else {
+        None
+    };
     let present = |text: String| Some(single_line(&text)).filter(|t| !t.is_empty());
     Git {
         project: root

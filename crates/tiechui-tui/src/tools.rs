@@ -80,6 +80,34 @@ enum Action {
     Called,
 }
 
+fn is_shell_bash(tool: &Tool) -> bool {
+    shell(tool).is_some() || (!tool.done() && tool.arguments["background"] == true)
+}
+
+fn shell_output_label(tool: &Tool, live: bool) -> &'static str {
+    if live {
+        "Waiting"
+    } else if tool
+        .output
+        .as_ref()
+        .is_some_and(|o| !shell_text(o).is_empty())
+    {
+        "Output"
+    } else {
+        "Waited"
+    }
+}
+
+fn shell_label(tool: &Tool, live: bool) -> &'static str {
+    let (active, done) = match tool.name.as_str() {
+        "bash" => ("Starting", "Started"),
+        "shell_stop" => ("Stopping", "Stopped"),
+        "shell_list" => ("Listing", "Listed"),
+        _ => return shell_output_label(tool, live),
+    };
+    if live { active } else { done }
+}
+
 impl Action {
     fn of(tool: &Tool) -> Self {
         match tool.name.as_str() {
@@ -87,13 +115,13 @@ impl Action {
             "grep" | "find" => Self::Search,
             "ls" => Self::List,
             // A background command that ended at once reports like a foreground one.
-            "bash"
-                if shell(tool).is_some()
-                    || (!tool.done() && tool.arguments["background"] == true) =>
-            {
-                Self::Shell
+            "bash" => {
+                if is_shell_bash(tool) {
+                    Self::Shell
+                } else {
+                    Self::Ran
+                }
             }
-            "bash" => Self::Ran,
             "shell_output" | "shell_stop" | "shell_list" => Self::Shell,
             "edit" | "write" => Self::Updated,
             _ => Self::Called,
@@ -106,23 +134,7 @@ impl Action {
             Self::Search => "Search",
             Self::List => "List",
             Self::Ran => "Ran",
-            Self::Shell => match (tool.name.as_str(), live) {
-                ("bash", true) => "Starting",
-                ("bash", false) => "Started",
-                ("shell_stop", true) => "Stopping",
-                ("shell_stop", false) => "Stopped",
-                ("shell_list", true) => "Listing",
-                ("shell_list", false) => "Listed",
-                (_, true) => "Waiting",
-                _ if tool
-                    .output
-                    .as_ref()
-                    .is_some_and(|o| !shell_text(o).is_empty()) =>
-                {
-                    "Output"
-                }
-                _ => "Waited",
-            },
+            Self::Shell => shell_label(tool, live),
             Self::Updated => "Updated",
             Self::Called => "Called",
         }
@@ -503,13 +515,12 @@ fn running_bullet(tool: &Tool, theme: &Theme, phase: Duration, now: Instant) -> 
     activity::bullet(theme, phase, elapsed)
 }
 
-/// Explored: one header and merged steps (`Read a, b`), or every tool when expanded.
-fn explored(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line<'static>> {
+fn explored_header(tools: &[Tool], theme: &Theme, view: View) -> Vec<Span<'static>> {
     let live = match view {
         View::Live { phase, now } => tools.iter().find(|t| !t.done()).map(|t| (t, phase, now)),
         _ => None,
     };
-    let header = match live {
+    match live {
         Some((tool, phase, now)) => vec![
             running_bullet(tool, theme, phase, now),
             Span::raw(" "),
@@ -519,14 +530,10 @@ fn explored(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line
             Span::styled("• ", theme.dim),
             Span::styled("Explored", Style::default().add_modifier(Modifier::BOLD)),
         ],
-    };
-    let mut lines = vec![wrap::fit(header, width, true)];
-    if matches!(view, View::Transcript) {
-        for tool in tools {
-            lines.extend(single(tool, width, theme, view, false));
-        }
-        return lines;
     }
+}
+
+fn group_explored_steps(tools: &[Tool]) -> Vec<(Action, Vec<&Tool>)> {
     let mut steps: Vec<(Action, Vec<&Tool>)> = Vec::new();
     for tool in tools {
         let action = Action::of(tool);
@@ -539,40 +546,69 @@ fn explored(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line
             _ => steps.push((action, vec![tool])),
         }
     }
+    steps
+}
+
+fn explored_step_spans(action: Action, step: &[&Tool], theme: &Theme) -> Vec<Span<'static>> {
+    let paths: Vec<String> = step
+        .iter()
+        .map(|tool| {
+            let key: &[&str] = match action {
+                Action::Search => &["path"],
+                _ => &["path", "file_path"],
+            };
+            argument(tool, key).map(single_line).unwrap_or_default()
+        })
+        .collect();
+    let mut content = Vec::new();
+    for (position, (tool, path)) in step.iter().zip(short_names(&paths)).enumerate() {
+        if position > 0 {
+            content.push(Span::styled(", ", theme.dim));
+        }
+        match action {
+            Action::Search => {
+                let pattern = argument(tool, &["pattern"]).map(single_line);
+                content.push(Span::raw(
+                    pattern.unwrap_or_else(|| single_line(&tool.name)),
+                ));
+                if !path.is_empty() {
+                    content.push(Span::styled(" in ", theme.dim));
+                    content.push(Span::raw(path));
+                }
+            }
+            _ if path.is_empty() => content.push(Span::raw(single_line(&tool.name))),
+            _ => content.push(Span::raw(path)),
+        }
+    }
+    content
+}
+
+fn truncate_preview_rows(rows: &mut Vec<Line<'static>>, width: usize, theme: &Theme) {
+    if rows.len() > PREVIEW_ROWS {
+        // The rest is under Show details.
+        rows.truncate(PREVIEW_ROWS);
+        if let Some(last) = rows.pop() {
+            let mut spans = last.spans;
+            spans.push(Span::styled(" …", theme.dim));
+            rows.push(wrap::fit(spans, width, true));
+        }
+    }
+}
+
+/// Explored: one header and merged steps (`Read a, b`), or every tool when expanded.
+fn explored(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line<'static>> {
+    let mut lines = vec![wrap::fit(explored_header(tools, theme, view), width, true)];
+    if matches!(view, View::Transcript) {
+        for tool in tools {
+            lines.extend(single(tool, width, theme, view, false));
+        }
+        return lines;
+    }
     let mut rows = Vec::new();
-    for (index, (action, step)) in steps.into_iter().enumerate() {
+    for (index, (action, step)) in group_explored_steps(tools).into_iter().enumerate() {
         let lead = if index == 0 { "  └ " } else { "    " };
         let label = action.label(step[0], false);
-        let mut content = Vec::new();
-        let paths: Vec<String> = step
-            .iter()
-            .map(|tool| {
-                let key: &[&str] = match action {
-                    Action::Search => &["path"],
-                    _ => &["path", "file_path"],
-                };
-                argument(tool, key).map(single_line).unwrap_or_default()
-            })
-            .collect();
-        for (position, (tool, path)) in step.iter().zip(short_names(&paths)).enumerate() {
-            if position > 0 {
-                content.push(Span::styled(", ", theme.dim));
-            }
-            match action {
-                Action::Search => {
-                    let pattern = argument(tool, &["pattern"]).map(single_line);
-                    content.push(Span::raw(
-                        pattern.unwrap_or_else(|| single_line(&tool.name)),
-                    ));
-                    if !path.is_empty() {
-                        content.push(Span::styled(" in ", theme.dim));
-                        content.push(Span::raw(path));
-                    }
-                }
-                _ if path.is_empty() => content.push(Span::raw(single_line(&tool.name))),
-                _ => content.push(Span::raw(path)),
-            }
-        }
+        let content = explored_step_spans(action, &step, theme);
         // Continuation rows hang under the first subject, past the step's label.
         rows.extend(wrap(
             &content,
@@ -585,15 +621,7 @@ fn explored(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line
             &[Span::raw(" ".repeat(wrap::width(lead) + label.len() + 1))],
         ));
     }
-    if rows.len() > PREVIEW_ROWS {
-        // The rest is under Show details.
-        rows.truncate(PREVIEW_ROWS);
-        if let Some(last) = rows.pop() {
-            let mut spans = last.spans;
-            spans.push(Span::styled(" …", theme.dim));
-            rows.push(wrap::fit(spans, width, true));
-        }
-    }
+    truncate_preview_rows(&mut rows, width, theme);
     lines.extend(rows);
     lines
 }
@@ -713,13 +741,15 @@ fn maintenance_step(tool: &Tool, result: Option<&Value>) -> String {
     single_line(&plain(&parts.join(" · ")))
 }
 
-/// Maintained context: consecutive history tools under one `•` header, a row per call;
-/// arguments and summaries only in the transcript.
-fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line<'static>> {
-    let results: Vec<Option<Value>> = tools.iter().map(receipt).collect();
+fn maintained_header(
+    tools: &[Tool],
+    results: &[Option<Value>],
+    running: Option<(&Tool, Duration, Instant)>,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
     let failed = tools
         .iter()
-        .zip(&results)
+        .zip(results)
         .any(|(tool, result)| tool.error && result.as_ref().is_some_and(|r| !deferred(r)));
     let saved: u64 = results
         .iter()
@@ -727,10 +757,6 @@ fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Li
         .filter_map(|result| result["effect"]["net_saved_tokens_estimate"].as_u64())
         .sum();
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let running = match view {
-        View::Live { phase, now } => tools.iter().find(|t| !t.done()).map(|t| (t, phase, now)),
-        _ => None,
-    };
     let mut header = match running {
         Some((tool, phase, now)) => vec![
             running_bullet(tool, theme, phase, now),
@@ -752,6 +778,65 @@ fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Li
             theme.dim,
         ));
     }
+    header
+}
+
+fn maintenance_error_parts(result: &Value, theme: &Theme) -> Vec<Span<'static>> {
+    match result["error"]["code"].as_str() {
+        Some(code) => {
+            let mut parts = vec![Span::styled(code.to_owned(), theme.error)];
+            parts.extend(
+                result["error"]["message"]
+                    .as_str()
+                    .map(|message| Span::styled(single_line(&plain(message)), theme.dim)),
+            );
+            parts
+        }
+        None => vec![Span::styled(
+            single_line(&plain(result.as_str().unwrap_or("failed"))),
+            theme.error,
+        )],
+    }
+}
+
+fn maintenance_row_parts(
+    tool: &Tool,
+    result: Option<&Value>,
+    running: bool,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let mut parts = Vec::new();
+    let step = maintenance_step(tool, result);
+    if !step.is_empty() {
+        parts.push(Span::raw(step));
+    }
+    match result {
+        None if running => parts.push(Span::styled(
+            if tool.started.is_some() {
+                "running"
+            } else {
+                "pending"
+            },
+            theme.dim,
+        )),
+        Some(result) if deferred(result) => {
+            parts.push(Span::styled("deferred · cooldown", theme.dim));
+        }
+        Some(result) if tool.error => parts.extend(maintenance_error_parts(result, theme)),
+        _ => {}
+    }
+    parts
+}
+
+/// Maintained context: consecutive history tools under one `•` header, a row per call;
+/// arguments and summaries only in the transcript.
+fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line<'static>> {
+    let results: Vec<Option<Value>> = tools.iter().map(receipt).collect();
+    let running = match view {
+        View::Live { phase, now } => tools.iter().find(|t| !t.done()).map(|t| (t, phase, now)),
+        _ => None,
+    };
+    let header = maintained_header(tools, &results, running, theme);
     let mut lines = vec![wrap::fit(header, width, true)];
     if matches!(view, View::Transcript) {
         for tool in tools {
@@ -764,41 +849,9 @@ fn maintained(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Li
             tree(index, theme),
             Span::styled(maintenance(tool).unwrap_or_default(), theme.accent),
         ];
-        let step = maintenance_step(tool, result.as_ref());
-        let mut parts = Vec::new();
-        if !step.is_empty() {
-            parts.push(Span::raw(step));
-        }
-        match result {
-            None if running.is_some() => parts.push(Span::styled(
-                if tool.started.is_some() {
-                    "running"
-                } else {
-                    "pending"
-                },
-                theme.dim,
-            )),
-            Some(result) if deferred(result) => {
-                parts.push(Span::styled("deferred · cooldown", theme.dim))
-            }
-            Some(result) if tool.error => match result["error"]["code"].as_str() {
-                Some(code) => {
-                    parts.push(Span::styled(code.to_owned(), theme.error));
-                    parts.extend(
-                        result["error"]["message"]
-                            .as_str()
-                            .map(|message| Span::styled(single_line(&plain(message)), theme.dim)),
-                    );
-                }
-                None => parts.push(Span::styled(
-                    single_line(&plain(result.as_str().unwrap_or("failed"))),
-                    theme.error,
-                )),
-            },
-            _ => {}
-        }
-        for (index, part) in parts.into_iter().enumerate() {
-            spans.push(if index == 0 {
+        let parts = maintenance_row_parts(tool, result.as_ref(), running.is_some(), theme);
+        for (pos, part) in parts.into_iter().enumerate() {
+            spans.push(if pos == 0 {
                 Span::raw(" ")
             } else {
                 Span::styled(" · ", theme.dim)
@@ -838,28 +891,40 @@ fn live_suffix(tool: &Tool, kind: Action, live: Option<(Duration, Instant)>) -> 
     suffix
 }
 
-fn single(
+fn single_action_label(kind: Action, tool: &Tool, live: bool, failed: bool) -> &'static str {
+    match kind {
+        Action::Called => {
+            if live {
+                "Calling"
+            } else {
+                kind.label(tool, false)
+            }
+        }
+        Action::Ran => {
+            if !live {
+                kind.label(tool, false)
+            } else if tool.started.is_some() {
+                "Running"
+            } else {
+                "Run"
+            }
+        }
+        _ => {
+            if failed {
+                "Failed"
+            } else {
+                kind.label(tool, live)
+            }
+        }
+    }
+}
+
+fn single_suffix(
     tool: &Tool,
-    width: usize,
-    theme: &Theme,
-    view: View,
-    bullet: bool,
-) -> Vec<Line<'static>> {
-    let kind = Action::of(tool);
-    let expanded = matches!(view, View::Transcript);
-    let live = match view {
-        View::Live { phase, now } if !tool.done() => Some((phase, now)),
-        _ => None,
-    };
-    let failed = tool.done() && tool.error;
-    let action = match kind {
-        Action::Called if live.is_some() => "Calling",
-        Action::Ran if live.is_some() && tool.started.is_some() => "Running",
-        Action::Ran if live.is_some() => "Run",
-        Action::Ran | Action::Called => kind.label(tool, false),
-        _ if failed => "Failed",
-        _ => kind.label(tool, live.is_some()),
-    };
+    kind: Action,
+    live: Option<(Duration, Instant)>,
+    failed: bool,
+) -> String {
     let mut suffix = live_suffix(tool, kind, live);
     if kind == Action::Shell
         && !failed
@@ -876,18 +941,17 @@ fn single(
     {
         suffix.push_str(&format!(" · {}", activity::elapsed(duration)));
     }
-    let mut title_style = Style::default().add_modifier(Modifier::BOLD);
-    if failed && !matches!(kind, Action::Ran | Action::Called) {
-        title_style = title_style.patch(theme.error);
-    }
-    let script = command(tool);
-    // Expanded commands continue on their own rows below the title.
-    let continued: Vec<&str> = if kind == Action::Ran && expanded {
-        script.lines().skip(1).collect()
-    } else {
-        Vec::new()
-    };
-    let subject = match kind {
+    suffix
+}
+
+fn single_subject(
+    tool: &Tool,
+    kind: Action,
+    script: &str,
+    expanded: bool,
+    theme: &Theme,
+) -> Span<'static> {
+    match kind {
         Action::Ran => {
             let mut first = script.lines().next().unwrap_or_default().to_owned();
             if !expanded && script.contains('\n') {
@@ -897,13 +961,16 @@ fn single(
         }
         Action::Called => Span::styled(subject(tool), theme.accent),
         _ => Span::raw(subject(tool)),
-    };
-    let suffix = Span::styled(suffix, theme.dim);
-    let mut title = vec![Span::styled(action, title_style), Span::raw(" "), subject];
-    if continued.is_empty() {
-        title.push(suffix.clone());
     }
-    let prefix = match (bullet, live) {
+}
+
+fn single_prefix(
+    tool: &Tool,
+    theme: &Theme,
+    bullet: bool,
+    live: Option<(Duration, Instant)>,
+) -> Span<'static> {
+    match (bullet, live) {
         (false, _) => Span::raw("  "),
         (true, Some((phase, now))) => {
             let mut bullet = running_bullet(tool, theme, phase, now);
@@ -920,14 +987,31 @@ fn single(
             .add_modifier(Modifier::BOLD),
         ),
         (true, None) => Span::styled("• ", theme.dim),
-    };
-    let mut lines = if kind == Action::Ran && !expanded {
+    }
+}
+
+fn single_title_lines(
+    kind: Action,
+    expanded: bool,
+    prefix: Span<'static>,
+    title: Vec<Span<'static>>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if kind == Action::Ran && !expanded {
         let mut spans = vec![prefix];
         spans.extend(title);
         vec![wrap::fit(spans, width, true)]
     } else {
         wrap(&title, width, &[prefix], &[Span::raw("  ")])
-    };
+    }
+}
+
+fn continued_command_lines(
+    continued: &[&str],
+    suffix: &Span<'static>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     for (index, line) in continued.iter().enumerate() {
         let mut spans = vec![Span::raw((*line).to_owned())];
         if index + 1 == continued.len() {
@@ -935,19 +1019,65 @@ fn single(
         }
         lines.extend(wrap(&spans, width, &[Span::raw("  ")], &[Span::raw("  ")]));
     }
-    if kind == Action::Called
-        && tool
+    lines
+}
+
+fn argument_lines(tool: &Tool, kind: Action, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    if kind != Action::Called
+        || tool
             .arguments
             .as_object()
-            .is_some_and(|args| !args.is_empty())
+            .is_none_or(|args| args.is_empty())
     {
-        lines.extend(wrap(
-            &[Span::styled(tool.arguments.to_string(), theme.dim)],
-            width,
-            &[Span::raw("    ")],
-            &[Span::raw("    ")],
-        ));
+        return Vec::new();
     }
+    wrap(
+        &[Span::styled(tool.arguments.to_string(), theme.dim)],
+        width,
+        &[Span::raw("    ")],
+        &[Span::raw("    ")],
+    )
+}
+
+fn single(
+    tool: &Tool,
+    width: usize,
+    theme: &Theme,
+    view: View,
+    bullet: bool,
+) -> Vec<Line<'static>> {
+    let kind = Action::of(tool);
+    let expanded = matches!(view, View::Transcript);
+    let live = match view {
+        View::Live { phase, now } if !tool.done() => Some((phase, now)),
+        _ => None,
+    };
+    let failed = tool.done() && tool.error;
+    let action = single_action_label(kind, tool, live.is_some(), failed);
+    let suffix = Span::styled(single_suffix(tool, kind, live, failed), theme.dim);
+    let mut title_style = Style::default().add_modifier(Modifier::BOLD);
+    if failed && !matches!(kind, Action::Ran | Action::Called) {
+        title_style = title_style.patch(theme.error);
+    }
+    let script = command(tool);
+    // Expanded commands continue on their own rows below the title.
+    let continued: Vec<&str> = if kind == Action::Ran && expanded {
+        script.lines().skip(1).collect()
+    } else {
+        Vec::new()
+    };
+    let mut title = vec![
+        Span::styled(action, title_style),
+        Span::raw(" "),
+        single_subject(tool, kind, &script, expanded, theme),
+    ];
+    if continued.is_empty() {
+        title.push(suffix.clone());
+    }
+    let prefix = single_prefix(tool, theme, bullet, live);
+    let mut lines = single_title_lines(kind, expanded, prefix, title, width);
+    lines.extend(continued_command_lines(&continued, &suffix, width));
+    lines.extend(argument_lines(tool, kind, width, theme));
     lines.extend(details(tool, width, theme, expanded));
     lines
 }
@@ -973,88 +1103,93 @@ fn details(tool: &Tool, width: usize, theme: &Theme, expanded: bool) -> Vec<Line
     lines
 }
 
-/// The rows `details` shows and how many it leaves out.
-fn preview(
+fn tool_search_preview(
     tool: &Tool,
+    output: Option<&Value>,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+) -> Option<(Vec<Line<'static>>, usize)> {
+    if tool.name != "tool_search" || tool.error || expanded {
+        return None;
+    }
+    let found = output?.get("details")?.get("found")?.as_array()?;
+    let names = found
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let summary = format!(
+        "Found {} tools{}",
+        found.len(),
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(": {names}")
+        }
+    );
+    Some((
+        wrap(
+            &[Span::raw(summary)],
+            width,
+            &[tree(0, theme)],
+            &[Span::raw("    ")],
+        ),
+        0,
+    ))
+}
+
+fn diff_preview(
+    tool: &Tool,
+    output: Option<&Value>,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+) -> Option<(Vec<Line<'static>>, usize)> {
+    let text = output.and_then(|o| o["details"]["diff"].as_str())?;
+    let path = argument(tool, &["path", "file_path"]);
+    let rows = diff::lines(&plain(text), path, width.saturating_sub(4).max(1), theme);
+    let shown = if expanded {
+        rows.len()
+    } else {
+        rows.len().min(DIFF_PREVIEW_ROWS)
+    };
+    let hidden = rows.len() - shown;
+    let lines = rows
+        .into_iter()
+        .take(shown)
+        .enumerate()
+        .map(|(index, mut line)| {
+            line.spans.insert(0, tree(index, theme));
+            line
+        })
+        .collect();
+    Some((lines, hidden))
+}
+
+fn preview_text(tool: &Tool, output: Option<&Value>) -> Option<String> {
+    match output {
+        Some(output) if Action::of(tool) == Action::Shell && !tool.error => {
+            match tool.name.as_str() {
+                "shell_list" => Some(output_text(output)),
+                // A stop or an empty read says all it needs in its title.
+                "shell_stop" => None,
+                _ => {
+                    let text = shell_text(output);
+                    (!text.is_empty()).then_some(text)
+                }
+            }
+        }
+        output => Some(output.map(output_text).unwrap_or_default()),
+    }
+}
+
+fn text_preview(
+    text: &str,
     width: usize,
     theme: &Theme,
     expanded: bool,
 ) -> (Vec<Line<'static>>, usize) {
-    let output = tool.output.as_ref().or(tool.partial.as_ref());
-    if tool.name == "tool_search"
-        && !tool.error
-        && !expanded
-        && let Some(found) = output.and_then(|output| output["details"]["found"].as_array())
-    {
-        let names = found
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let summary = format!(
-            "Found {} tools{}",
-            found.len(),
-            if names.is_empty() {
-                String::new()
-            } else {
-                format!(": {names}")
-            }
-        );
-        return (
-            wrap(
-                &[Span::raw(summary)],
-                width,
-                &[tree(0, theme)],
-                &[Span::raw("    ")],
-            ),
-            0,
-        );
-    }
-    let path = argument(tool, &["path", "file_path"]);
-    if let Some(text) = output.and_then(|o| o["details"]["diff"].as_str()) {
-        let rows = diff::lines(&plain(text), path, width.saturating_sub(4).max(1), theme);
-        let shown = if expanded {
-            rows.len()
-        } else {
-            rows.len().min(DIFF_PREVIEW_ROWS)
-        };
-        let hidden = rows.len() - shown;
-        let lines = rows
-            .into_iter()
-            .take(shown)
-            .enumerate()
-            .map(|(index, mut line)| {
-                line.spans.insert(0, tree(index, theme));
-                line
-            })
-            .collect();
-        return (lines, hidden);
-    }
-    let text = match output {
-        Some(output) if Action::of(tool) == Action::Shell && !tool.error => {
-            match tool.name.as_str() {
-                "shell_list" => output_text(output),
-                // A stop or an empty read says all it needs in its title.
-                "shell_stop" => return (Vec::new(), 0),
-                _ => match shell_text(output) {
-                    text if text.is_empty() => return (Vec::new(), 0),
-                    text => text,
-                },
-            }
-        }
-        output => output.map(output_text).unwrap_or_default(),
-    };
-    if text.is_empty() {
-        let lines = if tool.done() {
-            vec![Line::from(vec![
-                tree(0, theme),
-                Span::styled("(no output)", theme.dim),
-            ])]
-        } else {
-            Vec::new()
-        };
-        return (lines, 0);
-    }
     let all: Vec<&str> = text.split('\n').collect();
     if expanded {
         let lines = all
@@ -1099,6 +1234,37 @@ fn preview(
         })
         .collect();
     (lines, hidden)
+}
+
+/// The rows `details` shows and how many it leaves out.
+fn preview(
+    tool: &Tool,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+) -> (Vec<Line<'static>>, usize) {
+    let output = tool.output.as_ref().or(tool.partial.as_ref());
+    if let Some(found) = tool_search_preview(tool, output, width, theme, expanded) {
+        return found;
+    }
+    if let Some(diff) = diff_preview(tool, output, width, theme, expanded) {
+        return diff;
+    }
+    let Some(text) = preview_text(tool, output) else {
+        return (Vec::new(), 0);
+    };
+    if text.is_empty() {
+        let lines = if tool.done() {
+            vec![Line::from(vec![
+                tree(0, theme),
+                Span::styled("(no output)", theme.dim),
+            ])]
+        } else {
+            Vec::new()
+        };
+        return (lines, 0);
+    }
+    text_preview(&text, width, theme, expanded)
 }
 
 /// What expanding a finished group reveals: the output rows its preview leaves out, or other
@@ -1247,13 +1413,23 @@ fn render_backgrounded_bash(
     lines
 }
 
+fn goal_report(tool: &Tool, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let text = tool
+        .output
+        .as_ref()
+        .and_then(|o| o["content"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::goal::report(&text, width, theme)
+}
+
 /// Tools with a presentation of their own.
 fn custom(tool: &Tool, width: usize, theme: &Theme, view: View) -> Option<Vec<Line<'static>>> {
     match tool.name.as_str() {
-        "call_tool" => {
-            let inner = delegated(tool)?;
-            Some(render(&[inner], width, theme, view))
-        }
+        "call_tool" => delegated(tool).map(|inner| render(&[inner], width, theme, view)),
         "bash" => backgrounded_bash(tool)
             .map(|(cmd, id)| render_backgrounded_bash(&cmd, &id, width, theme, view)),
         "subagent" => Some(crate::subagents::render(tool, width, theme, view)),
@@ -1261,18 +1437,7 @@ fn custom(tool: &Tool, width: usize, theme: &Theme, view: View) -> Option<Vec<Li
             Some(crate::subagents::render(tool, width, theme, view))
         }
         "run_code" => Some(crate::program::render(tool, width, theme, view)),
-        "create_goal" | "get_goal" | "update_goal" => {
-            let text = tool
-                .output
-                .as_ref()
-                .and_then(|o| o["content"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Some(crate::goal::report(&text, width, theme))
-        }
+        "create_goal" | "get_goal" | "update_goal" => Some(goal_report(tool, width, theme)),
         "request_user_input" => Some(questions(tool, width, theme)),
         _ => None,
     }
@@ -1337,6 +1502,50 @@ fn polled(tools: &[Tool], width: usize, theme: &Theme, view: View) -> Vec<Line<'
     single(&merged, width, theme, view, true)
 }
 
+fn questions_cancelled(details: &Value, error: bool, message: Option<&str>) -> bool {
+    if details["status"] == "cancelled" {
+        return true;
+    }
+    details["status"].is_null()
+        && error
+        && message.is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            ["abort", "cancel", "interrupt"]
+                .iter()
+                .any(|word| message.contains(word))
+        })
+}
+
+fn question_rows(
+    question: &Value,
+    values: &[&str],
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut prompt = vec![Span::raw(plain(
+        question["question"].as_str().unwrap_or_default(),
+    ))];
+    if values.is_empty() {
+        prompt.push(Span::styled(" (unanswered)", theme.dim));
+    }
+    let mut rows = wrap(&prompt, width, &[Span::raw("  • ")], &[Span::raw("    ")]);
+    for answer in values {
+        let note = answer.strip_prefix("user_note: ");
+        let label = if note.is_some() && question["options"].is_array() {
+            "note: "
+        } else {
+            "answer: "
+        };
+        rows.extend(wrap(
+            &[Span::raw(plain(note.unwrap_or(answer)))],
+            width,
+            &[Span::raw("    "), Span::styled(label, theme.dim)],
+            &[Span::raw(format!("    {}", " ".repeat(label.len())))],
+        ));
+    }
+    rows
+}
+
 fn questions(tool: &Tool, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let Some(output) = &tool.output else {
         return vec![];
@@ -1365,15 +1574,7 @@ fn questions(tool: &Tool, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         .as_str()
         .map(str::to_owned)
         .or_else(|| tool.error.then(|| output_text(output)));
-    let cancelled = details["status"] == "cancelled"
-        || (details["status"].is_null()
-            && tool.error
-            && message.as_ref().is_some_and(|message| {
-                let message = message.to_ascii_lowercase();
-                ["abort", "cancel", "interrupt"]
-                    .iter()
-                    .any(|word| message.contains(word))
-            }));
+    let cancelled = questions_cancelled(details, tool.error, message.as_deref());
     let mut header = vec![
         Span::styled("• ", theme.dim),
         Span::styled("Questions", Style::default().add_modifier(Modifier::BOLD)),
@@ -1386,33 +1587,7 @@ fn questions(tool: &Tool, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     }
     let mut rows = wrap(&header, width, &[], &[]);
     for question in questions {
-        let values = answers(question);
-        let mut prompt = vec![Span::raw(plain(
-            question["question"].as_str().unwrap_or_default(),
-        ))];
-        if values.is_empty() {
-            prompt.push(Span::styled(" (unanswered)", theme.dim));
-        }
-        rows.extend(wrap(
-            &prompt,
-            width,
-            &[Span::raw("  • ")],
-            &[Span::raw("    ")],
-        ));
-        for answer in values {
-            let note = answer.strip_prefix("user_note: ");
-            let label = if note.is_some() && question["options"].is_array() {
-                "note: "
-            } else {
-                "answer: "
-            };
-            rows.extend(wrap(
-                &[Span::raw(plain(note.unwrap_or(answer)))],
-                width,
-                &[Span::raw("    "), Span::styled(label, theme.dim)],
-                &[Span::raw(format!("    {}", " ".repeat(label.len())))],
-            ));
-        }
+        rows.extend(question_rows(question, &answers(question), width, theme));
     }
     if let Some(message) = message {
         let style = if cancelled { theme.dim } else { theme.error };

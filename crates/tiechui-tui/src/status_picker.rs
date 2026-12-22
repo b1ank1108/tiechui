@@ -78,45 +78,43 @@ impl StatusPicker {
         }
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Outcome {
-        let filtered = self.filtered();
-        let actual = filtered.get(self.selected).copied();
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    fn nav_key(&mut self, key: KeyEvent, control: bool) -> bool {
         match key.code {
-            KeyCode::Esc => return Outcome::Cancel,
-            KeyCode::Char('c') if control => return Outcome::Cancel,
-            KeyCode::Enter => return Outcome::Save(self.selection()),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Char('p') if control => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected += 1,
             KeyCode::Char('n') if control => self.selected += 1,
             KeyCode::PageUp => self.selected = self.selected.saturating_sub(PAGE),
             KeyCode::PageDown => self.selected += PAGE,
-            KeyCode::Tab | KeyCode::BackTab => {
-                if let Some((Some(item), _)) = actual.map(|index| self.rows[index])
-                    && !self.icons.remove(&item)
-                {
-                    self.icons.insert(item);
-                }
-            }
-            KeyCode::Char(' ') => {
-                if let Some(index) = actual {
-                    self.rows[index].1 = !self.rows[index].1;
-                }
-            }
-            KeyCode::Left | KeyCode::Right if self.search.is_empty() => {
-                if let Some(index) = actual.filter(|index| *index > 0) {
-                    let next = if key.code == KeyCode::Left {
-                        index - 1
-                    } else {
-                        index + 1
-                    };
-                    if next > 0 && next < self.rows.len() {
-                        self.rows.swap(index, next);
-                        self.selected = next;
-                    }
-                }
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn toggle_icon(&mut self, actual: Option<usize>) {
+        if let Some((Some(item), _)) = actual.map(|index| self.rows[index])
+            && !self.icons.remove(&item)
+        {
+            self.icons.insert(item);
+        }
+    }
+
+    fn move_item(&mut self, actual: Option<usize>, left: bool) {
+        if !self.search.is_empty() {
+            return;
+        }
+        let Some(index) = actual.filter(|index| *index > 0) else {
+            return;
+        };
+        let next = if left { index - 1 } else { index + 1 };
+        if next > 0 && next < self.rows.len() {
+            self.rows.swap(index, next);
+            self.selected = next;
+        }
+    }
+
+    fn edit_search(&mut self, key: KeyEvent, control: bool) {
+        match key.code {
             KeyCode::Backspace => {
                 self.search.pop();
                 self.selected = 0;
@@ -129,8 +127,195 @@ impl StatusPicker {
             }
             _ => {}
         }
+    }
+
+    fn toggle_row(&mut self, actual: Option<usize>) {
+        if let Some(index) = actual {
+            self.rows[index].1 = !self.rows[index].1;
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Outcome {
+        let filtered = self.filtered();
+        let actual = filtered.get(self.selected).copied();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && control) {
+            return Outcome::Cancel;
+        }
+        if key.code == KeyCode::Enter {
+            return Outcome::Save(self.selection());
+        }
+        if !self.nav_key(key, control) {
+            match key.code {
+                KeyCode::Tab | KeyCode::BackTab => self.toggle_icon(actual),
+                KeyCode::Char(' ') => self.toggle_row(actual),
+                KeyCode::Left | KeyCode::Right => {
+                    self.move_item(actual, key.code == KeyCode::Left);
+                }
+                _ => self.edit_search(key, control),
+            }
+        }
         self.selected = self.selected.min(self.filtered().len().saturating_sub(1));
         Outcome::Open
+    }
+
+    fn use_colors(&self, theme: &Theme) -> bool {
+        status::colored(&self.selection(), theme)
+    }
+
+    fn sample_spans(
+        &self,
+        item: Item,
+        icon: bool,
+        s: &Snapshot<'_>,
+        theme: &Theme,
+    ) -> Vec<Span<'static>> {
+        status::segment(item, s, theme, self.use_colors(theme), icon).unwrap_or_else(|| {
+            let prefix = if icon {
+                format!("{} ", status::glyph(item))
+            } else {
+                String::new()
+            };
+            vec![Span::styled(format!("{prefix}unavailable"), theme.dim)]
+        })
+    }
+
+    fn candidate_lines(
+        &self,
+        item: Item,
+        s: &Snapshot<'_>,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let chosen = theme.accent.add_modifier(Modifier::BOLD);
+        let candidates: Vec<Vec<Span<'static>>> = [false, true]
+            .into_iter()
+            .map(|icon| {
+                let label = if icon { "Icon" } else { "Text" };
+                let badge = if self.icons.contains(&item) == icon {
+                    Span::styled(format!("[{label}]"), chosen)
+                } else {
+                    Span::styled(format!(" {label} "), theme.dim)
+                };
+                let mut spans = vec![badge, Span::raw(" ")];
+                spans.extend(self.sample_spans(item, icon, s, theme));
+                spans
+            })
+            .collect();
+        if width >= 90 {
+            let half = (width - 6) / 2;
+            let left = wrap::fit(candidates[0].clone(), half, true);
+            let mut spans = vec![Span::raw("  ")];
+            let pad = half.saturating_sub(wrap::line_width(&left)) + 2;
+            spans.extend(left.spans);
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.extend(wrap::fit(candidates[1].clone(), half, true).spans);
+            return vec![Line::from(spans)];
+        }
+        candidates
+            .into_iter()
+            .map(|candidate| {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(candidate);
+                Line::from(spans)
+            })
+            .collect()
+    }
+
+    fn footer_lines(
+        &self,
+        active: Option<(Option<Item>, bool)>,
+        config: &StatusLineConfig,
+        s: &Snapshot<'_>,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let rich = height >= 20;
+        let dim = |text: &str| Span::styled(text.to_owned(), theme.dim);
+        let mut footer: Vec<Line<'static>> = Vec::new();
+        if rich && let Some((Some(item), on)) = active {
+            let hidden = if on { "" } else { " · hidden" };
+            footer.push(Line::from(vec![
+                Span::raw("  "),
+                dim(&format!("{}{hidden}", status::description(item))),
+            ]));
+            footer.extend(self.candidate_lines(item, s, width, theme));
+            if height >= 28 {
+                footer.push(Line::default());
+            }
+        }
+        if height >= 14 {
+            if rich {
+                footer.push(Line::from(vec![Span::raw("  "), dim("Preview")]));
+            }
+            for text in ["", "› Message", ""] {
+                footer.push(surface(Line::from(text), width, theme));
+            }
+        }
+        footer.push(render_status_preview(config, s, width, theme));
+        footer.extend(footer_help_lines(height, theme));
+        footer
+    }
+
+    fn item_presentation_spans(
+        &self,
+        item: Option<Item>,
+        is_active: bool,
+        s: &Snapshot<'_>,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Span<'static>> {
+        let chosen = theme.accent.add_modifier(Modifier::BOLD);
+        match item {
+            Some(item) if width >= 22 => {
+                let icon = self.icons.contains(&item);
+                let short = width < 48;
+                let mut spans = vec![
+                    presentation_badge("Text", "T", short, !icon, theme),
+                    Span::raw(" "),
+                    presentation_badge("Icon", "I", short, icon, theme),
+                ];
+                if width >= 64 {
+                    spans.push(Span::raw("   "));
+                    spans.extend(self.sample_spans(item, icon, s, theme));
+                }
+                spans
+            }
+            None if width >= 56 => {
+                let style = if is_active { chosen } else { theme.dim };
+                vec![Span::styled("Apply colors from the active theme", style)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn item_row(
+        &self,
+        index: usize,
+        is_active: bool,
+        name_width: usize,
+        s: &Snapshot<'_>,
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let (item, on) = self.rows[index];
+        let name = item.map_or("Use theme colors", Item::id);
+        let label = wrap::fit(vec![Span::raw(name)], name_width, true);
+        let label: String = label.spans.iter().map(|s| s.content.as_ref()).collect();
+        let head = format!(
+            "{}{}{label}{}",
+            if is_active { "› " } else { "  " },
+            if on { "[x] " } else { "[ ] " },
+            " ".repeat(name_width.saturating_sub(wrap::width(&label)) + 2)
+        );
+        let mut spans = vec![if is_active {
+            Span::styled(head, theme.accent.add_modifier(Modifier::BOLD))
+        } else {
+            Span::raw(head)
+        }];
+        spans.extend(self.item_presentation_spans(item, is_active, s, width, theme));
+        wrap::fit(spans, width, true)
     }
 
     /// At most `height` rows: the menu on the input surface, then the selected item's two
@@ -146,111 +331,19 @@ impl StatusPicker {
         let rich = height >= 20;
         let filtered = self.filtered();
         let config = self.selection();
-        let colors = status::colored(&config, theme);
-        let dim = |text: &str| Span::styled(text.to_owned(), theme.dim);
-        let chosen =
-            |text: &str| Span::styled(text.to_owned(), theme.accent.add_modifier(Modifier::BOLD));
-        let sample = |item: Item, icon: bool| {
-            status::segment(item, s, theme, colors, icon).unwrap_or_else(|| {
-                let prefix = if icon {
-                    format!("{} ", status::glyph(item))
-                } else {
-                    String::new()
-                };
-                vec![dim(&format!("{prefix}unavailable"))]
-            })
-        };
-        let indent = || Span::raw("  ");
         let active = filtered.get(self.selected).map(|index| self.rows[*index]);
-
-        let mut footer: Vec<Line<'static>> = Vec::new();
-        if rich && let Some((Some(item), on)) = active {
-            let hidden = if on { "" } else { " · hidden" };
-            footer.push(Line::from(vec![
-                indent(),
-                dim(&format!("{}{hidden}", status::description(item))),
-            ]));
-            let candidates: Vec<Vec<Span<'static>>> = [false, true]
-                .into_iter()
-                .map(|icon| {
-                    let label = if icon { "Icon" } else { "Text" };
-                    let badge = if self.icons.contains(&item) == icon {
-                        chosen(&format!("[{label}]"))
-                    } else {
-                        dim(&format!(" {label} "))
-                    };
-                    let mut spans = vec![badge, Span::raw(" ")];
-                    spans.extend(sample(item, icon));
-                    spans
-                })
-                .collect();
-            if width >= 90 {
-                let half = (width - 6) / 2;
-                let left = wrap::fit(candidates[0].clone(), half, true);
-                let mut spans = vec![indent()];
-                let pad = half.saturating_sub(wrap::line_width(&left)) + 2;
-                spans.extend(left.spans);
-                spans.push(Span::raw(" ".repeat(pad)));
-                spans.extend(wrap::fit(candidates[1].clone(), half, true).spans);
-                footer.push(Line::from(spans));
-            } else {
-                for candidate in candidates {
-                    let mut spans = vec![indent()];
-                    spans.extend(candidate);
-                    footer.push(Line::from(spans));
-                }
-            }
-            if height >= 28 {
-                footer.push(Line::default());
-            }
-        }
-        if height >= 14 {
-            if rich {
-                footer.push(Line::from(vec![indent(), dim("Preview")]));
-            }
-            for text in ["", "› Message", ""] {
-                footer.push(surface(Line::from(text), width, theme));
-            }
-        }
-        footer.push(if status::spans(&config, s, theme).is_empty() {
-            Line::from(vec![
-                indent(),
-                dim(if config.items.is_empty() {
-                    "Status line disabled"
-                } else {
-                    "No selected values are available"
-                }),
-            ])
-        } else {
-            status::line(&config, s, width, theme)
-        });
-        if height >= 18 {
-            footer.push(Line::from(vec![
-                indent(),
-                dim("space show/hide · tab text/icon · ←/→ order"),
-            ]));
-            footer.push(Line::from(vec![indent(), dim("enter save · esc cancel")]));
-        } else {
-            footer.push(Line::from(vec![indent(), dim("tab style · enter/esc")]));
-        }
-        if height >= 28 {
-            footer.push(Line::from(vec![
-                indent(),
-                dim("Icon uses your terminal's Nerd Font."),
-            ]));
-        }
-
+        let footer = self.footer_lines(active, &config, s, width, height, theme);
         let mut lines = vec![
             Line::from(vec![
-                indent(),
+                Span::raw("  "),
                 Span::styled(
                     "Configure Status Line",
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                indent(),
-                dim("Search "),
+                Span::raw("  "),
+                Span::styled("Search ", theme.dim),
                 Span::raw(format!("> {}", self.search)),
             ]),
             Line::default(),
@@ -264,11 +357,14 @@ impl StatusPicker {
             .max(1);
         if rich {
             let preview = if width >= 72 { "    Preview" } else { "" };
-            lines.push(Line::from(dim(&format!(
-                "      {:<pad$}Presentation{preview}",
-                "Item",
-                pad = name_width + 2
-            ))));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "      {:<pad$}Presentation{preview}",
+                    "Item",
+                    pad = name_width + 2
+                ),
+                theme.dim,
+            )));
         }
         let count = height
             .saturating_sub(lines.len() + footer.len() + 1)
@@ -278,63 +374,33 @@ impl StatusPicker {
             self.offset = self.selected + 1 - count;
         }
         for (visible, index) in filtered.iter().enumerate().skip(self.offset).take(count) {
-            let (item, on) = self.rows[*index];
-            let is_active = visible == self.selected;
-            let name = item.map_or("Use theme colors", Item::id);
-            let label = wrap::fit(vec![Span::raw(name)], name_width, true);
-            let label: String = label.spans.iter().map(|s| s.content.as_ref()).collect();
-            let head = format!(
-                "{}{}{label}{}",
-                if is_active { "› " } else { "  " },
-                if on { "[x] " } else { "[ ] " },
-                " ".repeat(name_width.saturating_sub(wrap::width(&label)) + 2)
-            );
-            let mut spans = vec![if is_active {
-                chosen(&head)
-            } else {
-                Span::raw(head)
-            }];
-            match item {
-                Some(item) if width >= 22 => {
-                    let icon = self.icons.contains(&item);
-                    let short = width < 48;
-                    let badge = |label: &str, short_label: &str, picked: bool| {
-                        let text = match (short, picked) {
-                            (true, true) => format!("[{short_label}]"),
-                            (true, false) => format!(" {short_label} "),
-                            (false, true) => format!("[{label}]"),
-                            (false, false) => format!(" {label} "),
-                        };
-                        if picked { chosen(&text) } else { dim(&text) }
-                    };
-                    spans.push(badge("Text", "T", !icon));
-                    spans.push(Span::raw(" "));
-                    spans.push(badge("Icon", "I", icon));
-                    if width >= 64 {
-                        spans.push(Span::raw("   "));
-                        spans.extend(sample(item, icon));
-                    }
-                }
-                None if width >= 56 => {
-                    let text = "Apply colors from the active theme";
-                    spans.push(if is_active { chosen(text) } else { dim(text) });
-                }
-                _ => {}
-            }
-            lines.push(wrap::fit(spans, width, true));
+            lines.push(self.item_row(
+                *index,
+                visible == self.selected,
+                name_width,
+                s,
+                width,
+                theme,
+            ));
         }
         if filtered.is_empty() {
-            lines.push(Line::from(vec![indent(), dim("No matching items")]));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("No matching items", theme.dim),
+            ]));
         }
         if height >= 10 && filtered.len() > count {
             lines.push(Line::from(vec![
-                indent(),
-                dim(&format!(
-                    "{}–{} / {} · ↑/↓ select",
-                    self.offset + 1,
-                    filtered.len().min(self.offset + count),
-                    filtered.len()
-                )),
+                Span::raw("  "),
+                Span::styled(
+                    format!(
+                        "{}–{} / {} · ↑/↓ select",
+                        self.offset + 1,
+                        filtered.len().min(self.offset + count),
+                        filtered.len()
+                    ),
+                    theme.dim,
+                ),
             ]));
         }
         let mut screen: Vec<Line<'static>> = lines
@@ -349,6 +415,72 @@ impl StatusPicker {
         screen.truncate(height);
         (screen, cursor)
     }
+}
+
+fn presentation_badge(
+    label: &str,
+    short_label: &str,
+    short: bool,
+    picked: bool,
+    theme: &Theme,
+) -> Span<'static> {
+    let name = if short { short_label } else { label };
+    let text = if picked {
+        format!("[{name}]")
+    } else {
+        format!(" {name} ")
+    };
+    let style = if picked {
+        theme.accent.add_modifier(Modifier::BOLD)
+    } else {
+        theme.dim
+    };
+    Span::styled(text, style)
+}
+
+fn render_status_preview(
+    config: &StatusLineConfig,
+    s: &Snapshot<'_>,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    if status::spans(config, s, theme).is_empty() {
+        let message = if config.items.is_empty() {
+            "Status line disabled"
+        } else {
+            "No selected values are available"
+        };
+        Line::from(vec![Span::raw("  "), Span::styled(message, theme.dim)])
+    } else {
+        status::line(config, s, width, theme)
+    }
+}
+
+fn footer_help_lines(height: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = if height >= 18 {
+        vec![
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("space show/hide · tab text/icon · ←/→ order", theme.dim),
+            ]),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("enter save · esc cancel", theme.dim),
+            ]),
+        ]
+    } else {
+        vec![Line::from(vec![
+            Span::raw("  "),
+            Span::styled("tab style · enter/esc", theme.dim),
+        ])]
+    };
+    if height >= 28 {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled("Icon uses your terminal's Nerd Font.", theme.dim),
+        ]));
+    }
+    lines
 }
 
 /// A full-width row on the input surface.

@@ -215,6 +215,44 @@ pub(super) fn viewport_jump_key(key: KeyEvent) -> Option<ViewportJump> {
     }
 }
 
+pub(crate) fn composer_selection_key(
+    composer: &mut Composer,
+    copied: &mut Option<String>,
+    key: KeyEvent,
+) -> bool {
+    if composer.selection().is_none() {
+        return false;
+    }
+    if key.code == KeyCode::Esc {
+        composer.clear_selection();
+        return true;
+    }
+    let copy = matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        && !key.modifiers.contains(KeyModifiers::ALT);
+    if copy {
+        if let Some(text) = composer.selected_text().filter(|s| !s.trim().is_empty()) {
+            *copied = Some(text.to_owned());
+        }
+        composer.clear_selection();
+    }
+    copy
+}
+
+pub(crate) fn composer_delete_key(composer: &mut Composer, key: KeyEvent) {
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let alt_or_ctrl = alt || key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Backspace if alt_or_ctrl => composer.delete_word_backward(),
+        KeyCode::Backspace => composer.backspace(),
+        KeyCode::Delete if alt => composer.delete_word_forward(),
+        KeyCode::Delete => composer.delete_forward(),
+        _ => {}
+    }
+}
+
 fn is_ctrl_b(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('b')
         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -427,7 +465,7 @@ impl App {
             self.flush_and_clear_paste_burst();
             return (rule.dispatch)(self, key, now);
         }
-        if self.handle_composer_selection_key(key) {
+        if composer_selection_key(&mut self.composer, &mut self.composer_copy, key) {
             return Exit::Running;
         }
         if let KeyRoute::Handled(exit) =
@@ -639,34 +677,6 @@ impl App {
             }
         }
         Exit::Running
-    }
-
-    fn handle_composer_selection_key(&mut self, key: KeyEvent) -> bool {
-        if self.composer.selection().is_none() {
-            return false;
-        }
-        if key.code == KeyCode::Esc {
-            self.composer.clear_selection();
-            return true;
-        }
-        let copy = matches!(key.code, KeyCode::Char('c' | 'C'))
-            && key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-            && !key.modifiers.contains(KeyModifiers::ALT);
-        if copy {
-            if let Some(text) = self
-                .composer
-                .selected_text()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-            {
-                self.composer_copy = Some(text);
-            }
-            self.composer.clear_selection();
-            return true;
-        }
-        false
     }
 
     fn flush_and_clear_paste_burst(&mut self) {
@@ -917,7 +927,7 @@ impl App {
                 None
             }
             KeyCode::Backspace | KeyCode::Delete => {
-                self.dispatch_delete_key(key);
+                composer_delete_key(&mut self.composer, key);
                 None
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
@@ -1053,18 +1063,6 @@ impl App {
             // Shell drafts run on Enter only.
             KeyCode::Tab if self.composer.text().trim_start().starts_with('!') => {}
             KeyCode::Tab => self.submit(InputDelivery::FollowUp),
-            _ => {}
-        }
-    }
-
-    fn dispatch_delete_key(&mut self, key: KeyEvent) {
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let alt_or_ctrl = alt || key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Backspace if alt_or_ctrl => self.composer.delete_word_backward(),
-            KeyCode::Backspace => self.composer.backspace(),
-            KeyCode::Delete if alt => self.composer.delete_word_forward(),
-            KeyCode::Delete => self.composer.delete_forward(),
             _ => {}
         }
     }

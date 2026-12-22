@@ -2,6 +2,7 @@
 
 use crate::{
     activity,
+    app::{composer_delete_key, composer_selection_key},
     cells::Cell,
     composer::{Composer, Draft},
     pager::Pager,
@@ -125,6 +126,26 @@ fn footer_hints(width: usize, theme: &Theme) -> Line<'static> {
     )
 }
 
+fn side_snapshot<'a>(view: &'a BtwView, main: &Snapshot<'a>) -> Snapshot<'a> {
+    Snapshot {
+        model: Some(&view.model),
+        thinking: view.thinking,
+        context: view.context.as_ref(),
+        total: &view.total,
+        thread: Some(&view.id),
+        phase: if view.busy {
+            Phase::Thinking
+        } else if view.messages.last().is_some_and(|m| m.error.is_some()) {
+            Phase::Error
+        } else if view.messages.last().is_some_and(|m| m.interrupted) {
+            Phase::Cancelled
+        } else {
+            Phase::Ready
+        },
+        ..*main
+    }
+}
+
 impl Panel {
     pub fn new(view: BtwView) -> Self {
         Self {
@@ -207,49 +228,85 @@ impl Panel {
             self.composer.insert(&text);
         }
     }
+    fn editor_active(&self) -> bool {
+        self.picker.is_none() && self.full.is_none() && !self.editor_rows.is_empty()
+    }
+
+    fn track_composer_pointer(&mut self, event: MouseEvent) -> (usize, isize, usize) {
+        let row = usize::from(event.row);
+        let column = usize::from(event.column);
+        self.pointer = Some((row, column));
+        (
+            self.width.saturating_sub(2).max(1),
+            row as isize - self.editor_rows.start as isize,
+            column.saturating_sub(2),
+        )
+    }
+
+    fn composer_mouse_down(&mut self, event: MouseEvent, now: std::time::Instant) -> bool {
+        if event.modifiers.is_empty() && self.editor_rows.contains(&usize::from(event.row)) {
+            let (width, row_offset, content_col) = self.track_composer_pointer(event);
+            self.composer
+                .mouse_down(width, row_offset, content_col, now);
+            true
+        } else {
+            self.composer.clear_selection();
+            false
+        }
+    }
+
+    fn composer_mouse_drag(&mut self, event: MouseEvent) -> bool {
+        if !self.composer.is_dragging_selection() {
+            return false;
+        }
+        let (width, row_offset, content_col) = self.track_composer_pointer(event);
+        self.composer.mouse_drag(width, row_offset, content_col);
+        true
+    }
+
+    fn composer_mouse_up(&mut self, event: MouseEvent, copy_on_select: bool) -> bool {
+        if !self.composer.is_dragging_selection() {
+            return false;
+        }
+        let (width, row_offset, content_col) = self.track_composer_pointer(event);
+        if let Some(text) = self.composer.mouse_up(width, row_offset, content_col)
+            && copy_on_select
+        {
+            self.composer_copy = Some(text);
+        }
+        true
+    }
+
     pub fn handle_composer_mouse(
         &mut self,
         event: MouseEvent,
         now: std::time::Instant,
         copy_on_select: bool,
     ) -> bool {
-        if self.picker.is_some() || self.full.is_some() || self.editor_rows.is_empty() {
+        if !self.editor_active() {
             self.composer.end_selection_drag();
             return false;
         }
-        let row = usize::from(event.row);
-        let column = usize::from(event.column);
-        let width = self.width.saturating_sub(2).max(1);
-        let row_offset = row as isize - self.editor_rows.start as isize;
-        let content_col = column.saturating_sub(2);
         match event.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if event.modifiers.is_empty() && self.editor_rows.contains(&row) =>
-            {
-                self.pointer = Some((row, column));
-                self.composer
-                    .mouse_down(width, row_offset, content_col, now);
-                true
-            }
-            MouseEventKind::Drag(MouseButton::Left) if self.composer.is_dragging_selection() => {
-                self.pointer = Some((row, column));
-                self.composer.mouse_drag(width, row_offset, content_col);
-                true
-            }
-            MouseEventKind::Up(MouseButton::Left) if self.composer.is_dragging_selection() => {
-                self.pointer = Some((row, column));
-                if let Some(text) = self.composer.mouse_up(width, row_offset, content_col)
-                    && copy_on_select
-                {
-                    self.composer_copy = Some(text);
-                }
-                true
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.composer.clear_selection();
-                false
-            }
+            MouseEventKind::Down(MouseButton::Left) => self.composer_mouse_down(event, now),
+            MouseEventKind::Drag(MouseButton::Left) => self.composer_mouse_drag(event),
+            MouseEventKind::Up(MouseButton::Left) => self.composer_mouse_up(event, copy_on_select),
             _ => false,
+        }
+    }
+
+    fn mouse_click(&mut self, row: usize, column: usize) {
+        if self.editor_rows.contains(&row) {
+            self.composer.click(
+                self.width.saturating_sub(2),
+                row - self.editor_rows.start,
+                column.saturating_sub(2),
+            );
+        } else if let Some((_, reply, _)) = self.control(row, column) {
+            let reply = *reply;
+            if !self.unfolded.remove(&reply) {
+                self.unfolded.insert(reply);
+            }
         }
     }
 
@@ -261,18 +318,7 @@ impl Panel {
         let column = usize::from(event.column);
         self.pointer = Some((row, column));
         if event.kind == MouseEventKind::Down(MouseButton::Left) && self.full.is_none() {
-            if self.editor_rows.contains(&row) {
-                self.composer.click(
-                    self.width.saturating_sub(2),
-                    row - self.editor_rows.start,
-                    column.saturating_sub(2),
-                );
-            } else if let Some((_, reply, _)) = self.control(row, column) {
-                let reply = *reply;
-                if !self.unfolded.remove(&reply) {
-                    self.unfolded.insert(reply);
-                }
-            }
+            self.mouse_click(row, column);
             return;
         }
         let code = match event.kind {
@@ -292,185 +338,316 @@ impl Panel {
             .find(|(at, _, line)| *at == row && crate::cells::on_control(line, column, self.width))
     }
 
+    fn picker_key(&mut self, key: KeyEvent) -> Outcome {
+        let Some(picker) = &mut self.picker else {
+            return Outcome::Open;
+        };
+        match picker.key(key) {
+            PickerOutcome::Open => Outcome::Open,
+            PickerOutcome::Cancel => {
+                self.picker = None;
+                Outcome::Open
+            }
+            PickerOutcome::Save(config) => {
+                self.picker = None;
+                Outcome::Save(config)
+            }
+        }
+    }
+
+    fn full_pager_key(&mut self, key: KeyEvent) {
+        let Some(pager) = &mut self.full else {
+            return;
+        };
+        let close = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o');
+        if close || !pager.key(key) {
+            self.full = None;
+        }
+    }
+
+    fn should_ignore_repeat(&self, key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Repeat
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && (key.code == KeyCode::Char('c')
+                || (key.code == KeyCode::Char('d') && self.composer.is_empty()))
+    }
+
+    fn dismiss_help(&mut self, key: KeyEvent) -> bool {
+        if self.help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+            self.help = false;
+            return true;
+        }
+        false
+    }
+
     pub fn key(&mut self, key: KeyEvent, config: &StatusLineConfig) -> Outcome {
         let key = crate::app::normalize_ctrl_key(key);
         if key.kind == KeyEventKind::Release {
             return Outcome::Open;
         }
-        if let Some(picker) = &mut self.picker {
-            match picker.key(key) {
-                PickerOutcome::Open => {}
-                PickerOutcome::Cancel => self.picker = None,
-                PickerOutcome::Save(config) => {
-                    self.picker = None;
-                    return Outcome::Save(config);
-                }
-            }
+        if self.picker.is_some() {
+            return self.picker_key(key);
+        }
+        if self.full.is_some() {
+            self.full_pager_key(key);
             return Outcome::Open;
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if let Some(pager) = &mut self.full {
-            if (control && key.code == KeyCode::Char('o')) || !pager.key(key) {
-                self.full = None;
-            }
-            return Outcome::Open;
-        }
-        if key.kind == KeyEventKind::Repeat
-            && control
-            && (key.code == KeyCode::Char('c')
-                || (key.code == KeyCode::Char('d') && self.composer.is_empty()))
+        if self.should_ignore_repeat(key)
+            || self.dismiss_help(key)
+            || composer_selection_key(&mut self.composer, &mut self.composer_copy, key)
         {
             return Outcome::Open;
-        }
-        if self.help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-            self.help = false;
-            return Outcome::Open;
-        }
-        if self.composer.selection().is_some() {
-            if key.code == KeyCode::Esc {
-                self.composer.clear_selection();
-                return Outcome::Open;
-            }
-            let copy = matches!(key.code, KeyCode::Char('c' | 'C'))
-                && key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-                && !alt;
-            if copy {
-                if let Some(text) = self
-                    .composer
-                    .selected_text()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                {
-                    self.composer_copy = Some(text);
-                }
-                self.composer.clear_selection();
-                return Outcome::Open;
-            }
         }
         if switch_key(key, self.composer.is_empty()) {
             return Outcome::Switch;
         }
-        let c = &mut self.composer;
+        self.dispatch_composer_key(key, config)
+    }
+
+    fn dispatch_composer_key(&mut self, key: KeyEvent, config: &StatusLineConfig) -> Outcome {
+        if self.scroll_key(key) {
+            return Outcome::Open;
+        }
         match key.code {
-            KeyCode::Char('c') if control && !c.is_empty() => {
-                c.discard();
+            KeyCode::Char(ch) => self.char_key(ch, key.modifiers),
+            KeyCode::Esc => self.escape_key(),
+            KeyCode::Enter => self.enter_key(key.modifiers, config),
+            KeyCode::Backspace | KeyCode::Delete => {
+                composer_delete_key(&mut self.composer, key);
+                Outcome::Open
             }
-            KeyCode::Char('c' | 'd') if control && c.is_empty() => {
-                return Outcome::Action(BtwAction::Close);
+            KeyCode::Home | KeyCode::End | KeyCode::Left | KeyCode::Right => {
+                self.horizontal_nav_key(key);
+                Outcome::Open
             }
-            KeyCode::Char('s') if control => return Outcome::Action(BtwAction::Share),
-            KeyCode::Char('t') if control => {
+            KeyCode::Up | KeyCode::Down => {
+                self.vertical_nav_key(key.code == KeyCode::Up);
+                Outcome::Open
+            }
+            _ => Outcome::Open,
+        }
+    }
+
+    fn scroll_key(&mut self, key: KeyEvent) -> bool {
+        let is_scroll = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            || (matches!(key.code, KeyCode::Home | KeyCode::End)
+                && key.modifiers.contains(KeyModifiers::CONTROL));
+        if is_scroll {
+            self.scroll.key(key);
+        }
+        is_scroll
+    }
+
+    fn escape_key(&self) -> Outcome {
+        if self.view.busy {
+            Outcome::Action(BtwAction::Stop)
+        } else if self.composer.is_empty() {
+            Outcome::Switch
+        } else {
+            Outcome::Open
+        }
+    }
+
+    fn enter_key(&mut self, modifiers: KeyModifiers, config: &StatusLineConfig) -> Outcome {
+        if modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+            self.composer.newline();
+            return Outcome::Open;
+        }
+        self.submit_composer(config)
+    }
+
+    fn submit_slash_command(
+        &mut self,
+        trimmed: &str,
+        config: &StatusLineConfig,
+    ) -> Option<Outcome> {
+        if trimmed == "/statusline" {
+            self.composer.clear();
+            self.picker = Some(StatusPicker::new(config));
+            return Some(Outcome::Open);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("/model")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            return Some(self.handle_model_command(rest));
+        }
+        if trimmed == "/btw" || trimmed.starts_with("/btw ") {
+            self.error = Some("A side conversation is already open. Type a follow-up here, or press ctrl + / to return to main.".into());
+            return Some(Outcome::Open);
+        }
+        None
+    }
+
+    fn submit_composer(&mut self, config: &StatusLineConfig) -> Outcome {
+        let (text, images) = self.composer.submission_without_image_labels();
+        let trimmed = text.trim();
+        if let Some(outcome) = self.submit_slash_command(trimmed, config) {
+            return outcome;
+        }
+        if self.view.busy {
+            self.error = Some("Side reply is still running. Wait for it or press Esc in the side panel before sending another question.".into());
+            return Outcome::Open;
+        }
+        if trimmed.is_empty() && images.is_empty() {
+            return Outcome::Open;
+        }
+        self.composer.clear();
+        self.error = None;
+        self.history = None;
+        self.scroll = Pager::default();
+        // Reserve the request immediately, including the trip to the actor.
+        self.view.busy = true;
+        self.started = std::time::Instant::now();
+        let mut content = vec![InputContent::Text { text }];
+        content.extend(
+            images
+                .into_iter()
+                .map(|(mime_type, data)| InputContent::Image { mime_type, data }),
+        );
+        Outcome::Action(BtwAction::Send { content })
+    }
+
+    fn char_key(&mut self, ch: char, modifiers: KeyModifiers) -> Outcome {
+        let control = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
+        if control {
+            return self.ctrl_char_key(ch, alt);
+        }
+        if alt {
+            self.alt_char_key(ch);
+            return Outcome::Open;
+        }
+        self.plain_char_key(ch);
+        Outcome::Open
+    }
+
+    fn ctrl_char_key(&mut self, ch: char, alt: bool) -> Outcome {
+        match ch {
+            'c' if !self.composer.is_empty() => {
+                self.composer.discard();
+            }
+            'c' | 'd' if self.composer.is_empty() => return Outcome::Action(BtwAction::Close),
+            's' => return Outcome::Action(BtwAction::Share),
+            't' => {
                 self.thinking = !self.thinking;
                 self.unfolded.clear();
             }
-            KeyCode::Char('o') if control => self.full = Some(Pager::default()),
-            KeyCode::Esc if self.view.busy => return Outcome::Action(BtwAction::Stop),
-            KeyCode::Esc if c.is_empty() => return Outcome::Switch,
-            KeyCode::PageUp | KeyCode::PageDown => {
-                self.scroll.key(key);
-            }
-            KeyCode::Home | KeyCode::End if control => {
-                self.scroll.key(key);
-            }
-            KeyCode::Enter if !shift && !alt => {
-                let (text, images) = c.submission_without_image_labels();
-                let trimmed = text.trim();
-                if trimmed == "/statusline" {
-                    c.clear();
-                    self.picker = Some(StatusPicker::new(config));
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("/model")
-                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-                {
-                    return self.handle_model_command(rest);
-                } else if trimmed == "/btw" || trimmed.starts_with("/btw ") {
-                    self.error = Some("A side conversation is already open. Type a follow-up here, or press ctrl + / to return to main.".into());
-                } else if self.view.busy {
-                    self.error = Some("Side reply is still running. Wait for it or press Esc in the side panel before sending another question.".into());
-                } else if !trimmed.is_empty() || !images.is_empty() {
-                    c.clear();
-                    self.error = None;
-                    self.history = None;
-                    self.scroll = Pager::default();
-                    // Reserve the request immediately, including the trip to the actor.
-                    self.view.busy = true;
-                    self.started = std::time::Instant::now();
-                    let mut content = vec![InputContent::Text { text }];
-                    content.extend(
-                        images
-                            .into_iter()
-                            .map(|(mime_type, data)| InputContent::Image { mime_type, data }),
-                    );
-                    return Outcome::Action(BtwAction::Send { content });
+            'o' => self.full = Some(Pager::default()),
+            _ => {
+                if !self.ctrl_cursor_key(ch) {
+                    self.ctrl_edit_key(ch, alt);
                 }
             }
-            KeyCode::Char('s') if alt => {
-                let draft = c.clear();
-                if let Some(stash) = self.stash.take() {
-                    c.restore(stash);
-                }
-                if !draft.is_empty() {
-                    self.stash = Some(draft);
-                }
-            }
-            KeyCode::Char('a') if control => c.home(),
-            KeyCode::Char('e') if control => c.end(),
-            KeyCode::Char('b') if control => c.left(),
-            KeyCode::Char('f') if control => c.right(),
-            KeyCode::Char('d') if control => c.delete_forward(),
-            KeyCode::Char('w') if control => c.delete_word_backward(),
-            KeyCode::Char('u') if control => c.delete_to_line_start(),
-            KeyCode::Char('k') if control => c.delete_to_line_end(),
-            KeyCode::Char('y') if control => c.yank(),
-            KeyCode::Char('j') if control => c.newline(),
-            KeyCode::Char('-' | '_' | '7') if control && !alt => c.undo(),
-            KeyCode::Char('\x1f') if !alt => c.undo(),
-            KeyCode::Char('b') if alt => c.word_backward(),
-            KeyCode::Char('f') if alt => c.word_forward(),
-            KeyCode::Char('d') if alt => c.delete_word_forward(),
-            KeyCode::Char('y') if alt => c.yank_pop(),
-            KeyCode::Enter => c.newline(),
-            KeyCode::Backspace if alt || control => c.delete_word_backward(),
-            KeyCode::Backspace => c.backspace(),
-            KeyCode::Delete if alt => c.delete_word_forward(),
-            KeyCode::Delete => c.delete_forward(),
-            KeyCode::Left if alt || control => c.word_backward(),
-            KeyCode::Left => c.left(),
-            KeyCode::Right if alt || control => c.word_forward(),
-            KeyCode::Right => c.right(),
-            KeyCode::Home => c.home(),
-            KeyCode::End => c.end(),
-            KeyCode::Up | KeyCode::Down => {
-                let up = key.code == KeyCode::Up;
-                if !c.vertical(self.width.saturating_sub(2).max(1), up) {
-                    let rows: Vec<_> = self.view.messages.iter().filter(|m| m.user).collect();
-                    if let Some((index, draft)) = &mut self.history {
-                        if up {
-                            *index = index.saturating_sub(1);
-                        } else {
-                            *index += 1;
-                        }
-                        if let Some(row) = rows.get(*index) {
-                            c.set_text(&row.text);
-                        } else {
-                            c.restore(draft.clone());
-                            self.history = None;
-                        }
-                    } else if up && !rows.is_empty() {
-                        self.history = Some((rows.len() - 1, c.draft()));
-                        c.set_text(&rows[rows.len() - 1].text);
-                    }
-                }
-            }
-            KeyCode::Char('?') if !control && !alt && c.is_empty() => self.help = true,
-            KeyCode::Char(ch) if !control && !alt => c.insert(ch.encode_utf8(&mut [0; 4])),
-            _ => {}
         }
         Outcome::Open
+    }
+
+    fn ctrl_cursor_key(&mut self, ch: char) -> bool {
+        match ch {
+            'a' => self.composer.home(),
+            'e' => self.composer.end(),
+            'b' => self.composer.left(),
+            'f' => self.composer.right(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn ctrl_edit_key(&mut self, ch: char, alt: bool) {
+        match ch {
+            'd' => self.composer.delete_forward(),
+            'w' => self.composer.delete_word_backward(),
+            'u' => self.composer.delete_to_line_start(),
+            'k' => self.composer.delete_to_line_end(),
+            'y' => self.composer.yank(),
+            'j' => self.composer.newline(),
+            '-' | '_' | '7' | '\x1f' if !alt => self.composer.undo(),
+            _ => {}
+        }
+    }
+
+    fn alt_char_key(&mut self, ch: char) {
+        match ch {
+            's' => self.toggle_stash(),
+            'b' => self.composer.word_backward(),
+            'f' => self.composer.word_forward(),
+            'd' => self.composer.delete_word_forward(),
+            'y' => self.composer.yank_pop(),
+            _ => {}
+        }
+    }
+
+    fn toggle_stash(&mut self) {
+        let draft = self.composer.clear();
+        if let Some(stash) = self.stash.take() {
+            self.composer.restore(stash);
+        }
+        if !draft.is_empty() {
+            self.stash = Some(draft);
+        }
+    }
+
+    fn plain_char_key(&mut self, ch: char) {
+        match ch {
+            '\x1f' => self.composer.undo(),
+            '?' if self.composer.is_empty() => self.help = true,
+            _ => self.composer.insert(ch.encode_utf8(&mut [0; 4])),
+        }
+    }
+
+    fn horizontal_nav_key(&mut self, key: KeyEvent) {
+        let alt_or_ctrl = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Home => self.composer.home(),
+            KeyCode::End => self.composer.end(),
+            KeyCode::Left => {
+                if alt_or_ctrl {
+                    self.composer.word_backward();
+                } else {
+                    self.composer.left();
+                }
+            }
+            KeyCode::Right => {
+                if alt_or_ctrl {
+                    self.composer.word_forward();
+                } else {
+                    self.composer.right();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn vertical_nav_key(&mut self, up: bool) {
+        if !self
+            .composer
+            .vertical(self.width.saturating_sub(2).max(1), up)
+        {
+            self.navigate_history(up);
+        }
+    }
+
+    fn navigate_history(&mut self, up: bool) {
+        let rows: Vec<_> = self.view.messages.iter().filter(|m| m.user).collect();
+        if let Some((index, draft)) = &mut self.history {
+            if up {
+                *index = index.saturating_sub(1);
+            } else {
+                *index += 1;
+            }
+            if let Some(row) = rows.get(*index) {
+                self.composer.set_text(&row.text);
+            } else {
+                self.composer.restore(draft.clone());
+                self.history = None;
+            }
+        } else if up && !rows.is_empty() {
+            self.history = Some((rows.len() - 1, self.composer.draft()));
+            self.composer.set_text(&rows[rows.len() - 1].text);
+        }
     }
 
     fn handle_model_command(&mut self, rest: &str) -> Outcome {
@@ -499,40 +676,8 @@ impl Panel {
             Outcome::Open
         }
     }
-    pub fn render(
-        &mut self,
-        width: usize,
-        rows: usize,
-        theme: &Theme,
-        main: &Snapshot<'_>,
-        config: &StatusLineConfig,
-        main_status: &str,
-    ) -> Vec<Line<'static>> {
-        self.width = width;
-        self.cursor = None;
-        let side = Snapshot {
-            model: Some(&self.view.model),
-            thinking: self.view.thinking,
-            context: self.view.context.as_ref(),
-            total: &self.view.total,
-            thread: Some(&self.view.id),
-            phase: if self.view.busy {
-                Phase::Thinking
-            } else if self.view.messages.last().is_some_and(|m| m.error.is_some()) {
-                Phase::Error
-            } else if self.view.messages.last().is_some_and(|m| m.interrupted) {
-                Phase::Cancelled
-            } else {
-                Phase::Ready
-            },
-            ..*main
-        };
-        if let Some(picker) = &mut self.picker {
-            let (lines, cursor) = picker.render(&side, width, rows, theme);
-            self.cursor = Some(cursor);
-            return lines;
-        }
-        let full = self.full.is_some();
+
+    fn transcript_cells(&self) -> Vec<(usize, Cell)> {
         let mut cells = Vec::new();
         for (reply, row) in self.view.messages.iter().enumerate() {
             if row.user {
@@ -556,6 +701,16 @@ impl Panel {
                 }
             }
         }
+        cells
+    }
+
+    fn render_body(
+        &self,
+        width: usize,
+        theme: &Theme,
+        full: bool,
+    ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        let cells = self.transcript_cells();
         let mut body = Vec::new();
         let mut controls = Vec::new();
         for (reply, cell) in &cells {
@@ -573,21 +728,33 @@ impl Panel {
                 body.extend(block);
             }
         }
+        (body, controls)
+    }
+
+    fn render_full_transcript(
+        &mut self,
+        body: &[Line<'static>],
+        width: usize,
+        rows: usize,
+        theme: &Theme,
+    ) -> Option<Vec<Line<'static>>> {
         let tone = self.tone(theme);
-        if let Some(pager) = &mut self.full {
-            let mut shown = pager.viewport(&body, rows.saturating_sub(3).max(1));
-            shown.resize(rows.saturating_sub(3), Line::default());
-            let hints = sheet::hints(
-                theme,
-                &[("↑↓", "scroll"), ("pgup/pgdn", "page"), ("q", "close")],
-                None,
-                width,
-            );
-            let title = sheet::rule(tone, &[sheet::title("Side transcript")], &[], width);
-            let mut lines = sheet::frame(tone, title, shown, hints, width);
-            lines.drain(..lines.len().saturating_sub(rows));
-            return lines;
-        }
+        let pager = self.full.as_mut()?;
+        let mut shown = pager.viewport(body, rows.saturating_sub(3).max(1));
+        shown.resize(rows.saturating_sub(3), Line::default());
+        let hints = sheet::hints(
+            theme,
+            &[("↑↓", "scroll"), ("pgup/pgdn", "page"), ("q", "close")],
+            None,
+            width,
+        );
+        let title = sheet::rule(tone, &[sheet::title("Side transcript")], &[], width);
+        let mut lines = sheet::frame(tone, title, shown, hints, width);
+        lines.drain(..lines.len().saturating_sub(rows));
+        Some(lines)
+    }
+
+    fn append_body_status(&self, body: &mut Vec<Line<'static>>, width: usize, theme: &Theme) {
         if let Some(error) = &self.error {
             body.extend(Cell::Error(error.clone()).lines(width, theme));
         }
@@ -600,6 +767,18 @@ impl Panel {
                 theme.dim,
             )));
         }
+    }
+
+    fn render_footer(
+        &self,
+        main: &Snapshot<'_>,
+        main_status: &str,
+        width: usize,
+        rows: usize,
+        theme: &Theme,
+        config: &StatusLineConfig,
+    ) -> Vec<Line<'static>> {
+        let side = side_snapshot(&self.view, main);
         let mut footer = Vec::new();
         if self.help {
             for text in [
@@ -628,19 +807,48 @@ impl Panel {
         }
         footer.push(footer_hints(width, theme));
         footer.truncate(rows.saturating_sub(4));
+        footer
+    }
+
+    fn working_line(&self, width: usize, theme: &Theme) -> Option<Line<'static>> {
         let working = self.view.busy
             && self
                 .view
                 .messages
                 .last()
                 .is_none_or(|m| m.user || m.text.trim().is_empty());
-        let reserve = footer.len() + 3 + usize::from(working);
-        let mut editor = self.composer.render(
+        if !working {
+            return None;
+        }
+        let label = self
+            .view
+            .messages
+            .last()
+            .and_then(|m| activity::heading(&m.thinking).map(crate::tools::plain))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Working".into());
+        Some(wrap::fit(
+            vec![Span::styled(
+                format!(
+                    "• {label} ({} • esc to interrupt)",
+                    activity::elapsed(self.started.elapsed())
+                ),
+                theme.dim,
+            )],
             width,
-            rows.saturating_sub(reserve).clamp(1, (rows / 2).max(1)),
-            Span::raw("› "),
-            theme.dim,
-        );
+            false,
+        ))
+    }
+
+    fn render_editor(
+        &mut self,
+        width: usize,
+        max_rows: usize,
+        theme: &Theme,
+    ) -> crate::composer::Rendered {
+        let mut editor = self
+            .composer
+            .render(width, max_rows, Span::raw("› "), theme.dim);
         if self.composer.is_empty() {
             editor.lines[0] = wrap::fit(
                 vec![
@@ -651,11 +859,20 @@ impl Panel {
                 false,
             );
         }
-        let room = rows.saturating_sub(reserve + editor.lines.len());
-        let mut lines = vec![self.title_rule(width, theme)];
-        let body_top = lines.len();
+        editor
+    }
+
+    fn render_viewport(
+        &mut self,
+        body: &[Line<'static>],
+        controls: &[(usize, usize)],
+        body_top: usize,
+        room: usize,
+        theme: &Theme,
+        lines: &mut Vec<Line<'static>>,
+    ) {
         let viewport = if room > 0 {
-            self.scroll.viewport(&body, room)
+            self.scroll.viewport(body, room)
         } else {
             vec![]
         };
@@ -673,25 +890,44 @@ impl Panel {
             lines[row] = crate::cells::hovered(&lines[row], theme);
         }
         lines.resize(body_top + room, Line::default());
-        if working {
-            let label = self
-                .view
-                .messages
-                .last()
-                .and_then(|m| activity::heading(&m.thinking).map(crate::tools::plain))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Working".into());
-            lines.push(wrap::fit(
-                vec![Span::styled(
-                    format!(
-                        "• {label} ({} • esc to interrupt)",
-                        activity::elapsed(self.started.elapsed())
-                    ),
-                    theme.dim,
-                )],
-                width,
-                false,
-            ));
+    }
+
+    pub fn render(
+        &mut self,
+        width: usize,
+        rows: usize,
+        theme: &Theme,
+        main: &Snapshot<'_>,
+        config: &StatusLineConfig,
+        main_status: &str,
+    ) -> Vec<Line<'static>> {
+        self.width = width;
+        self.cursor = None;
+        if let Some(picker) = &mut self.picker {
+            let side = side_snapshot(&self.view, main);
+            let (lines, cursor) = picker.render(&side, width, rows, theme);
+            self.cursor = Some(cursor);
+            return lines;
+        }
+        let (mut body, controls) = self.render_body(width, theme, self.full.is_some());
+        if let Some(lines) = self.render_full_transcript(&body, width, rows, theme) {
+            return lines;
+        }
+        self.append_body_status(&mut body, width, theme);
+        let footer = self.render_footer(main, main_status, width, rows, theme, config);
+        let working = self.working_line(width, theme);
+        let reserve = footer.len() + 3 + usize::from(working.is_some());
+        let editor = self.render_editor(
+            width,
+            rows.saturating_sub(reserve).clamp(1, (rows / 2).max(1)),
+            theme,
+        );
+        let room = rows.saturating_sub(reserve + editor.lines.len());
+        let mut lines = vec![self.title_rule(width, theme)];
+        let body_top = lines.len();
+        self.render_viewport(&body, &controls, body_top, room, theme, &mut lines);
+        if let Some(line) = working {
+            lines.push(line);
         }
         let tone = self.tone(theme);
         lines.push(sheet::rule(tone, &[], &[], width));

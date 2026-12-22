@@ -1000,77 +1000,9 @@
       12
     ]
   },
-  "crates/tiechui-tui/src/app.rs": {
-    "apply_event": [
-      93
-    ],
-    "bottom": [
-      27
-    ],
-    "clipboard_received": [
-      13
-    ],
-    "handle_composer_mouse": [
-      16
-    ],
-    "mention_key": [
-      35
-    ],
-    "menu_key": [
-      16
-    ],
-    "mouse_doc": [
-      11
-    ],
-    "page_inner": [
-      17
-    ],
-    "paste_inner": [
-      13
-    ],
-    "refresh_mention": [
-      21
-    ],
-    "run_command": [
-      17
-    ]
-  },
   "crates/tiechui-tui/src/app/key_dispatch.rs": {
     "normalize_ctrl_key": [
       11
-    ]
-  },
-  "crates/tiechui-tui/src/ask.rs": {
-    "hints": [
-      11
-    ],
-    "key": [
-      77
-    ],
-    "render": [
-      28
-    ]
-  },
-  "crates/tiechui-tui/src/btw.rs": {
-    "handle_composer_mouse": [
-      14
-    ],
-    "key": [
-      122
-    ],
-    "mouse": [
-      10
-    ],
-    "render": [
-      32
-    ]
-  },
-  "crates/tiechui-tui/src/cells.rs": {
-    "folded": [
-      17
-    ],
-    "render": [
-      27
     ]
   },
   "crates/tiechui-tui/src/composer.rs": {
@@ -1087,37 +1019,6 @@
       13
     ]
   },
-  "crates/tiechui-tui/src/consent.rs": {
-    "key": [
-      31
-    ],
-    "render": [
-      21
-    ],
-    "run": [
-      11
-    ]
-  },
-  "crates/tiechui-tui/src/context.rs": {
-    "key": [
-      35
-    ],
-    "list_lines": [
-      26
-    ],
-    "message_lines": [
-      17
-    ],
-    "mouse": [
-      12
-    ],
-    "movement": [
-      11
-    ],
-    "render": [
-      40
-    ]
-  },
   "crates/tiechui-tui/src/diff.rs": {
     "background": [
       10
@@ -1126,33 +1027,9 @@
       16
     ]
   },
-  "crates/tiechui-tui/src/editor.rs": {
-    "key": [
-      34
-    ]
-  },
-  "crates/tiechui-tui/src/elicitation.rs": {
-    "field": [
-      15
-    ],
-    "key": [
-      33
-    ],
-    "render": [
-      15
-    ]
-  },
   "crates/tiechui-tui/src/history.rs": {
     "read": [
       13
-    ]
-  },
-  "crates/tiechui-tui/src/lib.rs": {
-    "alternate": [
-      10
-    ],
-    "session": [
-      67
     ]
   },
   "crates/tiechui-tui/src/markdown.rs": {
@@ -1215,11 +1092,6 @@
       18
     ]
   },
-  "crates/tiechui-tui/src/prompt.rs": {
-    "key": [
-      31
-    ]
-  },
   "crates/tiechui-tui/src/render.rs": {
     "color": [
       19
@@ -1229,36 +1101,6 @@
     ],
     "frame": [
       17
-    ]
-  },
-  "crates/tiechui-tui/src/resume.rs": {
-    "conversation": [
-      12
-    ],
-    "key": [
-      35
-    ],
-    "loaded": [
-      11
-    ],
-    "render": [
-      10
-    ]
-  },
-  "crates/tiechui-tui/src/rewind.rs": {
-    "key": [
-      25
-    ],
-    "render": [
-      24
-    ]
-  },
-  "crates/tiechui-tui/src/select.rs": {
-    "key": [
-      24
-    ],
-    "render": [
-      14
     ]
   },
   "crates/tiechui-tui/src/selection.rs": {
@@ -1280,31 +1122,11 @@
     ]
   },
   "crates/tiechui-tui/src/status.rs": {
-    "collect": [
-      15
-    ],
     "description": [
       21
     ],
     "glyph": [
       20
-    ],
-    "icon": [
-      15
-    ],
-    "style": [
-      17
-    ],
-    "text": [
-      42
-    ]
-  },
-  "crates/tiechui-tui/src/status_picker.rs": {
-    "key": [
-      28
-    ],
-    "render": [
-      38
     ]
   },
   "crates/tiechui-tui/src/syntax.rs": {
@@ -1329,32 +1151,6 @@
     ],
     "key": [
       11
-    ]
-  },
-  "crates/tiechui-tui/src/tools.rs": {
-    "custom": [
-      10
-    ],
-    "explored": [
-      20
-    ],
-    "label": [
-      16
-    ],
-    "maintained": [
-      21
-    ],
-    "of": [
-      11
-    ],
-    "preview": [
-      18
-    ],
-    "questions": [
-      15
-    ],
-    "single": [
-      40
     ]
   },
   "crates/tiechui-tui/src/transcript.rs": {

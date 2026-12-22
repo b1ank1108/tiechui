@@ -22,29 +22,29 @@ impl Editor {
     pub fn paste(&mut self, text: &str) {
         self.composer.insert(text);
     }
-    pub fn key(&mut self, key: KeyEvent) -> Outcome {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc => return Outcome::Answer(ApprovalDecision::Cancel),
-            KeyCode::Char('c') if control => return Outcome::Answer(ApprovalDecision::Cancel),
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) || alt => {
-                self.composer.newline()
-            }
-            KeyCode::Enter => {
-                return Outcome::Answer(ApprovalDecision::Accept {
-                    content: Some(serde_json::json!(self.composer.submission().0)),
-                });
-            }
-            KeyCode::Char('a') if control => self.composer.home(),
-            KeyCode::Char('e') if control => self.composer.end(),
-            KeyCode::Char('u') if control => self.composer.delete_to_line_start(),
-            KeyCode::Char('k') if control => self.composer.delete_to_line_end(),
-            KeyCode::Char('w') if control => self.composer.delete_word_backward(),
-            KeyCode::Char('z') if control => self.composer.undo(),
-            KeyCode::Backspace if control || alt => self.composer.delete_word_backward(),
+    fn ctrl_char_key(&mut self, ch: char) {
+        match ch {
+            'a' => self.composer.home(),
+            'e' => self.composer.end(),
+            'u' => self.composer.delete_to_line_start(),
+            'k' => self.composer.delete_to_line_end(),
+            'w' => self.composer.delete_word_backward(),
+            'z' => self.composer.undo(),
+            _ => {}
+        }
+    }
+
+    fn delete_key(&mut self, code: KeyCode, word: bool) {
+        match code {
+            KeyCode::Backspace if word => self.composer.delete_word_backward(),
             KeyCode::Backspace => self.composer.backspace(),
             KeyCode::Delete => self.composer.delete_forward(),
+            _ => {}
+        }
+    }
+
+    fn nav_key(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Left => self.composer.left(),
             KeyCode::Right => self.composer.right(),
             KeyCode::Home => self.composer.home(),
@@ -55,7 +55,48 @@ impl Editor {
             KeyCode::Down => {
                 self.composer.vertical(self.width.saturating_sub(2), false);
             }
-            KeyCode::Char(c) if !control && !alt => self.composer.insert(&c.to_string()),
+            _ => {}
+        }
+    }
+
+    fn enter_key(&mut self, modifiers: KeyModifiers) -> Outcome {
+        if modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+            self.composer.newline();
+            return Outcome::Open;
+        }
+        Outcome::Answer(ApprovalDecision::Accept {
+            content: Some(serde_json::json!(self.composer.submission().0)),
+        })
+    }
+
+    fn char_key(&mut self, ch: char, modifiers: KeyModifiers) {
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            self.ctrl_char_key(ch);
+        } else if !modifiers.contains(KeyModifiers::ALT) {
+            self.composer.insert(&ch.to_string());
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Outcome {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && control) {
+            return Outcome::Answer(ApprovalDecision::Cancel);
+        }
+        match key.code {
+            KeyCode::Enter => return self.enter_key(key.modifiers),
+            KeyCode::Char(c) => self.char_key(c, key.modifiers),
+            KeyCode::Backspace | KeyCode::Delete => {
+                let word = key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                self.delete_key(key.code, word);
+            }
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Up
+            | KeyCode::Down => self.nav_key(key.code),
             _ => {}
         }
         Outcome::Open

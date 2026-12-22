@@ -111,77 +111,39 @@ impl Elicitation {
             return Outcome::Answer(ApprovalDecision::Cancel);
         }
         match &mut self.mode {
-            Mode::Actions { choices, selected } => {
-                let count = choices.len();
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => *selected = (*selected + count - 1) % count,
-                    KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1) % count,
-                    KeyCode::Char(digit @ '1'..='9') if (digit as usize - '1' as usize) < count => {
-                        return Outcome::Answer(choices[digit as usize - '1' as usize].2.clone());
-                    }
-                    KeyCode::Enter => return Outcome::Answer(choices[*selected].2.clone()),
-                    _ => {}
-                }
-                Outcome::Open
-            }
-            Mode::Form { fields, current } => {
-                let count = fields.len();
-                let field = &mut fields[*current];
-                let mut step = None;
-                match &mut field.kind {
-                    Kind::Select {
-                        options,
-                        cursor,
-                        chosen,
-                    } => match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            *cursor = (*cursor + options.len() - 1) % options.len();
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            *cursor = (*cursor + 1) % options.len();
-                        }
-                        KeyCode::Char(digit @ '1'..='9')
-                            if (digit as usize - '1' as usize) < options.len() =>
-                        {
-                            *cursor = digit as usize - '1' as usize;
-                            *chosen = Some(*cursor);
-                        }
-                        KeyCode::Char(' ') => *chosen = Some(*cursor),
-                        KeyCode::Backspace | KeyCode::Delete => *chosen = None,
-                        KeyCode::Left | KeyCode::Char('h') => step = Some(false),
-                        KeyCode::Right | KeyCode::Char('l') => step = Some(true),
-                        KeyCode::Enter => *chosen = Some(*cursor),
-                        _ => {}
-                    },
-                    Kind::Text(input) => match key.code {
-                        KeyCode::Char('p') if control => step = Some(false),
-                        KeyCode::Char('n') if control => step = Some(true),
-                        _ => {
-                            input.key(&key);
-                        }
-                    },
-                }
-                match key.code {
-                    KeyCode::PageUp | KeyCode::BackTab => step = Some(false),
-                    KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        step = Some(false);
-                    }
-                    KeyCode::PageDown | KeyCode::Tab => step = Some(true),
-                    KeyCode::Enter if *current + 1 < count => step = Some(true),
-                    KeyCode::Enter => return self.submit(),
-                    _ => {}
-                }
-                if let Some(next) = step {
-                    *current = if next {
-                        (*current + 1).min(count - 1)
-                    } else {
-                        current.saturating_sub(1)
-                    };
-                    self.error = None;
-                }
-                Outcome::Open
+            Mode::Actions { choices, selected } => actions_key(choices, selected, key),
+            Mode::Form { .. } => self.form_key(key, control),
+        }
+    }
+
+    fn form_key(&mut self, key: KeyEvent, control: bool) -> Outcome {
+        let Mode::Form { fields, current } = &mut self.mode else {
+            return Outcome::Open;
+        };
+        let count = fields.len();
+        let mut step = match &mut fields[*current].kind {
+            Kind::Select {
+                options,
+                cursor,
+                chosen,
+            } => select_field_key(options, cursor, chosen, key),
+            Kind::Text(input) => text_field_key(input, key, control),
+        };
+        if let Some(nav) = form_nav_step(key, *current, count) {
+            match nav {
+                FormNav::Step(next) => step = Some(next),
+                FormNav::Submit => return self.submit(),
             }
         }
+        if let Some(next) = step {
+            *current = if next {
+                (*current + 1).min(count - 1)
+            } else {
+                current.saturating_sub(1)
+            };
+            self.error = None;
+        }
+        Outcome::Open
     }
 
     fn submit(&mut self) -> Outcome {
@@ -221,18 +183,6 @@ impl Elicitation {
     ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
         let body = width.saturating_sub(2).max(1);
         let indent = [Span::raw("  ")];
-        let text = |text: &str, style: Style| {
-            text.split('\n')
-                .flat_map(|line| {
-                    wrap::wrap(
-                        &[Span::styled(line.to_owned(), style)],
-                        body,
-                        &indent,
-                        &indent,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
         let mut rows = vec![Line::default()];
         rows.extend(wrap::wrap(
             &[
@@ -248,84 +198,25 @@ impl Elicitation {
         ));
         if !self.message.trim().is_empty() {
             rows.push(Line::default());
-            rows.extend(text(&self.message, Style::default()));
+            rows.extend(wrapped_text(&self.message, Style::default(), body));
         }
         rows.push(Line::default());
-        let mut cursor = None;
-        let tips = match &self.mode {
+        let (cursor, tips) = match &self.mode {
             Mode::Actions { choices, selected } => {
-                for (index, (label, detail, _)) in choices.iter().enumerate() {
-                    let detail = (!detail.is_empty()).then_some(*detail);
-                    rows.extend(choice(
-                        index,
-                        label,
-                        detail,
-                        index == *selected,
-                        body,
-                        theme,
-                    ));
-                }
-                vec!["enter to submit", "esc to cancel"]
+                render_actions(choices, *selected, body, theme, &mut rows);
+                (None, vec!["enter to submit", "esc to cancel"])
             }
-            Mode::Form { fields, current } => {
-                let field = &fields[*current];
-                let mut heading = field.label.clone();
-                if fields.len() > 1 {
-                    heading = format!("{}/{} · {heading}", current + 1, fields.len());
-                }
-                if field.required {
-                    heading.push_str(" (required)");
-                }
-                rows.extend(text(
-                    &heading,
-                    Style::default().add_modifier(Modifier::BOLD),
-                ));
-                if field.prompt != field.label {
-                    rows.extend(text(&field.prompt, theme.dim));
-                }
-                match &field.kind {
-                    Kind::Text(input) => {
-                        let placeholder = if field.required {
-                            "Type your answer"
-                        } else {
-                            "Type your answer (optional)"
-                        };
-                        let (lines, (row, column)) = input.render(placeholder, body, theme);
-                        cursor = Some((rows.len() + row, column));
-                        rows.extend(lines);
-                    }
-                    Kind::Select {
-                        options,
-                        cursor: at,
-                        chosen,
-                    } => {
-                        for (index, (label, _)) in options.iter().enumerate() {
-                            let detail = (*chosen == Some(index)).then_some("✓");
-                            rows.extend(choice(index, label, detail, index == *at, body, theme));
-                        }
-                    }
-                }
-                let last = *current + 1 == fields.len();
-                let mut tips = vec![match (fields.len(), last) {
-                    (1, _) => "enter to submit",
-                    (_, true) => "enter to submit all",
-                    _ => "enter to submit answer",
-                }];
-                if fields.len() > 1 {
-                    tips.push(match field.kind {
-                        Kind::Select { .. } => "tab/shift+tab or ←/→ to navigate fields",
-                        Kind::Text(_) => "tab/shift+tab or ctrl+p/n change field",
-                    });
-                }
-                tips.push("esc to cancel");
-                tips
-            }
+            Mode::Form { fields, current } => render_form(fields, *current, body, theme, &mut rows),
         };
         rows.push(Line::default());
         if let Some(error) = self.error {
-            rows.extend(text(error, theme.accent.add_modifier(Modifier::BOLD)));
+            rows.extend(wrapped_text(
+                error,
+                theme.accent.add_modifier(Modifier::BOLD),
+                body,
+            ));
         }
-        rows.extend(text(&tips.join(" | "), theme.dim));
+        rows.extend(wrapped_text(&tips.join(" | "), theme.dim, body));
         // The answer and the keys stay visible: the message gives way first.
         let skip = rows.len().saturating_sub(height.max(1));
         let rows = rows
@@ -340,6 +231,170 @@ impl Elicitation {
                 .map(|(row, column)| (row - skip, column)),
         )
     }
+}
+
+enum FormNav {
+    Step(bool),
+    Submit,
+}
+
+fn actions_key(
+    choices: &[(&'static str, &'static str, ApprovalDecision)],
+    selected: &mut usize,
+    key: KeyEvent,
+) -> Outcome {
+    let count = choices.len();
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => *selected = (*selected + count - 1) % count,
+        KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1) % count,
+        KeyCode::Char(digit @ '1'..='9') if (digit as usize - '1' as usize) < count => {
+            return Outcome::Answer(choices[digit as usize - '1' as usize].2.clone());
+        }
+        KeyCode::Enter => return Outcome::Answer(choices[*selected].2.clone()),
+        _ => {}
+    }
+    Outcome::Open
+}
+
+fn select_field_key(
+    options: &[(String, Value)],
+    cursor: &mut usize,
+    chosen: &mut Option<usize>,
+    key: KeyEvent,
+) -> Option<bool> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            *cursor = (*cursor + options.len() - 1) % options.len();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            *cursor = (*cursor + 1) % options.len();
+        }
+        KeyCode::Char(digit @ '1'..='9') if (digit as usize - '1' as usize) < options.len() => {
+            *cursor = digit as usize - '1' as usize;
+            *chosen = Some(*cursor);
+        }
+        KeyCode::Char(' ') | KeyCode::Enter => *chosen = Some(*cursor),
+        KeyCode::Backspace | KeyCode::Delete => *chosen = None,
+        KeyCode::Left | KeyCode::Char('h') => return Some(false),
+        KeyCode::Right | KeyCode::Char('l') => return Some(true),
+        _ => {}
+    }
+    None
+}
+
+fn text_field_key(input: &mut Input, key: KeyEvent, control: bool) -> Option<bool> {
+    match key.code {
+        KeyCode::Char('p') if control => Some(false),
+        KeyCode::Char('n') if control => Some(true),
+        _ => {
+            input.key(&key);
+            None
+        }
+    }
+}
+
+fn form_nav_step(key: KeyEvent, current: usize, count: usize) -> Option<FormNav> {
+    match key.code {
+        KeyCode::PageUp | KeyCode::BackTab => Some(FormNav::Step(false)),
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Some(FormNav::Step(false)),
+        KeyCode::PageDown | KeyCode::Tab => Some(FormNav::Step(true)),
+        KeyCode::Enter if current + 1 < count => Some(FormNav::Step(true)),
+        KeyCode::Enter => Some(FormNav::Submit),
+        _ => None,
+    }
+}
+
+fn wrapped_text(text: &str, style: Style, body: usize) -> Vec<Line<'static>> {
+    let indent = [Span::raw("  ")];
+    text.split('\n')
+        .flat_map(|line| {
+            wrap::wrap(
+                &[Span::styled(line.to_owned(), style)],
+                body,
+                &indent,
+                &indent,
+            )
+        })
+        .collect()
+}
+
+fn render_actions(
+    choices: &[(&'static str, &'static str, ApprovalDecision)],
+    selected: usize,
+    body: usize,
+    theme: &Theme,
+    rows: &mut Vec<Line<'static>>,
+) {
+    for (index, (label, detail, _)) in choices.iter().enumerate() {
+        let detail = (!detail.is_empty()).then_some(*detail);
+        rows.extend(choice(index, label, detail, index == selected, body, theme));
+    }
+}
+
+fn form_tips(field: &Field, current: usize, count: usize) -> Vec<&'static str> {
+    let last = current + 1 == count;
+    let mut tips = vec![match (count, last) {
+        (1, _) => "enter to submit",
+        (_, true) => "enter to submit all",
+        _ => "enter to submit answer",
+    }];
+    if count > 1 {
+        tips.push(match field.kind {
+            Kind::Select { .. } => "tab/shift+tab or ←/→ to navigate fields",
+            Kind::Text(_) => "tab/shift+tab or ctrl+p/n change field",
+        });
+    }
+    tips.push("esc to cancel");
+    tips
+}
+
+fn render_form(
+    fields: &[Field],
+    current: usize,
+    body: usize,
+    theme: &Theme,
+    rows: &mut Vec<Line<'static>>,
+) -> (Option<(usize, usize)>, Vec<&'static str>) {
+    let field = &fields[current];
+    let mut heading = field.label.clone();
+    if fields.len() > 1 {
+        heading = format!("{}/{} · {heading}", current + 1, fields.len());
+    }
+    if field.required {
+        heading.push_str(" (required)");
+    }
+    rows.extend(wrapped_text(
+        &heading,
+        Style::default().add_modifier(Modifier::BOLD),
+        body,
+    ));
+    if field.prompt != field.label {
+        rows.extend(wrapped_text(&field.prompt, theme.dim, body));
+    }
+    let mut cursor = None;
+    match &field.kind {
+        Kind::Text(input) => {
+            let placeholder = if field.required {
+                "Type your answer"
+            } else {
+                "Type your answer (optional)"
+            };
+            let (lines, (row, column)) = input.render(placeholder, body, theme);
+            cursor = Some((rows.len() + row, column));
+            rows.extend(lines);
+        }
+        Kind::Select {
+            options,
+            cursor: at,
+            chosen,
+        } => {
+            for (index, (label, _)) in options.iter().enumerate() {
+                let detail = (*chosen == Some(index)).then_some("✓");
+                rows.extend(choice(index, label, detail, index == *at, body, theme));
+            }
+        }
+    }
+    (cursor, form_tips(field, current, fields.len()))
 }
 
 /// Supported fields: strings, booleans, and single-choice enums.
@@ -361,55 +416,69 @@ fn fields(schema: &Value) -> Option<Vec<Field>> {
     (!fields.is_empty()).then_some(fields)
 }
 
+fn select_kind(property: &Value, options: Vec<(String, Value)>) -> Kind {
+    let chosen = options
+        .iter()
+        .position(|(_, value)| Some(value) == property.get("default"));
+    Kind::Select {
+        cursor: chosen.unwrap_or(0),
+        chosen,
+        options,
+    }
+}
+
+fn enum_options(property: &Value) -> Option<Vec<(String, Value)>> {
+    let names = property["enumNames"].as_array();
+    property["enum"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let name = names
+                .and_then(|names| names.get(index))
+                .unwrap_or(value)
+                .as_str()?;
+            Some((name.to_owned(), Value::String(value.as_str()?.to_owned())))
+        })
+        .collect()
+}
+
+fn one_of_options(property: &Value) -> Option<Vec<(String, Value)>> {
+    property["oneOf"]
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let value = entry["const"].as_str()?;
+            let title = entry["title"].as_str().unwrap_or(value);
+            Some((title.to_owned(), Value::String(value.to_owned())))
+        })
+        .collect()
+}
+
+fn string_kind(property: &Value) -> Option<Kind> {
+    if property["enum"].is_array() {
+        return Some(select_kind(property, enum_options(property)?));
+    }
+    if property["oneOf"].is_array() {
+        return Some(select_kind(property, one_of_options(property)?));
+    }
+    Some(Kind::Text(Input::default()))
+}
+
 fn field(id: &str, property: &Value, required: bool) -> Option<Field> {
     let label = property["title"].as_str().unwrap_or(id).to_owned();
     let prompt = property["description"]
         .as_str()
         .map_or_else(|| label.clone(), str::to_owned);
-    let select = |options: Vec<(String, Value)>| {
-        let chosen = options
-            .iter()
-            .position(|(_, value)| Some(value) == property.get("default"));
-        Kind::Select {
-            cursor: chosen.unwrap_or(0),
-            chosen,
-            options,
-        }
-    };
     let kind = match property["type"].as_str()? {
-        "boolean" => select(vec![
-            ("True".into(), Value::Bool(true)),
-            ("False".into(), Value::Bool(false)),
-        ]),
-        "string" if property["enum"].is_array() => {
-            let names = property["enumNames"].as_array();
-            let options = property["enum"]
-                .as_array()?
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    let name = names
-                        .and_then(|names| names.get(index))
-                        .unwrap_or(value)
-                        .as_str()?;
-                    Some((name.to_owned(), Value::String(value.as_str()?.to_owned())))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            select(options)
-        }
-        "string" if property["oneOf"].is_array() => {
-            let options = property["oneOf"]
-                .as_array()?
-                .iter()
-                .map(|entry| {
-                    let value = entry["const"].as_str()?;
-                    let title = entry["title"].as_str().unwrap_or(value);
-                    Some((title.to_owned(), Value::String(value.to_owned())))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            select(options)
-        }
-        "string" => Kind::Text(Input::default()),
+        "boolean" => select_kind(
+            property,
+            vec![
+                ("True".into(), Value::Bool(true)),
+                ("False".into(), Value::Bool(false)),
+            ],
+        ),
+        "string" => string_kind(property)?,
         _ => return None,
     };
     Some(Field {

@@ -7,6 +7,15 @@ use crate::sheet;
 use crate::theme::Theme;
 use crate::wrap;
 
+pub fn page_key(key: KeyEvent) -> KeyCode {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('u') if control => KeyCode::PageUp,
+        KeyCode::Char('d') if control => KeyCode::PageDown,
+        code => code,
+    }
+}
+
 #[derive(Debug)]
 pub struct Pager {
     offset: usize,
