@@ -9,13 +9,13 @@
 
 <p align="center">
   用 Rust 写的终端编程代理。<br>
-  一个二进制，以 <code>chui</code> 和 <code>tiechui</code> 两个名字安装，提供交互式终端界面和无界面的 <code>exec</code>。
+  一个二进制，以 <code>chui</code> 和 <code>tiechui</code> 两个名字安装，提供交互式终端界面、无界面的 <code>exec</code> 和 JSON-RPC <code>app-server</code>。
 </p>
 
 <p align="center">
   <img alt="Rust 1.95" src="https://img.shields.io/badge/Rust-1.95-8fa8c9?style=flat-square&logo=rust&logoColor=white">
   <img alt="macOS | Linux | Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-a99ccf?style=flat-square">
-  <img alt="Anthropic · OpenAI" src="https://img.shields.io/badge/wires-Anthropic%20%C2%B7%20OpenAI-8fb996?style=flat-square">
+  <img alt="Anthropic · OpenAI · Gemini" src="https://img.shields.io/badge/wires-Anthropic%20%C2%B7%20OpenAI%20%C2%B7%20Gemini-8fb996?style=flat-square">
   <a href="LICENSE"><img alt="AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-d6b07a?style=flat-square"></a>
 </p>
 
@@ -29,13 +29,14 @@
 
 ## 亮点
 
-- **三种 provider 协议。** Anthropic Messages、OpenAI Chat Completions 与 OpenAI Responses，含兼容网关。
-- **可回退的会话。** 追加写入的 JSONL，支持分支、恢复、回退和压缩。
+- **四种 provider 协议。** Anthropic Messages、OpenAI Chat Completions、OpenAI Responses 与 Google Gemini，含兼容网关。
+- **可回退与分叉的会话。** 追加写入的 JSONL，支持分支、恢复、分叉、压缩、逐文件补丁回退，以及受管 Worktree 里的整目录隐藏 Git 快照。
 - **权限闸门。** 对工具、shell 命令、路径和 MCP 调用的规则，分三种模式：`rules`、`auto`（由模型审查规则本会询问的调用）和 `yolo`。
-- **后台 shell。** 长时间运行的命令可转入后台，结束时通知模型。
-- **模块。** 提问、旁聊、目标、定时提示、子代理、技能、提示模板、hooks 和 MCP。
+- **后台 shell 与子代理。** 长耗时命令和子代理在后台运行（子代理默认后台执行，支持共享提示缓存的分叉子代理与跨 Runtime 派发），结束时唤醒父会话。
+- **基于 `tiechui-module-api` 的模块。** 提问、旁聊、目标、定时提示、子代理、技能、提示模板、hooks、MCP、延迟发现 `tool_search` 和可编程工具调用（`run_code`）。
+- **桌面端 `app-server` 与外部 Runtime。** 通过 stdio 或 Unix 套接字提供多客户端 JSON-RPC 服务，在同一套会话协议下运行原生 `chui` 与 Codex、Claude Code、Antigravity（`agy`），支持中途切换 Runtime、内置本地 MCP 网关、会话计划清单、内嵌可视化、消息队列、统一任务与 Bot 群聊房间。
 
-交互界面和 `exec` 共用同一个会话 actor、provider、工具、权限和模块。
+交互界面、`exec` 和原生 `app-server` 会话共用同一个会话 actor、provider、工具、权限和模块。
 
 [快速开始](#快速开始) · [安装](#安装) · [配置](#配置) · [使用](#使用) ·
 [界面一览](#界面一览) · [权限](#权限与信任) · [扩展](#扩展) · [开发](#开发) ·
@@ -86,7 +87,7 @@ irm https://github.com/b1ank1108/tiechui/releases/latest/download/install.ps1 | 
 它把 `chui.exe`、`tiechui.exe` 和自带的 `rg.exe` 装到 `%LOCALAPPDATA%\Programs\tiechui`，
 并把该目录加入用户 `Path`，同样的变量适用。
 
-从源码构建需要通过 rustup 安装的 Rust（仓库固定 **1.95.0**，含 rustfmt 和 clippy）和 Git。
+从源码构建需要通过 rustup 安装的 Rust（仓库固定 **1.95.0**，含 rustfmt 和 clippy）、Git 和 C 编译器（编译 `modules/ptc` 内嵌的 QuickJS 引擎时需要）。
 
 **从源码安装。** `cargo install --locked --path crates/tiechui-cli --root <prefix>`
 会把 `chui` 和 `tiechui` 装进 `<prefix>/bin`，不含 `rg`：内容搜索改用 `PATH` 或
@@ -124,7 +125,10 @@ profile 目录是 `$TIECHUI_HOME`，默认 `~/.tiechui`：
 | `trust.json` | 项目信任决定 |
 | `mcp-oauth/` | MCP OAuth 令牌（0600） |
 | `agents/`、`themes/` | 用户子代理定义、额外的 `.tmTheme` 文件 |
-| `state/` | 回退、压缩和子代理状态 |
+| `state/` | 回退、压缩、子代理与可编程工具存储状态 |
+| `worktrees/` | 受管 Git 会话 Worktree 与登记表 |
+| `bots/`、`bot-groups/` | Bot 定义、`MEMORY.md` 与群聊房间日志 |
+| `run/` | 守护进程 Unix 套接字（`app-server.sock`）、PID 与临时 `0600` 运行配置 |
 
 配置层按以下顺序应用：
 
@@ -151,8 +155,8 @@ profile 目录是 `$TIECHUI_HOME`，默认 `~/.tiechui`：
 
 ```toml
 [gateway]
-wire = "openai-completions"            # 或 "openai-responses"、"anthropic-messages"
-base_url = "https://gateway.example"   # 没有版本段时自动补 /v1
+wire = "openai-completions"            # 或 "openai-responses"、"anthropic-messages"、"google-gemini"
+base_url = "https://gateway.example"   # 没有版本段时自动补 /v1（Gemini 补 /v1beta）
 api_key_env = "GATEWAY_API_KEY"        # 或 api_key = "..." 直接写入密钥
 
 [gateway.compat]                       # 仅用于非 OpenAI 服务
@@ -181,15 +185,16 @@ theme = "automatic"                    # 跟随终端背景
 # goal = false                         # 所有内置模块默认开启
 ```
 
-- 省略 `base_url` 时，按协议默认为 `https://api.anthropic.com` 或
-  `https://api.openai.com`。地址后总会补上 `/v1` 与协议路径；以 `#` 结尾则原样请求，
+- 省略 `base_url` 时，按协议默认为 `https://api.anthropic.com`、
+  `https://api.openai.com` 或 `https://generativelanguage.googleapis.com`。
+  地址后总会补上 `/v1`（`google-gemini` 补 `/v1beta`）与协议路径；以 `#` 结尾则原样请求，
   如 `https://open.bigmodel.cn/api/paas/v4/chat/completions#`。
 - `compat` 表让请求适配 DeepSeek 风格推理网关等服务。模型自己的 `compat` 表可以
   覆盖单个字段，适用于混合多个模型家族的网关。
 - 思考级别会被限制在模型 `thinking_levels` 声明的范围内。`openai-responses` 关闭思考时发送
   effort `none`；不支持它的模型可把 `off` 映射为 `"minimal"` 或标记为 `false`。
 - 模型还可以设置 `cache_retention`、`prices`，Anthropic 上还有 `fallback_models`。
-- `[network]` 为模型和 MCP 请求设置代理、绕过代理的主机和额外的 CA 证书文件。它与 `[sessions]`（`archive_after_days`）、`[skills]`（`disabled`，会话排除的技能名）只从 `~/.tiechui/config.toml` 读取。
+- `[network]` 为模型和 MCP 请求设置代理、绕过代理的主机和额外的 CA 证书文件。仅从 `~/.tiechui/config.toml` 读取的用户级配置还包括 `lightweight_model`、`[sessions]`（`archive_after_days`）、`[retention]`（子代理输出归档的天数与容量上限）、`[skills]`（`disabled`、`omit_descriptions`）、`[claude]`（`idle_compaction`）、`[terminal]`、`[worktrees]` 自动清理策略、`[bots]` 以及 `[tui]`（`copy_on_select`）。`[session]` 可选设置单回合 `max_tool_steps` 和 `max_turn_duration_sec`，已信任项目配置还可声明 `[worktrees] post_create_script`。
 
 每个 provider 的密钥来自 `providers.toml` 里的 `api_key`，或 `api_key_env` 指定的
 环境变量，二者不能同时使用。直接写入的密钥不会进入工具继承的环境；用 `chmod 600`
@@ -202,29 +207,43 @@ theme = "automatic"                    # 跟随终端背景
 ## 使用
 
 ```sh
-chui                                         # 交互模式，当前目录
+chui                                         # 交互全屏界面，当前目录
+chui --no-alt-screen                         # 行内模式，保留终端原生滚动
 chui --cwd ~/src/app --model gateway/example-model --thinking high
 chui --mode auto                             # 本次运行的权限模式
 chui --yolo                                  # --mode yolo 的快捷写法
 chui --resume                                # 选择已保存的会话
 chui --resume SESSION_ID
 chui exec "Explain the failing tests"        # 无界面运行，打印回答
+echo "Review this diff" | chui exec -        # 从标准输入读取提示
 chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
+chui app-server --socket ~/.tiechui/run/app-server.sock   # 多客户端守护进程
+chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到守护套接字
 ```
 
 `chui exec` 接受：
 
 - `--model`、`--thinking`、`--mode`、`--yolo` 和 `--cwd`；
+- 提示文本、`-`（从 stdin 读取），或在管道输入时省略；
 - `--resume ID`（无界面恢复必须给 ID）；
 - `--json`，打印协议事件；
 - `--approval`，见[权限与信任](#权限与信任)。
 
-其他子命令有 `setup`、`doctor`、`trust`、`skills`、`hooks` 和 `mcp`，都支持 `--help`。
-`chui app-server` 通过 stdio 上的 JSON-RPC 向桌面客户端提供会话及其项目的文件、Git 与终端，以及用户的供应商、设置、MCP 服务器、技能、提示模板、子代理定义与 hooks，类型生成在 `schema/app-server.ts`。
-内置工具是 `read`、`write`、`edit`、`grep`、`find` 和 `bash`，以及管理后台命令的
-`shell_list`、`shell_output` 和 `shell_stop`。模块和 MCP 服务器会添加更多工具。
+其他子命令（均支持 `--help`）：
+
+- `setup`、`doctor`、`trust`、`skills`、`hooks` 和 `mcp` 管理供应商、健康检查、项目信任、技能、hooks 以及 MCP 状态与 OAuth 登录。
+- `home relocate --from 旧目录 [--profile 目标目录] [--json]` 在迁移 `$TIECHUI_HOME` 后原子改写会话头、编码会话目录、Worktree 登记表、Bot 群聊日志与回退清单中的绝对路径。
+- `bot` 在活跃 Bot 会话中执行自主协作命令：`bot session list|read|send|stop`、`bot memory forget`、`bot worktree start|list|send|stop|approve` 以及 `bot group post|read|seat`。
+- `task` 在活跃会话中按项目、Bot 或群聊范围查询、创建与更新统一任务（`list`、`show`、`add`、`update`）。
+- `app-server` 通过 stdio 或 Unix 域套接字（`--socket` / `--connect`）向桌面客户端提供 JSON-RPC 服务，涵盖工作区文件、Git（状态、diff、提交图、提交操作与暂停中的合并/变基/cherry-pick/revert 继续与中止）、GitHub PR/CI 追踪、终端、受管 Worktree、用量统计、外部 Runtime、Bot、Bot 群聊、统一任务与用户设置，TypeScript 契约生成在 [schema/app-server.ts](schema/app-server.ts)。见 [crates/tiechui-cli](crates/tiechui-cli/README.md)。
+
+内置工具包括 `read`、`write`、`edit`、`grep`、`find` 和 `bash`，管理后台命令的
+`shell_list`、`shell_output` 和 `shell_stop`，维护会话清单的 `set_plan`，以及开启内嵌可视化时的
+`write_visual`。模块和 MCP 服务器会添加更多工具（如 `subagent*`、`tool_search`、`call_tool`、`run_code`、`task_*`、`room_*`）。
 
 ### 按键
+
+默认在终端备用屏运行全屏对话，支持滚轮与 PageUp/PageDown 滚动，以及拖选、双击选词、三击选行并通过 OSC 52 复制（`tui.copy_on_select` 默认开启）。传入 `--no-alt-screen` 可切换为保留终端原生滚动的行内模式。
 
 | 按键 | 动作 |
 | --- | --- |
@@ -234,12 +253,14 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 | Shift+Enter、Ctrl+J | 换行 |
 | Up / Down | 输入历史 |
 | Alt+S | 暂存或恢复草稿 |
-| Esc | 停止运行中的回合。空闲时按两次清空草稿；输入框为空时按两次打开回退 |
+| Ctrl+B | 将正在前台运行的 `bash` 命令或前台 `subagent` 派发原地转入后台（输入框为空时） |
+| Esc | 停止运行中的回合（或清除选区、回到底部）。空闲时按两次清空草稿；输入框为空时按两次打开回退 |
 | Ctrl+O | 展开的对话记录（滚动、选择、复制） |
+| Ctrl+Home / Ctrl+End | 全屏对话中跳到开头或最新输出 |
 | Ctrl+V | 附加剪贴板图片（PNG、JPEG、GIF、WebP，最大 20 MiB） |
 | Ctrl+/ | 在主对话和旁聊（`/btw`）之间切换 |
 | Alt+Left / Alt+Right | 打开子代理查看器（输入框为空时） |
-| Ctrl+C | 清空输入；再按一次退出。输入框为空时 Ctrl+D 退出 |
+| Ctrl+C | 复制当前选区，或清空输入；再按一次退出。输入框为空时 Ctrl+D 退出 |
 
 在输入框中：
 
@@ -249,7 +270,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 - `!command` 经过权限闸门运行 shell 命令。和模型的命令一样，它会出现在 `/shells` 里，也可以转入后台。
 
 输入框下方的状态行左侧显示模型、目录和分支，右侧显示权限模式（非 `rules` 时）和
-剩余上下文。只有后台有东西在运行时（shell、目标或定时任务）才会出现第二行。
+剩余上下文。只有后台有东西在运行时（shell、子代理、目标或定时任务）才会出现第二行。
 `/statusline` 选择显示项。见 [crates/tiechui-tui](crates/tiechui-tui/README.md)。
 
 ### 斜杠命令
@@ -265,7 +286,7 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 | `/btw [question]`、`/btw model [provider/id]` | 基于主上下文快照的旁路提问 |
 | `/goal [objective]`、`/goal edit\|pause\|resume\|clear` | 空闲时继续推进的持久目标 |
 | `/loop [interval] <prompt>`、`/cron-list`、`/cron-delete <id>` | 立即并按间隔运行提示；列出或取消定时任务 |
-| `/subagents` | 子任务及其输出 |
+| `/subagents [background\|stop <id>]` | 子任务及其输出；将前台派发转入后台或停止子任务 |
 | `/shells [output\|background\|stop <id>]` | shell 任务：查看输出、把运行中的命令转入后台、停止 |
 | `/permissions [rules\|auto\|yolo\|show]` | 切换模式并保存为默认值，或查看规则、授权和最近的决定 |
 | `/status` | 模块状态、配置路径、诊断 |
@@ -280,13 +301,15 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 ### 功能
 
 - **后台 shell。**
-  - 模型对服务器、监听器等命令给 `bash` 设置 `background: true`，半秒后拿到任务 ID 和这段时间的输出（命令已结束则直接拿到完整结果），命令结束时会收到通知；`shell_output` 读取后续输出，`shell_stop` 停止。超时仍然生效。
-  - `/shells` 列出运行中和最近的命令。面板里 `b` 把运行中的命令转入后台，`x` 停止，Enter 查看输出，Esc 关闭。
+  - 模型对服务器、监听器等命令给 `bash` 设置 `background: true`，半秒后拿到任务 ID 和这段时间的输出（命令已结束则直接拿到完整结果），命令结束时会收到结构化唤醒通知；`shell_output` 读取后续输出，`shell_stop` 停止。超时仍然生效。
+  - 输入框为空时按 `Ctrl+B` 可把前台运行中的 `bash` 转入后台。`/shells` 列出运行中和最近的命令，面板里 `b` 转入后台，`x` 停止，Enter 查看输出，Esc 关闭。
   - 后台任务随会话结束。子代理只能在前台运行命令。
 
   [modules/exec](modules/exec/src/lib.rs)
-- **回退。** 恢复前预览被追踪的编辑，并保留被放弃的分支。它不是文件系统快照：
-  shell 命令或 Tiechui 之外做的修改不会被恢复。
+- **回退。**
+  - 逐文件补丁回退会在恢复前预览 `write`、`edit` 追踪到的改动，并保留被放弃的分支；shell 命令或外部程序做的修改不在补丁范围内。
+  - 在受管 Git 会话 Worktree 以及目录独占的外部 Runtime 会话中，Tiechui 在每轮前以原始字节写入隐藏 Git 树快照（`refs/tiechui/checkpoints/...`），不触碰用户暂存区，支持整目录还原与单轮撤销。
+
   [modules/rewind](modules/rewind/README.md)
 - **旁聊。**
   - `/btw` 在主上下文的冻结参考副本上使用工具。读取和搜索是允许的；修改工作区需要
@@ -313,12 +336,45 @@ chui exec "Continue" --resume SESSION_ID --json --approval allow-listed
 
   [modules/compaction](modules/compaction/README.md)
 - **子代理。**
-  - `subagent` 工具省略 `agent` 时运行默认通用子代理，也可指定 profile 或项目 `agents/*.md` 中的自定义代理。
-  - 任务可按需覆盖 `model`（`<provider>/<id>` 或 `inherit`）和 `thinking`；父会话会自动获知当前已就绪的候选模型目录。
-  - 一次派发可以是单个任务、最多 8 个任务的并行批次或顺序链。整个会话最多同时运行 8 个子任务，超出部分排队等待。
-  - 子代理有自己的会话和授权，受父代理策略约束。
+  - `subagent` 默认后台运行（传 `background: false` 时前台等待；按 `Ctrl+B` 或执行 `/subagents background <id>` 可将前台派发原地转入后台）。后台子任务结束后以指针通知（`result_id`）唤醒父会话，`chui exec` 会等全部后台子代理结算后再退出。
+  - 省略 `agent` 运行默认通用子代理；传入 `agent` 加载 profile 或项目 `agents/*.md` 中的自定义代理；设置 `fork: true` 可分叉父会话上下文前缀以复用提示缓存。
+  - 任务可按需覆盖 `model`（`<provider>/<id>` 或 `inherit`）、`thinking`、`runtime`（`codex`、`claude`、`agy` 或原生 `chui`）和外部 `runtime_options`。配套工具 `subagent_send`、`subagent_result`、`subagent_stop` 与 `subagent_list` 支持续聊、读取结果、停止和列举。
+  - 一次派发可以是单个任务、最多 8 个任务的并行批次或顺序链。整个会话最多同时运行 8 个子任务，超出部分排队等待。子代理继承父策略并做权限档单调钳制（不高于父会话档位），拥有各自的子会话和临时授权。
 
   [modules/subagents](modules/subagents/README.md)
+- **工具搜索与可编程工具调用。**
+  - `tool_search` 和 `call_tool` 在 MCP 工具定义体积超过上下文窗口 10%（未知窗口时 20,000 token）时延迟加载目录。模型可按精确 `names` 或本地 BM25 `query`（支持 ASCII 分词与中日韩二元组）按需检索，不膨胀请求中的工具数组。
+  - `run_code` 在内嵌 QuickJS 引擎（64 MiB 堆、30 秒 JS 执行预算、无直接文件系统和网络访问）中运行异步 JavaScript，通过 `tools.<name>` 批量调用工具，并可用 `store`、`load`、`storeKeys`、`storeDelete` 在当前会话持久化 JSON 数据。
+
+  [modules/tool-search](modules/tool-search/README.md) · [modules/ptc](modules/ptc/README.md)
+- **外部 Agent Runtime、切换、分叉与回退。**
+  - `chui app-server` 在同一套会话协议下驱动外部 CLI（`codex`、`claude`、`agy`）。`runtimes/models` 可在打开会话前预拉模型目录和各模型的 `runtime_options`（`effort`、`service_tier`、Claude Ultracode），不落盘会话文件。
+  - `Op::SwitchRuntime` 支持空闲会话在同主机不同 Runtime 之间中途切换，并生成确定性上下文交接（`full_thread_summary` 或 `delta_since_target_last_seen`）。
+  - 外部会话支持分叉、编辑重发与回退，优先走各驱动原生接口（Codex 的 `thread/fork` 与 `thread/revert`、Claude Code 的 `--resume-session-at` 与 `--fork-session`、agy 的 ACP `session/fork`），无法原生处理时新开线程全量交接。`session/check_holder` 可检测外部会话 ID 是否正被其他独立终端进程持有。
+
+  [crates/tiechui-runtime](crates/tiechui-runtime/README.md)
+- **内置 MCP 网关。**
+  - `chui app-server` 启动本地 Streamable HTTP MCP 服务端（`127.0.0.1:0/mcp`），为每个打开的外部会话签发独立 Bearer Token，按驱动原生方式注入（Codex 经 `TIECHUI_MCP_TOKEN` 环境变量、Claude Code 经 `0600` 临时 `--mcp-config` 文件、agy 经 ACP `mcpServers`），不在命令行参数中携带令牌。
+  - 核心工具（`subagent*`、`set_plan`、`task_list`、`task_get`、`task_add`、`task_update`、`tool_search`）默认直接暴露；较重的 `bot_*` 与 `room_*` 工具在 Bot 会话中直接开放，其余会话通过 `tool_search` 按需发现。
+
+  [crates/tiechui-cli](crates/tiechui-cli/README.md)
+- **会话计划清单、内嵌可视化与消息队列。**
+  - **会话计划清单。** 原生/内置 MCP 的 `set_plan`、Claude 的 `TodoWrite`、Codex 的 `turn/plan/updated` 与 agy 的 ACP 计划统一发布 `tiechui.plan`，按 `(source, agent_id, plan_id)` 隔离并在重开时回放。
+  - **内嵌可视化。** `session/open` 传入 `inline_visuals: true` 时为会话创建私有 `visuals/` 目录并启用 `write_visual`（及外部 Runtime 对应说明），支持生成单页自包含 HTML（最大 512 KiB），正文以 `::tiechui-visual{file="..." title="..."}` 引用，严格经 `session/visual_read` 读取。
+  - **消息队列与增量同步。** 原生与外部会话按稳定 `message_id` 将待发队列落盘到会话 JSONL，支持幂等重排 `move_queued`（`operation_id`）、原地编辑 `edit_queued`、删除 `delete_queued`、暂停自动出队 `set_queue_paused`、单条立即发送 `send_queued_now` 和同配置批量发送 `send_all_queued`，重启或断线后自动对账。`app-server` 还支持基于游标的断线增量续传（`resume_token` / `since_seq`）、大工具输出（> 16 KiB）与内联图片的按需延迟加载（`defer_outputs`、`defer_images`），以及 `session/close` 的 `keep_running: true` 后台保活。
+
+  [crates/tiechui-protocol](crates/tiechui-protocol/README.md)
+- **Claude 提示缓存倒计时与空闲压缩。**
+  - Claude 主会话的实时请求发布 `tiechui.prompt_cache`，按实测缓存写入上报 TTL（含 5 分钟写入时为 300 秒，仅 1 小时写入时为 3,600 秒），供客户端显示缓存倒计时。
+  - 用户级可选配置 `[claude] idle_compaction = true`（默认关闭）会在空闲的 1 小时缓存会话达到 200,000 token 时，于第 54 分钟尝试一次空闲 `/compact`。
+
+  [examples/config.toml](examples/config.toml)
+- **统一任务、Bot 与 Bot 群聊消息图谱。**
+  - **统一任务**覆盖项目、Bot 和群聊三种范围（状态 `todo | in_progress | in_review | done | canceled`，支持优先级、标签与步骤清单），通过 `chui task`、原生/MCP `task_*` 工具和 `app-server` RPC 读写，永久删除仅限客户端操作。
+  - **Bot** 在 `bot.json` 保存默认 Runtime、模型和选项（`thinking` 或 `runtime_options`），以 `MEMORY.md` 持久化记忆，并可通过 `chui bot worktree` 跨项目派发受管 Worktree 工作会话。
+  - **Bot 群聊房间**维护带序号的消息图谱（`seq`、`#N` 引用以及 24,000 字符预算内的祖先因果链回溯）和结构化意图（`ask`、`handoff`、`done`、`blocked`），通过 `room_post`、`room_read`、`room_seat` 和 `chui bot group` 操作。成员可分叉或冷启动派生席位（完成后自动释放）、按席位覆盖模型，并受全群并发回合上限（`max_running_seats`，1–16，默认 4）控制。
+
+  [crates/tiechui-workspace](crates/tiechui-workspace/README.md) · [crates/tiechui-cli](crates/tiechui-cli/README.md)
 
 ## 界面一览
 
@@ -408,12 +464,12 @@ tool_timeout_sec = 60
 
 ```sh
 chui mcp list
-chui mcp login remote [--scopes a,b]   # 浏览器 OAuth，PKCE 加本地回调
+chui mcp login remote [--scopes a,b] [--no-browser]   # 浏览器 OAuth（PKCE 本地回调，远端可用 --no-browser 手动粘贴）
 chui mcp logout remote
 ```
 
 OAuth 令牌自动刷新，以 0600 权限保存。登出会删除本地令牌，但不会在服务器上吊销。
-静态 header 或 `bearer_token_env_var` 优先于 OAuth。见 [modules/mcp](modules/mcp/README.md)。
+静态 header 或 `bearer_token_env_var` 优先于 OAuth。对 `chui app-server` 托管的外部 Runtime，Tiechui 会额外启动绑定当前会话的内部本地 MCP 网关，但仍不提供对外开放的 `chui mcp serve`。见 [modules/mcp](modules/mcp/README.md)。
 
 ## 会话与诊断
 
@@ -429,6 +485,8 @@ OAuth 令牌自动刷新，以 0600 权限保存。登出会删除本地令牌�
 
   它从不打开密钥或令牌文件，也从不打印凭据。用 `--prefix` 和 `--profile` 指向别处。
   从源码构建的二进制会跳过安装检查。
+- **`chui home relocate`。** 移动 `$TIECHUI_HOME` 目录后，运行
+  `chui home relocate --from 旧目录 [--profile 新目录] [--json]` 原子改写会话头、编码会话目录、Worktree 登记表、Bot 群聊日志与回退清单中的绝对路径，同时保持原有文件权限。
 
 ## 开发
 
@@ -467,17 +525,19 @@ just pty resume approval                    # 选定的 PTY 用例
 
 | 路径 | 作用 |
 | --- | --- |
-| `crates/tiechui-protocol`、`tiechui-model` | 协议事件和模型类型 |
-| `crates/tiechui-core` | 会话 actor：回合、工具调度、重试、重放、模块生命周期 |
-| `crates/tiechui-providers` | Anthropic 和 OpenAI 兼容协议 |
-| `crates/tiechui-config`、`tiechui-session` | 类型化配置、JSONL 会话存储 |
+| `crates/tiechui-protocol`、`tiechui-model` | 协议事件、app-server 契约与模型类型（[说明](crates/tiechui-protocol/README.md)） |
+| `crates/tiechui-core` | 会话 actor：回合、工具调度、队列、重试、重放、模块生命周期（[说明](crates/tiechui-core/README.md)） |
+| `crates/tiechui-providers` | Anthropic、OpenAI 兼容与 Google Gemini 协议（[说明](crates/tiechui-providers/README.md)） |
+| `crates/tiechui-config`、`tiechui-session` | 类型化配置、JSONL 会话存储（[说明](crates/tiechui-session/README.md)） |
+| `crates/tiechui-runtime` | 外部 Agent Runtime 驱动（`codex`、`claude`、`agy` ACP）、交接、分叉与回退（[说明](crates/tiechui-runtime/README.md)） |
+| `crates/tiechui-workspace` | 工作区文件、Git 操作与提交图、终端、受管 Worktree、Bot、Bot 群聊与统一任务（[说明](crates/tiechui-workspace/README.md)） |
 | `crates/tiechui-exec`、`tiechui-tools` | 进程执行、内置工具 |
-| `crates/tiechui-tui`、`tiechui-cli` | 终端界面（只依赖协议）、CLI |
+| `crates/tiechui-tui`、`tiechui-cli` | 终端界面（只依赖协议，[说明](crates/tiechui-tui/README.md)）、CLI 与 `app-server`（[说明](crates/tiechui-cli/README.md)） |
 | `crates/tiechui-module-api` | 模块 API |
 | `modules/` | editing、exec、permissions、ask、hooks、context-files、skills、prompts、mcp、context、rewind、btw、goal、loop、compaction、subagents、tool-search、ptc |
-| `xtask/`、`scripts/`、`tests/` | 维护任务、打包、PTY 测试 |
+| `xtask/`、`scripts/`、`tests/` | 维护任务、Schema/TypeScript 生成器、打包、PTY 测试 |
 
-功能都以模块形式放在 `tiechui-module-api` 之后。内核不携带功能策略，TUI 只依赖协议。
+功能都以模块形式放在 `tiechui-module-api` 之后。内核不携带功能策略，也不包含外部 Runtime 知识，TUI 只依赖协议。
 会话 actor 见 [crates/tiechui-core](crates/tiechui-core/README.md)。
 
 ## 状态
