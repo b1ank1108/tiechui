@@ -17,6 +17,9 @@ const SYNC_PASTE_GATE_TIMEOUT: Duration = Duration::from_millis(250);
 const MACOS_IMAGE_PREFIX: &[u8] = b"IMAGE\n";
 const MACOS_TEXT_PREFIX: &[u8] = b"TEXT\n";
 
+/// Windows separates path components with the backslash that Unix shells escape with.
+const PATH_ESCAPE: Option<char> = if cfg!(windows) { None } else { Some('\\') };
+
 static MACOS_CLIPBOARD_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -150,8 +153,8 @@ pub fn normalize(text: &str) -> String {
         .collect()
 }
 
-/// A single pasted path as terminals and file managers produce it: quoted, backslash-escaped,
-/// `~/`-relative, or a `file://` URL.
+/// A single pasted path as terminals and file managers produce it: quoted, escaped with
+/// [`PATH_ESCAPE`], `~/`-relative, or a `file://` URL.
 fn path(text: &str, cwd: &Path) -> Option<PathBuf> {
     let text = text.trim();
     if text.is_empty() || text.contains('\n') {
@@ -172,7 +175,7 @@ fn path(text: &str, cwd: &Path) -> Option<PathBuf> {
             let mut chars = text.chars();
             while let Some(c) = chars.next() {
                 match c {
-                    '\\' => raw.extend(chars.next()),
+                    c if Some(c) == PATH_ESCAPE => raw.extend(chars.next()),
                     c if c.is_whitespace() => return None,
                     c => raw.push(c),
                 }
@@ -180,14 +183,7 @@ fn path(text: &str, cwd: &Path) -> Option<PathBuf> {
             raw
         }
     };
-    if raw.starts_with("file://") {
-        return url::Url::parse(&raw).ok()?.to_file_path().ok();
-    }
-    let path = match raw.strip_prefix("~/") {
-        Some(rest) => tiechui_config::user_home()?.join(rest),
-        None => cwd.join(raw),
-    };
-    Some(path)
+    resolve_raw_path(&raw, cwd)
 }
 
 /// Reads a pasted image path into `(mime type, base64)`; anything else stays text.
@@ -200,9 +196,9 @@ fn image(text: &str, cwd: &Path) -> Option<(String, String)> {
     image_with_options(text, cwd, options)
 }
 
-/// Splits a single pasted line into path tokens, honoring quotes and backslash escapes while
-/// keeping mid-token apostrophes (such as `Alice's shot.png`) literal.
-fn split_path_tokens(line: &str) -> Vec<String> {
+/// Splits a single pasted line into path tokens, honoring quotes and `escape` while keeping
+/// mid-token apostrophes (such as `Alice's shot.png`) literal.
+fn split_path_tokens(line: &str, escape: Option<char>) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -213,11 +209,7 @@ fn split_path_tokens(line: &str) -> Vec<String> {
             Some(q) if c == q => {
                 quote = None;
             }
-            Some('"') if c == '\\' => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
+            Some('"') if Some(c) == escape => current.extend(chars.next()),
             Some(_) => current.push(c),
             None => match c {
                 c if c.is_whitespace() => {
@@ -230,11 +222,9 @@ fn split_path_tokens(line: &str) -> Vec<String> {
                     quote = Some(c);
                     in_token = true;
                 }
-                '\\' => {
+                c if Some(c) == escape => {
                     in_token = true;
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
+                    current.extend(chars.next());
                 }
                 _ => {
                     in_token = true;
@@ -296,7 +286,7 @@ fn images_with_options(
         }
         out
     } else {
-        let tokens = split_path_tokens(trimmed);
+        let tokens = split_path_tokens(trimmed, PATH_ESCAPE);
         if tokens.len() < 2 {
             return Vec::new();
         }
@@ -669,6 +659,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let png = png_1x1_bytes();
         std::fs::write(dir.path().join("截图 1.png"), &png).unwrap();
+        let nested = Path::new("nested").join("shot.png");
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join(&nested), &png).unwrap();
         std::fs::write(dir.path().join("fake.png"), b"not an image").unwrap();
         std::fs::write(dir.path().join("bomb.png"), pixel_bomb_png_bytes()).unwrap();
 
@@ -679,7 +672,9 @@ mod tests {
         for text in [
             "'截图 1.png'",
             "\"截图 1.png\"",
+            #[cfg(not(windows))]
             "截图\\ 1.png",
+            nested.to_str().unwrap(),
             &format!(
                 "{}",
                 url::Url::from_file_path(dir.path().join("截图 1.png")).unwrap()
@@ -1039,6 +1034,21 @@ var stubPb = {{
         tokio::time::sleep(Duration::from_millis(20)).await;
         cancel_trigger.cancel();
         assert_eq!(t3.await.unwrap(), None);
+    }
+
+    #[test]
+    fn windows_drops_split_with_backslash_as_a_separator() {
+        assert_eq!(
+            split_path_tokens(
+                r#"C:\Users\Alice's.png "C:\my shots\b.png" \\nas\team\c.png"#,
+                None
+            ),
+            [
+                r"C:\Users\Alice's.png",
+                r"C:\my shots\b.png",
+                r"\\nas\team\c.png"
+            ]
+        );
     }
 
     #[test]
