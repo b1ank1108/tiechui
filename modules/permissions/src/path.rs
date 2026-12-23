@@ -37,20 +37,18 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
 
 const MAX_SYMLINK_HOPS: usize = 16;
 
+/// Windows reports names it cannot represent (`*`, `?`, `<`) as `InvalidFilename`, so nothing can
+/// exist there. On Unix that kind is `ENAMETOOLONG`, which stays an error.
 fn is_missing_path(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => true,
+        std::io::ErrorKind::InvalidFilename => cfg!(windows),
+        _ => false,
+    }
 }
 
 fn is_not_symlink(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound
-            | std::io::ErrorKind::InvalidInput
-            | std::io::ErrorKind::NotADirectory
-    )
+    is_missing_path(error) || error.kind() == std::io::ErrorKind::InvalidInput
 }
 
 fn expand_symlink_target(base: &Path, target: PathBuf, rest: &[Component<'_>]) -> PathBuf {
@@ -414,6 +412,16 @@ mod tests {
             std::fs::create_dir_all(&nfd_dir).unwrap();
             assert!(!same_path_identity(&nfd_dir, &nfc_dir));
             assert!(strip_prefix_verified(&nfd_dir.join("new/note.txt"), &nfc_dir).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlong_names_stay_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "a".repeat(300);
+        for direction in ["read", "write"] {
+            assert!(Access::new(&name, dir.path(), dir.path(), None, direction).is_err());
         }
     }
 
