@@ -393,6 +393,24 @@ async fn heap_stack_and_job_loops_are_bounded_and_runtime_recovers() {
 }
 
 #[tokio::test]
+async fn queued_jobs_do_not_hold_back_replies_completion_or_other_jobs() {
+    let mut h = Harness::new();
+    h.tool.budget = Duration::from_secs(3);
+    for code in [
+        "let text; tools.read({text:'done'}).then(t => { text = t; }); while (!text) await null; return text;",
+        "(async () => { while (true) await null; })(); await null; return 'done';",
+        "queueMicrotask(() => { throw new Error('ignored'); }); await null; return 'done';",
+    ] {
+        let result = h.run(code).await;
+        assert!(!result.is_error, "{code}: {result:?}");
+        assert!(
+            output::text(&result).starts_with("done\n"),
+            "{code}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn call_result_console_and_final_output_limits() {
     let h = Harness::new();
     let result = h
