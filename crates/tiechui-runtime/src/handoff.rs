@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
-use tiechui_model::{Content, Role};
+use tiechui_model::{Content, Message, Role, ToolCall, ToolResult};
 use tiechui_protocol::{
     DEFAULT_RUNTIME, HANDOFF_KIND, HandoffStrategy, ItemId, RuntimeHandoff, TurnStatus,
 };
@@ -145,6 +145,242 @@ fn format_user_content(content: &[Content]) -> String {
     parts.join("\n")
 }
 
+fn is_steer_message(details: Option<&Value>) -> bool {
+    details
+        .and_then(|d| d.get("runtime.steer"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn record_failed_turn_error(entry: &Entry, data: &Value, turns: &mut [BranchTurn]) {
+    if let Some(turn_id) = data.get("turn").and_then(Value::as_str)
+        && let Some(status) = data
+            .get("status")
+            .and_then(|v| serde_json::from_value::<TurnStatus>(v.clone()).ok())
+        && status == TurnStatus::Failed
+        && let Some(err) = data
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && let Some(turn) = turns.iter_mut().rev().find(|t| t.first_entry_id == turn_id)
+    {
+        let ordinal = turn.ordinal;
+        turn.last_entry_id = entry.id.clone();
+        turn.items.push(HistoricalItem {
+            role: "assistant",
+            kind: "error",
+            turn_ordinal: ordinal,
+            entry_id: entry.id.clone(),
+            text: err.to_owned(),
+        });
+    }
+}
+
+fn apply_custom_entry(
+    entry: &Entry,
+    kind: &str,
+    data: &Value,
+    header_runtime: &str,
+    active_runtime: &mut String,
+    active_threads: &mut HashMap<String, String>,
+    turns: &mut [BranchTurn],
+) {
+    match kind {
+        RUNTIME_SWITCH_ENTRY => {
+            if let Some(to) = data
+                .get("to")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                *active_runtime = to.to_owned();
+            }
+        }
+        THREAD_ENTRY => {
+            if let Some(id) = data
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let rt = data
+                    .get("runtime")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(header_runtime);
+                active_threads.insert(rt.to_owned(), id.to_owned());
+            }
+        }
+        TURN_END_ENTRY => record_failed_turn_error(entry, data, turns),
+        _ => {}
+    }
+}
+
+fn record_user_entry(
+    entry: &Entry,
+    content: &[Content],
+    is_steer: bool,
+    active_runtime: &str,
+    active_threads: &HashMap<String, String>,
+    turns: &mut Vec<BranchTurn>,
+) {
+    if !is_steer || turns.is_empty() {
+        let ordinal = (turns.len() + 1) as u32;
+        turns.push(BranchTurn {
+            ordinal,
+            runtime: active_runtime.to_owned(),
+            thread_id: active_threads.get(active_runtime).cloned(),
+            first_entry_id: entry.id.clone(),
+            last_entry_id: entry.id.clone(),
+            items: Vec::new(),
+            changed_files: Vec::new(),
+        });
+    }
+    let text = format_user_content(content);
+    if let Some(turn) = turns.last_mut() {
+        turn.last_entry_id = entry.id.clone();
+        if !text.is_empty() {
+            let ordinal = turn.ordinal;
+            turn.items.push(HistoricalItem {
+                role: "user",
+                kind: "user_message",
+                turn_ordinal: ordinal,
+                entry_id: entry.id.clone(),
+                text,
+            });
+        }
+    }
+}
+
+fn record_assistant_tool_call(
+    call: &ToolCall,
+    turn_idx: usize,
+    entry_id: &str,
+    turn: &mut BranchTurn,
+    pending_bash: &mut HashMap<String, (usize, String, String)>,
+) {
+    if call.name == "bash" {
+        let cmd = call
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        pending_bash.insert(call.id.clone(), (turn_idx, entry_id.to_owned(), cmd));
+    } else if matches!(
+        call.name.as_str(),
+        "write" | "edit" | "move" | "delete" | "patch"
+    ) {
+        for path in extract_tool_paths(&call.name, &call.arguments) {
+            turn.push_file(&path);
+        }
+    }
+}
+
+fn record_assistant_entry(
+    entry: &Entry,
+    content: &[Content],
+    turns: &mut [BranchTurn],
+    pending_bash: &mut HashMap<String, (usize, String, String)>,
+) {
+    let Some(turn_idx) = turns.len().checked_sub(1) else {
+        return;
+    };
+    let ordinal = turns[turn_idx].ordinal;
+    turns[turn_idx].last_entry_id = entry.id.clone();
+    for block in content {
+        match block {
+            Content::Text { text, .. } if !text.trim().is_empty() => {
+                turns[turn_idx].items.push(HistoricalItem {
+                    role: "assistant",
+                    kind: "assistant_message",
+                    turn_ordinal: ordinal,
+                    entry_id: entry.id.clone(),
+                    text: text.clone(),
+                });
+            }
+            Content::ToolCall(call) => {
+                record_assistant_tool_call(
+                    call,
+                    turn_idx,
+                    &entry.id,
+                    &mut turns[turn_idx],
+                    pending_bash,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_command_execution(cmd: &str, result: &ToolResult) -> String {
+    let raw_output: String = result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let exit_code = parse_exit_code(&raw_output, result.is_error);
+    let output = truncate_utf8(&raw_output, MAX_COMMAND_OUTPUT_BYTES);
+    let mut body = format!("Command: {cmd}\nExit code: {exit_code}");
+    if !output.trim().is_empty() {
+        body.push('\n');
+        body.push_str(&output);
+    }
+    body
+}
+
+fn record_tool_entry(
+    entry: &Entry,
+    content: &[Content],
+    turns: &mut [BranchTurn],
+    pending_bash: &mut HashMap<String, (usize, String, String)>,
+) {
+    if let Some(turn) = turns.last_mut() {
+        turn.last_entry_id = entry.id.clone();
+    }
+    for block in content {
+        if let Content::ToolResult(result) = block
+            && let Some((turn_idx, call_entry_id, cmd)) = pending_bash.remove(&result.call_id)
+        {
+            let body = format_command_execution(&cmd, result);
+            let ordinal = turns[turn_idx].ordinal;
+            turns[turn_idx].items.push(HistoricalItem {
+                role: "assistant",
+                kind: "command_execution",
+                turn_ordinal: ordinal,
+                entry_id: call_entry_id,
+                text: body,
+            });
+        }
+    }
+}
+
+fn apply_message_entry(
+    entry: &Entry,
+    message: &Message,
+    details: Option<&Value>,
+    active_runtime: &str,
+    active_threads: &HashMap<String, String>,
+    turns: &mut Vec<BranchTurn>,
+    pending_bash: &mut HashMap<String, (usize, String, String)>,
+) {
+    match message.role {
+        Role::User => record_user_entry(
+            entry,
+            &message.content,
+            is_steer_message(details),
+            active_runtime,
+            active_threads,
+            turns,
+        ),
+        Role::Assistant => record_assistant_entry(entry, &message.content, turns, pending_bash),
+        Role::Tool => record_tool_entry(entry, &message.content, turns, pending_bash),
+        Role::System => {}
+    }
+}
+
 fn extract_turns(store: &SessionStore) -> Vec<BranchTurn> {
     let header_runtime = store
         .header()
@@ -158,171 +394,26 @@ fn extract_turns(store: &SessionStore) -> Vec<BranchTurn> {
 
     for entry in on_branch(store) {
         match &entry.kind {
-            EntryKind::Custom { kind, data } if kind == RUNTIME_SWITCH_ENTRY => {
-                if let Some(to) = data
-                    .get("to")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    active_runtime = to.to_owned();
-                }
-            }
-            EntryKind::Custom { kind, data } if kind == THREAD_ENTRY => {
-                if let Some(id) = data
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let rt = data
-                        .get("runtime")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&header_runtime);
-                    active_threads.insert(rt.to_owned(), id.to_owned());
-                }
-            }
-            EntryKind::Custom { kind, data } if kind == TURN_END_ENTRY => {
-                if let Some(turn_id) = data.get("turn").and_then(Value::as_str)
-                    && let Some(status) = data
-                        .get("status")
-                        .and_then(|v| serde_json::from_value::<TurnStatus>(v.clone()).ok())
-                    && status == TurnStatus::Failed
-                    && let Some(err) = data
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    && let Some(turn) = turns.iter_mut().rev().find(|t| t.first_entry_id == turn_id)
-                {
-                    let ordinal = turn.ordinal;
-                    turn.last_entry_id = entry.id.clone();
-                    turn.items.push(HistoricalItem {
-                        role: "assistant",
-                        kind: "error",
-                        turn_ordinal: ordinal,
-                        entry_id: entry.id.clone(),
-                        text: err.to_owned(),
-                    });
-                }
-            }
+            EntryKind::Custom { kind, data } => apply_custom_entry(
+                entry,
+                kind,
+                data,
+                &header_runtime,
+                &mut active_runtime,
+                &mut active_threads,
+                &mut turns,
+            ),
             EntryKind::Message {
                 message, details, ..
-            } => {
-                let is_steer = details
-                    .as_ref()
-                    .and_then(|d| d.get("runtime.steer"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                match message.role {
-                    Role::User => {
-                        if !is_steer || turns.is_empty() {
-                            let ordinal = (turns.len() + 1) as u32;
-                            turns.push(BranchTurn {
-                                ordinal,
-                                runtime: active_runtime.clone(),
-                                thread_id: active_threads.get(&active_runtime).cloned(),
-                                first_entry_id: entry.id.clone(),
-                                last_entry_id: entry.id.clone(),
-                                items: Vec::new(),
-                                changed_files: Vec::new(),
-                            });
-                        }
-                        let text = format_user_content(&message.content);
-                        if let Some(turn) = turns.last_mut() {
-                            turn.last_entry_id = entry.id.clone();
-                            if !text.is_empty() {
-                                let ordinal = turn.ordinal;
-                                turn.items.push(HistoricalItem {
-                                    role: "user",
-                                    kind: "user_message",
-                                    turn_ordinal: ordinal,
-                                    entry_id: entry.id.clone(),
-                                    text,
-                                });
-                            }
-                        }
-                    }
-                    Role::Assistant => {
-                        let Some(turn_idx) = turns.len().checked_sub(1) else {
-                            continue;
-                        };
-                        let ordinal = turns[turn_idx].ordinal;
-                        turns[turn_idx].last_entry_id = entry.id.clone();
-                        for block in &message.content {
-                            match block {
-                                Content::Text { text, .. } if !text.trim().is_empty() => {
-                                    turns[turn_idx].items.push(HistoricalItem {
-                                        role: "assistant",
-                                        kind: "assistant_message",
-                                        turn_ordinal: ordinal,
-                                        entry_id: entry.id.clone(),
-                                        text: text.clone(),
-                                    });
-                                }
-                                Content::ToolCall(call) => {
-                                    if call.name == "bash" {
-                                        let cmd = call
-                                            .arguments
-                                            .get("command")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned();
-                                        pending_bash.insert(
-                                            call.id.clone(),
-                                            (turn_idx, entry.id.clone(), cmd),
-                                        );
-                                    } else if matches!(
-                                        call.name.as_str(),
-                                        "write" | "edit" | "move" | "delete" | "patch"
-                                    ) {
-                                        for path in extract_tool_paths(&call.name, &call.arguments)
-                                        {
-                                            turns[turn_idx].push_file(&path);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Role::Tool => {
-                        if let Some(turn) = turns.last_mut() {
-                            turn.last_entry_id = entry.id.clone();
-                        }
-                        for block in &message.content {
-                            if let Content::ToolResult(result) = block
-                                && let Some((turn_idx, call_entry_id, cmd)) =
-                                    pending_bash.remove(&result.call_id)
-                            {
-                                let raw_output: String = result
-                                    .content
-                                    .iter()
-                                    .filter_map(|c| match c {
-                                        Content::Text { text, .. } => Some(text.as_str()),
-                                        _ => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                let exit_code = parse_exit_code(&raw_output, result.is_error);
-                                let output = truncate_utf8(&raw_output, MAX_COMMAND_OUTPUT_BYTES);
-                                let mut body = format!("Command: {cmd}\nExit code: {exit_code}");
-                                if !output.trim().is_empty() {
-                                    body.push('\n');
-                                    body.push_str(&output);
-                                }
-                                let ordinal = turns[turn_idx].ordinal;
-                                turns[turn_idx].items.push(HistoricalItem {
-                                    role: "assistant",
-                                    kind: "command_execution",
-                                    turn_ordinal: ordinal,
-                                    entry_id: call_entry_id,
-                                    text: body,
-                                });
-                            }
-                        }
-                    }
-                    Role::System => {}
-                }
-            }
+            } => apply_message_entry(
+                entry,
+                message,
+                details.as_ref(),
+                &active_runtime,
+                &active_threads,
+                &mut turns,
+                &mut pending_bash,
+            ),
             _ => {}
         }
     }
@@ -400,6 +491,73 @@ pub fn build_handoff(
     )
 }
 
+fn select_covered_turns<'a>(
+    turns: &'a [BranchTurn],
+    to_runtime: &str,
+    to_thread_id: Option<&str>,
+    resumed: bool,
+) -> Option<(HandoffStrategy, &'a [BranchTurn])> {
+    let last_seen_idx = if to_runtime == DEFAULT_RUNTIME {
+        turns.iter().rposition(|t| t.runtime == DEFAULT_RUNTIME)
+    } else if resumed {
+        turns
+            .iter()
+            .rposition(|t| t.runtime == to_runtime && t.thread_id.as_deref() == to_thread_id)
+    } else {
+        None
+    };
+
+    match last_seen_idx {
+        Some(idx) if idx + 1 >= turns.len() => None,
+        Some(idx) => Some((HandoffStrategy::DeltaSinceTargetLastSeen, &turns[idx + 1..])),
+        None => Some((HandoffStrategy::FullThreadSummary, turns)),
+    }
+}
+
+fn try_select_item(
+    items: &[&HistoricalItem],
+    index: usize,
+    selected: &mut BTreeSet<usize>,
+    remaining: &mut usize,
+) {
+    if selected.contains(&index) {
+        return;
+    }
+    let Some(item) = items.get(index) else {
+        return;
+    };
+    let rendered_len = item.render().len() + 2;
+    if rendered_len <= *remaining {
+        selected.insert(index);
+        *remaining -= rendered_len;
+    }
+}
+
+fn select_handoff_items(items: &[&HistoricalItem], mut remaining: usize) -> Vec<String> {
+    let mut selected = BTreeSet::new();
+    if let Some(idx) = items.iter().rposition(|item| item.role == "user") {
+        try_select_item(items, idx, &mut selected, &mut remaining);
+    }
+    if let Some(idx) = items.iter().rposition(|item| item.role == "assistant") {
+        try_select_item(items, idx, &mut selected, &mut remaining);
+    }
+    if let Some(idx) = items.iter().position(|item| item.role == "user") {
+        try_select_item(items, idx, &mut selected, &mut remaining);
+    }
+    for idx in (0..items.len()).rev() {
+        try_select_item(items, idx, &mut selected, &mut remaining);
+    }
+
+    let mut rendered_items: Vec<String> = selected.iter().map(|&i| items[i].render()).collect();
+    if rendered_items.is_empty()
+        && let Some(last) = items.last()
+        && remaining > 64
+    {
+        rendered_items.push(truncate_utf8(&last.render(), remaining));
+    }
+    rendered_items
+}
+
 pub fn build_handoff_with_cap(
     store: &SessionStore,
     from_runtime: &str,
@@ -414,22 +572,7 @@ pub fn build_handoff_with_cap(
         return None;
     }
 
-    let last_seen_idx = if to_runtime == DEFAULT_RUNTIME {
-        turns.iter().rposition(|t| t.runtime == DEFAULT_RUNTIME)
-    } else if resumed {
-        turns
-            .iter()
-            .rposition(|t| t.runtime == to_runtime && t.thread_id.as_deref() == to_thread_id)
-    } else {
-        None
-    };
-
-    let (strategy, covered): (HandoffStrategy, &[BranchTurn]) = match last_seen_idx {
-        Some(idx) if idx + 1 >= turns.len() => return None,
-        Some(idx) => (HandoffStrategy::DeltaSinceTargetLastSeen, &turns[idx + 1..]),
-        None => (HandoffStrategy::FullThreadSummary, &turns[..]),
-    };
-
+    let (strategy, covered) = select_covered_turns(&turns, to_runtime, to_thread_id, resumed)?;
     let first_turn = covered.first()?;
     let last_turn = covered.last()?;
     let covered_turns = covered.len() as u32;
@@ -447,46 +590,9 @@ pub fn build_handoff_with_cap(
         selected: items.len(),
         omitted: items.len(),
     });
-    let mut remaining = cap.saturating_sub(max_header.len() + 32);
-    let mut selected = BTreeSet::new();
-
-    let mut try_add = |index: usize| {
-        if selected.contains(&index) {
-            return;
-        }
-        let Some(item) = items.get(index) else {
-            return;
-        };
-        let rendered_len = item.render().len() + 2;
-        if rendered_len <= remaining {
-            selected.insert(index);
-            remaining -= rendered_len;
-        }
-    };
-
-    if let Some(idx) = items.iter().rposition(|item| item.role == "user") {
-        try_add(idx);
-    }
-    if let Some(idx) = items.iter().rposition(|item| item.role == "assistant") {
-        try_add(idx);
-    }
-    if let Some(idx) = items.iter().position(|item| item.role == "user") {
-        try_add(idx);
-    }
-    for idx in (0..items.len()).rev() {
-        try_add(idx);
-    }
-
-    let mut rendered_items: Vec<String> = selected.iter().map(|&i| items[i].render()).collect();
-    let mut selected_count = selected.len();
-
-    if rendered_items.is_empty()
-        && let Some(last) = items.last()
-        && remaining > 64
-    {
-        rendered_items.push(truncate_utf8(&last.render(), remaining));
-        selected_count = 1;
-    }
+    let remaining = cap.saturating_sub(max_header.len() + 32);
+    let rendered_items = select_handoff_items(&items, remaining);
+    let selected_count = rendered_items.len();
 
     let omitted_items = items.len().saturating_sub(selected_count);
     let header = build_header(HandoffHeader {
@@ -525,6 +631,40 @@ pub fn build_handoff_with_cap(
     })
 }
 
+fn parse_valid_pending_handoff(
+    data: &Value,
+    runtime: &str,
+    thread_id: &str,
+    prior_ids: &HashSet<&str>,
+) -> Option<RuntimeHandoff> {
+    let handoff = serde_json::from_value::<RuntimeHandoff>(data.clone()).ok()?;
+    let matches_target = handoff.to_runtime == runtime
+        && handoff.to_thread_id.as_deref() == Some(thread_id)
+        && handoff.covered_turns > 0
+        && !handoff.text.is_empty();
+    let in_branch = handoff
+        .first_entry_id
+        .as_deref()
+        .is_none_or(|id| prior_ids.contains(id))
+        && handoff
+            .last_entry_id
+            .as_deref()
+            .is_none_or(|id| prior_ids.contains(id));
+    (matches_target && in_branch).then_some(handoff)
+}
+
+fn is_handoff_barrier(kind: &EntryKind, runtime: &str) -> bool {
+    match kind {
+        EntryKind::Message {
+            message, details, ..
+        } => message.role == Role::User && !is_steer_message(details.as_ref()),
+        EntryKind::Custom { kind, data } if kind == RUNTIME_SWITCH_ENTRY => {
+            data.get("to").and_then(Value::as_str) != Some(runtime)
+        }
+        _ => false,
+    }
+}
+
 /// Returns the latest undelivered handoff for `(runtime, thread_id)` on the active branch.
 /// A handoff is considered delivered as soon as a root user message is recorded after it.
 pub fn pending_handoff_for(
@@ -536,45 +676,13 @@ pub fn pending_handoff_for(
     let mut prior_ids: HashSet<&str> = branch.iter().map(|e| e.id.as_str()).collect();
     for entry in branch.iter().rev() {
         prior_ids.remove(entry.id.as_str());
-        match &entry.kind {
-            EntryKind::Message {
-                message, details, ..
-            } if message.role == Role::User => {
-                let is_steer = details
-                    .as_ref()
-                    .and_then(|d| d.get("runtime.steer"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !is_steer {
-                    return None;
-                }
-            }
-            EntryKind::Custom { kind, data }
-                if kind == RUNTIME_SWITCH_ENTRY
-                    && data.get("to").and_then(Value::as_str) != Some(runtime) =>
-            {
-                return None;
-            }
-            EntryKind::Custom { kind, data } if kind == HANDOFF_KIND => {
-                if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
-                    && handoff.to_runtime == runtime
-                    && handoff.to_thread_id.as_deref() == Some(thread_id)
-                    && handoff.covered_turns > 0
-                    && !handoff.text.is_empty()
-                    && handoff
-                        .first_entry_id
-                        .as_deref()
-                        .is_none_or(|id| prior_ids.contains(id))
-                    && handoff
-                        .last_entry_id
-                        .as_deref()
-                        .is_none_or(|id| prior_ids.contains(id))
-                {
-                    return Some(handoff);
-                }
-                return None;
-            }
-            _ => {}
+        if let EntryKind::Custom { kind, data } = &entry.kind
+            && kind == HANDOFF_KIND
+        {
+            return parse_valid_pending_handoff(data, runtime, thread_id, &prior_ids);
+        }
+        if is_handoff_barrier(&entry.kind, runtime) {
+            return None;
         }
     }
     None

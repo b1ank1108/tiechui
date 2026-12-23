@@ -314,22 +314,30 @@ fn format_bash_text(raw: &str, exit_code: Option<i64>, failed: bool) -> String {
     }
 }
 
+fn plan_payload<'a>(kind: &str, update: &'a Value) -> Option<&'a Value> {
+    match kind {
+        "plan" | "plan_removed" | "update_steps" => Some(update),
+        "plan_update" if update["plan"]["type"] == "items" => Some(&update["plan"]),
+        _ => None,
+    }
+}
+
+fn plan_from_payload(kind: &str, payload: &Value) -> Option<SessionPlanView> {
+    match kind {
+        "plan_removed" => crate::plan::from_entries(PlanSource::Agy, &[], "content"),
+        "update_steps" => update_steps(&payload["steps"]),
+        _ => crate::plan::from_entries(PlanSource::Agy, payload["entries"].as_array()?, "content"),
+    }
+}
+
 pub fn plan_update(kind: &str, update: &Value, meta: Option<&Value>) -> Option<SessionPlanView> {
-    let payload = match kind {
-        "plan" | "plan_removed" | "update_steps" => update,
-        "plan_update" if update["plan"]["type"] == "items" => &update["plan"],
-        _ => return None,
-    };
+    let payload = plan_payload(kind, update)?;
     let plan_id = match payload.get("planId") {
         Some(id) => Some(crate::plan::text(id)?),
         None if kind == "plan_removed" => return None,
         None => None,
     };
-    let mut plan = match kind {
-        "plan_removed" => crate::plan::from_entries(PlanSource::Agy, &[], "content"),
-        "update_steps" => update_steps(&payload["steps"]),
-        _ => crate::plan::from_entries(PlanSource::Agy, payload["entries"].as_array()?, "content"),
-    }?;
+    let mut plan = plan_from_payload(kind, payload)?;
     plan.plan_id = plan_id;
     if let Some(agent) = meta.and_then(|meta| meta.get("agentId")) {
         plan.agent_id = Some(crate::plan::text(agent)?);

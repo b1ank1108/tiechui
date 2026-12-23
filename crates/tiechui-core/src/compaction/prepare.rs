@@ -4,7 +4,7 @@ use std::ops::Range;
 use tiechui_model::{Content, Message, Role, StopReason};
 use tiechui_module_api::{CompactionPreparation, RestoredContext, serde_json::Value};
 use tiechui_providers::estimate;
-use tiechui_session::{EntryKind, SessionStore};
+use tiechui_session::{Entry, EntryKind, SessionStore};
 
 pub(super) struct Prepared {
     pub(super) preparation: CompactionPreparation,
@@ -15,20 +15,18 @@ pub(super) struct Prepared {
     pub(super) restored: Vec<RestoredContext>,
 }
 
-pub(super) fn prepare(
-    store: &SessionStore,
-    excluded: &HashSet<String>,
-    keep: u64,
-    tokens_before: u64,
-) -> Option<Prepared> {
-    if store
+fn is_leaf_compaction(store: &SessionStore) -> bool {
+    store
         .entries()
         .iter()
         .find(|entry| Some(entry.id.as_str()) == store.current_leaf())
         .is_some_and(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
-    {
-        return None;
-    }
+}
+
+fn project_compaction_entries<'a>(
+    store: &'a SessionStore,
+    excluded: &HashSet<String>,
+) -> Vec<(&'a Entry, Vec<Message>)> {
     let mut entries = store.project(excluded);
     for (entry, messages) in &mut entries {
         if matches!(
@@ -42,10 +40,26 @@ pub(super) fn prepare(
         }
         messages.retain(|message| message.role != Role::System);
     }
-    let previous = entries.iter().position(|(entry, messages)| {
-        matches!(entry.kind, EntryKind::Compaction { .. }) && !messages.is_empty()
-    });
-    let start = previous.map_or(0, |index| index + 1);
+    entries
+}
+
+fn update_pending_calls(messages: &[Message], pending: &mut HashSet<String>) {
+    for message in messages {
+        for content in &message.content {
+            match content {
+                Content::ToolCall(call) => {
+                    pending.insert(call.id.clone());
+                }
+                Content::ToolResult(result) => {
+                    pending.remove(&result.call_id);
+                }
+                Content::Text { .. } | Content::Thinking { .. } | Content::Image { .. } => {}
+            }
+        }
+    }
+}
+
+fn find_cut_candidates(entries: &[(&Entry, Vec<Message>)], start: usize) -> Vec<usize> {
     let mut pending = HashSet::new();
     let mut cuts = Vec::new();
     for (index, (_, messages)) in entries.iter().enumerate().skip(start) {
@@ -56,20 +70,17 @@ pub(super) fn prepare(
         {
             cuts.push(index);
         }
-        for message in messages {
-            for content in &message.content {
-                match content {
-                    Content::ToolCall(call) => {
-                        pending.insert(call.id.clone());
-                    }
-                    Content::ToolResult(result) => {
-                        pending.remove(&result.call_id);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        update_pending_calls(messages, &mut pending);
     }
+    cuts
+}
+
+fn find_message_cut(
+    entries: &[(&Entry, Vec<Message>)],
+    start: usize,
+    cuts: &[usize],
+    keep: u64,
+) -> Option<usize> {
     let mut cut = *cuts.first()?;
     let mut accumulated = 0u64;
     for index in (start..entries.len()).rev() {
@@ -84,47 +95,67 @@ pub(super) fn prepare(
                 .find(|candidate| **candidate >= index)
                 .or_else(|| cuts.last())?;
             let suffix = &entries[cut + 1..];
-            if suffix.iter().all(|(_, messages)| messages.is_empty()) && suffix.iter().any(|(entry, _)| matches!(entry.kind, EntryKind::Message { ref message, .. } if message.role == Role::Assistant)) {
+            if suffix.iter().all(|(_, messages)| messages.is_empty())
+                && suffix.iter().any(|(entry, _)| {
+                    matches!(entry.kind, EntryKind::Message { ref message, .. } if message.role == Role::Assistant)
+                })
+            {
                 cut += 1;
             }
             break;
         }
     }
-    let message_cut = cut;
+    Some(cut)
+}
+
+fn rewind_to_first_kept(entries: &[(&Entry, Vec<Message>)], start: usize, mut cut: usize) -> usize {
     while cut > start
         && entries[cut - 1].1.is_empty()
         && !matches!(entries[cut - 1].0.kind, EntryKind::Compaction { .. })
     {
         cut -= 1;
     }
-    let first_kept_entry_id = entries.get(cut)?.0.id.clone();
-    let turn_start = if entries[message_cut].1.iter().any(|m| m.role == Role::User) {
+    cut
+}
+
+fn find_turn_start(
+    entries: &[(&Entry, Vec<Message>)],
+    start: usize,
+    message_cut: usize,
+) -> Option<usize> {
+    if entries[message_cut].1.iter().any(|m| m.role == Role::User) {
         None
     } else {
         (start..=message_cut)
             .rev()
             .find(|index| entries[*index].1.iter().any(|m| m.role == Role::User))
-    };
-    let history_end = turn_start.unwrap_or(cut);
-    let collect = |from, to| -> (Vec<String>, Vec<Message>) {
-        entries[from..to]
-            .iter()
-            .filter(|(entry, _)| !matches!(entry.kind, EntryKind::Compaction { .. }))
-            .flat_map(|(entry, messages)| {
-                messages
-                    .iter()
-                    .map(|message| (entry.id.clone(), message.clone()))
-            })
-            .unzip()
-    };
-    let (mut sources, messages) = collect(start, history_end);
-    let (prefix_sources, turn_prefix) =
-        turn_start.map_or_else(Default::default, |from| collect(from, cut));
-    if messages.is_empty() && turn_prefix.is_empty() {
-        return None;
     }
-    sources.extend(prefix_sources);
-    let retained = collect(cut, entries.len()).1;
+}
+
+fn collect_entry_messages(
+    entries: &[(&Entry, Vec<Message>)],
+    range: Range<usize>,
+) -> (Vec<String>, Vec<Message>) {
+    entries[range]
+        .iter()
+        .filter(|(entry, _)| !matches!(entry.kind, EntryKind::Compaction { .. }))
+        .flat_map(|(entry, messages)| {
+            messages
+                .iter()
+                .map(|message| (entry.id.clone(), message.clone()))
+        })
+        .unzip()
+}
+
+fn extract_previous_compaction(
+    entries: &[(&Entry, Vec<Message>)],
+    previous: Option<usize>,
+) -> (
+    Option<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    Vec<RestoredContext>,
+) {
     let mut read = BTreeSet::new();
     let mut modified = BTreeSet::new();
     let mut restored = Vec::new();
@@ -157,7 +188,15 @@ pub(super) fn prepare(
             .collect();
         Some(summary.clone())
     });
-    for message in messages.iter().chain(&turn_prefix) {
+    (previous_summary, read, modified, restored)
+}
+
+fn record_file_operations<'a>(
+    messages: impl Iterator<Item = &'a Message>,
+    read: &mut BTreeSet<String>,
+    modified: &mut BTreeSet<String>,
+) {
+    for message in messages {
         for content in &message.content {
             if let Content::ToolCall(call) = content
                 && let Some(path) = call.arguments["path"].as_str()
@@ -175,6 +214,44 @@ pub(super) fn prepare(
         }
     }
     read.retain(|path| !modified.contains(path));
+}
+
+pub(super) fn prepare(
+    store: &SessionStore,
+    excluded: &HashSet<String>,
+    keep: u64,
+    tokens_before: u64,
+) -> Option<Prepared> {
+    if is_leaf_compaction(store) {
+        return None;
+    }
+    let entries = project_compaction_entries(store, excluded);
+    let previous = entries.iter().position(|(entry, messages)| {
+        matches!(entry.kind, EntryKind::Compaction { .. }) && !messages.is_empty()
+    });
+    let start = previous.map_or(0, |index| index + 1);
+    let cuts = find_cut_candidates(&entries, start);
+    let message_cut = find_message_cut(&entries, start, &cuts, keep)?;
+    let cut = rewind_to_first_kept(&entries, start, message_cut);
+    let first_kept_entry_id = entries.get(cut)?.0.id.clone();
+    let turn_start = find_turn_start(&entries, start, message_cut);
+    let history_end = turn_start.unwrap_or(cut);
+    let (mut sources, messages) = collect_entry_messages(&entries, start..history_end);
+    let (prefix_sources, turn_prefix) = turn_start.map_or_else(Default::default, |from| {
+        collect_entry_messages(&entries, from..cut)
+    });
+    if messages.is_empty() && turn_prefix.is_empty() {
+        return None;
+    }
+    sources.extend(prefix_sources);
+    let retained = collect_entry_messages(&entries, cut..entries.len()).1;
+    let (previous_summary, mut read, mut modified, restored) =
+        extract_previous_compaction(&entries, previous);
+    record_file_operations(
+        messages.iter().chain(&turn_prefix),
+        &mut read,
+        &mut modified,
+    );
     Some(Prepared {
         preparation: CompactionPreparation {
             first_kept_entry_id,
@@ -261,6 +338,56 @@ fn text(content: &[Content], separator: &str) -> String {
         .join(separator)
 }
 
+fn serialize_assistant(content: &[Content], parts: &mut Vec<String>) {
+    if content
+        .iter()
+        .any(|part| matches!(part, Content::Text { .. }))
+    {
+        parts.push(format!("[Assistant]: {}", text(content, "\n")));
+    }
+    let calls: Vec<_> = content
+        .iter()
+        .filter_map(|part| {
+            let Content::ToolCall(call) = part else {
+                return None;
+            };
+            let args = call
+                .arguments
+                .as_object()
+                .map(|args| {
+                    args.iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            Some(format!("{}({args})", call.name))
+        })
+        .collect();
+    if !calls.is_empty() {
+        parts.push(format!("[Assistant tool calls]: {}", calls.join("; ")));
+    }
+}
+
+fn serialize_tool_results(content: &[Content], parts: &mut Vec<String>) {
+    for part in content {
+        if let Content::ToolResult(result) = part {
+            let mut text = text(&result.content, "");
+            let chars: Vec<_> = text.encode_utf16().collect();
+            if chars.len() > 2000 {
+                text = format!(
+                    "{}\n\n[... {} more characters truncated]",
+                    String::from_utf16_lossy(&chars[..2000]),
+                    chars.len() - 2000
+                );
+            }
+            if !text.is_empty() {
+                parts.push(format!("[Tool result]: {text}"));
+            }
+        }
+    }
+}
+
 pub(super) fn serialize(messages: &[Message]) -> String {
     let mut parts = Vec::new();
     for message in messages {
@@ -271,56 +398,8 @@ pub(super) fn serialize(messages: &[Message]) -> String {
                     parts.push(format!("[User]: {text}"));
                 }
             }
-            Role::Assistant => {
-                if message
-                    .content
-                    .iter()
-                    .any(|part| matches!(part, Content::Text { .. }))
-                {
-                    parts.push(format!("[Assistant]: {}", text(&message.content, "\n")));
-                }
-                let calls: Vec<_> = message
-                    .content
-                    .iter()
-                    .filter_map(|part| {
-                        let Content::ToolCall(call) = part else {
-                            return None;
-                        };
-                        let args = call
-                            .arguments
-                            .as_object()
-                            .map(|args| {
-                                args.iter()
-                                    .map(|(key, value)| format!("{key}={value}"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .unwrap_or_default();
-                        Some(format!("{}({args})", call.name))
-                    })
-                    .collect();
-                if !calls.is_empty() {
-                    parts.push(format!("[Assistant tool calls]: {}", calls.join("; ")));
-                }
-            }
-            Role::Tool => {
-                for part in &message.content {
-                    if let Content::ToolResult(result) = part {
-                        let mut text = text(&result.content, "");
-                        let chars: Vec<_> = text.encode_utf16().collect();
-                        if chars.len() > 2000 {
-                            text = format!(
-                                "{}\n\n[... {} more characters truncated]",
-                                String::from_utf16_lossy(&chars[..2000]),
-                                chars.len() - 2000
-                            );
-                        }
-                        if !text.is_empty() {
-                            parts.push(format!("[Tool result]: {text}"));
-                        }
-                    }
-                }
-            }
+            Role::Assistant => serialize_assistant(&message.content, &mut parts),
+            Role::Tool => serialize_tool_results(&message.content, &mut parts),
             Role::System => {}
         }
     }

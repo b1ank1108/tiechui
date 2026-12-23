@@ -402,78 +402,111 @@ impl SessionActor {
         Ok(())
     }
 
+    fn validate_command_session(&self, session_id: &str, leaf: &str) -> Result<(), String> {
+        let store = self.store()?;
+        if session_id != self.thread.0
+            || leaf != store.current_leaf().unwrap_or(&store.header().id)
+            || self.turn.is_some()
+            || !self.queue.is_empty()
+        {
+            return Err("The session changed during the command. Open it again.".into());
+        }
+        Ok(())
+    }
+
+    async fn navigate_command_branch(&mut self, entry_id: String) -> Result<(), String> {
+        // Validate first so command callers receive failures, not just a UI notice.
+        self.store()?
+            .path_to_root(&entry_id)
+            .map_err(|e| e.to_string())?;
+        Box::pin(self.control(Submission {
+            id: SubmissionId("command-navigation".into()),
+            thread_id: self.thread.clone(),
+            epoch: self.epoch,
+            op: Op::Branch { entry_id },
+        }))
+        .await
+    }
+
+    async fn refill_composer(&mut self, content: Vec<InputContent>) -> Result<(), String> {
+        self.save_draft(content.clone()).await?;
+        self.emit(EventKind::ComposerRefilled { content });
+        Ok(())
+    }
+
+    async fn submit_command_input(&mut self, content: Vec<InputContent>) -> Result<(), String> {
+        self.submitted += 1;
+        let input = queued_input(
+            SubmissionId(format!("command-{}", self.submitted)),
+            content,
+            None,
+            self.queue_target(),
+        );
+        self.enqueue(input, InputDelivery::FollowUp).await
+    }
+
+    async fn detach_draft_images(&mut self) -> Result<(), String> {
+        self.save_draft(vec![]).await?;
+        self.emit(EventKind::DraftImagesDetached);
+        Ok(())
+    }
+
+    async fn append_command_message(
+        &mut self,
+        kind: String,
+        text: String,
+        details: serde_json::Value,
+    ) -> Result<(), String> {
+        self.append(EntryKind::CustomMessage {
+            hidden: false,
+            kind: kind.clone(),
+            text: text.clone(),
+            blocks: Vec::new(),
+            details,
+        })
+        .await?;
+        self.emit(EventKind::CommandOutput { name: kind, text });
+        Ok(())
+    }
+
+    async fn emit_command_extension(
+        &mut self,
+        kind: String,
+        data: serde_json::Value,
+    ) -> Result<(), String> {
+        self.runtime(tiechui_module_api::RuntimeEvent::Extension {
+            name: kind.clone(),
+            data: data.clone(),
+        })
+        .await?;
+        self.emit(EventKind::Extension { name: kind, data });
+        Ok(())
+    }
+
     pub(super) async fn effect(&mut self, effect: SessionEffect) -> Result<(), String> {
         match effect {
             SessionEffect::Validate { session_id, leaf } => {
-                let store = self.store()?;
-                if session_id != self.thread.0
-                    || leaf != store.current_leaf().unwrap_or(&store.header().id)
-                    || self.turn.is_some()
-                    || !self.queue.is_empty()
-                {
-                    return Err("The session changed during the command. Open it again.".into());
-                }
+                self.validate_command_session(&session_id, &leaf)
             }
-            SessionEffect::Navigate { entry_id } => {
-                // Validate first so command callers receive failures, not just a UI notice.
-                self.store()?
-                    .path_to_root(&entry_id)
-                    .map_err(|e| e.to_string())?;
-                Box::pin(self.control(Submission {
-                    id: SubmissionId("command-navigation".into()),
-                    thread_id: self.thread.clone(),
-                    epoch: self.epoch,
-                    op: Op::Branch { entry_id },
-                }))
-                .await?;
+            SessionEffect::Navigate { entry_id } => self.navigate_command_branch(entry_id).await,
+            SessionEffect::Refill { content } => self.refill_composer(content).await,
+            SessionEffect::Submit { content } => self.submit_command_input(content).await,
+            SessionEffect::Quiesce => {
+                self.quiesce().await;
+                Ok(())
             }
-            SessionEffect::Refill { content } => {
-                self.save_draft(content.clone()).await?;
-                self.emit(EventKind::ComposerRefilled { content });
-            }
-            SessionEffect::Submit { content } => {
-                self.submitted += 1;
-                let input = queued_input(
-                    SubmissionId(format!("command-{}", self.submitted)),
-                    content,
-                    None,
-                    self.queue_target(),
-                );
-                self.enqueue(input, InputDelivery::FollowUp).await?;
-            }
-            SessionEffect::Quiesce => self.quiesce().await,
-            SessionEffect::DetachImages => {
-                self.save_draft(vec![]).await?;
-                self.emit(EventKind::DraftImagesDetached);
-            }
+            SessionEffect::DetachImages => self.detach_draft_images().await,
             SessionEffect::Message {
                 kind,
                 text,
                 details,
-            } => {
-                self.append(EntryKind::CustomMessage {
-                    hidden: false,
-                    kind: kind.clone(),
-                    text: text.clone(),
-                    blocks: Vec::new(),
-                    details,
-                })
-                .await?;
-                self.emit(EventKind::CommandOutput { name: kind, text });
-            }
-            SessionEffect::Custom { kind, data } => {
-                self.append(EntryKind::Custom { kind, data }).await?;
-            }
-            SessionEffect::Emit { kind, data } => {
-                self.runtime(tiechui_module_api::RuntimeEvent::Extension {
-                    name: kind.clone(),
-                    data: data.clone(),
-                })
-                .await?;
-                self.emit(EventKind::Extension { name: kind, data })
-            }
+            } => self.append_command_message(kind, text, details).await,
+            SessionEffect::Custom { kind, data } => self
+                .append(EntryKind::Custom { kind, data })
+                .await
+                .map(|_| ()),
+            SessionEffect::Emit { kind, data } => self.emit_command_extension(kind, data).await,
         }
-        Ok(())
     }
 
     fn update_prompt(&mut self, id: ApprovalId, request: ApprovalRequest) {
@@ -607,26 +640,17 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn interactive_command(
-        &mut self,
-        command: Arc<dyn tiechui_module_api::Command>,
-        arguments: &str,
-    ) -> Result<String, ToolError> {
-        if self.inbox.is_none() {
-            return command.run(arguments, self.shutdown.child_token()).await;
-        }
-        if !command.allows_busy(arguments)
-            && (self.turn.is_some() || !self.queue.is_empty() || self.prompts.head().is_some())
-        {
-            return Err(ToolError(
-                "Stop the current task and resolve queued messages before opening this command."
-                    .into(),
-            ));
-        }
+    fn is_busy_for_command(&self) -> bool {
+        self.turn.is_some() || !self.queue.is_empty() || self.prompts.head().is_some()
+    }
+
+    fn build_interactive_session(
+        &self,
+        tx: mpsc::UnboundedSender<Request>,
+    ) -> Result<CommandSession, ToolError> {
         let branch = self.branch_view().map_err(ToolError)?;
         let session_path = self.store().ok().map(|store| store.path().to_path_buf());
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let session = CommandSession {
+        Ok(CommandSession {
             branch: branch.clone(),
             host: Arc::new(Host {
                 tx,
@@ -641,7 +665,82 @@ impl SessionActor {
                 lifetime: self.command_cancel.clone(),
                 side_tools: std::sync::Mutex::new(None),
             }),
-        };
+        })
+    }
+
+    async fn handle_interactive_request(
+        &mut self,
+        request: Request,
+        owned: &mut HashSet<ApprovalId>,
+    ) {
+        match request {
+            Request::Scoped(_, _) | Request::Finished(_, _) => {}
+            Request::Prompt(message) => {
+                match &message {
+                    interactions::Message::Ask(prompt) => {
+                        owned.insert(prompt.id.clone());
+                    }
+                    interactions::Message::Withdraw(id) => {
+                        owned.remove(id);
+                    }
+                }
+                self.enqueue_prompt(message);
+            }
+            Request::Update(id, request) => self.update_prompt(id, request),
+            Request::Apply(effect, reply) => {
+                let _ = reply.send(self.effect(effect).await.map_err(ToolError));
+            }
+        }
+    }
+
+    fn handle_interactive_submission(&mut self, submission: Submission) {
+        if !self.accepts(&submission) {
+            self.events
+                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
+            return;
+        }
+        match submission.op {
+            Op::ApprovalResponse {
+                approval_id,
+                turn_id,
+                decision,
+            } => {
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
+            }
+            Op::InputState { blocked } => {
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
+                self.input_blocked = blocked;
+            }
+            _ => {
+                const BLOCKED: &str = "Finish or cancel the open command before sending input or changing the session.";
+                self.events
+                    .resolve_receipt(&submission.id, SubmissionReceipt::Rejected(BLOCKED));
+                self.emit(EventKind::Error {
+                    message: BLOCKED.into(),
+                });
+            }
+        }
+    }
+
+    pub(super) async fn interactive_command(
+        &mut self,
+        command: Arc<dyn tiechui_module_api::Command>,
+        arguments: &str,
+    ) -> Result<String, ToolError> {
+        if self.inbox.is_none() {
+            return command.run(arguments, self.shutdown.child_token()).await;
+        }
+        if !command.allows_busy(arguments) && self.is_busy_for_command() {
+            return Err(ToolError(
+                "Stop the current task and resolve queued messages before opening this command."
+                    .into(),
+            ));
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = self.build_interactive_session(tx)?;
         let cancel = self.shutdown.child_token();
         let work = command.session_run(arguments, session, cancel.clone());
         tokio::pin!(work);
@@ -651,55 +750,13 @@ impl SessionActor {
                 biased;
                 _ = self.shutdown.cancelled() => { cancel.cancel(); break Err(ToolError("Operation aborted".into())); }
                 request = rx.recv() => match request {
-                    Some(Request::Scoped(_, _) | Request::Finished(_, _)) => {},
-                    Some(Request::Prompt(message)) => {
-                        match &message {
-                            interactions::Message::Ask(prompt) => { owned.insert(prompt.id.clone()); }
-                            interactions::Message::Withdraw(id) => { owned.remove(id); }
-                        }
-                        self.enqueue_prompt(message);
-                    }
-                    Some(Request::Update(id, request)) => self.update_prompt(id, request),
-                    Some(Request::Apply(effect, reply)) => { let _ = reply.send(self.effect(effect).await.map_err(ToolError)); }
+                    Some(request) => self.handle_interactive_request(request, &mut owned).await,
                     None => break Err(ToolError("Command closed".into())),
                 },
                 Some(request) = self.commands_rx.recv() => self.command_request(request).await,
                 message = interactions::next(&mut self.inbox) => self.interaction(message),
                 submission = self.ops.recv() => match submission {
-                    Some(submission) => {
-                        let submission = *submission;
-                        if !self.accepts(&submission) {
-                            self.events
-                                .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
-                        } else {
-                            match submission.op {
-                                Op::ApprovalResponse {
-                                    approval_id,
-                                    turn_id,
-                                    decision,
-                                } => {
-                                    self.events
-                                        .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
-                                    self.answer_prompt(&approval_id, turn_id.as_ref(), decision);
-                                }
-                                Op::InputState { blocked } => {
-                                    self.events
-                                        .resolve_receipt(&submission.id, SubmissionReceipt::Accepted);
-                                    self.input_blocked = blocked;
-                                }
-                                _ => {
-                                    const BLOCKED: &str = "Finish or cancel the open command before sending input or changing the session.";
-                                    self.events.resolve_receipt(
-                                        &submission.id,
-                                        SubmissionReceipt::Rejected(BLOCKED),
-                                    );
-                                    self.emit(EventKind::Error {
-                                        message: BLOCKED.into(),
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    Some(submission) => self.handle_interactive_submission(*submission),
                     None => { cancel.cancel(); self.closing = true; break Err(ToolError("Session closed".into())); }
                 },
                 result = &mut work => break result,

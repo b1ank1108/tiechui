@@ -196,28 +196,46 @@ impl SessionActor {
         Ok(CompactOutcome::NotCompacted)
     }
 
-    pub(super) async fn compact(
-        &mut self,
-        reason: CompactionReason,
-        instructions: Option<String>,
-        will_retry: bool,
-    ) -> Result<CompactOutcome, String> {
-        let source = self.compaction_source()?;
-        if reason == CompactionReason::Manual {
-            self.breaker = Breaker::default();
-        } else if self.breaker.paused(&source) {
-            return Ok(CompactOutcome::NotCompacted);
-        }
+    async fn prepare_compaction_input(&mut self) -> Result<Option<prepare::Prepared>, String> {
         let tokens_before = self.context_tokens(false).await?;
-        let prepared = prepare::prepare(
+        Ok(prepare::prepare(
             self.store()?,
             &self.excluded,
             self.compaction_settings().keep_recent_tokens,
             tokens_before,
-        );
-        if prepared.is_none() && reason != CompactionReason::Manual {
-            return Ok(CompactOutcome::NotCompacted);
-        }
+        ))
+    }
+
+    fn diagnose_empty_compaction(&self) -> Result<CompactError, String> {
+        let already_compacted = self.store()?.entries().iter().any(|entry| {
+            Some(entry.id.as_str()) == self.store.as_ref().and_then(|store| store.current_leaf())
+                && matches!(entry.kind, EntryKind::Compaction { .. })
+        });
+        Ok(if already_compacted {
+            CompactError::Failed("Already compacted".into())
+        } else {
+            CompactError::Failed("Nothing to compact (session too small)".into())
+        })
+    }
+
+    async fn record_failed_summary_usage(&mut self, usage: Usage) -> Result<(), String> {
+        self.append(EntryKind::Custom {
+            kind: FAILED_SUMMARY_USAGE.into(),
+            data: serde_json::to_value(usage).map_err(|e| e.to_string())?,
+        })
+        .await?;
+        add_usage(&mut self.total, usage);
+        self.publish_session();
+        Ok(())
+    }
+
+    async fn execute_compaction_operation(
+        &mut self,
+        prepared: Option<prepare::Prepared>,
+        reason: CompactionReason,
+        instructions: Option<String>,
+        will_retry: bool,
+    ) -> Result<Result<(), CompactError>, String> {
         self.compacting = true;
         self.emit(EventKind::CompactionStarted { reason });
         let mut operation = Operation {
@@ -230,26 +248,35 @@ impl SessionActor {
         let result = if let Some(prepared) = prepared {
             self.compact_inner(prepared, &mut operation, instructions, will_retry)
                 .await
-        } else if self.store()?.entries().iter().any(|entry| {
-            Some(entry.id.as_str()) == self.store.as_ref().and_then(|store| store.current_leaf())
-                && matches!(entry.kind, EntryKind::Compaction { .. })
-        }) {
-            Err(CompactError::Failed("Already compacted".into()))
         } else {
-            Err(CompactError::Failed(
-                "Nothing to compact (session too small)".into(),
-            ))
+            Err(self.diagnose_empty_compaction()?)
         };
         self.compacting = false;
         if result.is_err() && operation.usage != Usage::default() {
-            self.append(EntryKind::Custom {
-                kind: FAILED_SUMMARY_USAGE.into(),
-                data: serde_json::to_value(operation.usage).map_err(|e| e.to_string())?,
-            })
-            .await?;
-            add_usage(&mut self.total, operation.usage);
-            self.publish_session();
+            self.record_failed_summary_usage(operation.usage).await?;
         }
+        Ok(result)
+    }
+
+    pub(super) async fn compact(
+        &mut self,
+        reason: CompactionReason,
+        instructions: Option<String>,
+        will_retry: bool,
+    ) -> Result<CompactOutcome, String> {
+        let source = self.compaction_source()?;
+        if reason == CompactionReason::Manual {
+            self.breaker = Breaker::default();
+        } else if self.breaker.paused(&source) {
+            return Ok(CompactOutcome::NotCompacted);
+        }
+        let prepared = self.prepare_compaction_input().await?;
+        if prepared.is_none() && reason != CompactionReason::Manual {
+            return Ok(CompactOutcome::NotCompacted);
+        }
+        let result = self
+            .execute_compaction_operation(prepared, reason, instructions, will_retry)
+            .await?;
         self.settle_compact(reason, source, will_retry, result)
             .await
     }
@@ -291,6 +318,40 @@ impl SessionActor {
         }
     }
 
+    fn settle_compact_error(
+        &mut self,
+        reason: CompactionReason,
+        source: Option<String>,
+        resume: &str,
+        cancelled: bool,
+        error: CompactError,
+    ) -> (bool, Option<String>, Option<String>, CompactOutcome) {
+        if cancelled {
+            return (true, None, None, CompactOutcome::NotCompacted);
+        }
+        match error {
+            CompactError::Cancelled => (true, None, None, CompactOutcome::NotCompacted),
+            CompactError::Stopped(message) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                None,
+                CompactOutcome::Stopped(message),
+            ),
+            CompactError::Terminal(message) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                self.compaction_failure_paused(reason, source, resume),
+                CompactOutcome::Terminal(message),
+            ),
+            CompactError::Failed(message) => (
+                false,
+                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
+                self.compaction_failure_paused(reason, source, resume),
+                CompactOutcome::NotCompacted,
+            ),
+        }
+    }
+
     async fn settle_compact(
         &mut self,
         reason: CompactionReason,
@@ -310,26 +371,7 @@ impl SessionActor {
                 };
                 (cancelled, None, paused, CompactOutcome::Compacted)
             }
-            Err(CompactError::Cancelled) => (true, None, None, CompactOutcome::NotCompacted),
-            Err(_) if cancelled => (true, None, None, CompactOutcome::NotCompacted),
-            Err(CompactError::Stopped(message)) => (
-                false,
-                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
-                None,
-                CompactOutcome::Stopped(message),
-            ),
-            Err(CompactError::Terminal(message)) => (
-                false,
-                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
-                self.compaction_failure_paused(reason, source, resume),
-                CompactOutcome::Terminal(message),
-            ),
-            Err(CompactError::Failed(message)) => (
-                false,
-                Some(format!("{}: {message}", compaction_failure_prefix(reason))),
-                self.compaction_failure_paused(reason, source, resume),
-                CompactOutcome::NotCompacted,
-            ),
+            Err(error) => self.settle_compact_error(reason, source, resume, cancelled, error),
         };
         self.emit(EventKind::CompactionEnded {
             reason,
@@ -373,16 +415,15 @@ impl SessionActor {
         Ok(supplied)
     }
 
-    async fn compact_inner(
-        &mut self,
-        prepared: prepare::Prepared,
-        operation: &mut Operation,
+    fn build_compaction_context(
+        &self,
+        preparation: CompactionPreparation,
         instructions: Option<String>,
+        reason: CompactionReason,
         will_retry: bool,
-    ) -> Result<(), CompactError> {
-        let messages = self.store()?.build_context_excluding(&self.excluded);
-        let model = self.model.clone();
-        let context = CompactionContext {
+    ) -> Result<CompactionContext, CompactError> {
+        let store = self.store()?;
+        Ok(CompactionContext {
             lifecycle: LifecycleContext {
                 session_id: self.thread.0.clone(),
                 turn_id: self
@@ -390,18 +431,27 @@ impl SessionActor {
                     .as_ref()
                     .map(|turn| turn.id.0.clone())
                     .unwrap_or_default(),
-                cwd: self.store()?.header().cwd.clone(),
-                transcript_path: Some(self.store()?.path().to_owned()),
+                cwd: store.header().cwd.clone(),
+                transcript_path: Some(store.path().to_owned()),
                 model: self.model.model.0.clone(),
             },
             branch: self.branch_view()?,
-            preparation: prepared.preparation,
+            preparation,
             instructions,
-            reason: operation.reason,
+            reason,
             will_retry,
-        };
+        })
+    }
+
+    async fn resolve_compaction_summary(
+        &mut self,
+        context: &CompactionContext,
+        sources: &[String],
+        has_retained: bool,
+        operation: &mut Operation,
+    ) -> Result<(CompactionResult, bool), CompactError> {
         self.progress(operation, CompactionPhase::Prepare);
-        let supplied = self.run_before_compact_hooks(&context).await?;
+        let supplied = self.run_before_compact_hooks(context).await?;
         if supplied
             .as_ref()
             .is_some_and(|result| result.summary.trim().is_empty())
@@ -412,62 +462,71 @@ impl SessionActor {
         }
         let from_extension = supplied.is_some();
         self.progress(operation, CompactionPhase::Summarize);
-        let mut result = if let Some(result) = supplied {
+        let result = if let Some(result) = supplied {
             result
         } else {
             self.generate_summary(
                 &context.preparation,
-                &prepared.sources,
-                !prepared.retained.is_empty(),
+                sources,
+                has_retained,
                 context.instructions.as_deref(),
                 operation,
             )
             .await?
         };
-        if self.cancel.is_cancelled() {
-            return Err(CompactError::Cancelled);
-        }
-        self.progress(operation, CompactionPhase::Restore);
-        let restored = self
-            .restore_context(
-                &context,
-                prepared.retained,
-                prepared.restored,
-                &result.summary,
-            )
-            .await?;
-        if self.cancel.is_cancelled() {
-            return Err(CompactError::Cancelled);
-        }
-        if self.model != model || self.store()?.build_context_excluding(&self.excluded) != messages
+        Ok((result, from_extension))
+    }
+
+    fn verify_compaction_branch(
+        &self,
+        model: &ModelRef,
+        messages: &[Message],
+        first_kept_entry_id: &str,
+    ) -> Result<(), CompactError> {
+        if self.model != *model || self.store()?.build_context_excluding(&self.excluded) != messages
         {
             return Err(CompactError::Failed(
                 "Session changed during compaction".into(),
             ));
         }
-        if !self
-            .store()?
-            .path_to_root(self.store()?.current_leaf().unwrap_or(&self.thread.0))
+        let store = self.store()?;
+        if !store
+            .path_to_root(store.current_leaf().unwrap_or(&self.thread.0))
             .map_err(|e| e.to_string())?
             .iter()
-            .any(|entry| entry.id == result.first_kept_entry_id)
+            .any(|entry| entry.id == first_kept_entry_id)
         {
             return Err(CompactError::Failed(
                 "First kept entry is not on the current branch".into(),
             ));
         }
-        self.progress(operation, CompactionPhase::Commit);
-        if !restored.is_empty() {
-            if result.details.is_null() {
-                result.details = serde_json::json!({});
-            }
-            if let Some(details) = result.details.as_object_mut() {
-                let items = restored.iter().map(|item| serde_json::json!({
-                    "source": item.source, "key": item.key, "version": item.version, "text": item.text,
-                }));
-                details.insert("restored".into(), items.collect());
-            }
+        Ok(())
+    }
+
+    fn record_compaction_usage(&mut self, usage: Usage) {
+        add_usage(&mut self.total, usage);
+        if self.turn.is_some() {
+            add_usage(&mut self.turn_total, usage);
         }
+        if is_non_zero_usage(usage)
+            && let Some(turn) = &self.turn
+        {
+            self.emit(EventKind::TokenUsageUpdated {
+                turn_id: turn.id.clone(),
+                last: tokens(usage),
+                total: tokens(self.total),
+                turn_total: Some(tokens(self.turn_total)),
+            });
+        }
+    }
+
+    async fn commit_compaction_checkpoint(
+        &mut self,
+        mut result: CompactionResult,
+        restored: Vec<RestoredContext>,
+        from_extension: bool,
+    ) -> Result<(), CompactError> {
+        attach_restored_details(&mut result.details, &restored);
         let degraded = result.details["degraded"] == true;
         let id = self
             .append(EntryKind::Compaction {
@@ -482,20 +541,7 @@ impl SessionActor {
             .await?;
         self.notify_prefix_window_reset("compaction").await?;
         if let Some(usage) = result.usage {
-            add_usage(&mut self.total, usage);
-            if self.turn.is_some() {
-                add_usage(&mut self.turn_total, usage);
-            }
-            if is_non_zero_usage(usage)
-                && let Some(turn) = &self.turn
-            {
-                self.emit(EventKind::TokenUsageUpdated {
-                    turn_id: turn.id.clone(),
-                    last: tokens(usage),
-                    total: tokens(self.total),
-                    turn_total: Some(tokens(self.turn_total)),
-                });
-            }
+            self.record_compaction_usage(usage);
         }
         self.context = None;
         self.last_request = None;
@@ -513,6 +559,50 @@ impl SessionActor {
         });
         self.publish_session();
         Ok(())
+    }
+
+    async fn compact_inner(
+        &mut self,
+        prepared: prepare::Prepared,
+        operation: &mut Operation,
+        instructions: Option<String>,
+        will_retry: bool,
+    ) -> Result<(), CompactError> {
+        let messages = self.store()?.build_context_excluding(&self.excluded);
+        let model = self.model.clone();
+        let context = self.build_compaction_context(
+            prepared.preparation,
+            instructions,
+            operation.reason,
+            will_retry,
+        )?;
+        let (result, from_extension) = self
+            .resolve_compaction_summary(
+                &context,
+                &prepared.sources,
+                !prepared.retained.is_empty(),
+                operation,
+            )
+            .await?;
+        if self.cancel.is_cancelled() {
+            return Err(CompactError::Cancelled);
+        }
+        self.progress(operation, CompactionPhase::Restore);
+        let restored = self
+            .restore_context(
+                &context,
+                prepared.retained,
+                prepared.restored,
+                &result.summary,
+            )
+            .await?;
+        if self.cancel.is_cancelled() {
+            return Err(CompactError::Cancelled);
+        }
+        self.verify_compaction_branch(&model, &messages, &result.first_kept_entry_id)?;
+        self.progress(operation, CompactionPhase::Commit);
+        self.commit_compaction_checkpoint(result, restored, from_extension)
+            .await
     }
 
     /// Contributors re-supply context the checkpoint loses, within half the remaining headroom.
@@ -653,6 +743,118 @@ impl SessionActor {
         .await
     }
 
+    async fn run_summary_request(
+        &mut self,
+        provider: Arc<dyn ModelProvider>,
+        request: ModelRequest,
+    ) -> Result<Result<(Message, StopReason, Usage), ProviderError>, String> {
+        let cancel = self.cancel.child_token();
+        let deadline = self.turn_deadline;
+        self.drive(async move {
+            tokio::select! {
+                biased;
+                _ = sleep_until_deadline(deadline) => {
+                    cancel.cancel();
+                    Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
+                }
+                result = complete(provider, request, cancel.clone()) => result,
+            }
+        })
+        .await
+    }
+
+    fn check_summary_error(&self, label: &str, error: &ProviderError) -> Result<(), CompactError> {
+        if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
+            return Err(CompactError::Cancelled);
+        }
+        if error.is_terminal_rejection() {
+            return Err(CompactError::Terminal(format!("{label} failed: {error}")));
+        }
+        Ok(())
+    }
+
+    fn fit_summary_request(
+        &self,
+        label: &str,
+        omittable_costs: &[u64],
+        target: u64,
+        omitted: &mut usize,
+        operation: &mut Operation,
+        build: impl Fn(usize) -> ModelRequest,
+    ) -> Result<(ModelRequest, u64), CompactError> {
+        let start = *omitted;
+        let mut request = build(*omitted);
+        let mut tokens = tiechui_providers::estimate::messages(&request.messages);
+        while tokens > target && *omitted < omittable_costs.len() {
+            let mut excess = tokens - target;
+            while excess > 0 && *omitted < omittable_costs.len() {
+                excess = excess.saturating_sub(omittable_costs[*omitted].max(1));
+                *omitted += 1;
+            }
+            request = build(*omitted);
+            tokens = tiechui_providers::estimate::messages(&request.messages);
+        }
+        if tokens > target {
+            return Err(CompactError::Failed(format!(
+                "{label} input is about {tokens} tokens, above its {target} token budget, and no earlier round can be omitted"
+            )));
+        }
+        if *omitted > start {
+            if operation.shrinks == MAX_SHRINKS {
+                return Err(CompactError::Failed(format!(
+                    "{label} input still does not fit after {MAX_SHRINKS} reductions"
+                )));
+            }
+            operation.shrinks += 1;
+            self.progress(operation, CompactionPhase::Summarize);
+        }
+        Ok((request, tokens))
+    }
+
+    fn shrink_summary_target(
+        &self,
+        label: &str,
+        error: &ProviderError,
+        next_target: Option<u64>,
+        operation: &mut Operation,
+    ) -> Result<u64, CompactError> {
+        // The estimate undercounted this input: omit half of what may still be omitted.
+        let Some(next_target) = next_target else {
+            return Err(CompactError::Failed(format!("{label} failed: {error}")));
+        };
+        if operation.shrinks == MAX_SHRINKS
+            || self
+                .config
+                .retry
+                .max_retries()
+                .is_some_and(|max| operation.retries >= max)
+        {
+            return Err(CompactError::Failed(format!("{label} failed: {error}")));
+        }
+        operation.retries += 1;
+        Ok(next_target)
+    }
+
+    async fn recover_summary_error(
+        &mut self,
+        label: &str,
+        error: &ProviderError,
+        next_target: Option<u64>,
+        target: &mut u64,
+        ambiguous: &mut bool,
+        operation: &mut Operation,
+    ) -> Result<(), CompactError> {
+        self.check_summary_error(label, error)?;
+        if error.kind == ErrorKind::ContextOverflow {
+            *target = self.shrink_summary_target(label, error, next_target, operation)?;
+            return Ok(());
+        }
+        if self.wait_summary_retry(error, ambiguous, operation).await? {
+            return Ok(());
+        }
+        Err(CompactError::Failed(format!("{label} failed: {error}")))
+    }
+
     /// Omits the oldest whole rounds after the opening request until the input fits, at most
     /// `MAX_SHRINKS` times per operation. Only this request copy changes; the session does not.
     async fn summarize(
@@ -684,140 +886,55 @@ impl SessionActor {
         // The opening request carries the intent and the last round the latest state.
         let pinned = usize::from(messages.first().is_some_and(|m| m.role == Role::User));
         let last = rounds.len().saturating_sub(1).max(pinned);
-        let omitted_messages = |omitted: usize| {
-            rounds[pinned..pinned + omitted]
-                .iter()
-                .map(ExactSizeIterator::len)
-                .sum::<usize>()
-        };
         // The summary needs output room, but never more than the model can generate.
-        let capabilities = provider.capabilities(&self.model.model);
-        let mut target = capabilities.context_window.saturating_sub(
-            self.compaction_settings()
-                .reserve_tokens
-                .min(capabilities.max_output),
-        );
+        let mut target = self.summary_target(provider.as_ref());
         let mut omitted = 0;
         let mut ambiguous = false;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(CompactError::Cancelled);
             }
-            let build = |omitted| {
-                self.summary_request(prepare::prompt(
-                    &prepare::conversation(&parts, pinned, omitted, omitted_messages(omitted)),
-                    previous,
-                    instructions,
-                    split,
-                ))
-            };
-            let start = omitted;
-            let mut request = build(omitted);
-            let mut tokens = tiechui_providers::estimate::messages(&request.messages);
-            while tokens > target && pinned + omitted < last {
-                let mut excess = tokens - target;
-                while excess > 0 && pinned + omitted < last {
-                    excess = excess.saturating_sub(costs[pinned + omitted].max(1));
-                    omitted += 1;
-                }
-                request = build(omitted);
-                tokens = tiechui_providers::estimate::messages(&request.messages);
-            }
-            if tokens > target {
-                return Err(CompactError::Failed(format!(
-                    "{label} input is about {tokens} tokens, above its {target} token budget, and no earlier round can be omitted"
-                )));
-            }
-            if omitted > start {
-                if operation.shrinks == MAX_SHRINKS {
-                    return Err(CompactError::Failed(format!(
-                        "{label} input still does not fit after {MAX_SHRINKS} reductions"
-                    )));
-                }
-                operation.shrinks += 1;
-                self.progress(operation, CompactionPhase::Summarize);
-            }
-            let cancel = self.cancel.child_token();
-            let deadline = self.turn_deadline;
-            let provider = provider.clone();
-            let error = match self
-                .drive(async move {
-                    tokio::select! {
-                        biased;
-                        _ = sleep_until_deadline(deadline) => {
-                            cancel.cancel();
-                            Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
-                        }
-                        result = complete(provider, request, cancel.clone()) => result,
-                    }
-                })
-                .await?
-            {
+            let (request, tokens) = self.fit_summary_request(
+                label,
+                &costs[pinned..last],
+                target,
+                &mut omitted,
+                operation,
+                |omitted| {
+                    let count = omitted_message_count(&rounds, pinned, omitted);
+                    self.summary_request(prepare::prompt(
+                        &prepare::conversation(&parts, pinned, omitted, count),
+                        previous,
+                        instructions,
+                        split,
+                    ))
+                },
+            )?;
+            match self.run_summary_request(provider.clone(), request).await? {
                 Ok((message, reason, usage)) => {
                     add_usage(&mut operation.usage, usage);
-                    if reason == StopReason::Length {
-                        return Err(CompactError::Failed(format!(
-                            "{label} failed: generation hit the token cap and the summary is incomplete"
-                        )));
-                    }
-                    if !tool_calls(&message).is_empty() {
-                        return Err(CompactError::Failed(format!(
-                            "{label} attempted to call a tool"
-                        )));
-                    }
-                    let text = message
-                        .content
-                        .iter()
-                        .filter_map(|part| match part {
-                            Content::Text { text, .. } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if text.trim().is_empty() {
-                        return Err(CompactError::Failed(format!(
-                            "{label} failed: the model returned no summary text"
-                        )));
-                    }
-                    if omitted > 0 {
-                        let first = rounds[pinned].start;
-                        let end = rounds[pinned + omitted - 1].end;
-                        operation.omitted.push(serde_json::json!({
-                            "from": sources[first], "to": sources[end - 1], "messages": end - first,
-                        }));
-                    }
-                    return Ok(text);
+                    return finish_summary_response(
+                        label,
+                        &message,
+                        reason,
+                        &rounds[pinned..pinned + omitted],
+                        sources,
+                        operation,
+                    );
                 }
-                Err(error) => error,
-            };
-            if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                return Err(CompactError::Cancelled);
-            }
-            if error.is_terminal_rejection() {
-                return Err(CompactError::Terminal(format!("{label} failed: {error}")));
-            }
-            if error.kind == ErrorKind::ContextOverflow {
-                // The estimate undercounted this input: omit half of what may still be omitted.
-                let spare: u64 = costs[pinned + omitted..last].iter().sum();
-                if spare == 0
-                    || operation.shrinks == MAX_SHRINKS
-                    || self
-                        .config
-                        .retry
-                        .max_retries()
-                        .is_some_and(|max| operation.retries >= max)
-                {
-                    return Err(CompactError::Failed(format!("{label} failed: {error}")));
+                Err(error) => {
+                    let spare: u64 = costs[pinned + omitted..last].iter().sum();
+                    let next_target = (spare > 0).then(|| tokens.saturating_sub(spare.div_ceil(2)));
+                    self.recover_summary_error(
+                        label,
+                        &error,
+                        next_target,
+                        &mut target,
+                        &mut ambiguous,
+                        operation,
+                    )
+                    .await?;
                 }
-                target = tokens.saturating_sub(spare.div_ceil(2));
-                operation.retries += 1;
-                continue;
-            }
-            if !self
-                .wait_summary_retry(&error, &mut ambiguous, operation)
-                .await?
-            {
-                return Err(CompactError::Failed(format!("{label} failed: {error}")));
             }
         }
     }
@@ -990,21 +1107,8 @@ impl SessionActor {
             if self.cancel.is_cancelled() {
                 return Err(CompactError::Cancelled);
             }
-            let cancel = self.cancel.child_token();
-            let deadline = self.turn_deadline;
-            let provider = provider.clone();
-            let request = request.clone();
             let error = match self
-                .drive(async move {
-                    tokio::select! {
-                        biased;
-                        _ = sleep_until_deadline(deadline) => {
-                            cancel.cancel();
-                            Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"))
-                        }
-                        result = complete(provider, request, cancel.clone()) => result,
-                    }
-                })
+                .run_summary_request(provider.clone(), request.clone())
                 .await?
             {
                 Ok((message, reason, usage)) => {
@@ -1013,14 +1117,7 @@ impl SessionActor {
                 }
                 Err(error) => error,
             };
-            if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
-                return Err(CompactError::Cancelled);
-            }
-            if error.is_terminal_rejection() {
-                return Err(CompactError::Terminal(format!(
-                    "Summarization failed: {error}"
-                )));
-            }
+            self.check_summary_error("Summarization", &error)?;
             if matches!(
                 error.kind,
                 ErrorKind::ContextOverflow
@@ -1179,6 +1276,110 @@ fn valid_summary_text(message: &Message, reason: StopReason) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+fn attach_restored_details(details: &mut serde_json::Value, restored: &[RestoredContext]) {
+    if restored.is_empty() {
+        return;
+    }
+    if details.is_null() {
+        *details = serde_json::json!({});
+    }
+    if let Some(details) = details.as_object_mut() {
+        let items = restored.iter().map(|item| {
+            serde_json::json!({
+                "source": item.source,
+                "key": item.key,
+                "version": item.version,
+                "text": item.text,
+            })
+        });
+        details.insert("restored".into(), items.collect());
+    }
+}
+
+fn omitted_message_count(
+    rounds: &[std::ops::Range<usize>],
+    pinned: usize,
+    omitted: usize,
+) -> usize {
+    rounds[pinned..pinned + omitted]
+        .iter()
+        .map(ExactSizeIterator::len)
+        .sum()
+}
+
+fn validate_summary_response(
+    label: &str,
+    message: &Message,
+    reason: StopReason,
+) -> Result<String, CompactError> {
+    if reason == StopReason::Length {
+        return Err(CompactError::Failed(format!(
+            "{label} failed: generation hit the token cap and the summary is incomplete"
+        )));
+    }
+    if !tool_calls(message).is_empty() {
+        return Err(CompactError::Failed(format!(
+            "{label} attempted to call a tool"
+        )));
+    }
+    let text = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        return Err(CompactError::Failed(format!(
+            "{label} failed: the model returned no summary text"
+        )));
+    }
+    Ok(text)
+}
+
+fn finish_summary_response(
+    label: &str,
+    message: &Message,
+    reason: StopReason,
+    omitted_rounds: &[std::ops::Range<usize>],
+    sources: &[String],
+    operation: &mut Operation,
+) -> Result<String, CompactError> {
+    let text = validate_summary_response(label, message, reason)?;
+    if let (Some(first), Some(last)) = (omitted_rounds.first(), omitted_rounds.last()) {
+        operation.omitted.push(serde_json::json!({
+            "from": sources[first.start],
+            "to": sources[last.end - 1],
+            "messages": last.end - first.start,
+        }));
+    }
+    Ok(text)
+}
+
+fn finish_summary_stream(
+    provider: &dyn ModelProvider,
+    model: &tiechui_model::ModelId,
+    response: stream::Response,
+    reason: StopReason,
+    mut usage: Usage,
+) -> Result<(Message, StopReason, Usage), ProviderError> {
+    if reason == StopReason::Cancelled {
+        return Err(provider_error(ErrorKind::Cancelled, "Compaction cancelled"));
+    }
+    if reason == StopReason::Error {
+        return Err(provider_error(
+            ErrorKind::InvalidRequest,
+            "provider ended with an error",
+        ));
+    }
+    if usage.cost_nano_usd.is_none() {
+        usage.cost_nano_usd = provider.cost_nano_usd(model, usage);
+    }
+    Ok((response.message(), reason, usage))
+}
+
 async fn complete(
     provider: Arc<dyn ModelProvider>,
     request: ModelRequest,
@@ -1192,20 +1393,8 @@ async fn complete(
     loop {
         let event = tokio::select! { biased; _ = cancel.cancelled() => return Err(cancelled()), event = stream.next() => event };
         match event {
-            Some(Ok(StreamEvent::Finish { reason, mut usage })) => {
-                if reason == StopReason::Cancelled {
-                    return Err(cancelled());
-                }
-                if reason == StopReason::Error {
-                    return Err(provider_error(
-                        ErrorKind::InvalidRequest,
-                        "provider ended with an error",
-                    ));
-                }
-                if usage.cost_nano_usd.is_none() {
-                    usage.cost_nano_usd = provider.cost_nano_usd(&model, usage);
-                }
-                return Ok((response.message(), reason, usage));
+            Some(Ok(StreamEvent::Finish { reason, usage })) => {
+                return finish_summary_stream(provider.as_ref(), &model, response, reason, usage);
             }
             Some(Ok(StreamEvent::ResponseModel { model: next })) => model = next,
             Some(Ok(event)) => response.apply(event),

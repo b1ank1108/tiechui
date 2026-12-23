@@ -366,157 +366,19 @@
       10
     ]
   },
-  "crates/tiechui-core/src/commands.rs": {
-    "effect": [
-      23
-    ],
-    "interactive_command": [
-      18
-    ]
-  },
-  "crates/tiechui-core/src/compaction/mod.rs": {
-    "compact": [
-      16
-    ],
-    "compact_inner": [
-      28
-    ],
-    "complete": [
-      10
-    ],
-    "execute_warm_summary": [
-      11
-    ],
-    "settle_compact": [
-      10
-    ],
-    "summarize": [
-      28
-    ]
-  },
-  "crates/tiechui-core/src/compaction/prepare.rs": {
-    "prepare": [
-      36
-    ],
-    "serialize": [
-      13
-    ]
-  },
   "crates/tiechui-core/src/compaction_tests.rs": {
     "shrink_retries_share_the_request_budget_stop_at_two_and_cancel_cleanly": [
       12
     ]
   },
-  "crates/tiechui-core/src/inspection.rs": {
-    "content": [
-      10
-    ],
-    "push": [
-      15
-    ],
-    "session_view": [
-      34
-    ]
-  },
-  "crates/tiechui-core/src/interception.rs": {
-    "execute_inner": [
-      21
-    ]
-  },
   "crates/tiechui-core/src/lib.rs": {
-    "accept_submission": [
-      10
-    ],
-    "busy": [
-      16
-    ],
-    "command": [
-      10
-    ],
-    "complete": [
-      10
-    ],
-    "consume_request_stream": [
-      11
-    ],
     "control": [
-      34
-    ],
-    "execute": [
-      16
-    ],
-    "handle_stream_event": [
-      15
-    ],
-    "lifecycle": [
-      13
-    ],
-    "project_history": [
-      10
-    ],
-    "replay_branch": [
-      38
-    ],
-    "restore": [
-      27
-    ],
-    "run_inner": [
-      37
-    ],
-    "shell": [
-      14
-    ],
-    "stream_delta": [
-      11
-    ],
-    "user": [
-      21
-    ]
-  },
-  "crates/tiechui-core/src/loop_guard.rs": {
-    "is_bare_base64_segment": [
-      10
-    ],
-    "push_char": [
-      11
-    ]
-  },
-  "crates/tiechui-core/src/media_retry.rs": {
-    "classify_media_rejection": [
-      12
-    ],
-    "is_image_input_param": [
-      10
-    ],
-    "normalized_content_reason": [
-      24
+      23
     ]
   },
   "crates/tiechui-core/src/queue.rs": {
     "apply": [
       13
-    ],
-    "edit": [
-      12
-    ],
-    "send_head": [
-      11
-    ],
-    "user_entry": [
-      10
-    ]
-  },
-  "crates/tiechui-core/src/queue/history.rs": {
-    "replay": [
-      12
-    ]
-  },
-  "crates/tiechui-core/src/replay.rs": {
-    "prepare": [
-      22
-    ],
-    "repair": [
-      15
     ]
   },
   "crates/tiechui-core/src/replay_resume_tests.rs": {
@@ -534,14 +396,6 @@
     ],
     "range_projection_without_state_preserves_http_request_bodies_on_both_wires": [
       10
-    ]
-  },
-  "crates/tiechui-core/src/runtime.rs": {
-    "continue_idle": [
-      21
-    ],
-    "inherit_runtime": [
-      14
     ]
   },
   "crates/tiechui-core/src/subagent_tests.rs": {
@@ -568,51 +422,6 @@
     ],
     "turn_model_tracks_live_switches_and_replays_from_assistant_history": [
       12
-    ]
-  },
-  "crates/tiechui-core/src/tool_window.rs": {
-    "compute_deviation": [
-      12
-    ],
-    "resolve": [
-      10
-    ],
-    "seed_from_inherited_specs": [
-      15
-    ]
-  },
-  "crates/tiechui-core/src/turn.rs": {
-    "begin_turn": [
-      16
-    ],
-    "execute_response_tools": [
-      15
-    ],
-    "handle_request_completion": [
-      14
-    ],
-    "handle_request_error": [
-      10
-    ],
-    "post_tools_maintenance": [
-      18
-    ],
-    "run_request_attempt": [
-      10
-    ],
-    "try_overflow_recovery": [
-      15
-    ]
-  },
-  "crates/tiechui-core/src/validation.rs": {
-    "coerce": [
-      19
-    ],
-    "normalize_optional_nulls": [
-      12
-    ],
-    "primitive": [
-      15
     ]
   },
   "crates/tiechui-exec/src/execute.rs": {
@@ -643,46 +452,6 @@
       13
     ]
   },
-  "crates/tiechui-providers/src/anthropic/request.rs": {
-    "encode": [
-      82
-    ]
-  },
-  "crates/tiechui-providers/src/anthropic/stream.rs": {
-    "accept": [
-      58
-    ]
-  },
-  "crates/tiechui-providers/src/estimate.rs": {
-    "jpeg_dimensions_from_base64": [
-      20
-    ]
-  },
-  "crates/tiechui-providers/src/openai/request.rs": {
-    "encode": [
-      79
-    ]
-  },
-  "crates/tiechui-providers/src/openai/stream.rs": {
-    "accept": [
-      41
-    ]
-  },
-  "crates/tiechui-providers/src/pricing.rs": {
-    "strip_prefixes_and_annotations": [
-      21
-    ]
-  },
-  "crates/tiechui-providers/src/responses/request.rs": {
-    "encode": [
-      59
-    ]
-  },
-  "crates/tiechui-providers/src/responses/stream.rs": {
-    "accept": [
-      39
-    ]
-  },
   "crates/tiechui-providers/src/tests/recovery.rs": {
     "output_clamps_at_context_edge_and_refits_thinking": [
       14
@@ -699,16 +468,8 @@
     ]
   },
   "crates/tiechui-providers/src/transport.rs": {
-    "new": [
-      20
-    ],
     "stream": [
       16
-    ]
-  },
-  "crates/tiechui-runtime/src/acp/items.rs": {
-    "plan_update": [
-      14
     ]
   },
   "crates/tiechui-runtime/src/acp/translate.rs": {
@@ -739,20 +500,6 @@
       11
     ]
   },
-  "crates/tiechui-runtime/src/claude/translate.rs": {
-    "frame": [
-      16
-    ],
-    "permission_request": [
-      10
-    ],
-    "result": [
-      15
-    ],
-    "system": [
-      17
-    ]
-  },
   "crates/tiechui-runtime/src/claude/translate/agents.rs": {
     "child_results": [
       10
@@ -774,83 +521,14 @@
       12
     ]
   },
-  "crates/tiechui-runtime/src/codex/translate.rs": {
-    "notification": [
-      12
-    ],
-    "on_item": [
-      12
-    ],
-    "root_started": [
-      12
-    ]
-  },
-  "crates/tiechui-runtime/src/codex/translate/agents.rs": {
-    "apply_agents_states": [
-      16
-    ],
-    "sub_agent_activity": [
-      11
-    ],
-    "transition": [
-      14
-    ]
-  },
-  "crates/tiechui-runtime/src/handoff.rs": {
-    "build_handoff_with_cap": [
-      20
-    ],
-    "extract_turns": [
-      39
-    ],
-    "pending_handoff_for": [
-      17
-    ]
-  },
   "crates/tiechui-runtime/src/history.rs": {
     "emit_turns": [
       25
-    ],
-    "push_custom": [
-      13
-    ],
-    "push_message": [
-      11
-    ],
-    "record_turn_end": [
-      10
     ]
   },
   "crates/tiechui-runtime/src/session.rs": {
-    "drain_queue": [
-      10
-    ],
-    "finish_starting_turn": [
-      12
-    ],
     "handle_flow": [
       14
-    ],
-    "handle_meta": [
-      13
-    ],
-    "handle_op": [
-      18
-    ],
-    "handle_turn_start_failed": [
-      16
-    ],
-    "persist_initial_entries": [
-      14
-    ],
-    "send_delivery": [
-      13
-    ],
-    "steer_queued": [
-      11
-    ],
-    "user_input": [
-      15
     ]
   },
   "crates/tiechui-runtime/src/session/idle_compaction.rs": {

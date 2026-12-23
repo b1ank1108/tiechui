@@ -78,6 +78,30 @@ impl InputBatch {
     }
 }
 
+fn entry_content_and_followers(inputs: &[QueuedInput]) -> (Vec<Content>, Vec<Value>) {
+    let mut content = Vec::new();
+    let mut followers = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        if index > 0 {
+            followers.push(serde_json::json!({
+                "start": content.len(), "message_id": input.message_id, "client_id": input.client_id
+            }));
+        }
+        content.extend(input.content.iter().filter_map(|part| match part {
+            InputContent::Text { text } => Some(Content::Text {
+                text: text.clone(),
+                opaque: None,
+            }),
+            InputContent::Image { mime_type, data } => Some(Content::Image {
+                mime_type: mime_type.clone(),
+                data: data.clone(),
+            }),
+            InputContent::ImageRef { .. } => None,
+        }));
+    }
+    (content, followers)
+}
+
 pub fn user_entry(
     batch: &InputBatch,
     delivery: InputDelivery,
@@ -99,26 +123,7 @@ pub fn user_entry(
     if let Some(client_id) = &input.client_id {
         details.insert("client_id".into(), client_id.clone().into());
     }
-    let mut content = Vec::new();
-    let mut followers = Vec::new();
-    for (index, input) in batch.inputs().iter().enumerate() {
-        if index > 0 {
-            followers.push(serde_json::json!({
-                "start": content.len(), "message_id": input.message_id, "client_id": input.client_id
-            }));
-        }
-        content.extend(input.content.iter().filter_map(|part| match part {
-            InputContent::Text { text } => Some(Content::Text {
-                text: text.clone(),
-                opaque: None,
-            }),
-            InputContent::Image { mime_type, data } => Some(Content::Image {
-                mime_type: mime_type.clone(),
-                data: data.clone(),
-            }),
-            InputContent::ImageRef { .. } => None,
-        }));
-    }
+    let (content, followers) = entry_content_and_followers(batch.inputs());
     if !followers.is_empty() {
         details.insert("queue.followers".into(), Value::Array(followers));
     }
@@ -223,6 +228,38 @@ pub fn queued_input(
         target,
         state: QueuedInputState::Queued,
         failure: None,
+    }
+}
+
+fn first_text_part(content: &[InputContent]) -> Option<(usize, &str)> {
+    content.iter().enumerate().find_map(|(i, part)| {
+        if let InputContent::Text { text } = part {
+            Some((i, text.as_str()))
+        } else {
+            None
+        }
+    })
+}
+
+fn apply_edited_text(
+    content: &mut Vec<InputContent>,
+    first_index: Option<usize>,
+    text: String,
+) -> QueueChange {
+    match first_index {
+        Some(i) if text.is_empty() => {
+            content.remove(i);
+            QueueChange::Updated
+        }
+        Some(i) => {
+            content[i] = InputContent::Text { text };
+            QueueChange::Updated
+        }
+        None if !text.is_empty() => {
+            content.insert(0, InputContent::Text { text });
+            QueueChange::Updated
+        }
+        None => QueueChange::Unchanged,
     }
 }
 
@@ -399,6 +436,24 @@ impl InputQueue {
         })
     }
 
+    fn count_batch_followers(
+        &self,
+        start: usize,
+        target: &QueueTarget,
+    ) -> Result<usize, QueueError> {
+        let mut count = 0;
+        for entry in self.entries.range(start..) {
+            if entry.delivery != InputDelivery::FollowUp || entry.input.target != *target {
+                break;
+            }
+            if entry.dispatch != Dispatch::Waiting {
+                return Err(QueueError::InFlight);
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
     fn send_head(&self, id: &MessageId, all: bool) -> Result<QueueChange, QueueError> {
         let index = self.queued_index(id, QueueError::MessageNotFound)?;
         let head = &self.entries[index];
@@ -411,23 +466,14 @@ impl InputQueue {
         {
             return Err(QueueError::NotQueueHead);
         }
-        let mut count = 1;
-        if all {
-            for entry in self.entries.range(index + 1..) {
-                if entry.delivery != InputDelivery::FollowUp
-                    || entry.input.target != head.input.target
-                {
-                    break;
-                }
-                if entry.dispatch != Dispatch::Waiting {
-                    return Err(QueueError::InFlight);
-                }
-                count += 1;
-            }
-        }
+        let extra = if all {
+            self.count_batch_followers(index + 1, &head.input.target)?
+        } else {
+            0
+        };
         Ok(QueueChange::SendNow {
             message_id: id.clone(),
-            count,
+            count: 1 + extra,
         })
     }
 
@@ -470,25 +516,17 @@ impl InputQueue {
     fn edit(&mut self, message_id: &MessageId, text: &str) -> Result<QueueChange, QueueError> {
         let index = self.queued_index(message_id, QueueError::MessageNotFound)?;
         let content = &mut self.entries[index].input.content;
-        let first = content.iter().enumerate().find_map(|(i, part)| match part {
-            InputContent::Text { text } => Some((i, text.as_str())),
-            _ => None,
-        });
+        let first = first_text_part(content);
         let text = edited_text(first.map_or("", |(_, text)| text), text);
         if text.trim().is_empty() && matches!(content.as_slice(), [] | [InputContent::Text { .. }])
         {
             return Err(QueueError::EmptyMessage);
         }
-        match first {
-            Some((_, previous)) if previous == text => return Ok(QueueChange::Unchanged),
-            Some((i, _)) if text.is_empty() => {
-                content.remove(i);
-            }
-            Some((i, _)) => content[i] = InputContent::Text { text },
-            None if !text.is_empty() => content.insert(0, InputContent::Text { text }),
-            None => return Ok(QueueChange::Unchanged),
+        if first.is_some_and(|(_, previous)| previous == text) {
+            return Ok(QueueChange::Unchanged);
         }
-        Ok(QueueChange::Updated)
+        let first_index = first.map(|(i, _)| i);
+        Ok(apply_edited_text(content, first_index, text))
     }
 
     fn retract(&mut self, ids: &[MessageId]) -> Vec<QueuedInput> {

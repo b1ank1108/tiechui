@@ -589,6 +589,195 @@ impl SessionActor {
         Self::replay_branch(current_branch(self.store()?)?)
     }
 
+    fn replay_handoff_entry(
+        entry: &tiechui_session::Entry,
+        data: &serde_json::Value,
+        turns: &mut Vec<Turn>,
+        seen_entry_ids: &HashSet<String>,
+    ) {
+        let Ok(handoff) = serde_json::from_value::<tiechui_protocol::RuntimeHandoff>(data.clone())
+        else {
+            return;
+        };
+        let valid = handoff
+            .first_entry_id
+            .as_deref()
+            .is_none_or(|id| seen_entry_ids.contains(id))
+            && handoff
+                .last_entry_id
+                .as_deref()
+                .is_none_or(|id| seen_entry_ids.contains(id));
+        if valid {
+            turns.push(Turn {
+                id: TurnId(entry.id.clone()),
+                status: TurnStatus::Completed,
+                items: vec![handoff.into_item()],
+                started_at: entry.timestamp,
+                ended_at: Some(entry.timestamp),
+                error: None,
+                model: None,
+            });
+        }
+    }
+
+    fn replay_derived_turn_entry(
+        entry: &tiechui_session::Entry,
+        data: &serde_json::Value,
+        turns: &mut Vec<Turn>,
+    ) {
+        let Some(derived_from) = data.get("derived_from").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(reason) = data
+            .get("reason")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        else {
+            return;
+        };
+        let marker = tiechui_protocol::DerivedTurnMarker {
+            id: ItemId(format!("{}-derived", entry.id)),
+            derived_from: TurnId(derived_from.to_owned()),
+            reason,
+        };
+        turns.push(Turn {
+            id: TurnId(entry.id.clone()),
+            status: TurnStatus::Completed,
+            items: vec![marker.into_item()],
+            started_at: entry.timestamp,
+            ended_at: Some(entry.timestamp),
+            error: None,
+            model: None,
+        });
+    }
+
+    fn replay_runtime_item_entry(
+        entry: &tiechui_session::Entry,
+        data: &serde_json::Value,
+        turns: &mut [Turn],
+    ) {
+        let (Some(turn), Ok(item)) = (
+            turns.last_mut(),
+            serde_json::from_value::<Item>(data.clone()),
+        ) else {
+            return;
+        };
+        let id = item.id();
+        match id.and_then(|id| turn.items.iter().position(|k| k.id().as_ref() == Some(&id))) {
+            Some(index) => turn.items[index] = item,
+            None => turn.items.push(item),
+        }
+        turn.ended_at = Some(entry.timestamp);
+    }
+
+    fn replay_custom_entry(
+        entry: &tiechui_session::Entry,
+        kind: &str,
+        data: &serde_json::Value,
+        turns: &mut Vec<Turn>,
+        seen_entry_ids: &HashSet<String>,
+    ) {
+        match kind {
+            PLAN_EVENT => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.items.push(plan_item(entry.id.clone(), data.clone()));
+                }
+            }
+            tiechui_protocol::HANDOFF_KIND => {
+                Self::replay_handoff_entry(entry, data, turns, seen_entry_ids);
+            }
+            tiechui_protocol::DERIVED_TURN_KIND => {
+                Self::replay_derived_turn_entry(entry, data, turns);
+            }
+            "runtime.item" => Self::replay_runtime_item_entry(entry, data, turns),
+            _ => {}
+        }
+    }
+
+    fn replay_message_items(
+        entry_id: &str,
+        message: &Message,
+        details: Option<&serde_json::Value>,
+    ) -> Vec<KnownItem> {
+        if message.role == Role::User {
+            return queue::replay_users(
+                queue::UserItemIds::Indexed(entry_id),
+                &message.content,
+                details,
+            );
+        }
+        let mut items = Vec::new();
+        for (index, content) in message.content.iter().cloned().enumerate() {
+            let id = ItemId(format!("{entry_id}-{index}"));
+            match (message.role, content) {
+                (Role::Tool, Content::ToolResult(result)) => {
+                    let is_error = result.is_error;
+                    items.push(KnownItem::ToolResult {
+                        id,
+                        call_id: ItemId(result.call_id),
+                        output: serde_json::json!({ "content": result.content, "is_error": is_error, "details": details }),
+                        is_error,
+                        deferred: false,
+                        total_bytes: None,
+                    });
+                }
+                (Role::Assistant, content) => items.extend(content_item(content, id)),
+                _ => {}
+            }
+        }
+        items
+    }
+
+    fn opens_new_replay_turn(
+        entry: &tiechui_session::Entry,
+        message: &Message,
+        details: Option<&serde_json::Value>,
+        turns_empty: bool,
+    ) -> bool {
+        let steered = details
+            .and_then(|d| d.get("runtime.steer"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        (message.role == Role::User
+            && !steered
+            && !matches!(entry.kind, EntryKind::CustomMessage { .. }))
+            || turns_empty
+    }
+
+    fn replay_message_entry(entry: &tiechui_session::Entry, turns: &mut Vec<Turn>) {
+        if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
+            return;
+        }
+        let Some((message, model, _)) = entry.kind.context_message() else {
+            return;
+        };
+        let details = if let EntryKind::Message { details, .. } = &entry.kind {
+            details.as_ref()
+        } else {
+            None
+        };
+        let items = Self::replay_message_items(&entry.id, &message, details);
+        if Self::opens_new_replay_turn(entry, &message, details, turns.is_empty()) {
+            turns.push(Turn {
+                id: TurnId(entry.id.clone()),
+                status: TurnStatus::Completed,
+                items: vec![],
+                started_at: entry.timestamp,
+                ended_at: None,
+                error: None,
+                model: None,
+            });
+        }
+        if let Some(turn) = turns.last_mut() {
+            turn.items.extend(items.into_iter().map(Item::Known));
+            if message.role == Role::Assistant
+                && let Some(model) = model.as_ref().and_then(model_display_id)
+            {
+                turn.model = Some(model);
+            }
+            turn.ended_at = Some(entry.timestamp);
+        }
+    }
+
     fn replay_branch(
         path: Vec<&tiechui_session::Entry>,
     ) -> Result<(Vec<Turn>, Vec<notification_history::TurnUsage>), String> {
@@ -605,276 +794,124 @@ impl SessionActor {
                 &mut requests,
                 &mut branch_total,
                 &mut turn_usage,
-            ) {
-                seen_entry_ids.insert(entry_id);
-                continue;
-            }
-            if queue::replay_late_steer(entry, turns.iter_mut())
+            ) || queue::replay_late_steer(entry, turns.iter_mut())
                 || notification_history::replay(&mut turns, &mut turn_usage, entry)
             {
                 seen_entry_ids.insert(entry_id);
                 continue;
             }
-            if let EntryKind::Custom { kind, data } = &entry.kind {
-                if kind == PLAN_EVENT
-                    && let Some(turn) = turns.last_mut()
-                {
-                    turn.items.push(plan_item(entry.id.clone(), data.clone()));
-                    seen_entry_ids.insert(entry_id);
-                    continue;
+            match &entry.kind {
+                EntryKind::Custom { kind, data } => {
+                    Self::replay_custom_entry(entry, kind, data, &mut turns, &seen_entry_ids);
                 }
-                if kind == tiechui_protocol::HANDOFF_KIND
-                    && let Ok(handoff) =
-                        serde_json::from_value::<tiechui_protocol::RuntimeHandoff>(data.clone())
-                {
-                    let valid = handoff
-                        .first_entry_id
-                        .as_deref()
-                        .is_none_or(|id| seen_entry_ids.contains(id))
-                        && handoff
-                            .last_entry_id
-                            .as_deref()
-                            .is_none_or(|id| seen_entry_ids.contains(id));
-                    if valid {
-                        turns.push(Turn {
-                            id: TurnId(entry.id.clone()),
-                            status: TurnStatus::Completed,
-                            items: vec![handoff.into_item()],
-                            started_at: entry.timestamp,
-                            ended_at: Some(entry.timestamp),
-                            error: None,
-                            model: None,
-                        });
-                    }
-                    seen_entry_ids.insert(entry_id);
-                    continue;
-                }
-                if kind == tiechui_protocol::DERIVED_TURN_KIND
-                    && let Some(derived_from) = data.get("derived_from").and_then(|v| v.as_str())
-                    && let Some(reason) = data
-                        .get("reason")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                {
-                    let marker = tiechui_protocol::DerivedTurnMarker {
-                        id: ItemId(format!("{}-derived", entry.id)),
-                        derived_from: TurnId(derived_from.to_owned()),
-                        reason,
-                    };
+                EntryKind::Compaction {
+                    summary,
+                    tokens_before,
+                    usage,
+                    details,
+                    ..
+                } => {
+                    let turn_id = TurnId(entry.id.clone());
                     turns.push(Turn {
-                        id: TurnId(entry.id.clone()),
+                        id: turn_id.clone(),
                         status: TurnStatus::Completed,
-                        items: vec![marker.into_item()],
+                        items: vec![Item::Known(KnownItem::Compaction {
+                            id: ItemId(entry.id.clone()),
+                            summary: summary.clone(),
+                            tokens_before: *tokens_before,
+                            degraded: details["degraded"] == true,
+                        })],
                         started_at: entry.timestamp,
                         ended_at: Some(entry.timestamp),
                         error: None,
                         model: None,
                     });
-                    seen_entry_ids.insert(entry_id);
-                    continue;
+                    record_compaction_usage(*usage, turn_id, &mut branch_total, &mut turn_usage);
                 }
-                if kind == "runtime.item"
-                    && let (Some(turn), Ok(item)) = (
-                        turns.last_mut(),
-                        serde_json::from_value::<Item>(data.clone()),
-                    )
-                {
-                    let id = item.id();
-                    match id
-                        .and_then(|id| turn.items.iter().position(|k| k.id().as_ref() == Some(&id)))
-                    {
-                        Some(index) => turn.items[index] = item,
-                        None => turn.items.push(item),
-                    }
-                    turn.ended_at = Some(entry.timestamp);
-                    seen_entry_ids.insert(entry_id);
-                    continue;
-                }
-                if kind == "runtime.turn_end"
-                    && let Some(turn_id) = data.get("turn").and_then(|v| v.as_str())
-                    && let Some(status) = data
-                        .get("status")
-                        .and_then(|v| serde_json::from_value::<TurnStatus>(v.clone()).ok())
-                    && let Some(turn) = turns.iter_mut().rev().find(|t| t.id.0 == turn_id)
-                {
-                    turn.status = status;
-                    turn.error = (status == TurnStatus::Failed)
-                        .then(|| data.get("error").and_then(|v| v.as_str()))
-                        .flatten()
-                        .filter(|msg| !msg.is_empty())
-                        .map(str::to_owned);
-                    if turn.model.is_none() {
-                        turn.model = data
-                            .get("model")
-                            .and_then(|v| v.as_str())
-                            .filter(|m| !m.is_empty())
-                            .map(str::to_owned);
-                    }
-                    turn.ended_at = Some(entry.timestamp);
-                    seen_entry_ids.insert(entry_id);
-                    continue;
-                }
-            }
-            if let EntryKind::Compaction {
-                summary,
-                tokens_before,
-                usage,
-                details,
-                ..
-            } = &entry.kind
-            {
-                let turn_id = TurnId(entry.id.clone());
-                turns.push(Turn {
-                    id: turn_id.clone(),
-                    status: TurnStatus::Completed,
-                    items: vec![Item::Known(KnownItem::Compaction {
-                        id: ItemId(entry.id.clone()),
-                        summary: summary.clone(),
-                        tokens_before: *tokens_before,
-                        degraded: details["degraded"] == true,
-                    })],
-                    started_at: entry.timestamp,
-                    ended_at: Some(entry.timestamp),
-                    error: None,
-                    model: None,
-                });
-                record_compaction_usage(*usage, turn_id, &mut branch_total, &mut turn_usage);
-                seen_entry_ids.insert(entry_id);
-                continue;
+                _ => Self::replay_message_entry(entry, &mut turns),
             }
             seen_entry_ids.insert(entry_id);
-            if matches!(entry.kind, EntryKind::CustomMessage { hidden: true, .. }) {
-                continue;
-            }
-            let Some((message, model, _)) = entry.kind.context_message() else {
-                continue;
-            };
-            let details = match &entry.kind {
-                EntryKind::Message { details, .. } => details.as_ref(),
-                _ => None,
-            };
-            let steered = details
-                .and_then(|d| d.get("runtime.steer"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let mut items = Vec::new();
-            if message.role == Role::User {
-                items.extend(queue::replay_users(
-                    queue::UserItemIds::Indexed(&entry.id),
-                    &message.content,
-                    details,
-                ));
-            } else {
-                for (index, content) in message.content.iter().cloned().enumerate() {
-                    let id = ItemId(format!("{}-{index}", entry.id));
-                    match (message.role, content) {
-                        (Role::Tool, Content::ToolResult(result)) => {
-                            let is_error = result.is_error;
-                            items.push(KnownItem::ToolResult {
-                                id,
-                                call_id: ItemId(result.call_id),
-                                output: serde_json::json!({ "content": result.content, "is_error": is_error, "details": details }),
-                                is_error,
-                                deferred: false,
-                                total_bytes: None,
-                            })
-                        }
-                        (Role::Assistant, content) => items.extend(content_item(content, id)),
-                        _ => {}
-                    }
-                }
-            }
-            if (message.role == Role::User
-                && !steered
-                && !matches!(entry.kind, EntryKind::CustomMessage { .. }))
-                || turns.is_empty()
-            {
-                turns.push(Turn {
-                    id: TurnId(entry.id.clone()),
-                    status: TurnStatus::Completed,
-                    items: vec![],
-                    started_at: entry.timestamp,
-                    ended_at: None,
-                    error: None,
-                    model: None,
-                });
-            }
-            if let Some(turn) = turns.last_mut() {
-                turn.items.extend(items.into_iter().map(Item::Known));
-                if message.role == Role::Assistant
-                    && let Some(model) = model.as_ref().and_then(model_display_id)
-                {
-                    turn.model = Some(model);
-                }
-                turn.ended_at = Some(entry.timestamp);
-            }
         }
         Ok((turns, turn_usage))
     }
 
-    fn restore(&mut self) -> Result<(), String> {
-        let store = self.store()?;
-        let path = store
-            .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
-            .map_err(|error| error.to_string())?;
-        let mut model = self.config.model.clone();
-        let mut thinking = self.config.thinking;
-        let mut excluded = HashSet::new();
-        let mut explicit_model = false;
-        let mut context = None;
-        let mut retry_available = false;
-        let mut retry_notification = None;
-        let mut retry_system = String::new();
-        let mut retry_context = Vec::new();
-        let mut retry_input: Option<Vec<InputContent>> = None;
-        for entry in path {
-            match &entry.kind {
-                EntryKind::Custom { kind, data } if kind == "request_recovery" => {
-                    retry_available = data["system"].is_string();
-                    retry_notification = data["notification_turn"].as_str().map(str::to_owned);
-                    retry_system = data["system"].as_str().unwrap_or_default().into();
-                    retry_context = data["context"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|value| value.as_str().map(str::to_owned))
-                        .collect();
-                    retry_input = data
-                        .get("input")
-                        .and_then(|value| serde_json::from_value(value.clone()).ok());
-                }
-                EntryKind::Message { .. } | EntryKind::Compaction { .. } => {
-                    retry_available = false;
-                    retry_input = None;
-                }
-                _ => {}
+    fn apply_recovery_entry(
+        kind: &EntryKind,
+        retry_available: &mut bool,
+        retry_notification: &mut Option<String>,
+        retry_system: &mut String,
+        retry_context: &mut Vec<String>,
+        retry_input: &mut Option<Vec<InputContent>>,
+    ) {
+        match kind {
+            EntryKind::Custom { kind, data } if kind == "request_recovery" => {
+                *retry_available = data["system"].is_string();
+                *retry_notification = data["notification_turn"].as_str().map(str::to_owned);
+                *retry_system = data["system"].as_str().unwrap_or_default().into();
+                *retry_context = data["context"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect();
+                *retry_input = data
+                    .get("input")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok());
             }
-            match &entry.kind {
-                EntryKind::Usage { usage, .. } => context = Some(*usage),
-                EntryKind::Compaction { .. } => context = None,
-                EntryKind::ModelChange { model: next }
-                    if self.config.providers.contains_key(&next.provider) =>
-                {
-                    model = next.clone();
-                    explicit_model = true;
-                }
-                EntryKind::Message {
-                    model: Some(next), ..
-                } if !explicit_model && self.config.providers.contains_key(&next.provider) => {
-                    model = next.clone();
-                }
-                EntryKind::ThinkingChange { level } => thinking = *level,
-                EntryKind::Custom { kind, data } if kind == "request_omission" => {
-                    if let Some(ids) = data.as_array() {
-                        excluded.extend(ids.iter().filter_map(|id| id.as_str().map(str::to_owned)));
-                    }
-                }
-                _ => {}
+            EntryKind::Message { .. } | EntryKind::Compaction { .. } => {
+                *retry_available = false;
+                *retry_input = None;
             }
+            _ => {}
         }
+    }
+
+    fn apply_branch_model_entry(
+        &self,
+        kind: &EntryKind,
+        model: &mut ModelRef,
+        explicit_model: &mut bool,
+        thinking: &mut Option<ReasoningLevel>,
+    ) {
+        match kind {
+            EntryKind::ModelChange { model: next }
+                if self.config.providers.contains_key(&next.provider) =>
+            {
+                *model = next.clone();
+                *explicit_model = true;
+            }
+            EntryKind::Message {
+                model: Some(next), ..
+            } if !*explicit_model && self.config.providers.contains_key(&next.provider) => {
+                *model = next.clone();
+            }
+            EntryKind::ThinkingChange { level } => *thinking = *level,
+            _ => {}
+        }
+    }
+
+    fn apply_branch_context_entry(
+        kind: &EntryKind,
+        context: &mut Option<Usage>,
+        excluded: &mut HashSet<String>,
+    ) {
+        match kind {
+            EntryKind::Usage { usage, .. } => *context = Some(*usage),
+            EntryKind::Compaction { .. } => *context = None,
+            EntryKind::Custom { kind, data } if kind == "request_omission" => {
+                if let Some(ids) = data.as_array() {
+                    excluded.extend(ids.iter().filter_map(|id| id.as_str().map(str::to_owned)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn compute_thread_usage(entries: &[tiechui_session::Entry]) -> Usage {
         let mut total = Usage::default();
         let mut requests = std::collections::HashMap::new();
         // Usage is thread-wide, including branches that are no longer active.
-        for entry in store.entries() {
+        for entry in entries {
             if let EntryKind::Compaction {
                 usage: Some(usage), ..
             } = &entry.kind
@@ -896,6 +933,42 @@ impl SessionActor {
                 replace_usage(&mut total, previous, *usage);
             }
         }
+        total
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        let store = self.store()?;
+        let path = store
+            .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
+            .map_err(|error| error.to_string())?;
+        let mut model = self.config.model.clone();
+        let mut thinking = self.config.thinking;
+        let mut excluded = HashSet::new();
+        let mut explicit_model = false;
+        let mut context = None;
+        let mut retry_available = false;
+        let mut retry_notification = None;
+        let mut retry_system = String::new();
+        let mut retry_context = Vec::new();
+        let mut retry_input: Option<Vec<InputContent>> = None;
+        for entry in path {
+            Self::apply_recovery_entry(
+                &entry.kind,
+                &mut retry_available,
+                &mut retry_notification,
+                &mut retry_system,
+                &mut retry_context,
+                &mut retry_input,
+            );
+            self.apply_branch_model_entry(
+                &entry.kind,
+                &mut model,
+                &mut explicit_model,
+                &mut thinking,
+            );
+            Self::apply_branch_context_entry(&entry.kind, &mut context, &mut excluded);
+        }
+        let total = Self::compute_thread_usage(store.entries());
         let cwd = PathBuf::from(&store.header().cwd);
         self.queue = InputQueue::restore(store)?;
         self.thinking = clamp(thinking, &self.levels(&model));
@@ -963,26 +1036,7 @@ impl SessionActor {
         };
         let registry = self.registry.clone();
         let outcome = self
-            .drive(async move {
-                let mut outcome = LifecycleOutcome::default();
-                for interceptor in registry.lifecycle_interceptors() {
-                    let next = match interceptor.on_event(&event, &ctx, cancel.clone()).await {
-                        Ok(next) => next,
-                        Err(_) if cancel.is_cancelled() => return Ok(outcome),
-                        Err(error) => return Err(error.to_string()),
-                    };
-                    outcome.context.extend(next.context);
-                    outcome.diagnostics.extend(next.diagnostics);
-                    outcome.system_messages.extend(next.system_messages);
-                    if outcome.stop.is_none() {
-                        outcome.stop = next.stop;
-                    }
-                    if outcome.block.is_none() {
-                        outcome.block = next.block;
-                    }
-                }
-                Ok::<_, String>(outcome)
-            })
+            .drive(run_lifecycle_interceptors(registry, event, ctx, cancel))
             .await??;
         if !outcome.diagnostics.is_empty() {
             self.append(EntryKind::Custom {
@@ -1000,7 +1054,25 @@ impl SessionActor {
         }
     }
 
-    async fn run_inner(&mut self) -> Result<(), String> {
+    async fn notify_session_start(&mut self) -> Result<bool, String> {
+        let resumed = self.store()?.entries().iter().any(|entry| {
+            matches!(&entry.kind, EntryKind::Message { message, .. } if message.role == Role::User)
+        });
+        let outcome = self
+            .lifecycle(
+                LifecycleEvent::SessionStart { resumed },
+                self.shutdown.child_token(),
+            )
+            .await?;
+        self.session_context.extend(outcome.context);
+        if let Some(message) = outcome.stop {
+            self.emit(EventKind::Error { message });
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn startup_session(&mut self) -> Result<bool, String> {
         self.restore()?;
         self.ensure_settings().await?;
         self.publish_thread(false);
@@ -1011,87 +1083,133 @@ impl SessionActor {
         self.emit(EventKind::RetryAvailable {
             available: self.retry_available,
         });
-        let resumed = self.store()?.entries().iter().any(|entry| matches!(&entry.kind, EntryKind::Message { message, .. } if message.role == Role::User));
-        let outcome = self
-            .lifecycle(
-                LifecycleEvent::SessionStart { resumed },
-                self.shutdown.child_token(),
-            )
-            .await?;
-        self.session_context.extend(outcome.context);
-        if let Some(message) = outcome.stop {
-            self.emit(EventKind::Error { message });
+        self.notify_session_start().await
+    }
+
+    async fn poll_idle_select(
+        &mut self,
+        resources_tick: &mut tokio::time::Interval,
+    ) -> Result<IdleStep, String> {
+        // Prompts first: a withdrawal sent before an answer is applied before it.
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => {
+                self.closing = true;
+                Ok(IdleStep::Close)
+            }
+            message = interactions::next(&mut self.inbox) => {
+                self.interaction(message);
+                Ok(IdleStep::Continue)
+            }
+            Some(request) = self.commands_rx.recv() => {
+                self.command_request(request).await;
+                Ok(IdleStep::Continue)
+            }
+            op = self.ops.recv() => Ok(match op {
+                Some(submission) => IdleStep::Submit(*submission),
+                None => IdleStep::Close,
+            }),
+            _ = resources_tick.tick() => {
+                self.publish_resources();
+                self.runtime(tiechui_module_api::RuntimeEvent::Tick).await?;
+                Ok(IdleStep::Continue)
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if !self.registry.runtime_extensions().is_empty() => {
+                self.continue_idle().await?;
+                Ok(IdleStep::Continue)
+            }
+            update = self.updates.recv() => {
+                if let Some(update) = update {
+                    self.tool_update(update);
+                }
+                Ok(IdleStep::Continue)
+            }
+        }
+    }
+
+    async fn retry_idle(&mut self, submission_id: SubmissionId) -> Result<(), String> {
+        if let Some(message) = self.retry_blocked() {
+            self.emit(EventKind::Error {
+                message: message.into(),
+            });
+        } else if self.retry_available {
+            self.run_turn(TurnRequest::Retry(submission_id)).await?;
+        } else {
+            self.emit(EventKind::Error {
+                message: "No failed request to retry.".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn run_shell_and_navigate(&mut self, submission: Submission) -> Result<(), String> {
+        self.shell(submission).await?;
+        if let Some(navigation) = self.navigation.take() {
+            self.control(navigation).await?;
+        }
+        Ok(())
+    }
+
+    async fn dispatch_idle_submission(&mut self, submission: Submission) -> Result<(), String> {
+        match submission.op {
+            Op::Compact { ref instructions } => {
+                self.run_manual_compact(&submission.id, instructions.clone())
+                    .await
+            }
+            Op::Retry => self.retry_idle(submission.id).await,
+            Op::UserInput {
+                content, client_id, ..
+            } => {
+                let input = queued_input(submission.id, content, client_id, self.queue_target());
+                self.run_turn(TurnRequest::Input(input.into())).await
+            }
+            Op::RunShell { .. } => self.run_shell_and_navigate(submission).await,
+            _ => self.control(submission).await,
+        }
+    }
+
+    async fn next_idle_step(
+        &mut self,
+        resources_tick: &mut tokio::time::Interval,
+    ) -> Result<IdleStep, String> {
+        if let Some(pending) = self
+            .pending_compaction
+            .take()
+            .or_else(|| self.pending_shell.take())
+        {
+            return Ok(IdleStep::Submit(pending));
+        }
+        if let Some(input) = self
+            .queue
+            .take_native(&self.queue_target(), InputDelivery::FollowUp)
+        {
+            if let Some(entry) = self.queue.defer_steering_entry() {
+                self.append(entry).await?;
+            }
+            self.publish_queue();
+            self.run_turn(TurnRequest::Input(input)).await?;
+            return Ok(IdleStep::Continue);
+        }
+        self.poll_idle_select(resources_tick).await
+    }
+
+    async fn handle_idle_submission(&mut self, submission: Submission) -> Result<(), String> {
+        let Some(submission) = self.accept_submission(submission, false).await? else {
+            return Ok(());
+        };
+        self.dispatch_idle_submission(submission).await
+    }
+
+    async fn run_inner(&mut self) -> Result<(), String> {
+        if !self.startup_session().await? {
             return Ok(());
         }
         let mut resources_tick = tokio::time::interval(std::time::Duration::from_secs(1));
         while !self.closing && !self.shutdown.is_cancelled() {
-            let submission = if let Some(pending) = self
-                .pending_compaction
-                .take()
-                .or_else(|| self.pending_shell.take())
-            {
-                Some(pending)
-            } else if let Some(input) = self
-                .queue
-                .take_native(&self.queue_target(), InputDelivery::FollowUp)
-            {
-                if let Some(entry) = self.queue.defer_steering_entry() {
-                    self.append(entry).await?;
-                }
-                self.publish_queue();
-                self.run_turn(TurnRequest::Input(input)).await?;
-                continue;
-            } else {
-                // Prompts first: a withdrawal sent before an answer is applied before it.
-                tokio::select! {
-                    biased;
-                    _ = self.shutdown.cancelled() => { self.closing = true; None }
-                    message = interactions::next(&mut self.inbox) => { self.interaction(message); continue; }
-                    Some(request) = self.commands_rx.recv() => { self.command_request(request).await; continue; }
-                    op = self.ops.recv() => op.map(|submission| *submission),
-                    _ = resources_tick.tick() => { self.publish_resources(); self.runtime(tiechui_module_api::RuntimeEvent::Tick).await?; continue; }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if !self.registry.runtime_extensions().is_empty() => { self.continue_idle().await?; continue; }
-                    update = self.updates.recv() => { if let Some(update) = update { self.tool_update(update); } continue; }
-                }
-            };
-            let Some(submission) = submission else {
-                break;
-            };
-            let Some(submission) = self.accept_submission(submission, false).await? else {
-                continue;
-            };
-            match submission.op {
-                Op::Compact { ref instructions } => {
-                    self.run_manual_compact(&submission.id, instructions.clone())
-                        .await?;
-                }
-                Op::Retry => {
-                    if let Some(message) = self.retry_blocked() {
-                        self.emit(EventKind::Error {
-                            message: message.into(),
-                        });
-                    } else if self.retry_available {
-                        self.run_turn(TurnRequest::Retry(submission.id)).await?;
-                    } else {
-                        self.emit(EventKind::Error {
-                            message: "No failed request to retry.".into(),
-                        });
-                    }
-                }
-                Op::UserInput {
-                    content, client_id, ..
-                } => {
-                    let input =
-                        queued_input(submission.id, content, client_id, self.queue_target());
-                    self.run_turn(TurnRequest::Input(input.into())).await?;
-                }
-                Op::RunShell { .. } => {
-                    self.shell(submission).await?;
-                    if let Some(navigation) = self.navigation.take() {
-                        self.control(navigation).await?;
-                    }
-                }
-                _ => self.control(submission).await?,
+            match self.next_idle_step(&mut resources_tick).await? {
+                IdleStep::Submit(submission) => self.handle_idle_submission(submission).await?,
+                IdleStep::Continue => continue,
+                IdleStep::Close => break,
             }
         }
         Ok(())
@@ -1154,6 +1272,25 @@ impl SessionActor {
         submission.thread_id == self.thread && submission.epoch == self.epoch
     }
 
+    async fn try_apply_queue_submission(
+        &mut self,
+        submission: &Submission,
+    ) -> Result<bool, String> {
+        let active_turn = self.turn.as_ref().map(|turn| &turn.id);
+        let Some(change) = self.queue.apply(&submission.op, active_turn) else {
+            return Ok(false);
+        };
+        if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
+            self.append(entry).await?;
+        }
+        let previous = self.submission.replace(submission.id.clone());
+        let result = change.and_then(|change| self.apply_queue_change(change));
+        self.submission = previous;
+        self.events
+            .resolve_receipt(&submission.id, SubmissionReceipt::from(result));
+        Ok(true)
+    }
+
     async fn accept_submission(
         &mut self,
         submission: Submission,
@@ -1164,16 +1301,7 @@ impl SessionActor {
                 .resolve_receipt(&submission.id, SubmissionReceipt::EpochMismatch);
             return Ok(None);
         }
-        let active_turn = self.turn.as_ref().map(|turn| &turn.id);
-        if let Some(change) = self.queue.apply(&submission.op, active_turn) {
-            if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
-                self.append(entry).await?;
-            }
-            let previous = self.submission.replace(submission.id.clone());
-            let result = change.and_then(|change| self.apply_queue_change(change));
-            self.submission = previous;
-            self.events
-                .resolve_receipt(&submission.id, SubmissionReceipt::from(result));
+        if self.try_apply_queue_submission(&submission).await? {
             return Ok(None);
         }
         match submission.op {
@@ -1204,6 +1332,92 @@ impl SessionActor {
         }
     }
 
+    fn control_retry(&self) {
+        if let Some(message) = self.retry_blocked() {
+            self.emit(EventKind::Error {
+                message: message.into(),
+            });
+        } else if let Some(wake) = &self.retry_wake {
+            wake.cancel();
+        } else {
+            self.emit(EventKind::Error {
+                message: "A request is already running.".into(),
+            });
+        }
+    }
+
+    async fn control_set_model(&mut self, provider: String, model: String) -> Result<(), String> {
+        let model = ModelRef {
+            provider,
+            model: tiechui_model::ModelId(model),
+        };
+        if self
+            .config
+            .providers
+            .get(&model.provider)
+            .is_none_or(|provider| provider.capabilities(&model.model).context_window == 0)
+        {
+            self.emit(EventKind::Error {
+                message: "unknown model or provider".into(),
+            });
+            return Ok(());
+        }
+        self.append(EntryKind::ModelChange {
+            model: model.clone(),
+        })
+        .await?;
+        let changed = self.model != model;
+        if changed {
+            self.cached_projection = None;
+        }
+        self.model = model;
+        self.last_request = None;
+        self.thinking = clamp(self.requested, &self.levels(&self.model));
+        if changed {
+            self.notify_prefix_window_reset("model_change").await?;
+        }
+        self.publish_session();
+        Ok(())
+    }
+
+    async fn control_set_thinking(&mut self, level: ThinkingLevel) -> Result<(), String> {
+        let next = thinking_level(level);
+        if next != self.requested {
+            self.append(EntryKind::ThinkingChange { level: next })
+                .await?;
+        }
+        self.requested = next;
+        self.thinking = clamp(self.requested, &self.levels(&self.model));
+        self.publish_session();
+        Ok(())
+    }
+
+    async fn control_branch(&mut self, entry_id: String) -> Result<(), String> {
+        self.runtime(tiechui_module_api::RuntimeEvent::BeforeNavigate)
+            .await?;
+        match self.storage(move |store| store.branch_to(&entry_id)).await {
+            Ok(()) => {
+                // Keep navigation durable even when no input or image refill follows.
+                self.append(EntryKind::Custom {
+                    kind: "session.branch".into(),
+                    data: serde_json::Value::Null,
+                })
+                .await?;
+                self.new_epoch(true).await
+            }
+            Err(message) => {
+                self.emit(EventKind::Error { message });
+                Ok(())
+            }
+        }
+    }
+
+    async fn control_reload(&mut self) -> Result<(), String> {
+        self.storage(|store| store.reload(&CancellationToken::new()))
+            .await?;
+        self.new_epoch(false).await
+    }
+
     async fn control(&mut self, submission: Submission) -> Result<(), String> {
         let previous = self.submission.replace(submission.id);
         match submission.op {
@@ -1212,82 +1426,11 @@ impl SessionActor {
                 self.runtime(tiechui_module_api::RuntimeEvent::Interrupt)
                     .await?
             }
-            Op::Retry => {
-                if let Some(message) = self.retry_blocked() {
-                    self.emit(EventKind::Error {
-                        message: message.into(),
-                    });
-                } else if let Some(wake) = &self.retry_wake {
-                    wake.cancel();
-                } else {
-                    self.emit(EventKind::Error {
-                        message: "A request is already running.".into(),
-                    });
-                }
-            }
-            Op::SetModel { provider, model } => {
-                let model = ModelRef {
-                    provider,
-                    model: tiechui_model::ModelId(model),
-                };
-                if self
-                    .config
-                    .providers
-                    .get(&model.provider)
-                    .is_some_and(|provider| provider.capabilities(&model.model).context_window > 0)
-                {
-                    self.append(EntryKind::ModelChange {
-                        model: model.clone(),
-                    })
-                    .await?;
-                    let changed = self.model != model;
-                    if changed {
-                        self.cached_projection = None;
-                    }
-                    self.model = model;
-                    self.last_request = None;
-                    self.thinking = clamp(self.requested, &self.levels(&self.model));
-                    if changed {
-                        self.notify_prefix_window_reset("model_change").await?;
-                    }
-                    self.publish_session();
-                } else {
-                    self.emit(EventKind::Error {
-                        message: "unknown model or provider".into(),
-                    });
-                }
-            }
-            Op::SetThinking { level } => {
-                let next = thinking_level(level);
-                if next != self.requested {
-                    self.append(EntryKind::ThinkingChange { level: next })
-                        .await?;
-                }
-                self.requested = next;
-                self.thinking = clamp(self.requested, &self.levels(&self.model));
-                self.publish_session();
-            }
-            Op::Branch { entry_id } => {
-                self.runtime(tiechui_module_api::RuntimeEvent::BeforeNavigate)
-                    .await?;
-                match self.storage(move |store| store.branch_to(&entry_id)).await {
-                    Ok(()) => {
-                        // Keep navigation durable even when no input or image refill follows.
-                        self.append(EntryKind::Custom {
-                            kind: "session.branch".into(),
-                            data: serde_json::Value::Null,
-                        })
-                        .await?;
-                        self.new_epoch(true).await?;
-                    }
-                    Err(message) => self.emit(EventKind::Error { message }),
-                }
-            }
-            Op::Reload => {
-                self.storage(|store| store.reload(&CancellationToken::new()))
-                    .await?;
-                self.new_epoch(false).await?;
-            }
+            Op::Retry => self.control_retry(),
+            Op::SetModel { provider, model } => self.control_set_model(provider, model).await?,
+            Op::SetThinking { level } => self.control_set_thinking(level).await?,
+            Op::Branch { entry_id } => self.control_branch(entry_id).await?,
+            Op::Reload => self.control_reload().await?,
             Op::ClearDraft => self.save_draft(vec![]).await?,
             Op::RunCommand { name, arguments } => self.command(name, arguments).await,
             Op::CommandInput { name, data } => self.command_input(name, data).await,
@@ -1438,6 +1581,60 @@ impl SessionActor {
             && self.queue.is_empty()
     }
 
+    fn schedule_busy_compact(&mut self, submission: Submission) {
+        if self.compacting {
+            self.emit(EventKind::Error {
+                message: "Compaction is already in progress".into(),
+            });
+        } else {
+            self.pending_compaction = Some(submission);
+            self.cancel.cancel();
+        }
+    }
+
+    fn schedule_busy_branch(
+        &mut self,
+        submission: Submission,
+        entry_id: &str,
+    ) -> Result<(), String> {
+        if let Err(error) = self.store()?.path_to_root(entry_id) {
+            self.emit(EventKind::Error {
+                message: error.to_string(),
+            });
+        } else {
+            self.navigation = Some(submission);
+            self.cancel.cancel();
+        }
+        Ok(())
+    }
+
+    async fn dispatch_busy_op(&mut self, submission: Submission) -> Result<(), String> {
+        match submission.op {
+            Op::Compact { .. } => {
+                self.schedule_busy_compact(submission);
+                Ok(())
+            }
+            Op::InterruptIdle if self.compacting => {
+                self.cancel.cancel();
+                Ok(())
+            }
+            Op::RunShell { .. } if self.accepts_interrupt_shell() => {
+                self.pending_shell = Some(submission);
+                Ok(())
+            }
+            Op::Branch { ref entry_id } => {
+                let entry_id = entry_id.clone();
+                self.schedule_busy_branch(submission, &entry_id)
+            }
+            Op::Reload => {
+                self.navigation = Some(submission);
+                self.cancel.cancel();
+                Ok(())
+            }
+            _ => self.control(submission).await,
+        }
+    }
+
     async fn busy(&mut self, submission: Submission) -> Result<(), String> {
         if self.navigation.is_some()
             && matches!(
@@ -1456,38 +1653,7 @@ impl SessionActor {
         let Some(submission) = self.accept_submission(submission, true).await? else {
             return Ok(());
         };
-        match submission.op {
-            Op::Compact { .. } => {
-                if self.compacting {
-                    self.emit(EventKind::Error {
-                        message: "Compaction is already in progress".into(),
-                    });
-                } else {
-                    self.pending_compaction = Some(submission);
-                    self.cancel.cancel();
-                }
-            }
-            Op::InterruptIdle if self.compacting => self.cancel.cancel(),
-            Op::RunShell { .. } if self.accepts_interrupt_shell() => {
-                self.pending_shell = Some(submission);
-            }
-            Op::Branch { ref entry_id } => {
-                if let Err(error) = self.store()?.path_to_root(entry_id) {
-                    self.emit(EventKind::Error {
-                        message: error.to_string(),
-                    });
-                } else {
-                    self.navigation = Some(submission);
-                    self.cancel.cancel();
-                }
-            }
-            Op::Reload => {
-                self.navigation = Some(submission);
-                self.cancel.cancel();
-            }
-            _ => self.control(submission).await?,
-        }
-        Ok(())
+        self.dispatch_busy_op(submission).await
     }
 
     async fn drive<F: Future>(&mut self, work: F) -> Result<F::Output, String> {
@@ -1676,58 +1842,44 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn user(&mut self, input: InputBatch, delivery: InputDelivery) -> Result<bool, String> {
-        let content = input.content();
-        let automatic = self.automatic_input.take();
-        let outcome = if automatic.is_some() {
-            LifecycleOutcome::default()
-        } else {
-            self.lifecycle(
-                LifecycleEvent::UserInput {
-                    content: content.to_vec(),
-                },
-                self.cancel.clone(),
-            )
-            .await?
-        };
-        if let Some(message) = outcome.stop.or(outcome.block) {
-            if let Some(entry) = self.queue.release(&input, Some(&message)) {
-                self.append(entry).await?;
-                self.publish_queue();
-            }
-            self.emit(EventKind::Error { message });
-            return Ok(false);
+    async fn release_rejected_input(
+        &mut self,
+        input: &InputBatch,
+        reason: &str,
+    ) -> Result<(), String> {
+        if let Some(entry) = self.queue.release(input, Some(reason)) {
+            self.append(entry).await?;
+            self.publish_queue();
         }
-        if !outcome.system_messages.is_empty() {
-            self.emit(EventKind::Extension {
-                name: "module.notice".into(),
-                data: serde_json::Value::String(outcome.system_messages.join("\n")),
-            });
-        }
-        self.turn_context.extend(outcome.context);
-        self.preserved_retry_selected_skills.clear();
-        if self.overrides.system.is_none() {
-            let prompt = TurnInput {
-                cwd: PathBuf::from(&self.store()?.header().cwd),
-                content: content.to_vec(),
-            };
-            self.last_turn_input = Some(prompt.clone());
-            if !self.rebuild_system_prompt(prompt).await? {
-                if let Some(entry) = self
-                    .queue
-                    .release(&input, Some("Input interrupted before delivery."))
-                {
-                    self.append(entry).await?;
-                    self.publish_queue();
-                }
-                return Ok(false);
-            }
-        }
-        if let Some(continuation) = automatic {
-            self.automatic_user(continuation, content.into_owned())
-                .await?;
+        Ok(())
+    }
+
+    async fn prepare_user_system_prompt(
+        &mut self,
+        input: &InputBatch,
+        content: &[InputContent],
+    ) -> Result<bool, String> {
+        if self.overrides.system.is_some() {
             return Ok(true);
         }
+        let prompt = TurnInput {
+            cwd: PathBuf::from(&self.store()?.header().cwd),
+            content: content.to_vec(),
+        };
+        self.last_turn_input = Some(prompt.clone());
+        if !self.rebuild_system_prompt(prompt).await? {
+            self.release_rejected_input(input, "Input interrupted before delivery.")
+                .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn record_user_input(
+        &mut self,
+        input: InputBatch,
+        delivery: InputDelivery,
+    ) -> Result<(), String> {
         let anchor = self
             .notification_turn
             .as_deref()
@@ -1746,6 +1898,60 @@ impl SessionActor {
         if self.queue.accept(&input) {
             self.publish_queue();
         }
+        Ok(())
+    }
+
+    async fn apply_user_lifecycle(
+        &mut self,
+        input: &InputBatch,
+        content: &[InputContent],
+        is_automatic: bool,
+    ) -> Result<bool, String> {
+        if is_automatic {
+            return Ok(true);
+        }
+        let outcome = self
+            .lifecycle(
+                LifecycleEvent::UserInput {
+                    content: content.to_vec(),
+                },
+                self.cancel.clone(),
+            )
+            .await?;
+        if let Some(message) = outcome.stop.or(outcome.block) {
+            self.release_rejected_input(input, &message).await?;
+            self.emit(EventKind::Error { message });
+            return Ok(false);
+        }
+        if !outcome.system_messages.is_empty() {
+            self.emit(EventKind::Extension {
+                name: "module.notice".into(),
+                data: serde_json::Value::String(outcome.system_messages.join("\n")),
+            });
+        }
+        self.turn_context.extend(outcome.context);
+        Ok(true)
+    }
+
+    async fn user(&mut self, input: InputBatch, delivery: InputDelivery) -> Result<bool, String> {
+        let content = input.content();
+        let automatic = self.automatic_input.take();
+        if !self
+            .apply_user_lifecycle(&input, &content, automatic.is_some())
+            .await?
+        {
+            return Ok(false);
+        }
+        self.preserved_retry_selected_skills.clear();
+        if !self.prepare_user_system_prompt(&input, &content).await? {
+            return Ok(false);
+        }
+        if let Some(continuation) = automatic {
+            self.automatic_user(continuation, content.into_owned())
+                .await?;
+            return Ok(true);
+        }
+        self.record_user_input(input, delivery).await?;
         Ok(true)
     }
 
@@ -2185,6 +2391,25 @@ impl SessionActor {
         Ok((history, temporary, projected))
     }
 
+    fn cache_projection(
+        &mut self,
+        now: std::time::Instant,
+        tools: &[tiechui_model::ToolSpec],
+        system: Option<&Message>,
+        model: &ModelRef,
+        result: ProjectedHistory,
+    ) -> Result<ProjectedHistory, String> {
+        let (history, temporary, projected) = result;
+        let post_key = self.projection_key_for_model(now, tools, system, model)?;
+        self.cached_projection = Some(CachedProjection {
+            key: post_key,
+            history: history.clone(),
+            temporary: temporary.clone(),
+            projected,
+        });
+        Ok((history, temporary, projected))
+    }
+
     async fn project_history(
         &mut self,
         now: std::time::Instant,
@@ -2209,17 +2434,10 @@ impl SessionActor {
         if !allow_project {
             return Ok((history, Vec::new(), false));
         }
-        let (history, temporary, projected) = self
+        let result = self
             .run_projections(history, tools, system_text, key.cache_cold, model)
             .await?;
-        let post_key = self.projection_key_for_model(now, tools, system, model)?;
-        self.cached_projection = Some(CachedProjection {
-            key: post_key,
-            history: history.clone(),
-            temporary: temporary.clone(),
-            projected,
-        });
-        Ok((history, temporary, projected))
+        self.cache_projection(now, tools, system, model, result)
     }
 
     async fn prepare_request_view(
@@ -2563,6 +2781,31 @@ impl SessionActor {
         self.stream_order = state.response.indices();
     }
 
+    fn settle_pre_commit_buffer(
+        &mut self,
+        state: &mut stream::StreamState,
+        outcome: &stream::RequestOutcome,
+        buffer_pre_commit_thinking: bool,
+    ) {
+        let silent_thinking_retry = matches!(
+            outcome,
+            stream::RequestOutcome::LoopDetected(trip)
+                if buffer_pre_commit_thinking
+                    && !state.buffer_cap_exceeded
+                    && trip.pre_commit_thinking
+                    && !self.cancel.is_cancelled()
+        );
+        if silent_thinking_retry {
+            state.buffered_events.clear();
+            state.buffered_bytes = 0;
+            state.buffering_pre_commit = false;
+            self.stream_items.clear();
+            self.stream_order.clear();
+        } else {
+            self.flush_buffered_stream_events(state);
+        }
+    }
+
     async fn consume_request_stream(
         &mut self,
         mut stream: BoxStream<'static, Result<StreamEvent, ProviderError>>,
@@ -2598,23 +2841,7 @@ impl SessionActor {
             }
         };
         drop(stream);
-        let silent_thinking_retry = matches!(
-            &outcome,
-            stream::RequestOutcome::LoopDetected(trip)
-                if buffer_pre_commit_thinking
-                    && !state.buffer_cap_exceeded
-                    && trip.pre_commit_thinking
-                    && !self.cancel.is_cancelled()
-        );
-        if silent_thinking_retry {
-            state.buffered_events.clear();
-            state.buffered_bytes = 0;
-            state.buffering_pre_commit = false;
-            self.stream_items.clear();
-            self.stream_order.clear();
-        } else {
-            self.flush_buffered_stream_events(&mut state);
-        }
+        self.settle_pre_commit_buffer(&mut state, &outcome, buffer_pre_commit_thinking);
         self.emit_accounted_usage(&state.accounted);
         let usage = state.usage();
         Ok((
@@ -2645,6 +2872,55 @@ impl SessionActor {
         }
     }
 
+    fn emit_or_buffer_stream_event(
+        &mut self,
+        event: &StreamEvent,
+        state: &mut stream::StreamState,
+    ) {
+        if !state.buffering_pre_commit {
+            self.stream_delta(event);
+            return;
+        }
+        if state.guard.has_visible_output() {
+            self.flush_buffered_stream_events(state);
+            self.stream_delta(event);
+            return;
+        }
+        let event_bytes = stream::stream_event_buffered_bytes(event);
+        let over_events = state.buffered_events.len() >= stream::MAX_PRE_COMMIT_BUFFERED_EVENTS;
+        let over_bytes = state.buffered_bytes.saturating_add(event_bytes)
+            > stream::MAX_PRE_COMMIT_BUFFERED_BYTES;
+        if over_events || over_bytes {
+            state.buffer_cap_exceeded = true;
+            self.flush_buffered_stream_events(state);
+            self.stream_delta(event);
+        } else {
+            state.buffered_bytes += event_bytes;
+            state.buffered_events.push(event.clone());
+        }
+    }
+
+    fn record_content_stream_event(
+        &mut self,
+        event: StreamEvent,
+        request_cancel: &CancellationToken,
+        state: &mut stream::StreamState,
+    ) -> Option<stream::RequestOutcome> {
+        if let Some(mut trip) = state.guard.feed(&event) {
+            if state.buffer_cap_exceeded {
+                trip.pre_commit_thinking = false;
+            }
+            request_cancel.cancel();
+            return Some(stream::RequestOutcome::LoopDetected(trip));
+        }
+        self.emit_or_buffer_stream_event(&event, state);
+        state.response.apply(event);
+        if !state.buffering_pre_commit {
+            self.stream_order = state.response.indices();
+        }
+        None
+    }
+
     async fn handle_stream_event(
         &mut self,
         event: StreamEvent,
@@ -2669,42 +2945,7 @@ impl SessionActor {
                 Ok(None)
             }
             StreamEvent::ThinkingDelta { delta, .. } if delta.is_empty() => Ok(None),
-            event => {
-                if let Some(mut trip) = state.guard.feed(&event) {
-                    if state.buffer_cap_exceeded {
-                        trip.pre_commit_thinking = false;
-                    }
-                    request_cancel.cancel();
-                    return Ok(Some(stream::RequestOutcome::LoopDetected(trip)));
-                }
-                if state.buffering_pre_commit {
-                    if state.guard.has_visible_output() {
-                        self.flush_buffered_stream_events(state);
-                        self.stream_delta(&event);
-                    } else {
-                        let event_bytes = stream::stream_event_buffered_bytes(&event);
-                        let over_events =
-                            state.buffered_events.len() >= stream::MAX_PRE_COMMIT_BUFFERED_EVENTS;
-                        let over_bytes = state.buffered_bytes.saturating_add(event_bytes)
-                            > stream::MAX_PRE_COMMIT_BUFFERED_BYTES;
-                        if over_events || over_bytes {
-                            state.buffer_cap_exceeded = true;
-                            self.flush_buffered_stream_events(state);
-                            self.stream_delta(&event);
-                        } else {
-                            state.buffered_bytes += event_bytes;
-                            state.buffered_events.push(event.clone());
-                        }
-                    }
-                } else {
-                    self.stream_delta(&event);
-                }
-                state.response.apply(event);
-                if !state.buffering_pre_commit {
-                    self.stream_order = state.response.indices();
-                }
-                Ok(None)
-            }
+            event => Ok(self.record_content_stream_event(event, request_cancel, state)),
         }
     }
 
@@ -2773,6 +3014,26 @@ impl SessionActor {
         Ok(())
     }
 
+    fn initial_stream_item(event: &StreamEvent, id: ItemId) -> Option<KnownItem> {
+        match event {
+            StreamEvent::TextDelta { .. } => Some(KnownItem::AssistantMessage {
+                id,
+                text: String::new(),
+            }),
+            StreamEvent::ThinkingDelta { .. } => Some(KnownItem::Thinking {
+                id,
+                text: String::new(),
+            }),
+            StreamEvent::ToolCallStart { id, name, .. } => Some(KnownItem::ToolCall {
+                id: ItemId(id.clone()),
+                name: name.clone(),
+                arguments: serde_json::json!({}),
+            }),
+            StreamEvent::ContentComplete { content, .. } => content_item(content.clone(), id),
+            _ => None,
+        }
+    }
+
     fn stream_delta(&mut self, event: &StreamEvent) {
         let Some(turn) = &self.turn else {
             return;
@@ -2790,27 +3051,8 @@ impl SessionActor {
         let turn_id = turn.id.clone();
         if !self.stream_items.contains_key(&index) {
             let id = ItemId(format!("{}-{}-{index}", turn_id.0, self.request_sequence));
-            let item = match event {
-                StreamEvent::TextDelta { .. } => KnownItem::AssistantMessage {
-                    id,
-                    text: String::new(),
-                },
-                StreamEvent::ThinkingDelta { .. } => KnownItem::Thinking {
-                    id,
-                    text: String::new(),
-                },
-                StreamEvent::ToolCallStart { id, name, .. } => KnownItem::ToolCall {
-                    id: ItemId(id.clone()),
-                    name: name.clone(),
-                    arguments: serde_json::json!({}),
-                },
-                StreamEvent::ContentComplete { content, .. } => {
-                    match content_item(content.clone(), id) {
-                        Some(item) => item,
-                        None => return,
-                    }
-                }
-                _ => return,
+            let Some(item) = Self::initial_stream_item(event, id) else {
+                return;
             };
             self.stream_items.insert(index, item_id(&item));
             self.emit(EventKind::ItemStarted {
@@ -2916,10 +3158,14 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn execute(&mut self, calls: Vec<ToolCall>, reason: StopReason) -> Result<(), String> {
+    fn prepare_tool_executions(
+        &self,
+        calls: &[ToolCall],
+        reason: StopReason,
+    ) -> (Vec<ToolCall>, Vec<Option<ToolOutput>>) {
         let mut ready = Vec::new();
         let mut immediate = Vec::new();
-        for call in &calls {
+        for call in calls {
             let arguments = if reason == StopReason::Length {
                 Err(format!(
                     "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
@@ -2940,9 +3186,15 @@ impl SessionActor {
                 Err(error) => immediate.push(Some(error_output(error))),
             }
         }
-        let (ctx, mut entries) = self.tool_context()?;
-        let turn_id = ctx.scope.turn_id.clone();
-        for call in &calls {
+        (ready, immediate)
+    }
+
+    fn announce_tool_results(
+        &mut self,
+        calls: &[ToolCall],
+        turn_id: &TurnId,
+    ) -> Result<(), String> {
+        for call in calls {
             let id = ItemId(format!(
                 "{}-{}-result-{}",
                 turn_id.0, self.request_sequence, call.id
@@ -2961,24 +3213,16 @@ impl SessionActor {
                 }),
             });
         }
-        let registry = self.registry.clone();
-        let scheduler = self.scheduler.clone();
-        let stub_resolver = self.tool_window.stub_resolver();
-        let mut results = self
-            .drive(async move {
-                futures::future::join_all(ready.into_iter().map(|call| {
-                    interception::execute_call_with_stubs(
-                        &registry,
-                        &scheduler,
-                        Some(&stub_resolver),
-                        call,
-                        ctx.clone(),
-                    )
-                }))
-                .await
-            })
-            .await?
-            .into_iter();
+        Ok(())
+    }
+
+    async fn collect_tool_results(
+        &mut self,
+        calls: &[ToolCall],
+        immediate: Vec<Option<ToolOutput>>,
+        mut results: impl Iterator<Item = ToolOutput>,
+        entries: &mut mpsc::UnboundedReceiver<tiechui_tools::CustomSessionEntry>,
+    ) -> Result<(), String> {
         while let Ok(update) = self.updates.try_recv() {
             self.tool_update(update);
         }
@@ -2993,6 +3237,33 @@ impl SessionActor {
             self.tool_result(call, output).await?;
         }
         Ok(())
+    }
+
+    async fn execute(&mut self, calls: Vec<ToolCall>, reason: StopReason) -> Result<(), String> {
+        let (ready, immediate) = self.prepare_tool_executions(&calls, reason);
+        let (ctx, mut entries) = self.tool_context()?;
+        let turn_id = ctx.scope.turn_id.clone();
+        self.announce_tool_results(&calls, &turn_id)?;
+        let registry = self.registry.clone();
+        let scheduler = self.scheduler.clone();
+        let stub_resolver = self.tool_window.stub_resolver();
+        let results = self
+            .drive(async move {
+                futures::future::join_all(ready.into_iter().map(|call| {
+                    interception::execute_call_with_stubs(
+                        &registry,
+                        &scheduler,
+                        Some(&stub_resolver),
+                        call,
+                        ctx.clone(),
+                    )
+                }))
+                .await
+            })
+            .await?
+            .into_iter();
+        self.collect_tool_results(&calls, immediate, results, &mut entries)
+            .await
     }
 
     async fn record_tool_entry(
@@ -3441,6 +3712,74 @@ impl SessionActor {
         self.turn = Some(turn);
     }
 
+    fn start_shell_tool_item(
+        &mut self,
+        turn_id: &TurnId,
+        call: &ToolCall,
+    ) -> Result<ItemId, String> {
+        self.item(KnownItem::ToolCall {
+            id: ItemId(call.id.clone()),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        });
+        let result_id = ItemId(format!("{}-result", call.id));
+        self.tool_items.insert(call.id.clone(), result_id.clone());
+        self.emit(EventKind::ItemStarted {
+            turn_id: turn_id.clone(),
+            item: Item::Known(KnownItem::ToolResult {
+                id: result_id.clone(),
+                call_id: ItemId(call.id.clone()),
+                output: serde_json::to_value(ToolOutput::default())
+                    .map_err(|error| error.to_string())?,
+                is_error: false,
+                deferred: false,
+                total_bytes: None,
+            }),
+        });
+        Ok(result_id)
+    }
+
+    async fn finish_shell_turn(
+        &mut self,
+        command: &str,
+        call_id: String,
+        result_id: ItemId,
+        output: ToolOutput,
+    ) -> Result<(), String> {
+        let cancelled = self.cancel.is_cancelled();
+        let transcript = format_shell_transcript(command, &output, cancelled);
+        let id = self
+            .append(EntryKind::Message {
+                reasoning: None,
+                usage: None,
+                stop_reason: None,
+                details: None,
+                message: Message {
+                    role: Role::User,
+                    content: vec![text_content(transcript)],
+                    opaque: None,
+                },
+                model: None,
+            })
+            .await?;
+        self.turn_anchor = Some(id);
+        self.completed_item(KnownItem::ToolResult {
+            id: result_id,
+            call_id: ItemId(call_id),
+            is_error: output.is_error,
+            output: serde_json::to_value(output).map_err(|error| error.to_string())?,
+            deferred: false,
+            total_bytes: None,
+        });
+        self.complete(if cancelled {
+            TurnStatus::Interrupted
+        } else {
+            TurnStatus::Completed
+        })
+        .await;
+        Ok(())
+    }
+
     /// User bash: the registered `bash` tool runs the command outside the permission
     /// path, shown as a tool call, and the transcript enters the context as a user message.
     async fn shell(&mut self, submission: Submission) -> Result<(), String> {
@@ -3466,25 +3805,7 @@ impl SessionActor {
             arguments: serde_json::json!({ "command": command }),
             opaque: None,
         };
-        self.item(KnownItem::ToolCall {
-            id: ItemId(call.id.clone()),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-        });
-        let result_id = ItemId(format!("{}-result", call.id));
-        self.tool_items.insert(call.id.clone(), result_id.clone());
-        self.emit(EventKind::ItemStarted {
-            turn_id: ctx.scope.turn_id.clone(),
-            item: Item::Known(KnownItem::ToolResult {
-                id: result_id.clone(),
-                call_id: ItemId(call.id.clone()),
-                output: serde_json::to_value(ToolOutput::default())
-                    .map_err(|error| error.to_string())?,
-                is_error: false,
-                deferred: false,
-                total_bytes: None,
-            }),
-        });
+        let result_id = self.start_shell_tool_item(&ctx.scope.turn_id, &call)?;
         let running = call.clone();
         let output = self
             .drive(async move { tool.run(running, ctx).await })
@@ -3494,83 +3815,16 @@ impl SessionActor {
             self.tool_update(update);
         }
         self.tool_items.remove(&call.id);
-        let cancelled = self.cancel.is_cancelled();
-        let text: Vec<&str> = output
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                Content::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let text = text.join("\n");
-        let mut transcript = format!("Ran `{command}`\n");
-        if text.trim().is_empty() {
-            transcript.push_str("(no output)");
-        } else {
-            transcript.push_str(&format!("```\n{}\n```", text.trim_end()));
-        }
-        if cancelled {
-            transcript.push_str("\n\n(command cancelled)");
-        }
-        let id = self
-            .append(EntryKind::Message {
-                reasoning: None,
-                usage: None,
-                stop_reason: None,
-                details: None,
-                message: Message {
-                    role: Role::User,
-                    content: vec![text_content(transcript)],
-                    opaque: None,
-                },
-                model: None,
-            })
-            .await?;
-        self.turn_anchor = Some(id);
-        self.completed_item(KnownItem::ToolResult {
-            id: result_id,
-            call_id: ItemId(call.id),
-            is_error: output.is_error,
-            output: serde_json::to_value(output).map_err(|error| error.to_string())?,
-            deferred: false,
-            total_bytes: None,
-        });
-        self.complete(if cancelled {
-            TurnStatus::Interrupted
-        } else {
-            TurnStatus::Completed
-        })
-        .await;
-        Ok(())
+        self.finish_shell_turn(&command, call.id, result_id, output)
+            .await
     }
 
-    async fn command(&mut self, name: String, arguments: String) {
-        let Some(command) = self
-            .registry
-            .commands()
-            .iter()
-            .find(|command| command.info().name == name)
-            .cloned()
-        else {
-            self.emit(EventKind::Error {
-                message: format!("unknown command /{name}"),
-            });
-            return;
-        };
-        if command.background() {
-            if let Err(error) = self.background_command(command, arguments, None).await {
-                self.emit(EventKind::Error { message: error.0 });
-            }
-            return;
-        }
-        if command.interactive() {
-            match self.interactive_command(command, &arguments).await {
-                Ok(text) => self.emit(EventKind::CommandOutput { name, text }),
-                Err(error) => self.emit(EventKind::Error { message: error.0 }),
-            }
-            return;
-        }
+    async fn run_inspect_command(
+        &mut self,
+        command: Arc<dyn tiechui_module_api::Command>,
+        name: String,
+        arguments: String,
+    ) {
         let cancel = self.shutdown.child_token();
         let session = if command.needs_session_view() {
             match self.session_view(cancel.clone()).await {
@@ -3599,6 +3853,35 @@ impl SessionActor {
             }),
             Err(error) => self.emit(EventKind::Error { message: error.0 }),
         }
+    }
+
+    async fn command(&mut self, name: String, arguments: String) {
+        let Some(command) = self
+            .registry
+            .commands()
+            .iter()
+            .find(|command| command.info().name == name)
+            .cloned()
+        else {
+            self.emit(EventKind::Error {
+                message: format!("unknown command /{name}"),
+            });
+            return;
+        };
+        if command.background() {
+            if let Err(error) = self.background_command(command, arguments, None).await {
+                self.emit(EventKind::Error { message: error.0 });
+            }
+            return;
+        }
+        if command.interactive() {
+            match self.interactive_command(command, &arguments).await {
+                Ok(text) => self.emit(EventKind::CommandOutput { name, text }),
+                Err(error) => self.emit(EventKind::Error { message: error.0 }),
+            }
+            return;
+        }
+        self.run_inspect_command(command, name, arguments).await;
     }
 
     async fn tool_result(&mut self, call: &ToolCall, output: ToolOutput) -> Result<String, String> {
@@ -3649,6 +3932,28 @@ impl SessionActor {
         self.complete(TurnStatus::Failed).await;
     }
 
+    async fn record_turn_end_entry(&mut self, anchor: String, turn: &Turn) {
+        let kind = if self.notification_turn.as_deref() == Some(anchor.as_str()) {
+            notification_history::END
+        } else {
+            notification_history::TURN_END
+        };
+        let mut data = serde_json::json!({ "turn": anchor, "status": turn.status });
+        if let Some(error) = &turn.error {
+            data["error"] = error.clone().into();
+        }
+        if let Some(model) = &turn.model {
+            data["model"] = model.clone().into();
+        }
+        let record = EntryKind::Custom {
+            kind: kind.into(),
+            data,
+        };
+        if let Err(message) = self.append(record).await {
+            self.emit(EventKind::Error { message });
+        }
+    }
+
     async fn complete(&mut self, status: TurnStatus) {
         if let Some(mut turn) = self.turn.take() {
             if turn.model.is_some() && self.queue.release_reservations_except(None) {
@@ -3661,25 +3966,7 @@ impl SessionActor {
                 turn.error = None;
             }
             if let Some(anchor) = self.turn_anchor.take() {
-                let kind = if self.notification_turn.as_deref() == Some(anchor.as_str()) {
-                    notification_history::END
-                } else {
-                    notification_history::TURN_END
-                };
-                let mut data = serde_json::json!({ "turn": anchor, "status": status });
-                if let Some(error) = &turn.error {
-                    data["error"] = error.clone().into();
-                }
-                if let Some(model) = &turn.model {
-                    data["model"] = model.clone().into();
-                }
-                let record = EntryKind::Custom {
-                    kind: kind.into(),
-                    data,
-                };
-                if let Err(message) = self.append(record).await {
-                    self.emit(EventKind::Error { message });
-                }
+                self.record_turn_end_entry(anchor, &turn).await;
             }
             self.emit(EventKind::TurnCompleted { turn });
         }
@@ -3688,6 +3975,60 @@ impl SessionActor {
         self.clear_fork_snapshot();
         self.submission = None;
     }
+}
+
+enum IdleStep {
+    Submit(Submission),
+    Continue,
+    Close,
+}
+
+async fn run_lifecycle_interceptors(
+    registry: Arc<Registry>,
+    event: LifecycleEvent,
+    ctx: LifecycleContext,
+    cancel: CancellationToken,
+) -> Result<LifecycleOutcome, String> {
+    let mut outcome = LifecycleOutcome::default();
+    for interceptor in registry.lifecycle_interceptors() {
+        let next = match interceptor.on_event(&event, &ctx, cancel.clone()).await {
+            Ok(next) => next,
+            Err(_) if cancel.is_cancelled() => return Ok(outcome),
+            Err(error) => return Err(error.to_string()),
+        };
+        outcome.context.extend(next.context);
+        outcome.diagnostics.extend(next.diagnostics);
+        outcome.system_messages.extend(next.system_messages);
+        if outcome.stop.is_none() {
+            outcome.stop = next.stop;
+        }
+        if outcome.block.is_none() {
+            outcome.block = next.block;
+        }
+    }
+    Ok(outcome)
+}
+
+fn format_shell_transcript(command: &str, output: &ToolOutput, cancelled: bool) -> String {
+    let text: Vec<&str> = output
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let text = text.join("\n");
+    let mut transcript = format!("Ran `{command}`\n");
+    if text.trim().is_empty() {
+        transcript.push_str("(no output)");
+    } else {
+        transcript.push_str(&format!("```\n{}\n```", text.trim_end()));
+    }
+    if cancelled {
+        transcript.push_str("\n\n(command cancelled)");
+    }
+    transcript
 }
 
 pub(crate) async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {

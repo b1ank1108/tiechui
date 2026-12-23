@@ -32,6 +32,43 @@ pub(crate) enum ResolvedTool {
     Missing,
 }
 
+fn resolve_frozen_tool(
+    frozen: &FrozenToolWindow,
+    name: &str,
+    live: Option<Arc<dyn Tool>>,
+) -> ResolvedTool {
+    if let Some(entry) = frozen.inline_candidates.get(name) {
+        return match live {
+            Some(tool) if matches_frozen_identity(entry, tool.as_ref()) => {
+                if same_definition(&entry.spec, tool.spec()) {
+                    ResolvedTool::Live(tool)
+                } else {
+                    ResolvedTool::Stub(UnavailableToolStub::changed_inline(entry))
+                }
+            }
+            Some(_) | None => ResolvedTool::Stub(UnavailableToolStub::inline(entry)),
+        };
+    }
+    if let Some(entry) = frozen
+        .deferred_candidates
+        .get(name)
+        .or_else(|| frozen.announced_added.get(name))
+    {
+        return match live {
+            Some(tool) if matches_frozen_identity(entry, tool.as_ref()) => ResolvedTool::Live(tool),
+            Some(_) | None => ResolvedTool::Stub(UnavailableToolStub::deferred(entry)),
+        };
+    }
+    live_or_missing(live)
+}
+
+fn live_or_missing(live: Option<Arc<dyn Tool>>) -> ResolvedTool {
+    match live {
+        Some(tool) => ResolvedTool::Live(tool),
+        None => ResolvedTool::Missing,
+    }
+}
+
 impl StubResolver {
     pub(crate) fn update(&self, frozen: Option<FrozenToolWindow>) {
         *self.frozen.write().unwrap_or_else(|e| e.into_inner()) = frozen;
@@ -39,35 +76,9 @@ impl StubResolver {
 
     pub(crate) fn resolve(&self, name: &str, live: Option<Arc<dyn Tool>>) -> ResolvedTool {
         let guard = self.frozen.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(frozen) = guard.as_ref() {
-            if let Some(entry) = frozen.inline_candidates.get(name) {
-                return match live {
-                    Some(tool) if matches_frozen_identity(entry, tool.as_ref()) => {
-                        if same_definition(&entry.spec, tool.spec()) {
-                            ResolvedTool::Live(tool)
-                        } else {
-                            ResolvedTool::Stub(UnavailableToolStub::changed_inline(entry))
-                        }
-                    }
-                    _ => ResolvedTool::Stub(UnavailableToolStub::inline(entry)),
-                };
-            }
-            if let Some(entry) = frozen
-                .deferred_candidates
-                .get(name)
-                .or_else(|| frozen.announced_added.get(name))
-            {
-                return match live {
-                    Some(tool) if matches_frozen_identity(entry, tool.as_ref()) => {
-                        ResolvedTool::Live(tool)
-                    }
-                    _ => ResolvedTool::Stub(UnavailableToolStub::deferred(entry)),
-                };
-            }
-        }
-        match live {
-            Some(tool) => ResolvedTool::Live(tool),
-            None => ResolvedTool::Missing,
+        match guard.as_ref() {
+            Some(frozen) => resolve_frozen_tool(frozen, name, live),
+            None => live_or_missing(live),
         }
     }
 
@@ -381,107 +392,12 @@ impl ToolWindow {
             cloned.gateways = has_gateways(inherited_specs);
             cloned
         } else {
-            let (live_candidates, live_builtins) = partition_live_tools(callable);
-            let gateways = has_gateways(inherited_specs);
-            let visible_names: HashSet<&str> = inherited_specs
-                .iter()
-                .map(|spec| spec.name.as_str())
-                .collect();
-            let mut inline_candidates = BTreeMap::new();
-            let mut deferred_candidates = BTreeMap::new();
-            let mut builtins = BTreeMap::new();
-            for spec in inherited_specs {
-                if matches!(spec.name.as_str(), "tool_search" | "call_tool") {
-                    continue;
-                }
-                if let Some(live_builtin) = live_builtins.get(&spec.name) {
-                    if same_definition(spec, live_builtin.spec()) {
-                        builtins.insert(spec.name.clone(), spec.clone());
-                    } else {
-                        inline_candidates.insert(
-                            spec.name.clone(),
-                            FrozenToolEntry {
-                                spec: spec.clone(),
-                                source: live_builtin.source(),
-                                server: None,
-                                identity: None,
-                                programmatic: live_builtin.programmatic(),
-                                deferrable: false,
-                            },
-                        );
-                    }
-                    continue;
-                }
-                let persisted_id = persisted_identities.get(&spec.name).cloned();
-                if let Some(live_tool) = live_candidates.get(&spec.name) {
-                    let identity = persisted_id.or_else(|| live_tool.remote_identity());
-                    inline_candidates.insert(
-                        spec.name.clone(),
-                        FrozenToolEntry {
-                            spec: spec.clone(),
-                            source: live_tool.source(),
-                            server: server_from_tool_name(&spec.name).map(str::to_owned),
-                            identity,
-                            programmatic: live_tool.programmatic(),
-                            deferrable: false,
-                        },
-                    );
-                } else {
-                    inline_candidates.insert(
-                        spec.name.clone(),
-                        FrozenToolEntry {
-                            spec: spec.clone(),
-                            source: server_from_tool_name(&spec.name)
-                                .map(|s| format!("MCP server: {s}")),
-                            server: server_from_tool_name(&spec.name).map(str::to_owned),
-                            identity: persisted_id,
-                            programmatic: false,
-                            deferrable: false,
-                        },
-                    );
-                }
-            }
-            for (name, identity) in persisted_identities {
-                if visible_names.contains(name.as_str()) {
-                    continue;
-                }
-                if let Some(live_tool) = live_candidates.get(name)
-                    && live_tool.remote_identity().as_ref() == Some(identity)
-                {
-                    deferred_candidates.insert(name.clone(), freeze_entry(live_tool.as_ref()));
-                } else {
-                    deferred_candidates.insert(
-                        name.clone(),
-                        FrozenToolEntry {
-                            spec: ToolSpec {
-                                name: name.clone(),
-                                description: String::new(),
-                                input_schema: json!({"type": "object"}),
-                            },
-                            source: Some(format!("MCP server: {}", identity.0)),
-                            server: Some(identity.0.clone()),
-                            identity: Some(identity.clone()),
-                            programmatic: true,
-                            deferrable: true,
-                        },
-                    );
-                }
-            }
-            for (name, tool) in &live_candidates {
-                if !visible_names.contains(name.as_str()) && !deferred_candidates.contains_key(name)
-                {
-                    deferred_candidates.insert(name.clone(), freeze_entry(tool.as_ref()));
-                }
-            }
-            FrozenToolWindow {
-                anchor: self.current_anchor.clone(),
-                frozen_specs: inherited_specs.to_vec(),
-                gateways,
-                inline_candidates,
-                deferred_candidates,
-                announced_added: BTreeMap::new(),
-                builtins,
-            }
+            build_inherited_frozen_window(
+                self.current_anchor.clone(),
+                inherited_specs,
+                persisted_identities,
+                callable,
+            )
         };
         let enabled = frozen.gateways;
         self.frozen = Some(frozen.clone());
@@ -931,6 +847,150 @@ fn collect_gone_servers(
     grouped
 }
 
+fn collect_inherited_inline_tools(
+    inherited_specs: &[ToolSpec],
+    persisted_identities: &BTreeMap<String, (String, String)>,
+    live_candidates: &BTreeMap<String, &Arc<dyn Tool>>,
+    live_builtins: &BTreeMap<String, &Arc<dyn Tool>>,
+) -> (
+    BTreeMap<String, FrozenToolEntry>,
+    BTreeMap<String, ToolSpec>,
+) {
+    let mut inline_candidates = BTreeMap::new();
+    let mut builtins = BTreeMap::new();
+    for spec in inherited_specs {
+        if matches!(spec.name.as_str(), "tool_search" | "call_tool") {
+            continue;
+        }
+        if let Some(live_builtin) = live_builtins.get(&spec.name) {
+            if same_definition(spec, live_builtin.spec()) {
+                builtins.insert(spec.name.clone(), spec.clone());
+            } else {
+                inline_candidates.insert(
+                    spec.name.clone(),
+                    FrozenToolEntry {
+                        spec: spec.clone(),
+                        source: live_builtin.source(),
+                        server: None,
+                        identity: None,
+                        programmatic: live_builtin.programmatic(),
+                        deferrable: false,
+                    },
+                );
+            }
+            continue;
+        }
+        let persisted_id = persisted_identities.get(&spec.name).cloned();
+        let entry = if let Some(live_tool) = live_candidates.get(&spec.name) {
+            FrozenToolEntry {
+                spec: spec.clone(),
+                source: live_tool.source(),
+                server: server_from_tool_name(&spec.name).map(str::to_owned),
+                identity: persisted_id.or_else(|| live_tool.remote_identity()),
+                programmatic: live_tool.programmatic(),
+                deferrable: false,
+            }
+        } else {
+            FrozenToolEntry {
+                spec: spec.clone(),
+                source: server_from_tool_name(&spec.name).map(|s| format!("MCP server: {s}")),
+                server: server_from_tool_name(&spec.name).map(str::to_owned),
+                identity: persisted_id,
+                programmatic: false,
+                deferrable: false,
+            }
+        };
+        inline_candidates.insert(spec.name.clone(), entry);
+    }
+    (inline_candidates, builtins)
+}
+
+fn collect_inherited_deferred_tools(
+    visible_names: &HashSet<&str>,
+    persisted_identities: &BTreeMap<String, (String, String)>,
+    live_candidates: &BTreeMap<String, &Arc<dyn Tool>>,
+) -> BTreeMap<String, FrozenToolEntry> {
+    let mut deferred_candidates = BTreeMap::new();
+    for (name, identity) in persisted_identities {
+        if visible_names.contains(name.as_str()) {
+            continue;
+        }
+        let entry = if let Some(live_tool) = live_candidates.get(name)
+            && live_tool.remote_identity().as_ref() == Some(identity)
+        {
+            freeze_entry(live_tool.as_ref())
+        } else {
+            FrozenToolEntry {
+                spec: ToolSpec {
+                    name: name.clone(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                },
+                source: Some(format!("MCP server: {}", identity.0)),
+                server: Some(identity.0.clone()),
+                identity: Some(identity.clone()),
+                programmatic: true,
+                deferrable: true,
+            }
+        };
+        deferred_candidates.insert(name.clone(), entry);
+    }
+    for (name, tool) in live_candidates {
+        if !visible_names.contains(name.as_str()) && !deferred_candidates.contains_key(name) {
+            deferred_candidates.insert(name.clone(), freeze_entry(tool.as_ref()));
+        }
+    }
+    deferred_candidates
+}
+
+fn build_inherited_frozen_window(
+    anchor: ToolWindowAnchor,
+    inherited_specs: &[ToolSpec],
+    persisted_identities: &BTreeMap<String, (String, String)>,
+    callable: &[Arc<dyn Tool>],
+) -> FrozenToolWindow {
+    let (live_candidates, live_builtins) = partition_live_tools(callable);
+    let visible_names: HashSet<&str> = inherited_specs
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect();
+    let (inline_candidates, builtins) = collect_inherited_inline_tools(
+        inherited_specs,
+        persisted_identities,
+        &live_candidates,
+        &live_builtins,
+    );
+    let deferred_candidates =
+        collect_inherited_deferred_tools(&visible_names, persisted_identities, &live_candidates);
+    FrozenToolWindow {
+        anchor,
+        frozen_specs: inherited_specs.to_vec(),
+        gateways: has_gateways(inherited_specs),
+        inline_candidates,
+        deferred_candidates,
+        announced_added: BTreeMap::new(),
+        builtins,
+    }
+}
+
+fn collect_unavailable_candidates(
+    candidates: &BTreeMap<String, FrozenToolEntry>,
+    live_candidates: &BTreeMap<String, &Arc<dyn Tool>>,
+    unavailable: &mut Vec<UnavailableTool>,
+) {
+    for (name, entry) in candidates {
+        let live_matches = live_candidates
+            .get(name)
+            .is_some_and(|tool| matches_frozen_identity(entry, tool.as_ref()));
+        if !live_matches {
+            unavailable.push(UnavailableTool {
+                name: name.clone(),
+                server: entry.server.clone(),
+            });
+        }
+    }
+}
+
 fn compute_deviation(
     frozen: &FrozenToolWindow,
     live_candidates: &BTreeMap<String, &Arc<dyn Tool>>,
@@ -963,28 +1023,12 @@ fn compute_deviation(
     }
 
     let mut unavailable = Vec::new();
-    for (name, entry) in &frozen.inline_candidates {
-        let live_matches = live_candidates
-            .get(name)
-            .is_some_and(|tool| matches_frozen_identity(entry, tool.as_ref()));
-        if !live_matches {
-            unavailable.push(UnavailableTool {
-                name: name.clone(),
-                server: entry.server.clone(),
-            });
-        }
-    }
-    for (name, entry) in &frozen.deferred_candidates {
-        let live_matches = live_candidates
-            .get(name)
-            .is_some_and(|tool| matches_frozen_identity(entry, tool.as_ref()));
-        if !live_matches {
-            unavailable.push(UnavailableTool {
-                name: name.clone(),
-                server: entry.server.clone(),
-            });
-        }
-    }
+    collect_unavailable_candidates(&frozen.inline_candidates, live_candidates, &mut unavailable);
+    collect_unavailable_candidates(
+        &frozen.deferred_candidates,
+        live_candidates,
+        &mut unavailable,
+    );
 
     added.sort_by(|a, b| a.server.cmp(&b.server).then(a.name.cmp(&b.name)));
     changed.sort();

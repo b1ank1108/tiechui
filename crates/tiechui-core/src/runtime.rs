@@ -1,40 +1,54 @@
 use super::*;
 use tiechui_module_api::{BranchView, RuntimeEvent};
 
+fn read_parent_branch_entries(
+    path: PathBuf,
+    cancel: CancellationToken,
+) -> Result<Vec<BranchEntry>, String> {
+    let store = SessionStore::open_read_only(&path, &cancel).map_err(|e| e.to_string())?;
+    Ok(store
+        .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|entry| BranchEntry {
+            id: entry.id.clone(),
+            parent_id: entry.parent_id.clone(),
+            timestamp: entry.timestamp,
+            content: None,
+            custom: if let EntryKind::Custom { kind, data } = &entry.kind {
+                Some((kind.clone(), data.clone()))
+            } else {
+                None
+            },
+        })
+        .collect())
+}
+
 impl SessionActor {
+    fn has_inherited_runtime(&self, store: &SessionStore) -> bool {
+        store.entries().iter().any(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::Custom { kind, data }
+                    if kind == "session.runtime" && data.as_str() == Some(&self.thread.0)
+            )
+        })
+    }
+
     pub(super) async fn inherit_runtime(&mut self) -> Result<(), String> {
         if self.registry.runtime_extensions().is_empty() {
             return Ok(());
         }
         let store = self.store()?;
-        if store.entries().iter().any(|entry| matches!(&entry.kind, EntryKind::Custom { kind, data } if kind == "session.runtime" && data.as_str() == Some(&self.thread.0))) { return Ok(()); }
+        if self.has_inherited_runtime(store) {
+            return Ok(());
+        }
         if let Some(path) = store.header().parent_session.clone() {
             let cancel = self.shutdown.child_token();
-            let entries = tokio::task::spawn_blocking(move || {
-                let store =
-                    SessionStore::open_read_only(&path, &cancel).map_err(|e| e.to_string())?;
-                Ok::<_, String>(
-                    store
-                        .path_to_root(store.current_leaf().unwrap_or(&store.header().id))
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .map(|entry| BranchEntry {
-                            id: entry.id.clone(),
-                            parent_id: entry.parent_id.clone(),
-                            timestamp: entry.timestamp,
-                            content: None,
-                            custom: match &entry.kind {
-                                EntryKind::Custom { kind, data } => {
-                                    Some((kind.clone(), data.clone()))
-                                }
-                                _ => None,
-                            },
-                        })
-                        .collect(),
-                )
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            let entries =
+                tokio::task::spawn_blocking(move || read_parent_branch_entries(path, cancel))
+                    .await
+                    .map_err(|e| e.to_string())?;
             let entries = match entries {
                 Ok(entries) => entries,
                 Err(message) => {
@@ -131,8 +145,8 @@ impl SessionActor {
         Ok(())
     }
 
-    pub(super) async fn continue_idle(&mut self) -> Result<(), String> {
-        if self.input_blocked
+    fn can_continue_idle(&self) -> bool {
+        !(self.input_blocked
             || self.compacting
             || self.pending_compaction.is_some()
             || self.turn.is_some()
@@ -140,8 +154,26 @@ impl SessionActor {
             || !self.ops.is_empty()
             || !self.queue.is_empty()
             || self.navigation.is_some()
-            || self.shutdown.is_cancelled()
-        {
+            || self.shutdown.is_cancelled())
+    }
+
+    fn accepts_continuation(
+        &self,
+        extension: &Arc<dyn tiechui_module_api::RuntimeExtension>,
+        next: &tiechui_module_api::Continuation,
+    ) -> Result<bool, String> {
+        let branch = self.branch_view()?;
+        let store = self.store()?;
+        let current_leaf = store.current_leaf().unwrap_or(&store.header().id);
+        // Validate at consumption, after all higher-priority actor work.
+        Ok(branch.session_id == self.thread.0
+            && branch.leaf == current_leaf
+            && self.ops.is_empty()
+            && extension.accepts(next))
+    }
+
+    pub(super) async fn continue_idle(&mut self) -> Result<(), String> {
+        if !self.can_continue_idle() {
             return Ok(());
         }
         let registry = self.registry.clone();
@@ -150,19 +182,7 @@ impl SessionActor {
             let index = (self.next_extension + offset) % extensions.len();
             let extension = &extensions[index];
             if let Some(next) = extension.continuation() {
-                let branch = self.branch_view()?;
-                let epoch = self.epoch;
-                let current_leaf = self
-                    .store()?
-                    .current_leaf()
-                    .unwrap_or(&self.store()?.header().id);
-                // Validate at consumption, after all higher-priority actor work.
-                if epoch != self.epoch
-                    || branch.session_id != self.thread.0
-                    || branch.leaf != current_leaf
-                    || !self.ops.is_empty()
-                    || !extension.accepts(&next)
-                {
+                if !self.accepts_continuation(extension, &next)? {
                     return Ok(());
                 }
                 self.next_extension = index + 1;

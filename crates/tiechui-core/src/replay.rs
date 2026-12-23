@@ -30,6 +30,93 @@ fn unique_call_id(base: String, used: &mut HashSet<String>) -> String {
     }
 }
 
+fn prepare_same_model_assistant(
+    message: &mut Message,
+    ids: &mut HashMap<String, String>,
+    used_ids: &mut HashSet<String>,
+) {
+    message.content.retain(|block| {
+        !matches!(
+            block,
+            Content::Thinking { text, redacted: false, opaque: None } if text.trim().is_empty()
+        )
+    });
+    for block in &mut message.content {
+        if let Content::ToolCall(call) = block {
+            let id = unique_call_id(call.id.clone(), used_ids);
+            if id != call.id {
+                ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
+            }
+        }
+    }
+}
+
+fn normalize_foreign_tool_call(
+    mut call: tiechui_model::ToolCall,
+    foreign_call_opaque: Option<&OpaqueData>,
+    normalize: &impl Fn(&str) -> String,
+    ids: &mut HashMap<String, String>,
+    used_ids: &mut HashSet<String>,
+) -> tiechui_model::ToolCall {
+    call.opaque = foreign_call_opaque.cloned();
+    if call.name.is_empty() {
+        call.name = "tool".into();
+    }
+    if !call.arguments.is_object() {
+        call.arguments = if call.arguments.is_null() {
+            json!({})
+        } else {
+            json!({ "value": call.arguments })
+        };
+    }
+    let normalized = normalize(&call.id);
+    let id = unique_call_id(normalized, used_ids);
+    if id != call.id {
+        ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
+    }
+    call
+}
+
+// Signatures and reasoning are valid only for the model that produced them,
+// and readable thinking sent as text would read as part of the reply.
+fn prepare_foreign_assistant(
+    message: &mut Message,
+    foreign_call_opaque: Option<&OpaqueData>,
+    normalize: &impl Fn(&str) -> String,
+    ids: &mut HashMap<String, String>,
+    used_ids: &mut HashSet<String>,
+) {
+    message.opaque = None;
+    message.content = std::mem::take(&mut message.content)
+        .into_iter()
+        .filter_map(|block| match block {
+            Content::Thinking { .. } => None,
+            Content::Text { text, .. } => Some(Content::Text { text, opaque: None }),
+            Content::ToolCall(call) => Some(Content::ToolCall(normalize_foreign_tool_call(
+                call,
+                foreign_call_opaque,
+                normalize,
+                ids,
+                used_ids,
+            ))),
+            block @ (Content::Image { .. } | Content::ToolResult(_)) => Some(block),
+        })
+        .collect();
+}
+
+fn prepare_tool_message(message: &mut Message, images: bool, ids: &HashMap<String, String>) {
+    for block in &mut message.content {
+        if let Content::ToolResult(result) = block {
+            if let Some(id) = ids.get(&result.call_id) {
+                result.call_id = id.clone();
+            }
+            if !images {
+                result.content = placeholders(std::mem::take(&mut result.content), TOOL_IMAGE);
+            }
+        }
+    }
+}
+
 pub fn prepare(
     history: Vec<(Message, Option<ModelRef>, Option<StopReason>)>,
     current: &ModelRef,
@@ -40,77 +127,93 @@ pub fn prepare(
 ) -> Vec<Message> {
     let mut ids = HashMap::new();
     let mut used_ids = HashSet::new();
-    let transformed = history
-        .into_iter()
-        .map(|(mut message, origin, reason)| {
-            match message.role {
-                Role::Assistant if origin.as_ref() == Some(current) => {
-                    message.content.retain(|block| {
-                        !matches!(block, Content::Thinking { text, redacted: false, opaque: None } if text.trim().is_empty())
-                    });
-                    for block in &mut message.content {
-                        if let Content::ToolCall(call) = block {
-                            let id = unique_call_id(call.id.clone(), &mut used_ids);
-                            if id != call.id {
-                                ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
-                            }
-                        }
-                    }
-                }
-                // Signatures and reasoning are valid only for the model that produced them,
-                // and readable thinking sent as text would read as part of the reply.
-                Role::Assistant => {
-                    message.opaque = None;
-                    message.content = message
-                        .content
-                        .into_iter()
-                        .filter_map(|block| match block {
-                            Content::Thinking { .. } => None,
-                            Content::Text { text, .. } => Some(Content::Text { text, opaque: None }),
-                            Content::ToolCall(mut call) => {
-                                call.opaque = foreign_call_opaque.cloned();
-                                if call.name.is_empty() {
-                                    call.name = "tool".into();
-                                }
-                                if !call.arguments.is_object() {
-                                    call.arguments = if call.arguments.is_null() {
-                                        json!({})
-                                    } else {
-                                        json!({ "value": call.arguments })
-                                    };
-                                }
-                                let normalized = normalize(&call.id);
-                                let id = unique_call_id(normalized, &mut used_ids);
-                                if id != call.id {
-                                    ids.insert(std::mem::replace(&mut call.id, id.clone()), id);
-                                }
-                                Some(Content::ToolCall(call))
-                            }
-                            block => Some(block),
-                        })
-                        .collect();
-                }
-                Role::User if !images => {
+    let transformed = history.into_iter().map(|(mut message, origin, reason)| {
+        match message.role {
+            Role::Assistant if origin.as_ref() == Some(current) => {
+                prepare_same_model_assistant(&mut message, &mut ids, &mut used_ids);
+            }
+            Role::Assistant => {
+                prepare_foreign_assistant(
+                    &mut message,
+                    foreign_call_opaque,
+                    &normalize,
+                    &mut ids,
+                    &mut used_ids,
+                );
+            }
+            Role::User => {
+                if !images {
                     message.content = placeholders(message.content, USER_IMAGE);
                 }
-                Role::Tool => {
-                    for block in &mut message.content {
-                        if let Content::ToolResult(result) = block {
-                            if let Some(id) = ids.get(&result.call_id) {
-                                result.call_id = id.clone();
-                            }
-                            if !images {
-                                result.content =
-                                    placeholders(std::mem::take(&mut result.content), TOOL_IMAGE);
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
-            (message, reason)
-        });
+            Role::Tool => prepare_tool_message(&mut message, images, &ids),
+            Role::System => {}
+        }
+        (message, reason)
+    });
     repair(transformed, error_images)
+}
+
+fn extract_error_tool_images(result: &mut ToolResult, name: &str, attachments: &mut Vec<Content>) {
+    let images: Vec<_> = result
+        .content
+        .iter()
+        .filter(|block| matches!(block, Content::Image { .. }))
+        .cloned()
+        .collect();
+    if !images.is_empty() {
+        attachments.push(Content::Text {
+            text: format!(
+                "Images from the error result of tool call {} ({name}):",
+                result.call_id
+            ),
+            opaque: None,
+        });
+        attachments.extend(images);
+        result.content = placeholders(
+            std::mem::take(&mut result.content),
+            "(image attached after the tool results)",
+        );
+    }
+}
+
+fn repair_tool_message(
+    message: &mut Message,
+    pending: &mut Vec<(String, String)>,
+    attachments: &mut Vec<Content>,
+    error_images: bool,
+) {
+    message.content.retain_mut(|block| {
+        let Content::ToolResult(result) = block else {
+            return false;
+        };
+        let Some(index) = pending.iter().position(|(id, _)| id == &result.call_id) else {
+            return false;
+        };
+        let (_, name) = pending.remove(index);
+        if !error_images && result.is_error {
+            extract_error_tool_images(result, &name, attachments);
+        }
+        true
+    });
+}
+
+fn repair_assistant_message(
+    message: Message,
+    reason: Option<StopReason>,
+    out: &mut Vec<Message>,
+    pending: &mut Vec<(String, String)>,
+) {
+    if matches!(reason, Some(StopReason::Cancelled | StopReason::Error))
+        || message.content.is_empty()
+    {
+        return;
+    }
+    pending.extend(message.content.iter().filter_map(|block| match block {
+        Content::ToolCall(call) => Some((call.id.clone(), call.name.clone())),
+        _ => None,
+    }));
+    out.push(message);
 }
 
 /// Close each assistant's calls before another turn, retaining system messages in order.
@@ -124,19 +227,12 @@ fn repair(
     let mut attachments = Vec::new();
     for (mut message, reason) in history {
         match message.role {
-            Role::Assistant | Role::User => {
+            Role::Assistant => {
                 close(&mut out, &mut pending, &mut attachments, &mut held);
-                if message.role == Role::Assistant {
-                    if matches!(reason, Some(StopReason::Cancelled | StopReason::Error))
-                        || message.content.is_empty()
-                    {
-                        continue;
-                    }
-                    pending.extend(message.content.iter().filter_map(|block| match block {
-                        Content::ToolCall(call) => Some((call.id.clone(), call.name.clone())),
-                        _ => None,
-                    }));
-                }
+                repair_assistant_message(message, reason, &mut out, &mut pending);
+            }
+            Role::User => {
+                close(&mut out, &mut pending, &mut attachments, &mut held);
                 out.push(message);
             }
             Role::System => {
@@ -148,39 +244,7 @@ fn repair(
                 }
             }
             Role::Tool => {
-                message.content.retain_mut(|block| {
-                    let Content::ToolResult(result) = block else {
-                        return false;
-                    };
-                    let Some(index) = pending.iter().position(|(id, _)| id == &result.call_id)
-                    else {
-                        return false;
-                    };
-                    let (_, name) = pending.remove(index);
-                    if !error_images && result.is_error {
-                        let images: Vec<_> = result
-                            .content
-                            .iter()
-                            .filter(|block| matches!(block, Content::Image { .. }))
-                            .cloned()
-                            .collect();
-                        if !images.is_empty() {
-                            attachments.push(Content::Text {
-                                text: format!(
-                                    "Images from the error result of tool call {} ({name}):",
-                                    result.call_id
-                                ),
-                                opaque: None,
-                            });
-                            attachments.extend(images);
-                            result.content = placeholders(
-                                std::mem::take(&mut result.content),
-                                "(image attached after the tool results)",
-                            );
-                        }
-                    }
-                    true
-                });
+                repair_tool_message(&mut message, &mut pending, &mut attachments, error_images);
                 if !message.content.is_empty() {
                     out.push(message);
                 }

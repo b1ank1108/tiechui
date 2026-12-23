@@ -67,29 +67,30 @@ fn accepts(schema: &Value, value: &Value) -> Option<bool> {
         .map(|validator| validator.is_valid(value))
 }
 
+fn normalize_object_nulls(object: &mut serde_json::Map<String, Value>, schema: &Value) {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    for (name, property) in properties {
+        let required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| required.iter().any(|key| key.as_str() == Some(name)));
+        if object.get(name).is_some_and(Value::is_null)
+            && !required
+            && !property.get("$ref").is_some_and(Value::is_string)
+            && accepts(property, &Value::Null) == Some(false)
+        {
+            object.remove(name);
+        } else if let Some(value) = object.get_mut(name) {
+            normalize_optional_nulls(value, property);
+        }
+    }
+}
+
 fn normalize_optional_nulls(value: &mut Value, schema: &Value) {
     match value {
-        Value::Object(object) => {
-            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-                for (name, property) in properties {
-                    let required = schema
-                        .get("required")
-                        .and_then(Value::as_array)
-                        .is_some_and(|required| {
-                            required.iter().any(|key| key.as_str() == Some(name))
-                        });
-                    if object.get(name).is_some_and(Value::is_null)
-                        && !required
-                        && !property.get("$ref").is_some_and(Value::is_string)
-                        && accepts(property, &Value::Null) == Some(false)
-                    {
-                        object.remove(name);
-                    } else if let Some(value) = object.get_mut(name) {
-                        normalize_optional_nulls(value, property);
-                    }
-                }
-            }
-        }
+        Value::Object(object) => normalize_object_nulls(object, schema),
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 if let Some(schema) = item_schema(schema, index) {
@@ -101,7 +102,7 @@ fn normalize_optional_nulls(value: &mut Value, schema: &Value) {
     }
 }
 
-fn coerce(value: &mut Value, schema: &Value) {
+fn coerce_union_schemas(value: &mut Value, schema: &Value) {
     if let Some(schemas) = schema.get("allOf").and_then(Value::as_array) {
         for schema in schemas {
             coerce(value, schema);
@@ -123,6 +124,9 @@ fn coerce(value: &mut Value, schema: &Value) {
             }
         }
     }
+}
+
+fn coerce_primitive_types(value: &mut Value, schema: &Value) {
     let types: Vec<_> = match schema.get("type") {
         Some(Value::String(kind)) => vec![kind.as_str()],
         Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).collect(),
@@ -136,6 +140,9 @@ fn coerce(value: &mut Value, schema: &Value) {
             }
         }
     }
+}
+
+fn coerce_children(value: &mut Value, schema: &Value) {
     match value {
         Value::Object(object) => {
             let properties = schema.get("properties").and_then(Value::as_object);
@@ -163,6 +170,12 @@ fn coerce(value: &mut Value, schema: &Value) {
     }
 }
 
+fn coerce(value: &mut Value, schema: &Value) {
+    coerce_union_schemas(value, schema);
+    coerce_primitive_types(value, schema);
+    coerce_children(value, schema);
+}
+
 fn item_schema(schema: &Value, index: usize) -> Option<&Value> {
     let items = schema.get("items")?;
     if let Value::Array(items) = items {
@@ -185,37 +198,51 @@ fn matches_type(value: &Value, kind: &str) -> bool {
     }
 }
 
+fn parse_numeric_string(text: &str, kind: &str) -> Option<Value> {
+    let number = text
+        .trim()
+        .parse::<Number>()
+        .ok()
+        .or_else(|| text.trim().parse::<f64>().ok().and_then(Number::from_f64))?;
+    let converted = Value::Number(number);
+    matches_type(&converted, kind).then_some(converted)
+}
+
+fn parse_boolean_string(text: &str) -> Option<Value> {
+    match text {
+        "true" => Some(Value::Bool(true)),
+        "false" => Some(Value::Bool(false)),
+        _ => None,
+    }
+}
+
+fn number_to_string(number: &Number) -> Option<Value> {
+    Some(Value::String(if number.is_f64() {
+        number.as_f64()?.to_string()
+    } else {
+        number.to_string()
+    }))
+}
+
+fn number_to_bool(number: &Number) -> Option<Value> {
+    match number.as_f64()? {
+        0.0 => Some(Value::Bool(false)),
+        1.0 => Some(Value::Bool(true)),
+        _ => None,
+    }
+}
+
 fn primitive(value: &Value, kind: &str) -> Option<Value> {
     // Required nulls stay intact so validation rejects them unless explicitly nullable.
     match (value, kind) {
-        (Value::String(text), "number" | "integer") => {
-            let number = text
-                .trim()
-                .parse::<Number>()
-                .ok()
-                .or_else(|| text.trim().parse::<f64>().ok().and_then(Number::from_f64))?;
-            let converted = Value::Number(number);
-            matches_type(&converted, kind).then_some(converted)
-        }
-        (Value::String(text), "boolean") => match text.as_str() {
-            "true" => Some(Value::Bool(true)),
-            "false" => Some(Value::Bool(false)),
-            _ => None,
-        },
-        (Value::Number(number), "string") => Some(Value::String(if number.is_f64() {
-            number.as_f64()?.to_string()
-        } else {
-            number.to_string()
-        })),
+        (Value::String(text), "number" | "integer") => parse_numeric_string(text, kind),
+        (Value::String(text), "boolean") => parse_boolean_string(text),
+        (Value::Number(number), "string") => number_to_string(number),
         (Value::Bool(boolean), "string") => Some(Value::String(boolean.to_string())),
         (Value::Bool(boolean), "number" | "integer") => {
             Some(Value::Number(Number::from(u8::from(*boolean))))
         }
-        (Value::Number(number), "boolean") => match number.as_f64()? {
-            0.0 => Some(Value::Bool(false)),
-            1.0 => Some(Value::Bool(true)),
-            _ => None,
-        },
+        (Value::Number(number), "boolean") => number_to_bool(number),
         _ => None,
     }
 }

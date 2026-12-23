@@ -286,12 +286,7 @@ impl UnitRun {
         None
     }
 
-    fn push_char(&mut self, c: char) -> Option<UnitTrip> {
-        if c == '\n' || (self.stop && c.is_whitespace()) {
-            return self.end_unit(true);
-        }
-        self.cur.push(c);
-        self.cur_chars += 1;
+    fn update_base64_uri_state(&mut self, c: char) {
         if self.in_base64_uri {
             if !is_base64_char(c) {
                 self.in_base64_uri = false;
@@ -299,6 +294,15 @@ impl UnitRun {
         } else if c == ',' && ends_with_base64_marker(&self.cur) {
             self.in_base64_uri = true;
         }
+    }
+
+    fn push_char(&mut self, c: char) -> Option<UnitTrip> {
+        if c == '\n' || (self.stop && c.is_whitespace()) {
+            return self.end_unit(true);
+        }
+        self.cur.push(c);
+        self.cur_chars += 1;
+        self.update_base64_uri_state(c);
         if ASCII_STOPS.contains(c) {
             self.stop = self.lettered;
         } else if CJK_STOPS.contains(c) {
@@ -472,6 +476,12 @@ fn is_base64_segment(s: &str) -> bool {
     !s.is_empty() && s.chars().all(is_base64_char)
 }
 
+fn is_all_zero_base64(bytes: &[u8], trimmed: &[u8]) -> bool {
+    // Standard Base64 encoding of all-zero binary data produces continuous uppercase 'A's.
+    (bytes.len().is_multiple_of(4) || trimmed.len() < bytes.len())
+        && trimmed.iter().all(|&b| b == b'A')
+}
+
 fn is_bare_base64_segment(s: &str) -> bool {
     if s.len() < UNIT_MOST {
         return false;
@@ -493,9 +503,7 @@ fn is_bare_base64_segment(s: &str) -> bool {
     {
         return true;
     }
-    // Standard Base64 encoding of all-zero binary data produces continuous uppercase 'A's.
-    (bytes.len().is_multiple_of(4) || trimmed.len() < bytes.len())
-        && trimmed.iter().all(|&b| b == b'A')
+    is_all_zero_base64(bytes, trimmed)
 }
 
 fn is_wrapped_zero_base64_line(s: &str) -> bool {
@@ -508,9 +516,7 @@ fn is_wrapped_zero_base64_line(s: &str) -> bool {
         .strip_suffix(b"==")
         .or_else(|| bytes.strip_suffix(b"="))
         .unwrap_or(bytes);
-    !trimmed.is_empty()
-        && (bytes.len().is_multiple_of(4) || trimmed.len() < bytes.len())
-        && trimmed.iter().all(|&b| b == b'A')
+    !trimmed.is_empty() && is_all_zero_base64(bytes, trimmed)
 }
 
 fn is_exempt_base64(s: &str, in_base64_uri: bool) -> bool {

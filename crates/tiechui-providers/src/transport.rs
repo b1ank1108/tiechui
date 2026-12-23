@@ -30,6 +30,79 @@ pub(crate) struct Transport {
     order: Vec<String>,
 }
 
+fn invalid_request(message: &str) -> ProviderError {
+    ProviderError::new(ErrorKind::InvalidRequest, message)
+}
+
+fn is_valid_endpoint(endpoint: &Url) -> bool {
+    matches!(endpoint.scheme(), "http" | "https")
+        && endpoint.host_str().is_some()
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+}
+
+fn parse_endpoint(
+    base_url: Option<&str>,
+    default_root: &str,
+    suffix: &str,
+) -> Result<Url, ProviderError> {
+    let configured = base_url.unwrap_or(default_root);
+    let (configured, exact) = match configured.strip_suffix('#') {
+        Some(url) => (url, true),
+        None => (configured, false),
+    };
+    let mut endpoint =
+        Url::parse(configured).map_err(|_| invalid_request("invalid provider base URL"))?;
+    if !is_valid_endpoint(&endpoint) {
+        return Err(invalid_request(
+            "base URL must be HTTP(S) without credentials or query, and may only end with a # fragment marker",
+        ));
+    }
+    if !exact {
+        let root = endpoint.path().trim_end_matches('/').to_owned();
+        endpoint.set_path(&format!("{root}/v1{suffix}"));
+    }
+    Ok(endpoint)
+}
+
+fn build_auth_header(key: &str, key_prefix: &str) -> Result<HeaderValue, ProviderError> {
+    if key.is_empty() {
+        return Err(ProviderError::new(ErrorKind::Auth, "empty API key"));
+    }
+    let mut header = HeaderValue::from_str(&format!("{key_prefix}{key}"))
+        .map_err(|_| ProviderError::new(ErrorKind::Auth, "invalid API key header"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn index_models(
+    name: &str,
+    configs: &[ModelConfig],
+) -> Result<(BTreeMap<String, ModelConfig>, Vec<String>), ProviderError> {
+    let mut models = BTreeMap::new();
+    let mut order = Vec::new();
+    for model in configs {
+        if model.prices.is_some_and(|prices| !prices.valid()) {
+            return Err(invalid_request("prices must be finite and non-negative"));
+        }
+        order.push(format!("{name}/{}", model.id));
+        if model.id.is_empty() || model.context_window == 0 || model.max_output == 0 {
+            return Err(invalid_request(
+                "model id and positive token limits are required",
+            ));
+        }
+        if models
+            .insert(format!("{name}/{}", model.id), model.clone())
+            .is_some()
+        {
+            return Err(invalid_request("duplicate model id"));
+        }
+    }
+    Ok((models, order))
+}
+
 impl Transport {
     pub fn cost_nano_usd(&self, model: &ModelId, usage: tiechui_model::Usage) -> Option<u64> {
         let prices = self.model(model).ok()?.prices?;
@@ -50,57 +123,14 @@ impl Transport {
         suffix: &str,
         key_prefix: &str,
     ) -> Result<Self, ProviderError> {
-        let invalid = |message| ProviderError::new(ErrorKind::InvalidRequest, message);
         if name.is_empty() || name.contains('/') {
-            return Err(invalid(
+            return Err(invalid_request(
                 "provider name must be non-empty and contain no slash",
             ));
         }
-        let configured = config.base_url.as_deref().unwrap_or(default_root);
-        let (configured, exact) = match configured.strip_suffix('#') {
-            Some(url) => (url, true),
-            None => (configured, false),
-        };
-        let mut endpoint =
-            Url::parse(configured).map_err(|_| invalid("invalid provider base URL"))?;
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(invalid(
-                "base URL must be HTTP(S) without credentials or query, and may only end with a # fragment marker",
-            ));
-        }
-        if !exact {
-            let root = endpoint.path().trim_end_matches('/').to_owned();
-            endpoint.set_path(&format!("{root}/v1{suffix}"));
-        }
-        if key.is_empty() {
-            return Err(ProviderError::new(ErrorKind::Auth, "empty API key"));
-        }
-        let mut key = HeaderValue::from_str(&format!("{key_prefix}{key}"))
-            .map_err(|_| ProviderError::new(ErrorKind::Auth, "invalid API key header"))?;
-        key.set_sensitive(true);
-        let mut models = BTreeMap::new();
-        let mut order = Vec::new();
-        for model in &config.models {
-            if model.prices.is_some_and(|prices| !prices.valid()) {
-                return Err(invalid("prices must be finite and non-negative"));
-            }
-            order.push(format!("{name}/{}", model.id));
-            if model.id.is_empty() || model.context_window == 0 || model.max_output == 0 {
-                return Err(invalid("model id and positive token limits are required"));
-            }
-            if models
-                .insert(format!("{name}/{}", model.id), model.clone())
-                .is_some()
-            {
-                return Err(invalid("duplicate model id"));
-            }
-        }
+        let endpoint = parse_endpoint(config.base_url.as_deref(), default_root, suffix)?;
+        let key = build_auth_header(key, key_prefix)?;
+        let (models, order) = index_models(name, &config.models)?;
         Ok(Self {
             client,
             endpoint,
