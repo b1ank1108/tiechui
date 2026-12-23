@@ -652,10 +652,10 @@
       11
     ],
     "path": [
-      18
+      15
     ],
     "split_path_tokens": [
-      18
+      17
     ]
   },
   "crates/tiechui-tui/src/permission.rs": {

@@ -73,6 +73,15 @@ impl ApprovalRequester for RecordingRequester {
     }
 }
 
+/// The canonical path without Windows' `\\?\` prefix, as sessions spell their cwd.
+pub fn canonical(path: &Path) -> PathBuf {
+    let path = path.canonicalize().expect("canonicalize path");
+    match path.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(plain) => plain.into(),
+        None => path,
+    }
+}
+
 pub struct Harness {
     cwd: PathBuf,
     rt: tokio::runtime::Runtime,
@@ -83,8 +92,8 @@ pub struct Harness {
 
 impl Harness {
     pub fn in_roots(cwd: PathBuf, home: PathBuf, rules: Option<Vec<PermissionRule>>) -> Self {
-        let cwd = cwd.canonicalize().expect("canonicalize cwd");
-        let home = home.canonicalize().expect("canonicalize home");
+        let cwd = canonical(&cwd);
+        let home = canonical(&home);
         let requester = Arc::new(RecordingRequester::new());
         let module = PermissionsModule::with_requester(cwd.clone(), home, requester.clone());
         let mut config = ModuleConfig::default();
