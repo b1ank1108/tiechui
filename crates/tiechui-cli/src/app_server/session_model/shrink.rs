@@ -29,11 +29,25 @@ pub(super) fn shrink_counterexample(
 ) -> Option<ShrunkCounterexample> {
     let matches =
         |v: &InvariantViolation| v.id == target && target_message.is_none_or(|m| v.message == m);
-    let probe = |candidate: &[ModelAction]| -> Option<InvariantViolation> {
-        let report = run_actions_with_template(root, seed, config, candidate, template);
-        report.violations.into_iter().find(&matches)
-    };
+    shrink_with_probe(
+        seed,
+        config.use_symlink_home(seed),
+        failing_actions,
+        target,
+        |candidate| {
+            let report = run_actions_with_template(root, seed, config, candidate, template);
+            report.violations.into_iter().find(&matches)
+        },
+    )
+}
 
+pub(super) fn shrink_with_probe(
+    seed: u64,
+    symlink_home: bool,
+    failing_actions: &[ModelAction],
+    target: InvariantId,
+    probe: impl Fn(&[ModelAction]) -> Option<InvariantViolation>,
+) -> Option<ShrunkCounterexample> {
     probe(failing_actions)?;
     let original_len = failing_actions.len();
     let mut current = failing_actions.to_vec();
@@ -44,11 +58,10 @@ pub(super) fn shrink_counterexample(
         remove_single_steps(&mut current, &probe);
     }
 
-    let confirm = run_actions_with_template(root, seed, config, &current, template);
-    let violation = confirm.violations.into_iter().find(&matches)?;
+    let violation = probe(&current)?;
     Some(ShrunkCounterexample {
         seed,
-        symlink_home: confirm.symlink_home,
+        symlink_home,
         invariant: target,
         original_len,
         actions: current,

@@ -109,9 +109,12 @@ fn random_boot_id() -> String {
 
 type Reply = Result<Value, rpc::Error>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SessionClients {
     holders: HashSet<u64>,
+    committed_holders: HashMap<u64, u64>,
+    pending_opens: HashMap<u64, Vec<u64>>,
+    close_seqs: HashMap<u64, u64>,
     input_blockers: HashSet<u64>,
     input_seqs: HashMap<u64, u64>,
     effective_input_blocked: bool,
@@ -119,26 +122,144 @@ struct SessionClients {
 }
 
 impl SessionClients {
+    fn has_no_holders(&self) -> bool {
+        self.holders.is_empty() && self.pending_opens.is_empty()
+    }
+
+    fn is_closed_at_or_after(&self, client_id: u64, open_seq: u64) -> bool {
+        open_seq > 0
+            && self
+                .close_seqs
+                .get(&client_id)
+                .is_some_and(|&close_seq| open_seq <= close_seq)
+    }
+
+    fn begin_open(&mut self, client_id: u64, open_seq: u64) -> Option<bool> {
+        if self.is_closed_at_or_after(client_id, open_seq) {
+            return None;
+        }
+        self.pending_opens
+            .entry(client_id)
+            .or_default()
+            .push(open_seq);
+        self.holders.insert(client_id);
+        let prev = self.close_pending;
+        self.close_pending = false;
+        Some(prev)
+    }
+
+    fn end_open(&mut self, client_id: u64, open_seq: u64) {
+        if let Some(opens) = self.pending_opens.get_mut(&client_id) {
+            if let Some(pos) = opens.iter().position(|&seq| seq == open_seq) {
+                opens.swap_remove(pos);
+            }
+            if opens.is_empty() {
+                self.pending_opens.remove(&client_id);
+            }
+        }
+        if !self.committed_holders.contains_key(&client_id)
+            && !self.pending_opens.contains_key(&client_id)
+        {
+            self.holders.remove(&client_id);
+        }
+    }
+
+    fn commit_open(&mut self, client_id: u64, open_seq: u64) -> bool {
+        if self.is_closed_at_or_after(client_id, open_seq) {
+            return false;
+        }
+        self.committed_holders
+            .entry(client_id)
+            .and_modify(|cur| *cur = (*cur).max(open_seq))
+            .or_insert(open_seq);
+        self.holders.insert(client_id);
+        self.close_pending = false;
+        true
+    }
+
+    fn commit_pending_open(&mut self, client_id: u64, open_seq: u64) -> bool {
+        if self.is_closed_at_or_after(client_id, open_seq) {
+            return false;
+        }
+        let Some(opens) = self.pending_opens.get_mut(&client_id) else {
+            return false;
+        };
+        let Some(pos) = opens.iter().position(|&seq| seq == open_seq) else {
+            return false;
+        };
+        opens.swap_remove(pos);
+        if opens.is_empty() {
+            self.pending_opens.remove(&client_id);
+        }
+        self.committed_holders
+            .entry(client_id)
+            .and_modify(|cur| *cur = (*cur).max(open_seq))
+            .or_insert(open_seq);
+        self.holders.insert(client_id);
+        self.close_pending = false;
+        true
+    }
+
     fn merge_connected(
         &mut self,
         carried: Self,
         connected: &HashMap<u64, ClientOut>,
-        initiator: Option<u64>,
+        initiator: Option<ClientRequest>,
+        closed_during_replace: bool,
+        closed_after: impl Fn(u64, u64) -> bool,
     ) {
         let had_new_open = !self.holders.is_empty();
-        self.holders.extend(
-            carried
-                .holders
-                .into_iter()
-                .filter(|id| connected.contains_key(id)),
-        );
-        self.merge_carried_inputs(carried.input_blockers, carried.input_seqs, connected);
-        if let Some(id) = initiator
-            && connected.contains_key(&id)
-        {
+        let mut any_carried_closed = false;
+        for (id, seq) in carried.close_seqs {
+            if connected.contains_key(&id) {
+                self.close_seqs
+                    .entry(id)
+                    .and_modify(|cur| *cur = (*cur).max(seq))
+                    .or_insert(seq);
+            }
+        }
+        for id in carried.holders {
+            if !connected.contains_key(&id) {
+                continue;
+            }
+            let carried_seq = carried.committed_holders.get(&id).copied().unwrap_or(0);
+            if closed_after(id, carried_seq) {
+                any_carried_closed = true;
+                continue;
+            }
             self.holders.insert(id);
-            self.close_pending = false;
-        } else if !had_new_open && carried.close_pending {
+            self.committed_holders
+                .entry(id)
+                .and_modify(|cur| *cur = (*cur).max(carried_seq))
+                .or_insert(carried_seq);
+        }
+        self.merge_carried_inputs(
+            carried.input_blockers,
+            carried.input_seqs,
+            connected,
+            &closed_after,
+        );
+        let initiator_kept = if let Some(req) = initiator
+            && connected.contains_key(&req.client_id)
+        {
+            if closed_after(req.client_id, req.seq) {
+                any_carried_closed = true;
+                false
+            } else {
+                self.holders.insert(req.client_id);
+                self.committed_holders
+                    .entry(req.client_id)
+                    .and_modify(|cur| *cur = (*cur).max(req.seq))
+                    .or_insert(req.seq);
+                self.close_pending = false;
+                true
+            }
+        } else {
+            false
+        };
+        if closed_during_replace
+            || (!initiator_kept && ((!had_new_open && carried.close_pending) || any_carried_closed))
+        {
             self.close_pending = true;
         }
     }
@@ -148,6 +269,7 @@ impl SessionClients {
         blockers: HashSet<u64>,
         seqs: HashMap<u64, u64>,
         connected: &HashMap<u64, ClientOut>,
+        closed_after: impl Fn(u64, u64) -> bool,
     ) {
         for id in blockers {
             let carried_seq = seqs.get(&id).copied().unwrap_or(0);
@@ -155,7 +277,7 @@ impl SessionClients {
                 .input_seqs
                 .get(&id)
                 .is_some_and(|&live_seq| live_seq > carried_seq);
-            if connected.contains_key(&id) && !newer_live {
+            if connected.contains_key(&id) && !newer_live && !closed_after(id, carried_seq) {
                 self.input_blockers.insert(id);
             }
         }
@@ -170,10 +292,13 @@ impl SessionClients {
     }
 
     fn detach_disconnected(&mut self, id: u64, busy: bool) -> (bool, bool) {
-        let removed_holder = self.holders.remove(&id);
+        let removed_pending = self.pending_opens.remove(&id).is_some();
+        let removed_holder = self.holders.remove(&id) || removed_pending;
+        self.committed_holders.remove(&id);
+        self.close_seqs.remove(&id);
         let removed_blocker = self.input_blockers.remove(&id);
         self.input_seqs.remove(&id);
-        let should_close = removed_holder && self.holders.is_empty() && self.close_pending && !busy;
+        let should_close = removed_holder && self.has_no_holders() && self.close_pending && !busy;
         let needs_sync = !should_close && removed_blocker && self.input_state_dirty();
         (should_close, needs_sync)
     }
@@ -209,18 +334,58 @@ impl SessionClients {
         keep_if_busy: bool,
         busy: bool,
     ) -> (bool, bool) {
-        self.holders.remove(&client_id);
-        let removed_blocker = self.input_blockers.remove(&client_id);
+        if seq > 0 {
+            self.close_seqs
+                .entry(client_id)
+                .and_modify(|cur| *cur = (*cur).max(seq))
+                .or_insert(seq);
+        }
+        if let Some(opens) = self.pending_opens.get_mut(&client_id) {
+            if seq > 0 {
+                opens.retain(|&open_seq| open_seq > seq);
+            } else {
+                opens.clear();
+            }
+            if opens.is_empty() {
+                self.pending_opens.remove(&client_id);
+            }
+        }
+        let has_newer_committed = seq > 0
+            && self
+                .committed_holders
+                .get(&client_id)
+                .is_some_and(|&committed_seq| committed_seq > seq);
+        if !has_newer_committed {
+            self.committed_holders.remove(&client_id);
+        }
+        if !self.committed_holders.contains_key(&client_id)
+            && !self.pending_opens.contains_key(&client_id)
+        {
+            self.holders.remove(&client_id);
+        }
+        let removed_blocker = if !has_newer_committed
+            && (seq == 0
+                || self
+                    .input_seqs
+                    .get(&client_id)
+                    .is_none_or(|&input_seq| input_seq <= seq))
+        {
+            self.input_blockers.remove(&client_id)
+        } else {
+            false
+        };
         if seq > 0 {
             self.input_seqs
                 .entry(client_id)
                 .and_modify(|cur| *cur = (*cur).max(seq))
                 .or_insert(seq);
         }
-        if self.holders.is_empty() && !(keep_if_busy && busy) {
+        if self.has_no_holders() && !(keep_if_busy && busy) {
             return (true, false);
         }
-        self.close_pending = true;
+        if !has_newer_committed {
+            self.close_pending = true;
+        }
         (false, removed_blocker && self.input_state_dirty())
     }
 
@@ -229,32 +394,240 @@ impl SessionClients {
     }
 }
 
+#[derive(Default)]
+struct ClientCloseRegistry {
+    by_client: HashMap<(u64, ThreadId), u64>,
+    thread_gen: HashMap<ThreadId, u64>,
+}
+
+impl ClientCloseRegistry {
+    fn record(&mut self, client_id: u64, thread: &ThreadId, inbound_seq: u64, connected: bool) {
+        *self.thread_gen.entry(thread.clone()).or_insert(0) += 1;
+        if inbound_seq > 0 && connected {
+            self.by_client
+                .entry((client_id, thread.clone()))
+                .and_modify(|cur| *cur = (*cur).max(inbound_seq))
+                .or_insert(inbound_seq);
+        }
+    }
+
+    fn remove_client(&mut self, client_id: u64) {
+        self.by_client.retain(|(cid, _), _| *cid != client_id);
+    }
+
+    fn is_closed_at_or_after(&self, client_id: u64, thread: &ThreadId, open_seq: u64) -> bool {
+        open_seq > 0
+            && self
+                .by_client
+                .get(&(client_id, thread.clone()))
+                .is_some_and(|&close_seq| open_seq <= close_seq)
+    }
+
+    fn thread_gen(&self, thread: &ThreadId) -> u64 {
+        self.thread_gen.get(thread).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClientRequest {
+    client_id: u64,
+    seq: u64,
+}
+
+#[derive(Clone, Debug)]
+enum StartError {
+    ClientDisconnected,
+    SessionEnded,
+    EndedBeforeStart { pump_error: Option<String> },
+    DiedAfterStart { pump_error: Option<String> },
+    Rpc(rpc::Error),
+}
+
+impl StartError {
+    fn into_rpc(self) -> rpc::Error {
+        match self {
+            Self::ClientDisconnected => internal("client disconnected"),
+            Self::SessionEnded | Self::DiedAfterStart { .. } => internal("session ended"),
+            Self::EndedBeforeStart { .. } => internal("the session ended before it started"),
+            Self::Rpc(err) => err,
+        }
+    }
+}
+
+impl From<rpc::Error> for StartError {
+    fn from(err: rpc::Error) -> Self {
+        Self::Rpc(err)
+    }
+}
+
+struct PumpExit {
+    error: Option<String>,
+    closed_notified: bool,
+}
+
+struct ReloadError {
+    rpc: rpc::Error,
+    closed_notified: bool,
+}
+
+enum ReadyOutcome {
+    Ready,
+    ServerShutdown,
+    EndedBeforeStart,
+}
+
 pub(super) struct HolderLease {
     thread: ThreadId,
     live: Arc<Live>,
-    inserted: bool,
+    client_id: u64,
+    open_seq: u64,
     prev_close_pending: bool,
     started_here: bool,
+    pending: bool,
+}
+
+impl Drop for HolderLease {
+    fn drop(&mut self) {
+        if self.pending {
+            lock(&self.live.clients).end_open(self.client_id, self.open_seq);
+        }
+    }
+}
+
+enum OpenWaitResult<T> {
+    Joined(T),
+    Retry,
 }
 
 enum OpenWaiter {
     Client {
         client_id: u64,
-        ready: oneshot::Sender<Result<HolderLease, rpc::Error>>,
+        open_seq: u64,
+        ready: oneshot::Sender<Result<OpenWaitResult<HolderLease>, rpc::Error>>,
     },
-    #[cfg(feature = "workspace")]
-    Group(oneshot::Sender<Result<Arc<Live>, rpc::Error>>),
+    Group(oneshot::Sender<Result<OpenWaitResult<Arc<Live>>, rpc::Error>>),
+    Released(oneshot::Sender<()>),
 }
 
+enum PathOutcome<'a> {
+    Opened(&'a Arc<Live>),
+    Failed(&'a StartError),
+    Closed,
+}
+
+enum PathSlot<'a, T> {
+    Existing(T),
+    Reserved(PathReservation<'a>),
+}
+
+struct PathReservation<'a> {
+    server: &'a Server,
+    path: PathBuf,
+    active: bool,
+}
+
+impl<'a> PathReservation<'a> {
+    fn new(server: &'a Server, path: PathBuf) -> Self {
+        Self {
+            server,
+            path,
+            active: true,
+        }
+    }
+
+    fn finish(mut self, outcome: PathOutcome<'_>) {
+        self.active = false;
+        self.server.finish_open(&self.path, outcome);
+    }
+}
+
+impl Drop for PathReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.server.finish_open(&self.path, PathOutcome::Closed);
+        }
+    }
+}
+
+struct OwnedPathReservation {
+    server: Arc<Server>,
+    path: PathBuf,
+}
+
+impl OwnedPathReservation {
+    fn new(server: Arc<Server>, path: PathBuf) -> Self {
+        Self { server, path }
+    }
+}
+
+impl Drop for OwnedPathReservation {
+    fn drop(&mut self) {
+        self.server.finish_open(&self.path, PathOutcome::Closed);
+    }
+}
+
+struct ReplaceLease<'a> {
+    _reloading: tokio::sync::MutexGuard<'a, ()>,
+    carried: SessionClients,
+    close_gen: u64,
+    retention: retention::OpeningSessionGuard,
+    reservation: PathReservation<'a>,
+}
+
+enum ReplaceTake<'a> {
+    Taken(Box<SessionClients>, u64, PathReservation<'a>),
+    Wait(oneshot::Receiver<()>),
+    Retry,
+}
+
+/// Who keeps a replaced session open besides the clients that already hold it.
 #[derive(Clone, Copy)]
+enum ReplaceKeeper {
+    Nobody,
+    Client(ClientRequest),
+    #[cfg(feature = "workspace")]
+    Group,
+}
+
+impl ReplaceKeeper {
+    fn client(self) -> Option<ClientRequest> {
+        if let Self::Client(req) = self {
+            Some(req)
+        } else {
+            None
+        }
+    }
+}
+
 enum AttachHolder {
-    Open(u64),
-    Reload(Option<u64>),
+    Open(ClientRequest),
+    PendingOpen(ClientRequest),
+    Headless,
+    Replace {
+        carried: Box<SessionClients>,
+        keeper: ReplaceKeeper,
+        close_gen: u64,
+    },
+}
+
+enum CloseClientStep<'a> {
+    Wait(oneshot::Receiver<()>),
+    Close(PathReservation<'a>, Arc<Live>),
+    Sync(Arc<Live>),
+    Done,
+}
+
+enum AttachOutcome {
+    Attached,
+    Disconnected,
+    Ended,
+    RuntimeDied,
 }
 
 enum ForkTarget {
     Client {
-        client_id: u64,
+        req: ClientRequest,
         item_id: String,
     },
     #[cfg(feature = "workspace")]
@@ -264,12 +637,21 @@ enum ForkTarget {
 struct RuntimeReload {
     epoch: SessionEpoch,
     projection: Arc<Mutex<Projection>>,
-    initiator: Option<u64>,
+    carried: SessionClients,
+    keeper: ReplaceKeeper,
+    close_gen: u64,
 }
 
 struct DetachedSessions {
-    to_shutdown: Vec<Arc<Live>>,
+    to_shutdown: Vec<(Arc<Live>, OwnedPathReservation)>,
+    deferred_close: Vec<(ThreadId, Arc<Live>, oneshot::Receiver<()>)>,
     to_sync: Vec<(ThreadId, Arc<Live>)>,
+}
+
+enum IdlePendingAction {
+    None,
+    CloseNow(Arc<Live>, OwnedPathReservation),
+    WaitReleased(oneshot::Receiver<()>),
 }
 
 struct RpcInFlightGuard {
@@ -301,6 +683,7 @@ struct Live {
     /// The epoch of the latest `ThreadStarted`.
     started: watch::Receiver<Option<SessionEpoch>>,
     pump: Mutex<Option<JoinHandle<()>>>,
+    pump_exit: Mutex<Option<PumpExit>>,
     /// The configuration changed since the session started.
     stale: AtomicBool,
     clients: Mutex<SessionClients>,
@@ -319,14 +702,22 @@ impl Live {
         !self.shutdown.is_cancelled() && lock(&self.clients).holders.contains(&client_id)
     }
 
-    fn clients_for_reload(&self, initiator: Option<u64>) -> Result<SessionClients, rpc::Error> {
+    fn clients_for_reload(
+        &self,
+        initiator: Option<ClientRequest>,
+    ) -> Result<SessionClients, rpc::Error> {
         let clients = lock(&self.clients);
         // Reload and runtime switches reattach their initiator by thread ID.
-        if self.visuals.is_some() && initiator.is_some_and(|id| !clients.holders.contains(&id)) {
+        if self.visuals.is_some()
+            && initiator.is_some_and(|req| !clients.committed_holders.contains_key(&req.client_id))
+        {
             return Err(invalid("session is not open on this connection"));
         }
         Ok(SessionClients {
-            holders: clients.holders.clone(),
+            holders: clients.committed_holders.keys().copied().collect(),
+            committed_holders: clients.committed_holders.clone(),
+            pending_opens: HashMap::new(),
+            close_seqs: clients.close_seqs.clone(),
             input_blockers: clients.input_blockers.clone(),
             input_seqs: clients.input_seqs.clone(),
             effective_input_blocked: false,
@@ -420,6 +811,7 @@ impl Live {
             applied: Arc::new(Notify::new()),
             started,
             pump: Mutex::new(None),
+            pump_exit: Mutex::new(None),
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
@@ -471,6 +863,7 @@ struct Server {
     runtime_models: runtime_models::RuntimeModelCache,
     client_limits: ClientLimits,
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
+    client_closes: Mutex<ClientCloseRegistry>,
     next_client: AtomicU64,
     sessions: Arc<Mutex<HashMap<ThreadId, Arc<Live>>>>,
     opening: Mutex<HashMap<PathBuf, Vec<OpenWaiter>>>,
@@ -1176,6 +1569,7 @@ impl Server {
                 rt,
                 client_limits,
                 clients,
+                client_closes: Mutex::default(),
                 next_client: AtomicU64::new(1),
                 sessions,
                 opening: Mutex::default(),
@@ -1280,16 +1674,28 @@ impl Server {
             return;
         }
         drop(removed);
+        lock(&self.client_closes).remove_client(id);
         lock(&self.cancels).remove_client(id);
         #[cfg(feature = "workspace")]
         self.workspace.remove_client(id);
         let DetachedSessions {
             to_shutdown,
+            deferred_close,
             to_sync,
         } = self.detach_client_sessions(id);
         if let Some(rt) = self.runtime_handle() {
-            for live in to_shutdown {
-                rt.spawn(shutdown_live(live));
+            for (live, reservation) in to_shutdown {
+                rt.spawn(async move {
+                    shutdown_live(live).await;
+                    drop(reservation);
+                });
+            }
+            for (thread, live, rx) in deferred_close {
+                let server = self.clone();
+                rt.spawn(async move {
+                    let _ = rx.await;
+                    server.close_deferred_detached(thread, live).await;
+                });
             }
             for (thread, live) in to_sync {
                 let server = self.clone();
@@ -1301,7 +1707,8 @@ impl Server {
         self.touch();
     }
 
-    fn detach_client_sessions(&self, id: u64) -> DetachedSessions {
+    fn detach_client_sessions(self: &Arc<Self>, id: u64) -> DetachedSessions {
+        let mut opening = lock(&self.opening);
         let mut sessions = lock(&self.sessions);
         let mut close_threads = Vec::new();
         let mut to_sync = Vec::new();
@@ -1309,23 +1716,78 @@ impl Server {
             let busy = is_session_busy_or_waiting(live);
             let (should_close, needs_sync) = lock(&live.clients).detach_disconnected(id, busy);
             if should_close {
-                close_threads.push(thread.clone());
+                close_threads.push((thread.clone(), live.clone()));
             } else if needs_sync {
                 to_sync.push((thread.clone(), live.clone()));
             }
         }
         let mut to_shutdown = Vec::with_capacity(close_threads.len());
-        for thread in close_threads {
-            if let Some(live) = sessions.remove(&thread) {
-                live.revoke_bot_credential();
-                live.shutdown.cancel();
-                live.applied.notify_waiters();
-                to_shutdown.push(live);
+        let mut deferred_close = Vec::new();
+        for (thread, live) in close_threads {
+            let path = live.path.clone();
+            if let Some(waiters) = opening.get_mut(&path) {
+                let (tx, rx) = oneshot::channel();
+                waiters.push(OpenWaiter::Released(tx));
+                deferred_close.push((thread, live, rx));
+            } else if let Some(removed) = sessions.remove(&thread) {
+                opening.insert(path.clone(), Vec::new());
+                removed.revoke_bot_credential();
+                removed.shutdown.cancel();
+                removed.applied.notify_waiters();
+                to_shutdown.push((removed, OwnedPathReservation::new(self.clone(), path)));
             }
         }
         DetachedSessions {
             to_shutdown,
+            deferred_close,
             to_sync,
+        }
+    }
+
+    fn try_take_deferred_detached(
+        &self,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+    ) -> Result<Option<(PathReservation<'_>, Arc<Live>)>, oneshot::Receiver<()>> {
+        let mut opening = lock(&self.opening);
+        let mut sessions = lock(&self.sessions);
+        let still_idle_pending = sessions
+            .get(thread)
+            .is_some_and(|cur| Arc::ptr_eq(cur, live))
+            && !live.shutdown.is_cancelled()
+            && !is_session_busy_or_waiting(live)
+            && {
+                let clients = lock(&live.clients);
+                clients.has_no_holders() && clients.close_pending
+            };
+        if !still_idle_pending {
+            return Ok(None);
+        }
+        let path = live.path.clone();
+        if let Some(waiters) = opening.get_mut(&path) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(OpenWaiter::Released(tx));
+            return Err(rx);
+        }
+        let Some(removed) = sessions.remove(thread) else {
+            return Ok(None);
+        };
+        opening.insert(path.clone(), Vec::new());
+        Ok(Some((PathReservation::new(self, path), removed)))
+    }
+
+    async fn close_deferred_detached(&self, thread: ThreadId, live: Arc<Live>) {
+        loop {
+            match self.try_take_deferred_detached(&thread, &live) {
+                Err(rx) => {
+                    let _ = rx.await;
+                }
+                Ok(Some((_reservation, removed))) => {
+                    shutdown_live(removed).await;
+                    return;
+                }
+                Ok(None) => return,
+            }
         }
     }
 
@@ -1419,16 +1881,41 @@ impl Server {
                 let _ = handle.await;
             }
         }
-        let open: Vec<_> = lock(&self.sessions).keys().cloned().collect();
-        for thread in open {
-            self.force_close(&thread).await;
+        loop {
+            let open: Vec<_> = lock(&self.sessions).keys().cloned().collect();
+            if open.is_empty() {
+                break;
+            }
+            for thread in open {
+                self.force_close(&thread).await;
+            }
         }
+        self.drain_opening_reservations().await;
         self.bot_sessions.shutdown();
         self.task_sessions.shutdown();
         self.builtin_mcp.shutdown();
         self.drain_title_tasks().await;
         #[cfg(feature = "workspace")]
         self.workspace.close();
+    }
+
+    async fn drain_opening_reservations(&self) {
+        loop {
+            let waiter = {
+                let mut opening = lock(&self.opening);
+                opening.values_mut().next().map(|waiters| {
+                    let (tx, rx) = oneshot::channel();
+                    waiters.push(OpenWaiter::Released(tx));
+                    rx
+                })
+            };
+            match waiter {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => return,
+            }
+        }
     }
 
     fn notify(self: &Arc<Self>, method: &str, params: impl Serialize) {
@@ -1542,7 +2029,9 @@ impl Server {
                 defer_outputs: parsed.defer_outputs,
                 defer_images: parsed.defer_images,
             };
-            let opened = self.open_session_snapshot(client_id, parsed).await;
+            let opened = self
+                .open_session_snapshot_seq(client_id, inbound_seq, parsed)
+                .await;
             self.respond_opened_snapshot(client_id, out, id, opened, resume, options)
                 .await;
             return;
@@ -1551,7 +2040,9 @@ impl Server {
             method,
             "session/fork" | "session/reload" | "session/snapshot"
         ) {
-            let (opened, options) = self.open_snapshot(client_id, method, params).await;
+            let (opened, options) = self
+                .open_snapshot(client_id, inbound_seq, method, params)
+                .await;
             self.respond_opened_snapshot(client_id, out, id, opened, None, options)
                 .await;
             return;
@@ -1630,12 +2121,27 @@ impl Server {
         }
         let mut clients = lock(&live.clients);
         clients.holders.insert(client_id);
+        clients.committed_holders.entry(client_id).or_insert(0);
         clients.close_pending = false;
     }
 
+    #[cfg(test)]
     async fn open_session_snapshot(
         self: &Arc<Self>,
         client_id: u64,
+        params: SessionOpenParams,
+    ) -> Result<(Arc<Live>, bool), rpc::Error> {
+        let inbound_seq = lock(&self.clients)
+            .get(&client_id)
+            .map_or(0, ClientOut::next_inbound_seq);
+        self.open_session_snapshot_seq(client_id, inbound_seq, params)
+            .await
+    }
+
+    async fn open_session_snapshot_seq(
+        self: &Arc<Self>,
+        client_id: u64,
+        inbound_seq: u64,
         params: SessionOpenParams,
     ) -> Result<(Arc<Live>, bool), rpc::Error> {
         let config = SessionConfigParams {
@@ -1644,8 +2150,12 @@ impl Server {
             runtime_options: params.runtime_options,
             mode: params.mode,
         };
+        let req = ClientRequest {
+            client_id,
+            seq: inbound_seq,
+        };
         let lease = match (params.path, params.cwd) {
-            (Some(path), None) => self.open_existing(client_id, path.into(), config).await?,
+            (Some(path), None) => self.open_existing(req, path.into(), config).await?,
             (None, Some(cwd)) => {
                 let (thread, live) = self
                     .start_new(
@@ -1653,15 +2163,17 @@ impl Server {
                         cwd.into(),
                         config,
                         params.inline_visuals,
-                        AttachHolder::Open(client_id),
+                        AttachHolder::Open(req),
                     )
                     .await?;
                 HolderLease {
                     thread,
                     live,
-                    inserted: true,
+                    client_id,
+                    open_seq: inbound_seq,
                     prev_close_pending: false,
                     started_here: true,
+                    pending: false,
                 }
             }
             _ => return Err(invalid("give exactly one of path and cwd")),
@@ -1673,6 +2185,7 @@ impl Server {
     async fn open_snapshot(
         self: &Arc<Self>,
         client_id: u64,
+        inbound_seq: u64,
         method: &str,
         params: Value,
     ) -> (
@@ -1690,14 +2203,21 @@ impl Server {
                     defer_images: p.defer_images,
                 };
                 let live = if method == "session/reload" {
-                    self.reload_for(&p.thread_id, Some(client_id)).await
+                    self.reload_for(
+                        &p.thread_id,
+                        Some(ClientRequest {
+                            client_id,
+                            seq: inbound_seq,
+                        }),
+                    )
+                    .await
                 } else {
                     self.live(&p.thread_id)
                 };
                 (live.map(|live| (live, false)), opts)
             }
             _ => {
-                let opened = match self.fork(client_id, params).await {
+                let opened = match self.fork(client_id, inbound_seq, params).await {
                     Ok(lease) => self
                         .finalize_holder_lease(client_id, lease)
                         .await
@@ -1728,8 +2248,8 @@ impl Server {
                     .await
                     .and_then(value)
             }
-            "session/branch" => self.branch(client_id, params).await,
-            "session/rewind" => self.session_rewind(client_id, params).await,
+            "session/branch" => self.branch(client_id, inbound_seq, params).await,
+            "session/rewind" => self.session_rewind(client_id, inbound_seq, params).await,
             "session/visual_read" => visuals::read(self, client_id, parse(params)?).await,
             "session/read_tool_output" => {
                 let p: ReadToolOutputParams = parse(params)?;
@@ -2052,7 +2572,7 @@ impl Server {
     fn acquire_existing_by_path(
         &self,
         path: &Path,
-        client_id: u64,
+        req: ClientRequest,
     ) -> Result<Option<HolderLease>, rpc::Error> {
         let sessions = lock(&self.sessions);
         let Some((thread, live)) = sessions
@@ -2063,27 +2583,31 @@ impl Server {
             return Ok(None);
         };
         let connected = lock(&self.clients);
-        if !connected.contains_key(&client_id) {
+        if !connected.contains_key(&req.client_id) {
             return Err(internal("client disconnected"));
         }
-        let mut clients = lock(&live.clients);
-        let inserted = clients.holders.insert(client_id);
-        let prev_close_pending = clients.close_pending;
-        clients.close_pending = false;
-        drop(clients);
+        if lock(&self.client_closes).is_closed_at_or_after(req.client_id, &thread, req.seq) {
+            return Err(internal("session ended"));
+        }
+        let Some(prev_close_pending) = lock(&live.clients).begin_open(req.client_id, req.seq)
+        else {
+            return Err(internal("session ended"));
+        };
         Ok(Some(HolderLease {
             thread,
             live,
-            inserted,
+            client_id: req.client_id,
+            open_seq: req.seq,
             prev_close_pending,
             started_here: false,
+            pending: true,
         }))
     }
 
     async fn finalize_holder_lease(
         self: &Arc<Self>,
         client_id: u64,
-        lease: HolderLease,
+        mut lease: HolderLease,
     ) -> Result<Arc<Live>, rpc::Error> {
         let state = {
             let sessions = lock(&self.sessions);
@@ -2092,21 +2616,42 @@ impl Server {
                     .get(&lease.thread)
                     .is_some_and(|cur| Arc::ptr_eq(cur, &lease.live));
             if !active {
+                if lease.pending {
+                    lock(&lease.live.clients).end_open(client_id, lease.open_seq);
+                    lease.pending = false;
+                }
                 Err(internal("session ended"))
             } else {
                 let connected = lock(&self.clients);
                 if !connected.contains_key(&client_id) {
                     Ok(false)
+                } else if lock(&self.client_closes).is_closed_at_or_after(
+                    client_id,
+                    &lease.thread,
+                    lease.open_seq,
+                ) {
+                    if lease.pending {
+                        lock(&lease.live.clients).end_open(client_id, lease.open_seq);
+                        lease.pending = false;
+                    }
+                    Err(internal("session ended"))
                 } else {
-                    let mut clients = lock(&lease.live.clients);
-                    clients.holders.insert(client_id);
-                    clients.close_pending = false;
-                    Ok(true)
+                    let committed = if lease.pending {
+                        lock(&lease.live.clients).commit_pending_open(client_id, lease.open_seq)
+                    } else {
+                        lock(&lease.live.clients).commit_open(client_id, lease.open_seq)
+                    };
+                    lease.pending = false;
+                    if committed {
+                        Ok(true)
+                    } else {
+                        Err(internal("session ended"))
+                    }
                 }
             }
         };
         match state {
-            Ok(true) => Ok(lease.live),
+            Ok(true) => Ok(lease.live.clone()),
             Ok(false) => {
                 self.rollback_holder_lease(client_id, lease).await;
                 Err(internal("client disconnected"))
@@ -2115,42 +2660,74 @@ impl Server {
         }
     }
 
-    async fn rollback_holder_lease(self: &Arc<Self>, client_id: u64, lease: HolderLease) {
+    async fn rollback_holder_lease(self: &Arc<Self>, client_id: u64, mut lease: HolderLease) {
         let notify_bg = lease.prev_close_pending && !lease.started_here;
-        let closing = self.detach_failed_lease(client_id, &lease);
-        if let Some(live) = closing {
-            if let Some(waiter) = &live.end_snapshots {
-                waiter.wait().await;
-            }
-            shutdown_live(live).await;
-            if notify_bg {
-                self.notify_background_closed(lease.thread);
+        loop {
+            let step = self.try_detach_failed_lease(client_id, &mut lease);
+            match step {
+                Err(rx) => {
+                    let _ = rx.await;
+                }
+                Ok(Some((_reservation, live))) => {
+                    if let Some(waiter) = &live.end_snapshots {
+                        waiter.wait().await;
+                    }
+                    shutdown_live(live).await;
+                    if notify_bg {
+                        self.notify_background_closed(lease.thread.clone());
+                    }
+                    return;
+                }
+                Ok(None) => return,
             }
         }
     }
 
-    fn detach_failed_lease(&self, client_id: u64, lease: &HolderLease) -> Option<Arc<Live>> {
+    fn detach_failed_lease_clients(client_id: u64, lease: &mut HolderLease) -> bool {
+        let busy = is_session_busy_or_waiting(&lease.live);
+        let mut clients = lock(&lease.live.clients);
+        if lease.pending {
+            clients.end_open(client_id, lease.open_seq);
+            lease.pending = false;
+        }
+        if (lease.prev_close_pending || lease.started_here) && clients.committed_holders.is_empty()
+        {
+            clients.close_pending = true;
+        }
+        clients.has_no_holders() && (lease.started_here || (clients.close_pending && !busy))
+    }
+
+    fn try_detach_failed_lease(
+        &self,
+        client_id: u64,
+        lease: &mut HolderLease,
+    ) -> Result<Option<(PathReservation<'_>, Arc<Live>)>, oneshot::Receiver<()>> {
+        let mut opening = lock(&self.opening);
         let mut sessions = lock(&self.sessions);
         let active = sessions
             .get(&lease.thread)
             .is_some_and(|cur| Arc::ptr_eq(cur, &lease.live));
         if !active {
-            return None;
+            if lease.pending {
+                lock(&lease.live.clients).end_open(client_id, lease.open_seq);
+                lease.pending = false;
+            }
+            return Ok(None);
         }
-        let busy = is_session_busy_or_waiting(&lease.live);
-        let mut clients = lock(&lease.live.clients);
-        if lease.inserted {
-            clients.holders.remove(&client_id);
+        let path = lease.live.path.clone();
+        if let Some(waiters) = opening.get_mut(&path) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(OpenWaiter::Released(tx));
+            return Err(rx);
         }
-        if lease.prev_close_pending && clients.holders.is_empty() {
-            clients.close_pending = true;
+        if !Self::detach_failed_lease_clients(client_id, lease) {
+            return Ok(None);
         }
-        let should_close =
-            clients.holders.is_empty() && (lease.started_here || (clients.close_pending && !busy));
-        drop(clients);
-        should_close
-            .then(|| sessions.remove(&lease.thread))
-            .flatten()
+        let Some(live) = sessions.remove(&lease.thread) else {
+            return Ok(None);
+        };
+        opening.insert(path.clone(), Vec::new());
+        Ok(Some((PathReservation::new(self, path), live)))
     }
 
     fn session_worktree_info(&self, cwd: &Path) -> Option<SessionWorktree> {
@@ -2308,7 +2885,8 @@ impl Server {
                     holder,
                 )
                 .await
-                .map(|(thread, live, _)| (thread, live)),
+                .map(|(thread, live, _)| (thread, live))
+                .map_err(StartError::into_rpc),
             None => {
                 validate_option_capabilities(
                     tiechui_protocol::DEFAULT_RUNTIME,
@@ -2328,22 +2906,32 @@ impl Server {
                     holder,
                 )
                 .await
+                .map_err(StartError::into_rpc)
             }
         }
     }
 
+    #[cfg(feature = "workspace")]
     pub(super) async fn close_if_unheld_idle(self: &Arc<Self>, thread: &ThreadId) {
         let closing = {
+            let mut opening = lock(&self.opening);
             let mut sessions = lock(&self.sessions);
             let Some(live) = sessions.get(thread).cloned() else {
                 return;
             };
-            if is_session_busy_or_waiting(&live) || !lock(&live.clients).holders.is_empty() {
+            if opening.contains_key(&live.path)
+                || is_session_busy_or_waiting(&live)
+                || !lock(&live.clients).has_no_holders()
+            {
                 return;
             }
-            sessions.remove(thread)
+            let path = live.path.clone();
+            sessions.remove(thread).map(|removed| {
+                opening.insert(path.clone(), Vec::new());
+                (PathReservation::new(self, path), removed)
+            })
         };
-        if let Some(live) = closing {
+        if let Some((_reservation, live)) = closing {
             if let Some(waiter) = &live.end_snapshots {
                 waiter.wait().await;
             }
@@ -2356,19 +2944,32 @@ impl Server {
         self: &Arc<Self>,
         path: PathBuf,
     ) -> Result<Arc<Live>, rpc::Error> {
-        if let Some((_, live)) = self.by_path(&path) {
-            return Ok(live);
-        }
-        let (_, live) = self
+        let path = canonical_session_path(&path);
+        let reservation = match self
+            .join_or_reserve_open(
+                &path,
+                || Ok(self.by_path(&path).map(|(_, live)| live)),
+                OpenWaiter::Group,
+            )
+            .await?
+        {
+            PathSlot::Existing(live) => return Ok(live),
+            PathSlot::Reserved(reservation) => reservation,
+        };
+        let started = self
             .start(
                 Options::default(),
                 Open::Path(path),
                 SessionEpoch(0),
                 None,
-                AttachHolder::Reload(None),
+                AttachHolder::Headless,
             )
-            .await?;
-        Ok(live)
+            .await;
+        match &started {
+            Ok((_, live)) => reservation.finish(PathOutcome::Opened(live)),
+            Err(error) => reservation.finish(PathOutcome::Failed(error)),
+        }
+        started.map(|(_, live)| live).map_err(StartError::into_rpc)
     }
 
     #[cfg(feature = "workspace")]
@@ -2378,6 +2979,7 @@ impl Server {
         seat: &bot_groups::SeatProfile,
         shutdown: &CancellationToken,
     ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+        let path = canonical_session_path(&path);
         if let Some((_, existing)) = self.by_path(&path) {
             wait_live_not_busy(&existing, shutdown).await;
             if shutdown.is_cancelled() {
@@ -2408,20 +3010,26 @@ impl Server {
             runtime_options: seat.runtime_options.clone(),
             mode: reload_mode,
         };
-        let existing = self
+        let (thread, live, handoff) = match self
             .join_or_reserve_open(
                 &path,
                 || Ok(self.by_path(&path).map(|(_, live)| live)),
                 OpenWaiter::Group,
             )
-            .await?;
-        let (thread, live, handoff) = if let Some(live) = existing {
-            self.reopen_group_session(live, &seat.runtime, &config)
-                .await?
-        } else {
-            let opened = self.start_group_session(&path, seat, stored, &config).await;
-            self.finish_open(&path, opened.as_ref().map(|(_, live, _)| live));
-            opened?
+            .await?
+        {
+            PathSlot::Existing(live) => {
+                self.reopen_group_session(live, &seat.runtime, &config)
+                    .await?
+            }
+            PathSlot::Reserved(reservation) => {
+                let opened = self.start_group_session(&path, seat, stored, &config).await;
+                match &opened {
+                    Ok((_, live, _)) => reservation.finish(PathOutcome::Opened(live)),
+                    Err(error) => reservation.finish(PathOutcome::Failed(error)),
+                }
+                opened.map_err(StartError::into_rpc)?
+            }
         };
         self.apply_group_overrides(&live, config).await?;
         Ok((thread, live, handoff))
@@ -2443,7 +3051,13 @@ impl Server {
                 mode: None,
             };
             let (_, handoff) = self
-                .switch_runtime(None, &thread, runtime.to_owned(), switch)
+                .switch_runtime(
+                    None,
+                    ReplaceKeeper::Group,
+                    &thread,
+                    runtime.to_owned(),
+                    switch,
+                )
                 .await?;
             (self.live(&thread)?, handoff)
         } else {
@@ -2466,7 +3080,10 @@ impl Server {
         seat: &bot_groups::SeatProfile,
         stored: StoredGroupSession,
         config: &SessionConfigParams,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
+        if self.shutdown.is_cancelled() {
+            return Err(StartError::SessionEnded);
+        }
         if stored.runtime != seat.runtime {
             let _guard = self.reloading.lock().await;
             self.require_handoff(&stored.runtime)?;
@@ -2501,7 +3118,7 @@ impl Server {
                 Open::Path(path.to_path_buf()),
                 SessionEpoch(0),
                 None,
-                AttachHolder::Reload(None),
+                AttachHolder::Headless,
             )
             .await?;
         Ok((thread, live, None))
@@ -2544,43 +3161,141 @@ impl Server {
         .await
     }
 
-    async fn join_or_reserve_open<T>(
+    fn try_take_for_replace(
         &self,
-        path: &Path,
-        existing: impl FnOnce() -> Result<Option<T>, rpc::Error>,
-        waiter: impl FnOnce(oneshot::Sender<Result<T, rpc::Error>>) -> OpenWaiter,
-    ) -> Result<Option<T>, rpc::Error> {
-        let receiver = {
-            let mut opening = lock(&self.opening);
-            if let Some(waiters) = opening.get_mut(path) {
-                let (ready, receiver) = oneshot::channel();
-                waiters.push(waiter(ready));
-                receiver
-            } else {
-                let live = existing()?;
-                if live.is_none() {
-                    opening.insert(path.to_owned(), Vec::new());
-                }
-                return Ok(live);
-            }
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        initiator: Option<ClientRequest>,
+    ) -> Result<ReplaceTake<'_>, rpc::Error> {
+        let mut opening = lock(&self.opening);
+        let mut sessions = lock(&self.sessions);
+        let Some(cur) = sessions.get(thread) else {
+            return Err(invalid("session is not open"));
         };
-        receiver.await.map_err(internal)?.map(Some)
+        if !Arc::ptr_eq(cur, live) || live.shutdown.is_cancelled() {
+            return Ok(ReplaceTake::Retry);
+        }
+        let path = live.path.clone();
+        if let Some(waiters) = opening.get_mut(&path) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(OpenWaiter::Released(tx));
+            return Ok(ReplaceTake::Wait(rx));
+        }
+        let carried = live.clients_for_reload(initiator)?;
+        let close_gen = lock(&self.client_closes).thread_gen(thread);
+        sessions.remove(thread);
+        opening.insert(path.clone(), Vec::new());
+        Ok(ReplaceTake::Taken(
+            Box::new(carried),
+            close_gen,
+            PathReservation::new(self, path),
+        ))
     }
 
-    fn finish_open(&self, path: &Path, opened: Result<&Arc<Live>, &rpc::Error>) {
-        let waiters = lock(&self.opening).remove(path).unwrap_or_default();
+    async fn join_or_reserve_open<'a, T>(
+        &'a self,
+        path: &Path,
+        mut existing: impl FnMut() -> Result<Option<T>, rpc::Error>,
+        mut waiter: impl FnMut(oneshot::Sender<Result<OpenWaitResult<T>, rpc::Error>>) -> OpenWaiter,
+    ) -> Result<PathSlot<'a, T>, rpc::Error> {
+        loop {
+            let receiver = {
+                let mut opening = lock(&self.opening);
+                if self.shutdown.is_cancelled() {
+                    return Err(internal("session ended"));
+                }
+                if let Some(live) = existing()? {
+                    return Ok(PathSlot::Existing(live));
+                }
+                if let Some(waiters) = opening.get_mut(path) {
+                    let (ready, receiver) = oneshot::channel();
+                    waiters.push(waiter(ready));
+                    receiver
+                } else {
+                    opening.insert(path.to_owned(), Vec::new());
+                    return Ok(PathSlot::Reserved(PathReservation::new(
+                        self,
+                        path.to_owned(),
+                    )));
+                }
+            };
+            let next = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return Err(internal("session ended")),
+                res = receiver => res,
+            };
+            match next {
+                Ok(Ok(OpenWaitResult::Joined(value))) => return Ok(PathSlot::Existing(value)),
+                Ok(Ok(OpenWaitResult::Retry)) | Err(_) => continue,
+                Ok(Err(error)) => return Err(error),
+            }
+        }
+    }
+
+    fn finish_open(&self, path: &Path, outcome: PathOutcome<'_>) {
+        let mut opening = lock(&self.opening);
+        let Some(waiters) = opening.remove(path) else {
+            return;
+        };
+        match outcome {
+            PathOutcome::Opened(live) => {
+                self.attach_open_waiters(waiters, live);
+            }
+            PathOutcome::Failed(error) => {
+                drop(opening);
+                wake_closed_or_failed_waiters(waiters, Some(error));
+            }
+            PathOutcome::Closed => {
+                drop(opening);
+                wake_closed_or_failed_waiters(waiters, None);
+            }
+        }
+    }
+
+    fn attach_client_waiter(
+        &self,
+        live: &Live,
+        req: ClientRequest,
+        ready: oneshot::Sender<Result<OpenWaitResult<HolderLease>, rpc::Error>>,
+    ) {
+        if ready.is_closed() {
+            return;
+        }
+        let reply = match self.acquire_existing_by_path(&live.path, req) {
+            Ok(Some(lease)) => Ok(OpenWaitResult::Joined(lease)),
+            Ok(None) => Ok(OpenWaitResult::Retry),
+            Err(err) => Err(err),
+        };
+        let _ = ready.send(reply);
+    }
+
+    fn attach_open_waiters(&self, waiters: Vec<OpenWaiter>, live: &Arc<Live>) {
         for waiter in waiters {
             match waiter {
-                OpenWaiter::Client { client_id, ready } => {
-                    let lease = opened.map_err(Clone::clone).and_then(|live| {
-                        self.acquire_existing_by_path(&live.path, client_id)?
-                            .ok_or_else(|| internal("session ended"))
-                    });
-                    let _ = ready.send(lease);
+                OpenWaiter::Client {
+                    client_id,
+                    open_seq,
+                    ready,
+                } => {
+                    self.attach_client_waiter(
+                        live,
+                        ClientRequest {
+                            client_id,
+                            seq: open_seq,
+                        },
+                        ready,
+                    );
                 }
-                #[cfg(feature = "workspace")]
                 OpenWaiter::Group(ready) => {
-                    let _ = ready.send(opened.cloned().map_err(Clone::clone));
+                    let reply = self
+                        .by_path(&live.path)
+                        .map_or(OpenWaitResult::Retry, |(_, cur)| {
+                            OpenWaitResult::Joined(cur)
+                        });
+                    let _ = ready.send(Ok(reply));
+                }
+                OpenWaiter::Released(ready) => {
+                    let _ = ready.send(());
                 }
             }
         }
@@ -2588,52 +3303,61 @@ impl Server {
 
     async fn acquire_open_lease(
         self: &Arc<Self>,
-        client_id: u64,
+        req: ClientRequest,
         path: PathBuf,
         mode: Option<String>,
     ) -> Result<HolderLease, rpc::Error> {
-        if let Some(lease) = self
+        let reservation = match self
             .join_or_reserve_open(
                 &path,
-                || self.acquire_existing_by_path(&path, client_id),
-                |ready| OpenWaiter::Client { client_id, ready },
+                || self.acquire_existing_by_path(&path, req),
+                |ready| OpenWaiter::Client {
+                    client_id: req.client_id,
+                    open_seq: req.seq,
+                    ready,
+                },
             )
             .await?
         {
-            return Ok(lease);
-        }
+            PathSlot::Existing(lease) => return Ok(lease),
+            PathSlot::Reserved(reservation) => reservation,
+        };
         let started = self
             .start(
                 Options {
                     mode,
                     ..Default::default()
                 },
-                Open::Path(path.clone()),
+                Open::Path(path),
                 SessionEpoch(0),
                 None,
-                AttachHolder::Reload(Some(client_id)),
+                AttachHolder::PendingOpen(req),
             )
             .await;
-        self.finish_open(&path, started.as_ref().map(|(_, live)| live));
-        let (thread, live) = started?;
+        match &started {
+            Ok((_, live)) => reservation.finish(PathOutcome::Opened(live)),
+            Err(error) => reservation.finish(PathOutcome::Failed(error)),
+        }
+        let (thread, live) = started.map_err(StartError::into_rpc)?;
         Ok(HolderLease {
             thread,
             live,
-            inserted: true,
+            client_id: req.client_id,
+            open_seq: req.seq,
             prev_close_pending: false,
             started_here: true,
+            pending: true,
         })
     }
 
     async fn open_existing(
         self: &Arc<Self>,
-        client_id: u64,
+        req: ClientRequest,
         path: PathBuf,
         config: SessionConfigParams,
     ) -> Result<HolderLease, rpc::Error> {
-        let lease = self
-            .acquire_open_lease(client_id, path, config.mode)
-            .await?;
+        let path = canonical_session_path(&path);
+        let lease = self.acquire_open_lease(req, path, config.mode).await?;
         // A resumed session keeps its own model unless the client asks otherwise.
         if let Err(error) = self
             .apply_reopen_overrides(
@@ -2645,7 +3369,7 @@ impl Server {
             )
             .await
         {
-            self.rollback_holder_lease(client_id, lease).await;
+            self.rollback_holder_lease(req.client_id, lease).await;
             return Err(error);
         }
         Ok(lease)
@@ -2724,46 +3448,58 @@ impl Server {
         epoch: SessionEpoch,
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>), StartError> {
+        if self.shutdown.is_cancelled() {
+            return Err(StartError::SessionEnded);
+        }
         let _opening_guard = match &open {
             Open::Path(path) => Some(self.retention_coordinator.begin_open(path.clone())),
             _ => None,
         };
-        if let Open::Path(path) = &open
-            && let Some(runtime) = stored_external_runtime(path).await?
-        {
-            let params = SessionConfigParams {
-                mode: options.mode,
-                ..Default::default()
+        if let Open::Path(path) = &open {
+            let external_rt = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
+                res = stored_external_runtime(path) => res?,
             };
-            return self
-                .start_external(
-                    &runtime,
-                    ExternalOpen::Path(path.clone()),
-                    params,
-                    epoch,
-                    projection,
-                    holder,
-                )
-                .await
-                .map(|(thread, live, _)| (thread, live));
+            if let Some(runtime) = external_rt {
+                let params = SessionConfigParams {
+                    mode: options.mode,
+                    ..Default::default()
+                };
+                return self
+                    .start_external(
+                        &runtime,
+                        ExternalOpen::Path(path.clone()),
+                        params,
+                        epoch,
+                        projection,
+                        holder,
+                    )
+                    .await
+                    .map(|(thread, live, _)| (thread, live));
+            }
         }
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
         options.task_host = Some(crate::task_cli::TaskHostRef(self.task_sessions.clone()));
         options.runtimes = Some(crate::exec::RuntimeRegistryRef(self.runtimes.clone()));
         let shutdown = CancellationToken::new();
+        let abandoned = shutdown.clone().drop_guard();
         let mut warnings = Vec::new();
-        let prepared = prepare(
-            &options,
-            shutdown.clone(),
-            true,
-            open,
-            epoch,
-            &self.schedules,
-            &mut warnings,
-        )
-        .await;
+        let prepared = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
+            prepared = prepare(
+                &options,
+                shutdown.clone(),
+                true,
+                open,
+                epoch,
+                &self.schedules,
+                &mut warnings,
+            ) => prepared,
+        };
         for warning in warnings {
             eprintln!("{warning}");
         }
@@ -2777,7 +3513,7 @@ impl Server {
             mcp_hot,
             subagents,
             ..
-        } = prepared.map_err(|(_, message)| internal(message))?;
+        } = prepared.map_err(|(_, message)| StartError::Rpc(internal(message)))?;
         let session = Attached {
             handle,
             visuals,
@@ -2796,8 +3532,11 @@ impl Server {
             mcp_hot,
             subagents,
         };
-        self.attach(session, shutdown, epoch, projection, holder)
-            .await
+        let started = self
+            .attach(session, shutdown, epoch, projection, holder)
+            .await?;
+        abandoned.disarm();
+        Ok(started)
     }
 
     fn configure_external_bot_env(
@@ -2869,7 +3608,10 @@ impl Server {
         epoch: SessionEpoch,
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
+        if self.shutdown.is_cancelled() {
+            return Err(StartError::SessionEnded);
+        }
         let _opening_guard = match &open {
             ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
                 Some(self.retention_coordinator.begin_open(path.clone()))
@@ -2888,8 +3630,11 @@ impl Server {
             params.thinking,
             params.runtime_options.as_ref(),
         )?;
-        let backend = driver.backend(self.runtimes.launch()).map_err(internal)?;
+        let backend = driver
+            .backend(self.runtimes.launch())
+            .map_err(|e| StartError::Rpc(internal(e)))?;
         let shutdown = CancellationToken::new();
+        let abandoned = shutdown.clone().drop_guard();
         let mut config = SessionConfig::new(self.home.clone(), open);
         if runtime == "claude" {
             let mcp = self.builtin_mcp.clone();
@@ -2912,10 +3657,17 @@ impl Server {
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime);
-        let opened =
-            tiechui_runtime::open_session(runtime, capabilities, backend, config, shutdown.clone())
-                .await
-                .map_err(internal)?;
+        let opened = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
+            opened = tiechui_runtime::open_session(
+                runtime,
+                capabilities,
+                backend,
+                config,
+                shutdown.clone(),
+            ) => opened.map_err(|e| StartError::Rpc(internal(e)))?,
+        };
         let session = Attached {
             handle: opened.handle,
             visuals: opened.visuals,
@@ -2937,7 +3689,73 @@ impl Server {
         let (thread, live) = self
             .attach(session, shutdown, epoch, projection, holder)
             .await?;
+        abandoned.disarm();
         Ok((thread, live, opened.initial_handoff))
+    }
+
+    fn attach_replace_clients(
+        &self,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+        carried: SessionClients,
+        keeper: ReplaceKeeper,
+        close_gen: u64,
+    ) -> AttachOutcome {
+        let busy = is_session_busy_or_waiting(live);
+        let connected = lock(&self.clients);
+        let closes = lock(&self.client_closes);
+        let closed_during_replace = closes.thread_gen(thread) > close_gen;
+        let mut clients = lock(&live.clients);
+        clients.merge_connected(
+            carried,
+            &connected,
+            keeper.client(),
+            closed_during_replace,
+            |cid, seq| closes.is_closed_at_or_after(cid, thread, seq),
+        );
+        #[cfg(feature = "workspace")]
+        if matches!(keeper, ReplaceKeeper::Group) && clients.has_no_holders() {
+            clients.close_pending = false;
+        }
+        if clients.close_pending && clients.has_no_holders() && !busy {
+            AttachOutcome::Ended
+        } else {
+            AttachOutcome::Attached
+        }
+    }
+
+    fn is_live_registered(&self, thread: &ThreadId, live: &Arc<Live>) -> bool {
+        lock(&self.sessions)
+            .get(thread)
+            .is_some_and(|cur| Arc::ptr_eq(cur, live))
+            && !live.shutdown.is_cancelled()
+    }
+
+    fn attach_client_open(
+        &self,
+        thread: &ThreadId,
+        live: &Live,
+        req: ClientRequest,
+        pending: bool,
+    ) -> AttachOutcome {
+        if !lock(&self.clients).contains_key(&req.client_id) {
+            return AttachOutcome::Disconnected;
+        }
+        if lock(&self.client_closes).is_closed_at_or_after(req.client_id, thread, req.seq) {
+            return AttachOutcome::Ended;
+        }
+        let ok = if pending {
+            lock(&live.clients)
+                .begin_open(req.client_id, req.seq)
+                .is_some()
+        } else {
+            lock(&live.clients).commit_open(req.client_id, req.seq)
+        };
+        if ok {
+            AttachOutcome::Attached
+        } else {
+            AttachOutcome::Ended
+        }
     }
 
     fn register_attached_session(
@@ -2945,25 +3763,32 @@ impl Server {
         thread: &ThreadId,
         live: &Arc<Live>,
         holder: AttachHolder,
-    ) -> bool {
+    ) -> AttachOutcome {
         let mut sessions = lock(&self.sessions);
-        match holder {
-            AttachHolder::Open(client_id) => {
-                let connected = lock(&self.clients);
-                if !connected.contains_key(&client_id) {
-                    return false;
-                }
-                lock(&live.clients).holders.insert(client_id);
-            }
-            AttachHolder::Reload(Some(client_id)) => {
-                if lock(&self.clients).contains_key(&client_id) {
-                    lock(&live.clients).holders.insert(client_id);
-                }
-            }
-            AttachHolder::Reload(None) => {}
+        if self.shutdown.is_cancelled() || live.shutdown.is_cancelled() {
+            return AttachOutcome::Ended;
         }
-        sessions.insert(thread.clone(), live.clone());
-        true
+        let pump_dead = lock(&live.pump_exit).is_some()
+            || lock(&live.pump)
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished);
+        if pump_dead {
+            return AttachOutcome::RuntimeDied;
+        }
+        let outcome = match holder {
+            AttachHolder::Open(req) => self.attach_client_open(thread, live, req, false),
+            AttachHolder::PendingOpen(req) => self.attach_client_open(thread, live, req, true),
+            AttachHolder::Headless => AttachOutcome::Attached,
+            AttachHolder::Replace {
+                carried,
+                keeper,
+                close_gen,
+            } => self.attach_replace_clients(thread, live, *carried, keeper, close_gen),
+        };
+        if matches!(outcome, AttachOutcome::Attached) {
+            sessions.insert(thread.clone(), live.clone());
+        }
+        outcome
     }
 
     async fn attach(
@@ -2973,7 +3798,7 @@ impl Server {
         epoch: SessionEpoch,
         projection: Option<Arc<Mutex<Projection>>>,
         holder: AttachHolder,
-    ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>), StartError> {
         let Attached {
             handle,
             visuals,
@@ -2992,6 +3817,7 @@ impl Server {
             mcp_hot,
             subagents,
         } = session;
+        let path = canonical_session_path(&path);
         let thread = ThreadId(id);
         let projection = match projection {
             Some(existing) => {
@@ -3021,6 +3847,7 @@ impl Server {
             applied: Arc::new(Notify::new()),
             started: started.clone(),
             pump: Mutex::new(None),
+            pump_exit: Mutex::new(None),
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),
@@ -3032,12 +3859,6 @@ impl Server {
             mcp_hot,
             subagents,
         });
-        if !self.register_attached_session(&thread, &live, holder) {
-            live.revoke_bot_credential();
-            live.shutdown.cancel();
-            let _ = handle.task.await;
-            return Err(internal("client disconnected"));
-        }
         self.bot_sessions
             .register_session_context(&thread, &live.cwd);
         let pump = tokio::spawn(self.clone().pump(
@@ -3048,10 +3869,52 @@ impl Server {
             ready,
         ));
         *lock(&live.pump) = Some(pump);
-        if started.wait_for(Option::is_some).await.is_err() {
-            lock(&self.sessions).remove(&thread);
-            live.revoke_bot_credential();
-            return Err(internal("the session ended before it started"));
+        let ready_outcome = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => ReadyOutcome::ServerShutdown,
+            res = started.wait_for(Option::is_some) => match res {
+                Ok(_) => ReadyOutcome::Ready,
+                Err(_) => ReadyOutcome::EndedBeforeStart,
+            },
+        };
+        let replacing = matches!(holder, AttachHolder::Replace { .. });
+        match ready_outcome {
+            ReadyOutcome::Ready => {}
+            ReadyOutcome::ServerShutdown => {
+                shutdown_live(live).await;
+                return Err(StartError::SessionEnded);
+            }
+            ReadyOutcome::EndedBeforeStart => {
+                shutdown_live(live.clone()).await;
+                let pump_error = lock(&live.pump_exit)
+                    .as_ref()
+                    .and_then(|exit| exit.error.clone());
+                if !replacing {
+                    self.notify_session_closed_if_absent(thread, pump_error.clone());
+                }
+                return Err(StartError::EndedBeforeStart { pump_error });
+            }
+        }
+        match self.register_attached_session(&thread, &live, holder) {
+            AttachOutcome::Attached => {}
+            AttachOutcome::Disconnected => {
+                shutdown_live(live).await;
+                return Err(StartError::ClientDisconnected);
+            }
+            AttachOutcome::Ended => {
+                shutdown_live(live).await;
+                return Err(StartError::SessionEnded);
+            }
+            AttachOutcome::RuntimeDied => {
+                shutdown_live(live.clone()).await;
+                let pump_error = lock(&live.pump_exit)
+                    .as_ref()
+                    .and_then(|exit| exit.error.clone());
+                if !replacing {
+                    self.notify_session_closed_if_absent(thread, pump_error.clone());
+                }
+                return Err(StartError::DiedAfterStart { pump_error });
+            }
         }
         self.builtin_mcp.hydrate_session(&thread).await;
         Ok((thread, live))
@@ -3130,29 +3993,32 @@ impl Server {
     ) {
         live.revoke_bot_credential();
         self.bot_sessions.unregister_session_context(&thread);
-        if !live.shutdown.is_cancelled() {
-            let dropped = {
-                let mut sessions = lock(&self.sessions);
-                let same = sessions
-                    .get(&thread)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, live));
-                if same {
-                    sessions.remove(&thread);
-                    let line = notification_line(
-                        "session/closed",
-                        SessionClosed {
-                            thread_id: thread,
-                            error,
-                        },
-                    );
-                    Some(self.enqueue_broadcast(&line))
-                } else {
-                    None
-                }
+        let dropped = {
+            let mut sessions = lock(&self.sessions);
+            let same = sessions
+                .get(&thread)
+                .is_some_and(|cur| Arc::ptr_eq(cur, live));
+            let dropped = if !live.shutdown.is_cancelled() && same {
+                sessions.remove(&thread);
+                let line = notification_line(
+                    "session/closed",
+                    SessionClosed {
+                        thread_id: thread,
+                        error: error.clone(),
+                    },
+                );
+                Some(self.enqueue_broadcast(&line))
+            } else {
+                None
             };
-            if let Some(dropped) = dropped {
-                self.remove_clients(dropped);
-            }
+            *lock(&live.pump_exit) = Some(PumpExit {
+                error,
+                closed_notified: dropped.is_some(),
+            });
+            dropped
+        };
+        if let Some(dropped) = dropped {
+            self.remove_clients(dropped);
         }
         live.applied.notify_waiters();
         self.touch();
@@ -3305,72 +4171,107 @@ impl Server {
         }
     }
 
-    fn take_idle_pending_session(&self, thread: &ThreadId, live: &Arc<Live>) -> Option<Arc<Live>> {
+    fn take_idle_pending_session(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+    ) -> IdlePendingAction {
+        let mut opening = lock(&self.opening);
         let mut sessions = lock(&self.sessions);
         let same = sessions
             .get(thread)
             .is_some_and(|cur| Arc::ptr_eq(cur, live));
         if !same || live.shutdown.is_cancelled() || is_session_busy_or_waiting(live) {
-            return None;
+            return IdlePendingAction::None;
         }
         let should_close = {
             let clients = lock(&live.clients);
-            clients.holders.is_empty() && clients.close_pending
+            clients.has_no_holders() && clients.close_pending
         };
         if !should_close {
-            return None;
+            return IdlePendingAction::None;
         }
-        let removed = sessions.remove(thread)?;
+        let path = live.path.clone();
+        if let Some(waiters) = opening.get_mut(&path) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(OpenWaiter::Released(tx));
+            return IdlePendingAction::WaitReleased(rx);
+        }
+        let Some(removed) = sessions.remove(thread) else {
+            return IdlePendingAction::None;
+        };
+        opening.insert(path.clone(), Vec::new());
         if !removed.has_in_flight_end_snapshots() {
             removed.revoke_bot_credential();
             removed.shutdown.cancel();
             removed.applied.notify_waiters();
         }
-        Some(removed)
+        IdlePendingAction::CloseNow(removed, OwnedPathReservation::new(self.clone(), path))
     }
 
-    fn notify_background_closed(self: &Arc<Self>, thread_id: ThreadId) {
+    fn notify_session_closed_if_absent(
+        self: &Arc<Self>,
+        thread_id: ThreadId,
+        error: Option<String>,
+    ) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let dropped = {
             let sessions = lock(&self.sessions);
             if sessions.contains_key(&thread_id) {
                 None
             } else {
-                let line = notification_line(
-                    "session/closed",
-                    SessionClosed {
-                        thread_id,
-                        error: None,
-                    },
-                );
+                let line = notification_line("session/closed", SessionClosed { thread_id, error });
                 Some(self.enqueue_broadcast(&line))
             }
         };
         if let Some(dropped) = dropped {
             self.remove_clients(dropped);
         }
-        self.notify("sessions/changed", Value::Null);
         self.touch();
     }
 
+    fn notify_background_closed(self: &Arc<Self>, thread_id: ThreadId) {
+        self.notify_session_closed_if_absent(thread_id, None);
+        self.notify("sessions/changed", Value::Null);
+    }
+
     fn try_close_idle_pending(self: &Arc<Self>, thread: &ThreadId, live: &Arc<Live>) -> bool {
-        let Some(live) = self.take_idle_pending_session(thread, live) else {
-            return false;
-        };
-        let thread_id = thread.clone();
-        if let Some(rt) = self.runtime_handle() {
-            let server = self.clone();
-            rt.spawn(async move {
-                live.wait_for_end_snapshots().await;
-                shutdown_live(live).await;
-                server.notify_background_closed(thread_id);
-            });
-        } else {
-            live.revoke_bot_credential();
-            live.shutdown.cancel();
-            live.applied.notify_waiters();
-            self.notify_background_closed(thread_id);
+        match self.take_idle_pending_session(thread, live) {
+            IdlePendingAction::None => false,
+            IdlePendingAction::WaitReleased(rx) => {
+                if let Some(rt) = self.runtime_handle() {
+                    let server = self.clone();
+                    let thread_id = thread.clone();
+                    let live = live.clone();
+                    rt.spawn(async move {
+                        let _ = rx.await;
+                        server.try_close_idle_pending(&thread_id, &live);
+                    });
+                }
+                false
+            }
+            IdlePendingAction::CloseNow(live, reservation) => {
+                let thread_id = thread.clone();
+                if let Some(rt) = self.runtime_handle() {
+                    let server = self.clone();
+                    rt.spawn(async move {
+                        live.wait_for_end_snapshots().await;
+                        shutdown_live(live).await;
+                        server.notify_background_closed(thread_id);
+                        drop(reservation);
+                    });
+                } else {
+                    live.revoke_bot_credential();
+                    live.shutdown.cancel();
+                    live.applied.notify_waiters();
+                    self.notify_background_closed(thread_id);
+                    drop(reservation);
+                }
+                true
+            }
         }
-        true
     }
 
     fn next_submission_id(&self) -> SubmissionId {
@@ -3404,14 +4305,32 @@ impl Server {
                 mode: None,
             };
             return self
-                .switch_runtime(Some(client_id), thread, runtime, config)
+                .switch_runtime(
+                    Some(ClientRequest {
+                        client_id,
+                        seq: inbound_seq,
+                    }),
+                    ReplaceKeeper::Nobody,
+                    thread,
+                    runtime,
+                    config,
+                )
                 .await
                 .map(|(result, _)| result);
         }
         if let Op::Branch { ref entry_id } = op {
             let live = self.live(thread)?;
             if live.history.is_some() {
-                return self.branch_to(client_id, &live, entry_id.clone()).await;
+                return self
+                    .branch_to(
+                        ClientRequest {
+                            client_id,
+                            seq: inbound_seq,
+                        },
+                        &live,
+                        entry_id.clone(),
+                    )
+                    .await;
             }
         }
         self.submit(thread, op).await
@@ -3496,40 +4415,67 @@ impl Server {
 
     async fn switch_runtime(
         self: &Arc<Self>,
-        initiator: Option<u64>,
+        initiator: Option<ClientRequest>,
+        keeper: ReplaceKeeper,
         thread: &ThreadId,
         target: String,
         config: SessionConfigParams,
     ) -> Result<(SubmitResult, Option<RuntimeHandoff>), rpc::Error> {
         let target = normalize_switch_target(&target);
         self.validate_switch_target(&target, &config).await?;
-        let guard = self.reloading.lock().await;
-        let live = self.live(thread)?;
-        if !live.capabilities.handoff {
-            return Err(unsupported(&live.runtime, "switch_runtime"));
-        }
-        check_switch_safety(&live, SwitchTarget::Runtime)
-            .map_err(|reason| invalid(format!("{reason}，无法切换运行时")))?;
+        let (live, lease) = loop {
+            let guard = self.reloading.lock().await;
+            let live = self.live(thread)?;
+            if !live.capabilities.handoff {
+                return Err(unsupported(&live.runtime, "switch_runtime"));
+            }
+            check_switch_safety(&live, SwitchTarget::Runtime)
+                .map_err(|reason| invalid(format!("{reason}，无法切换运行时")))?;
 
-        if target == live.runtime {
-            drop(guard);
-            self.apply_same_runtime_switch(thread, &live, config)
-                .await?;
-            return Ok((
-                SubmitResult {
-                    submission_id: self.next_submission_id(),
-                },
-                None,
-            ));
-        }
+            if target == live.runtime {
+                drop(guard);
+                self.apply_same_runtime_switch(thread, &live, config)
+                    .await?;
+                return Ok((
+                    SubmitResult {
+                        submission_id: self.next_submission_id(),
+                    },
+                    None,
+                ));
+            }
+            self.check_runtime_available(&target).await?;
+            live.wait_for_end_snapshots().await;
+            check_switch_safety(&live, SwitchTarget::Runtime)
+                .map_err(|reason| invalid(format!("{reason}，无法切换运行时")))?;
+            let retention = self.retention_coordinator.begin_open(live.path.clone());
+            match self.try_take_for_replace(thread, &live, initiator)? {
+                ReplaceTake::Taken(carried, close_gen, reservation) => {
+                    break (
+                        live,
+                        ReplaceLease {
+                            _reloading: guard,
+                            carried: *carried,
+                            close_gen,
+                            retention,
+                            reservation,
+                        },
+                    );
+                }
+                ReplaceTake::Wait(rx) => {
+                    drop(retention);
+                    drop(guard);
+                    let _ = rx.await;
+                }
+                ReplaceTake::Retry => continue,
+            }
+        };
 
-        self.check_runtime_available(&target).await?;
         let origin = SessionOrigin::Switch {
             from_runtime: live.runtime.clone(),
             from_thread_id: live.external_id.clone(),
         };
         let handoff = self
-            .replace_runtime(initiator, &live, &target, config, origin, guard)
+            .replace_runtime(&live, &target, config, origin, keeper, lease)
             .await?;
         Ok((
             SubmitResult {
@@ -3588,7 +4534,11 @@ impl Server {
                 .driver(target)
                 .ok_or_else(|| invalid(format!("unknown runtime {target}")))?
                 .clone();
-            let probe = driver.probe(self.runtimes.launch()).await;
+            let probe = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return Err(internal("session ended")),
+                probe = driver.probe(self.runtimes.launch()) => probe,
+            };
             if !probe.available {
                 return Err(internal(
                     probe
@@ -3601,28 +4551,73 @@ impl Server {
         Ok(())
     }
 
+    /// Starts the previous runtime again; tells the clients when that fails too.
+    async fn restore_after_switch_failure(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        path: PathBuf,
+        restore: RuntimeReload,
+        reservation: PathReservation<'_>,
+        switch_error: Option<String>,
+    ) {
+        let restored = self
+            .start(
+                Options::default(),
+                Open::Path(path),
+                restore.epoch,
+                Some(restore.projection),
+                AttachHolder::Replace {
+                    carried: Box::new(restore.carried),
+                    keeper: restore.keeper,
+                    close_gen: restore.close_gen,
+                },
+            )
+            .await;
+        let reason = match restored {
+            Ok((_, live)) => {
+                if self.is_live_registered(thread, &live) {
+                    if lock(&live.clients).input_state_dirty() {
+                        let _ = self.sync_input_state(thread, &live).await;
+                    }
+                    reservation.finish(PathOutcome::Opened(&live));
+                }
+                return;
+            }
+            Err(StartError::SessionEnded | StartError::ClientDisconnected) => return,
+            Err(StartError::DiedAfterStart { pump_error }) => pump_error,
+            Err(StartError::EndedBeforeStart { .. } | StartError::Rpc(_)) => switch_error,
+        };
+        self.notify_session_closed_if_absent(thread.clone(), reason);
+    }
+
     async fn replace_runtime(
         self: &Arc<Self>,
-        initiator: Option<u64>,
-        live: &Live,
+        live: &Arc<Live>,
         target: &str,
         config: SessionConfigParams,
         origin: SessionOrigin,
-        guard: tokio::sync::MutexGuard<'_, ()>,
+        keeper: ReplaceKeeper,
+        lease: ReplaceLease<'_>,
     ) -> Result<Option<RuntimeHandoff>, rpc::Error> {
-        live.wait_for_end_snapshots().await;
+        let ReplaceLease {
+            _reloading: guard,
+            carried,
+            close_gen,
+            retention: _switch_guard,
+            reservation,
+        } = lease;
         let thread = &live.thread_id;
         let path = live.path.clone();
         let projection = live.projection.clone();
         let epoch = SessionEpoch(lock(&projection).epoch().0 + 1);
-        let carried = live.clients_for_reload(initiator)?;
-        let _switch_guard = self.retention_coordinator.begin_open(path.clone());
-        self.force_close(thread).await;
+        shutdown_live(live.clone()).await;
 
         let reload = RuntimeReload {
             epoch,
             projection: projection.clone(),
-            initiator,
+            carried: carried.clone(),
+            keeper,
+            close_gen,
         };
         let started = self
             .start_switched_runtime(&path, target, config, origin, Some(reload))
@@ -3631,33 +4626,35 @@ impl Server {
         let (_, reloaded, handoff) = match started {
             Ok(started) => started,
             Err(error) => {
-                // Best-effort restore of the previous runtime so the session stays open.
-                let restore_epoch = SessionEpoch(epoch.0 + 1);
-                if let Ok((_, restored)) = self
-                    .start(
-                        Options::default(),
-                        Open::Path(path.clone()),
-                        restore_epoch,
-                        Some(projection),
-                        AttachHolder::Reload(initiator),
-                    )
-                    .await
-                {
-                    let _ = self.merge_reloaded_clients(thread, &restored, carried, initiator);
-                }
-                return Err(error);
+                let switch_error = match &error {
+                    StartError::SessionEnded | StartError::ClientDisconnected => {
+                        return Err(error.into_rpc());
+                    }
+                    StartError::DiedAfterStart { pump_error } => {
+                        self.notify_session_closed_if_absent(thread.clone(), pump_error.clone());
+                        return Err(error.into_rpc());
+                    }
+                    StartError::EndedBeforeStart { pump_error } => pump_error.clone(),
+                    StartError::Rpc(rpc) => Some(rpc.message.clone()),
+                };
+                let restore = RuntimeReload {
+                    epoch: SessionEpoch(epoch.0 + 1),
+                    projection,
+                    carried,
+                    keeper,
+                    close_gen,
+                };
+                self.restore_after_switch_failure(thread, path, restore, reservation, switch_error)
+                    .await;
+                return Err(error.into_rpc());
             }
         };
 
         drop(_switch_guard);
-        let (should_close, needs_block_sync) =
-            self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
-        drop(guard);
-        if should_close {
-            shutdown_live(reloaded).await;
+        if !self.is_live_registered(thread, &reloaded) {
             return Err(internal("session ended"));
         }
-        if needs_block_sync {
+        if lock(&reloaded.clients).input_state_dirty() {
             let _ = self.sync_input_state(thread, &reloaded).await;
         }
         let seq = lock(&reloaded.projection).seq;
@@ -3670,6 +4667,8 @@ impl Server {
             },
         );
         self.notify("sessions/changed", Value::Null);
+        reservation.finish(PathOutcome::Opened(&reloaded));
+        drop(guard);
         Ok(handoff)
     }
 
@@ -3680,7 +4679,7 @@ impl Server {
         config: SessionConfigParams,
         origin: SessionOrigin,
         reload: Option<RuntimeReload>,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
         if target == tiechui_protocol::DEFAULT_RUNTIME
             && let SessionOrigin::Switch {
                 from_runtime,
@@ -3713,33 +4712,39 @@ impl Server {
         from_runtime: String,
         from_thread_id: Option<String>,
         reload: Option<RuntimeReload>,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
+    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
+        if self.shutdown.is_cancelled() {
+            return Err(StartError::SessionEnded);
+        }
         let (epoch, projection, holder) = unpack_reload(reload);
         let override_model = config.model.clone();
         let override_thinking = config.thinking;
         let path_buf = path.to_path_buf();
         let from_rt = from_runtime.clone();
-        let handoff = blocking(move |cancel| {
-            let mut store = SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
-            let handoff = tiechui_runtime::handoff::build_handoff(
-                &store,
-                &from_rt,
-                from_thread_id.as_deref(),
-                tiechui_protocol::DEFAULT_RUNTIME,
-                None,
-                true,
-            );
-            persist_runtime_switch(
-                &mut store,
-                &from_rt,
-                tiechui_protocol::DEFAULT_RUNTIME,
-                handoff.as_ref(),
-                cancel,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(handoff)
-        })
-        .await?;
+        let handoff = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
+            res = blocking(move |cancel| {
+                let mut store = SessionStore::open(&path_buf, cancel).map_err(|e| e.to_string())?;
+                let handoff = tiechui_runtime::handoff::build_handoff(
+                    &store,
+                    &from_rt,
+                    from_thread_id.as_deref(),
+                    tiechui_protocol::DEFAULT_RUNTIME,
+                    None,
+                    true,
+                );
+                persist_runtime_switch(
+                    &mut store,
+                    &from_rt,
+                    tiechui_protocol::DEFAULT_RUNTIME,
+                    handoff.as_ref(),
+                    cancel,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(handoff)
+            }) => res?,
+        };
         let options = chui_options(config.model, None, config.mode);
         let started = self
             .start(
@@ -3761,9 +4766,9 @@ impl Server {
             .apply_native_switch_overrides(&thread, &live, override_model, override_thinking)
             .await
         {
-            self.force_close(&thread).await;
+            self.force_close_reserved(&thread).await;
             rollback_runtime_switch(path, &from_runtime).await;
-            return Err(error);
+            return Err(StartError::Rpc(error));
         }
         Ok((thread, live, handoff))
     }
@@ -4064,6 +5069,48 @@ impl Server {
         Ok(id)
     }
 
+    fn record_client_close_locked(&self, client_id: u64, thread: &ThreadId, inbound_seq: u64) {
+        let connected = lock(&self.clients).contains_key(&client_id);
+        lock(&self.client_closes).record(client_id, thread, inbound_seq, connected);
+    }
+
+    fn try_close_for_client(
+        &self,
+        client_id: u64,
+        inbound_seq: u64,
+        thread: &ThreadId,
+        keep_running: bool,
+    ) -> CloseClientStep<'_> {
+        let mut opening = lock(&self.opening);
+        let mut sessions = lock(&self.sessions);
+        self.record_client_close_locked(client_id, thread, inbound_seq);
+        let Some(live) = sessions.get(thread).cloned() else {
+            return CloseClientStep::Done;
+        };
+        let path = live.path.clone();
+        if let Some(waiters) = opening.get_mut(&path) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(OpenWaiter::Released(tx));
+            return CloseClientStep::Wait(rx);
+        }
+        let busy = keep_running && is_session_busy_or_waiting(&live);
+        let (should_close, needs_sync) =
+            lock(&live.clients).close_client(client_id, inbound_seq, keep_running, busy);
+        if should_close {
+            match sessions.remove(thread) {
+                Some(removed) => {
+                    opening.insert(path.clone(), Vec::new());
+                    CloseClientStep::Close(PathReservation::new(self, path), removed)
+                }
+                None => CloseClientStep::Done,
+            }
+        } else if needs_sync {
+            CloseClientStep::Sync(live)
+        } else {
+            CloseClientStep::Done
+        }
+    }
+
     async fn close_for_client(
         &self,
         client_id: u64,
@@ -4071,31 +5118,65 @@ impl Server {
         thread: &ThreadId,
         keep_running: bool,
     ) {
-        let (closing, sync_target) = {
-            let mut sessions = lock(&self.sessions);
-            let Some(live) = sessions.get(thread).cloned() else {
-                return;
-            };
-            let busy = keep_running && is_session_busy_or_waiting(&live);
-            let (should_close, needs_sync) =
-                lock(&live.clients).close_client(client_id, inbound_seq, keep_running, busy);
-            if should_close {
-                (sessions.remove(thread), None)
-            } else {
-                (None, needs_sync.then_some(live))
+        loop {
+            match self.try_close_for_client(client_id, inbound_seq, thread, keep_running) {
+                CloseClientStep::Wait(rx) => {
+                    let _ = rx.await;
+                }
+                CloseClientStep::Close(_reservation, live) => {
+                    if let Some(waiter) = &live.end_snapshots {
+                        waiter.wait().await;
+                    }
+                    shutdown_live(live).await;
+                    return;
+                }
+                CloseClientStep::Sync(live) => {
+                    let _ = self.sync_input_state(thread, &live).await;
+                    return;
+                }
+                CloseClientStep::Done => return,
             }
-        };
-        if let Some(live) = closing {
-            if let Some(waiter) = &live.end_snapshots {
-                waiter.wait().await;
-            }
-            shutdown_live(live).await;
-        } else if let Some(live) = sync_target {
-            let _ = self.sync_input_state(thread, &live).await;
         }
     }
 
+    fn try_force_close(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<(PathReservation<'_>, Arc<Live>)>, oneshot::Receiver<()>> {
+        let mut opening = lock(&self.opening);
+        let mut sessions = lock(&self.sessions);
+        let Some(live) = sessions.get(thread).cloned() else {
+            return Ok(None);
+        };
+        let path = live.path.clone();
+        if let Some(waiters) = opening.get_mut(&path) {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(OpenWaiter::Released(tx));
+            return Err(rx);
+        }
+        let Some(removed) = sessions.remove(thread) else {
+            return Ok(None);
+        };
+        opening.insert(path.clone(), Vec::new());
+        Ok(Some((PathReservation::new(self, path), removed)))
+    }
+
     async fn force_close(&self, thread: &ThreadId) {
+        loop {
+            match self.try_force_close(thread) {
+                Err(rx) => {
+                    let _ = rx.await;
+                }
+                Ok(Some((_reservation, live))) => {
+                    shutdown_live(live).await;
+                    return;
+                }
+                Ok(None) => return,
+            }
+        }
+    }
+
+    async fn force_close_reserved(&self, thread: &ThreadId) {
         let Some(live) = lock(&self.sessions).remove(thread) else {
             return;
         };
@@ -4103,14 +5184,10 @@ impl Server {
     }
 
     /// Starts the session again from its file, so configuration and modules reload.
-    async fn reload(self: &Arc<Self>, thread: &ThreadId) -> Result<Arc<Live>, rpc::Error> {
-        self.reload_for(thread, None).await
-    }
-
     async fn reload_for(
         self: &Arc<Self>,
         thread: &ThreadId,
-        initiator: Option<u64>,
+        initiator: Option<ClientRequest>,
     ) -> Result<Arc<Live>, rpc::Error> {
         self.reload_inner(thread, initiator, Options::default())
             .await
@@ -4122,64 +5199,148 @@ impl Server {
         thread: &ThreadId,
         mode: Option<String>,
     ) -> Result<Arc<Live>, rpc::Error> {
-        self.reload_inner(
+        self.reload_inner_raw(
             thread,
-            None,
+            ReplaceKeeper::Group,
             Options {
                 mode,
                 ..Default::default()
             },
         )
         .await
+        .map_err(|err| err.rpc)
+    }
+
+    async fn acquire_reload_lease(
+        &self,
+        thread: &ThreadId,
+        initiator: Option<ClientRequest>,
+    ) -> Result<(Arc<Live>, ReplaceLease<'_>), rpc::Error> {
+        loop {
+            let guard = self.reloading.lock().await;
+            let live = self.live(thread)?;
+            live.wait_for_end_snapshots().await;
+            let retention = self.retention_coordinator.begin_open(live.path.clone());
+            match self.try_take_for_replace(thread, &live, initiator)? {
+                ReplaceTake::Taken(carried, close_gen, reservation) => {
+                    return Ok((
+                        live,
+                        ReplaceLease {
+                            _reloading: guard,
+                            carried: *carried,
+                            close_gen,
+                            retention,
+                            reservation,
+                        },
+                    ));
+                }
+                ReplaceTake::Wait(rx) => {
+                    drop(retention);
+                    drop(guard);
+                    let _ = rx.await;
+                }
+                ReplaceTake::Retry => continue,
+            }
+        }
     }
 
     async fn reload_inner(
         self: &Arc<Self>,
         thread: &ThreadId,
-        initiator: Option<u64>,
+        initiator: Option<ClientRequest>,
         options: Options,
     ) -> Result<Arc<Live>, rpc::Error> {
-        let guard = self.reloading.lock().await;
+        let keeper = initiator.map_or(ReplaceKeeper::Nobody, ReplaceKeeper::Client);
+        self.reload_inner_raw(thread, keeper, options)
+            .await
+            .map_err(|err| err.rpc)
+    }
+
+    async fn reload_inner_raw(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        keeper: ReplaceKeeper,
+        options: Options,
+    ) -> Result<Arc<Live>, ReloadError> {
+        let initiator = keeper.client();
+        let (live, lease) = self
+            .acquire_reload_lease(thread, initiator)
+            .await
+            .map_err(|rpc| ReloadError {
+                rpc,
+                closed_notified: false,
+            })?;
+        let ReplaceLease {
+            _reloading: guard,
+            carried,
+            close_gen,
+            retention: _reload_guard,
+            reservation,
+        } = lease;
         let generation = self.config_gen.load(Ordering::SeqCst);
-        let live = self.live(thread)?;
         let epoch = SessionEpoch(lock(&live.projection).epoch().0 + 1);
-        if let Some(waiter) = &live.end_snapshots {
-            waiter.wait().await;
-        }
-        let carried = live.clients_for_reload(initiator)?;
-        let _reload_guard = self.retention_coordinator.begin_open(live.path.clone());
-        self.force_close(thread).await;
-        let reloaded = self
+        shutdown_live(live.clone()).await;
+        let reloaded = match self
             .start(
                 options,
                 Open::Path(live.path.clone()),
                 epoch,
                 Some(live.projection.clone()),
-                AttachHolder::Reload(initiator),
+                AttachHolder::Replace {
+                    carried: Box::new(carried),
+                    keeper,
+                    close_gen,
+                },
             )
-            .await?
-            .1;
+            .await
+        {
+            Ok((_, reloaded)) => reloaded,
+            Err(err) => {
+                let reason = match &err {
+                    StartError::SessionEnded | StartError::ClientDisconnected => None,
+                    StartError::DiedAfterStart { pump_error }
+                    | StartError::EndedBeforeStart { pump_error } => Some(pump_error.clone()),
+                    StartError::Rpc(error) => Some(Some(error.message.clone())),
+                };
+                let closed_notified = reason.is_some();
+                if let Some(reason) = reason {
+                    self.notify_session_closed_if_absent(thread.clone(), reason);
+                }
+                return Err(ReloadError {
+                    rpc: err.into_rpc(),
+                    closed_notified,
+                });
+            }
+        };
         drop(_reload_guard);
-        let (should_close, needs_block_sync) =
-            self.merge_reloaded_clients(thread, &reloaded, carried, initiator);
-        drop(guard);
-        if should_close {
-            shutdown_live(reloaded).await;
-            return Err(internal("session ended"));
+        if !self.is_live_registered(thread, &reloaded) {
+            let closed_notified = lock(&reloaded.pump_exit)
+                .as_ref()
+                .is_some_and(|exit| exit.closed_notified);
+            return Err(ReloadError {
+                rpc: internal("session ended"),
+                closed_notified,
+            });
         }
-        if needs_block_sync {
+        if lock(&reloaded.clients).input_state_dirty() {
             let _ = self.sync_input_state(thread, &reloaded).await;
         }
         if self.config_gen.load(Ordering::SeqCst) != generation {
             reloaded.stale.store(true, Ordering::SeqCst);
             self.settle(thread, &reloaded);
         }
-        if initiator.is_some_and(|id| !lock(&self.clients).contains_key(&id)) {
-            return Err(internal("client disconnected"));
+        reservation.finish(PathOutcome::Opened(&reloaded));
+        drop(guard);
+        if initiator.is_some_and(|req| !lock(&self.clients).contains_key(&req.client_id)) {
+            return Err(ReloadError {
+                rpc: internal("client disconnected"),
+                closed_notified: false,
+            });
         }
         Ok(reloaded)
     }
 
+    #[cfg(test)]
     fn merge_reloaded_clients(
         &self,
         thread: &ThreadId,
@@ -4196,10 +5357,18 @@ impl Server {
         }
         let busy = is_session_busy_or_waiting(reloaded);
         let connected = lock(&self.clients);
+        let closes = lock(&self.client_closes);
         let mut clients = lock(&reloaded.clients);
-        clients.merge_connected(carried, &connected, initiator);
-        if clients.close_pending && clients.holders.is_empty() && !busy {
+        clients.merge_connected(
+            carried,
+            &connected,
+            initiator.map(|client_id| ClientRequest { client_id, seq: 0 }),
+            false,
+            |cid, seq| closes.is_closed_at_or_after(cid, thread, seq),
+        );
+        if clients.close_pending && clients.has_no_holders() && !busy {
             drop(clients);
+            drop(closes);
             drop(connected);
             sessions.remove(thread);
             reloaded.revoke_bot_credential();
@@ -4275,14 +5444,12 @@ impl Server {
     }
 
     async fn reload_or_close(self: &Arc<Self>, thread: ThreadId) {
-        if let Err(error) = self.reload(&thread).await {
-            self.notify(
-                "session/closed",
-                SessionClosed {
-                    thread_id: thread,
-                    error: Some(error.message),
-                },
-            );
+        if let Err(error) = self
+            .reload_inner_raw(&thread, ReplaceKeeper::Nobody, Options::default())
+            .await
+            && !error.closed_notified
+        {
+            self.notify_session_closed_if_absent(thread, Some(error.rpc.message));
         }
     }
 
@@ -4315,21 +5482,27 @@ impl Server {
     async fn fork(
         self: &Arc<Self>,
         client_id: u64,
+        inbound_seq: u64,
         params: Value,
     ) -> Result<HolderLease, rpc::Error> {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         let target = ForkTarget::Client {
-            client_id,
+            req: ClientRequest {
+                client_id,
+                seq: inbound_seq,
+            },
             item_id: params.item_id,
         };
         let (thread, live) = self.fork_session(&live, target).await?;
         Ok(HolderLease {
             thread,
             live,
-            inserted: true,
+            client_id,
+            open_seq: inbound_seq,
             prev_close_pending: false,
             started_here: true,
+            pending: false,
         })
     }
 
@@ -4348,9 +5521,9 @@ impl Server {
         let (forked, inherited, holder) = blocking(move |cancel| {
             let copy = || store.fork(&end, cancel);
             let (fork, holder) = match target {
-                ForkTarget::Client { client_id, .. } => (copy(), AttachHolder::Open(client_id)),
+                ForkTarget::Client { req, .. } => (copy(), AttachHolder::Open(req)),
                 #[cfg(feature = "workspace")]
-                ForkTarget::Seat(sessions) => (sessions.create(copy), AttachHolder::Reload(None)),
+                ForkTarget::Seat(sessions) => (sessions.create(copy), AttachHolder::Headless),
             };
             let fork = fork.map_err(|e| e.to_string())?;
             let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);
@@ -4420,9 +5593,10 @@ impl Server {
                     holder,
                 )
                 .await
-                .map(|(thread, live, _)| (thread, live)),
-            (Ok(()), None) => {
-                self.start(
+                .map(|(thread, live, _)| (thread, live))
+                .map_err(StartError::into_rpc),
+            (Ok(()), None) => self
+                .start(
                     Options::default(),
                     Open::Path(forked.clone()),
                     SessionEpoch(0),
@@ -4430,7 +5604,7 @@ impl Server {
                     holder,
                 )
                 .await
-            }
+                .map_err(StartError::into_rpc),
         };
         if external
             && let Err(error) = &mut started
@@ -4447,7 +5621,7 @@ impl Server {
 
     /// Moves the session to just before the named turn and answers once the replay has been
     /// sent, so the next input carries the new epoch and replaces the turn.
-    async fn branch(self: &Arc<Self>, client_id: u64, params: Value) -> Reply {
+    async fn branch(self: &Arc<Self>, client_id: u64, inbound_seq: u64, params: Value) -> Reply {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         let path = live.path.clone();
@@ -4461,12 +5635,51 @@ impl Server {
                 .unwrap_or_else(|| store.header().id.clone()))
         })
         .await?;
-        value(self.branch_to(client_id, &live, target).await?)
+        value(
+            self.branch_to(
+                ClientRequest {
+                    client_id,
+                    seq: inbound_seq,
+                },
+                &live,
+                target,
+            )
+            .await?,
+        )
+    }
+
+    async fn acquire_branch_replace_lease<'a>(
+        &'a self,
+        mut guard: tokio::sync::MutexGuard<'a, ()>,
+        live: &Arc<Live>,
+        req: ClientRequest,
+    ) -> Result<ReplaceLease<'a>, rpc::Error> {
+        loop {
+            let retention = self.retention_coordinator.begin_open(live.path.clone());
+            match self.try_take_for_replace(&live.thread_id, live, Some(req))? {
+                ReplaceTake::Taken(carried, close_gen, reservation) => {
+                    return Ok(ReplaceLease {
+                        _reloading: guard,
+                        carried: *carried,
+                        close_gen,
+                        retention,
+                        reservation,
+                    });
+                }
+                ReplaceTake::Wait(rx) => {
+                    drop(retention);
+                    drop(guard);
+                    let _ = rx.await;
+                    guard = self.reloading.lock().await;
+                }
+                ReplaceTake::Retry => return Err(internal("session ended")),
+            }
+        }
     }
 
     async fn branch_to(
         self: &Arc<Self>,
-        client_id: u64,
+        req: ClientRequest,
         live: &Arc<Live>,
         entry_id: String,
     ) -> Result<SubmitResult, rpc::Error> {
@@ -4479,13 +5692,14 @@ impl Server {
                 .await
                 .map_err(internal)?
             {
+                let lease = self.acquire_branch_replace_lease(guard, live, req).await?;
                 self.replace_runtime(
-                    Some(client_id),
                     live,
                     &live.runtime,
                     SessionConfigParams::default(),
                     origin,
-                    guard,
+                    ReplaceKeeper::Nobody,
+                    lease,
                 )
                 .await?;
             } else {
@@ -4555,9 +5769,10 @@ impl Server {
     async fn trash(self: &Arc<Self>, params: Value) -> Reply {
         let params: TrashParams = parse(params)?;
         let path = PathBuf::from(&params.path);
+        let entry = trashed_entry_path(&path);
         let policy = params.worktree_policy.unwrap_or_default();
         #[cfg(feature = "workspace")]
-        let plan = self.prepare_session_trash(&path, policy).await?;
+        let plan = self.prepare_session_trash(&path, &entry, policy).await?;
         #[cfg(feature = "workspace")]
         if let Some(entry) = plan.confirm_dirty {
             return value(TrashResult {
@@ -4568,7 +5783,7 @@ impl Server {
                 worktree_removed: false,
             });
         }
-        if let Some((thread, _)) = self.by_path(&path) {
+        if let Some((thread, _)) = self.by_path(&entry) {
             self.force_close(&thread).await;
         }
         #[cfg(feature = "workspace")]
@@ -4595,12 +5810,13 @@ impl Server {
     async fn prepare_session_trash(
         &self,
         path: &Path,
+        entry: &Path,
         policy: TrashWorktreePolicy,
     ) -> Result<workspace::TrashPlan, rpc::Error> {
         let home = self.home.clone();
         let path = path.to_path_buf();
         let live_info = self
-            .by_path(&path)
+            .by_path(entry)
             .map(|(thread, live)| (thread.0, live.cwd.clone()));
         let live_sessions = self.live_session_cwds();
         blocking(move |cancel| {
@@ -4822,7 +6038,12 @@ impl Server {
         .await
     }
 
-    async fn session_rewind(self: &Arc<Self>, client_id: u64, params: Value) -> Reply {
+    async fn session_rewind(
+        self: &Arc<Self>,
+        client_id: u64,
+        inbound_seq: u64,
+        params: Value,
+    ) -> Reply {
         let params: SessionRewindParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
         live.wait_for_end_snapshots().await;
@@ -4854,7 +6075,14 @@ impl Server {
             } => (at, discarded, snapshot_tree),
         };
         let submitted = self
-            .branch_to(client_id, &live, at.branch_target.clone())
+            .branch_to(
+                ClientRequest {
+                    client_id,
+                    seq: inbound_seq,
+                },
+                &live,
+                at.branch_target.clone(),
+            )
             .await?;
         let commands = at.rewind_commands.clone();
         let conflicts = blocking(move |cancel| {
@@ -5380,6 +6608,45 @@ fn requested_runtime(runtime: Option<&str>) -> Option<&str> {
     runtime.filter(|runtime| *runtime != tiechui_protocol::DEFAULT_RUNTIME)
 }
 
+fn canonical_session_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The directory entry that `session/trash` moves: a symlink, not the session it points to.
+fn trashed_entry_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => canonical_session_path(dir).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn waiter_failure<T>(error: Option<&rpc::Error>) -> Result<OpenWaitResult<T>, rpc::Error> {
+    match error {
+        Some(err) => Err(err.clone()),
+        None => Ok(OpenWaitResult::Retry),
+    }
+}
+
+fn wake_closed_or_failed_waiters(waiters: Vec<OpenWaiter>, error: Option<&StartError>) {
+    let peer_error = match error {
+        None | Some(StartError::ClientDisconnected) | Some(StartError::SessionEnded) => None,
+        Some(other) => Some(other.clone().into_rpc()),
+    };
+    for waiter in waiters {
+        match waiter {
+            OpenWaiter::Client { ready, .. } => {
+                let _ = ready.send(waiter_failure(peer_error.as_ref()));
+            }
+            OpenWaiter::Group(ready) => {
+                let _ = ready.send(waiter_failure(peer_error.as_ref()));
+            }
+            OpenWaiter::Released(ready) => {
+                let _ = ready.send(());
+            }
+        }
+    }
+}
+
 fn unpack_reload(
     reload: Option<RuntimeReload>,
 ) -> (SessionEpoch, Option<Arc<Mutex<Projection>>>, AttachHolder) {
@@ -5387,9 +6654,13 @@ fn unpack_reload(
         Some(r) => (
             r.epoch,
             Some(r.projection),
-            AttachHolder::Reload(r.initiator),
+            AttachHolder::Replace {
+                carried: Box::new(r.carried),
+                keeper: r.keeper,
+                close_gen: r.close_gen,
+            },
         ),
-        None => (SessionEpoch(0), None, AttachHolder::Reload(None)),
+        None => (SessionEpoch(0), None, AttachHolder::Headless),
     }
 }
 
@@ -5801,6 +7072,25 @@ pub(super) mod tests {
             })
         }
 
+        #[cfg(feature = "fake-runtime")]
+        pub(in crate::app_server) fn take_closed_errors(
+            &mut self,
+            thread: &ThreadId,
+        ) -> Vec<Option<String>> {
+            while let Some(raw) = self.lines.try_recv() {
+                self.buffered.push(serde_json::from_str(&raw).unwrap());
+            }
+            let (closed, rest): (Vec<_>, Vec<_>) = self.buffered.drain(..).partition(|msg| {
+                msg.get("method") == Some(&json!("session/closed"))
+                    && msg["params"]["thread_id"] == json!(thread)
+            });
+            self.buffered = rest;
+            closed
+                .into_iter()
+                .map(|msg| msg["params"]["error"].as_str().map(str::to_owned))
+                .collect()
+        }
+
         #[cfg(feature = "workspace")]
         pub(in crate::app_server) async fn drain_title_tasks(&self) {
             self.server.drain_title_tasks().await;
@@ -5884,6 +7174,7 @@ pub(super) mod tests {
             applied: Arc::new(Notify::new()),
             started,
             pump: Mutex::new(None),
+            pump_exit: Mutex::new(None),
             stale: AtomicBool::new(false),
             clients: Mutex::default(),
             input_sync: tokio::sync::Mutex::new(()),

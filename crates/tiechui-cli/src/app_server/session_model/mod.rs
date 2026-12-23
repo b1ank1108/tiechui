@@ -29,7 +29,7 @@ use self::invariants::{
     InvariantId, ModelObserver, ReplyInfo, RequestKind, SentRequest, SnapshotReplyInfo,
 };
 use self::runner::{RunStats, SessionTemplate, run_actions, run_seeds_sequential};
-use self::shrink::{format_counterexample, shrink_counterexample};
+use self::shrink::{format_counterexample, shrink_counterexample, shrink_with_probe};
 use crate::app_server::{Live, Server, lock};
 
 fn default_fake_script() -> Value {
@@ -322,18 +322,11 @@ fn fixed_seed_subset_passes_and_replays_identically() {
             .map(|v| (v.id, v.step, v.message.as_str()))
             .collect();
         assert_eq!(sig_a, sig_b, "seed {seed} violation signature diverged");
-        for v in &report.violations {
-            assert!(
-                matches!(
-                    v.id,
-                    InvariantId::UnexpectedErrorReply
-                        | InvariantId::OpenSessionStaysRegistered
-                        | InvariantId::SnapshotDeltaEquivalence
-                        | InvariantId::LeasesAndReservationsZero
-                ),
-                "unexpected invariant failure on seed {seed}: {v:?}"
-            );
-        }
+        assert!(
+            report.violations.is_empty(),
+            "seed {seed} reported violations: {:?}",
+            report.violations
+        );
         totals.merge(&report.stats);
     }
     assert_subset_exercised(&totals);
@@ -483,11 +476,8 @@ fn known_counterexample_symlink_home_second_open_fails_writer_lock() {
     let report = run_actions(&home, 16, &config, &actions);
     assert!(report.symlink_home);
     assert!(
-        report.violations.iter().any(|v| {
-            v.id == InvariantId::UnexpectedErrorReply
-                && v.detail.contains("cannot acquire writer lock")
-        }),
-        "expected known symlink-home writer lock violation, got {:?}",
+        report.violations.is_empty(),
+        "symlink-home second open should pass with zero violations, got {:?}",
         report.violations
     );
 }
@@ -518,11 +508,8 @@ fn known_counterexample_reload_concurrent_open_fails_writer_lock() {
     ];
     let report = run_actions(&home, 8, &config, &actions);
     assert!(
-        report.violations.iter().any(|v| {
-            v.id == InvariantId::UnexpectedErrorReply
-                && v.detail.contains("cannot acquire writer lock")
-        }),
-        "expected known reload/open writer lock violation, got {:?}",
+        report.violations.is_empty(),
+        "reload + concurrent open should pass with zero violations, got {:?}",
         report.violations
     );
 }
@@ -559,32 +546,14 @@ fn known_counterexample_group_fork_races_viewer_open() {
     ];
     let report = run_actions(&home, 231, &config, &actions);
     assert!(
-        report.violations.iter().any(|v| {
-            v.id == InvariantId::UnexpectedErrorReply
-                && v.detail.contains("cannot acquire writer lock")
-        }),
-        "expected known open_existing_headless/viewer writer lock violation, got {:?}",
+        report.violations.is_empty(),
+        "group fork + viewer open should pass with zero violations, got {:?}",
         report.violations
     );
 }
 
 #[test]
 fn shrinker_minimizes_and_confirms_failing_sequence() {
-    let Some(home) = model_test_home(
-        "TC_SESSION_MODEL_SHRINKER",
-        "app_server::session_model::shrinker_minimizes_and_confirms_failing_sequence",
-    ) else {
-        return;
-    };
-    let config = SequenceConfig {
-        client_count: 2,
-        session_slots: 1,
-        preseeded_slots: 1,
-        min_steps: 10,
-        max_steps: 10,
-        symlink_home_every: 1,
-        group_every: 0,
-    };
     let padded_actions = vec![
         ModelAction::Background(BackgroundStep::Yield),
         ModelAction::Background(BackgroundStep::Tick),
@@ -597,15 +566,40 @@ fn shrinker_minimizes_and_confirms_failing_sequence() {
         ModelAction::SettleInFlight { pick: 7 },
         ModelAction::Background(BackgroundStep::FlushBlocking),
     ];
-    let (_tpl_dir, template) = SessionTemplate::create(&home, config.preseeded_slots);
-    let shrunk = shrink_counterexample(
-        &home,
+    let shrunk = shrink_with_probe(
         16,
-        &config,
+        true,
         &padded_actions,
         InvariantId::UnexpectedErrorReply,
-        None,
-        &template,
+        |candidate| {
+            let first = candidate.iter().position(|a| {
+                matches!(
+                    a,
+                    ModelAction::Rpc(SessionRpcAction::OpenPath { client: 0, .. })
+                )
+            })?;
+            let settled = candidate[first + 1..]
+                .iter()
+                .position(|a| {
+                    matches!(
+                        a,
+                        ModelAction::SettleInFlight { .. } | ModelAction::AdvanceInFlight { .. }
+                    )
+                })
+                .map(|off| first + 1 + off)?;
+            let second = candidate[settled + 1..].iter().position(|a| {
+                matches!(
+                    a,
+                    ModelAction::Rpc(SessionRpcAction::OpenPath { client: 1, .. })
+                )
+            })?;
+            Some(invariants::InvariantViolation {
+                id: InvariantId::UnexpectedErrorReply,
+                step: settled + 1 + second,
+                message: "synthetic shrinker probe violation".into(),
+                detail: "cannot acquire writer lock".into(),
+            })
+        },
     )
     .expect("shrinker must reproduce and minimize violation");
     assert!(shrunk.confirmed);
@@ -701,6 +695,7 @@ fn forged_trace_triggers_exactly_one_reply() {
             method: "session/close",
             kind: RequestKind::Close {
                 thread_id: ThreadId("t-1".into()),
+                keep_running: false,
             },
             group_active_seats: 0,
             seat_is_derived: false,
@@ -826,17 +821,20 @@ fn forged_trace_triggers_unexpected_error_reply() {
 #[test]
 fn forged_trace_triggers_group_turn_opens_session() {
     let thread = ThreadId("t-1".into());
-    let mut obs = ModelObserver::new();
-    obs.record_group_turn_error(1, &thread, "interrupted by user");
-    assert!(obs.violations.is_empty(), "{:?}", obs.violations);
-    obs.record_group_turn_error(2, &thread, "cannot acquire writer lock: would block");
-    assert_eq!(
-        obs.violations
-            .iter()
-            .map(|v| (v.id, v.step))
-            .collect::<Vec<_>>(),
-        [(InvariantId::GroupTurnOpensSession, 2)]
-    );
+    for error in ["cannot acquire writer lock: would block", "session ended"] {
+        let mut obs = ModelObserver::new();
+        obs.record_group_turn_error(1, &thread, "interrupted by user");
+        assert!(obs.violations.is_empty(), "{:?}", obs.violations);
+        obs.record_group_turn_error(2, &thread, error);
+        assert_eq!(
+            obs.violations
+                .iter()
+                .map(|v| (v.id, v.step))
+                .collect::<Vec<_>>(),
+            [(InvariantId::GroupTurnOpensSession, 2)],
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -903,6 +901,281 @@ fn forged_trace_triggers_open_session_stays_registered() {
             .any(|v| v.id == InvariantId::OpenSessionStaysRegistered),
         "{:?}",
         obs.violations
+    );
+}
+
+#[test]
+fn forged_trace_triggers_closed_session_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let server = Server::new(home.clone());
+    let (cid, _out, _rx) = server.add_client();
+    let live = make_forged_live(dir.path(), "closed-leak.jsonl");
+    let tid = live.thread_id.clone();
+    lock(&server.sessions).insert(tid.clone(), live.clone());
+
+    let snap = Snapshot {
+        thread_id: tid.clone(),
+        inline_visuals: false,
+        path: live.path.display().to_string(),
+        cwd: dir.path().display().to_string(),
+        worktree: None,
+        seq: 1,
+        events: vec![forged_thread_started_event(&tid, 0, vec![])],
+        mode: Some(ResumeMode::Full),
+        resume_token: Some("s:boot:1:1".into()),
+        runtime: Some("fake".into()),
+        capabilities: None,
+        runtime_options: None,
+        items_revision: Some(1),
+    };
+
+    let mut obs = ModelObserver::new();
+    obs.record_request_sent(
+        SentRequest {
+            client_slot: 0,
+            client_id: cid,
+            req_id: 1,
+            method: "session/open",
+            kind: RequestKind::OpenPath {
+                path: live.path.clone(),
+                thread_id: Some(tid.clone()),
+                resume: None,
+                bad_model: false,
+            },
+            group_active_seats: 0,
+            seat_is_derived: false,
+            open_failure_armed: false,
+        },
+        &server,
+    );
+    obs.record_reply_received(
+        ReplyInfo {
+            step: 1,
+            client_id: cid,
+            req_id: 1,
+            has_result: true,
+            has_error: false,
+            error: None,
+        },
+        &server,
+    );
+    obs.record_snapshot_reply(
+        SnapshotReplyInfo {
+            step: 1,
+            client_slot: 0,
+            client_id: cid,
+            req_id: 1,
+            snap: &snap,
+        },
+        &server,
+    );
+    obs.record_request_sent(
+        SentRequest {
+            client_slot: 0,
+            client_id: cid,
+            req_id: 2,
+            method: "session/open",
+            kind: RequestKind::OpenPath {
+                path: live.path.clone(),
+                thread_id: Some(tid.clone()),
+                resume: None,
+                bad_model: false,
+            },
+            group_active_seats: 0,
+            seat_is_derived: false,
+            open_failure_armed: false,
+        },
+        &server,
+    );
+    obs.record_request_sent(
+        SentRequest {
+            client_slot: 0,
+            client_id: cid,
+            req_id: 3,
+            method: "session/close",
+            kind: RequestKind::Close {
+                thread_id: tid.clone(),
+                keep_running: false,
+            },
+            group_active_seats: 0,
+            seat_is_derived: false,
+            open_failure_armed: false,
+        },
+        &server,
+    );
+    obs.record_reply_received(
+        ReplyInfo {
+            step: 2,
+            client_id: cid,
+            req_id: 3,
+            has_result: true,
+            has_error: false,
+            error: None,
+        },
+        &server,
+    );
+    obs.record_reply_received(
+        ReplyInfo {
+            step: 3,
+            client_id: cid,
+            req_id: 2,
+            has_result: true,
+            has_error: false,
+            error: None,
+        },
+        &server,
+    );
+    obs.record_snapshot_reply(
+        SnapshotReplyInfo {
+            step: 3,
+            client_slot: 0,
+            client_id: cid,
+            req_id: 2,
+            snap: &snap,
+        },
+        &server,
+    );
+    obs.check_final(4, &server, &home, 0, &[], &HashSet::new());
+    assert!(
+        obs.violations
+            .iter()
+            .any(|v| v.id == InvariantId::ClosedSessionEnds),
+        "{:?}",
+        obs.violations
+    );
+
+    let mut obs_keep = ModelObserver::new();
+    obs_keep.record_request_sent(
+        SentRequest {
+            client_slot: 0,
+            client_id: cid,
+            req_id: 1,
+            method: "session/open",
+            kind: RequestKind::OpenPath {
+                path: live.path.clone(),
+                thread_id: Some(tid.clone()),
+                resume: None,
+                bad_model: false,
+            },
+            group_active_seats: 0,
+            seat_is_derived: false,
+            open_failure_armed: false,
+        },
+        &server,
+    );
+    obs_keep.record_reply_received(
+        ReplyInfo {
+            step: 1,
+            client_id: cid,
+            req_id: 1,
+            has_result: true,
+            has_error: false,
+            error: None,
+        },
+        &server,
+    );
+    obs_keep.record_snapshot_reply(
+        SnapshotReplyInfo {
+            step: 1,
+            client_slot: 0,
+            client_id: cid,
+            req_id: 1,
+            snap: &snap,
+        },
+        &server,
+    );
+    let busy_turn = Turn {
+        id: TurnId("turn-busy".into()),
+        items: vec![],
+        status: TurnStatus::InProgress,
+        started_at: 1,
+        ended_at: None,
+        error: None,
+        model: None,
+    };
+    obs_keep.record_session_event(
+        2,
+        0,
+        cid,
+        &SessionEvent {
+            seq: 2,
+            event: Event {
+                submission_id: None,
+                thread_id: tid.clone(),
+                epoch: SessionEpoch(0),
+                event: EventKind::TurnStarted {
+                    turn: busy_turn.clone(),
+                },
+            },
+        },
+        &server,
+    );
+    obs_keep.record_request_sent(
+        SentRequest {
+            client_slot: 0,
+            client_id: cid,
+            req_id: 2,
+            method: "session/close",
+            kind: RequestKind::Close {
+                thread_id: tid.clone(),
+                keep_running: true,
+            },
+            group_active_seats: 0,
+            seat_is_derived: false,
+            open_failure_armed: false,
+        },
+        &server,
+    );
+    obs_keep.record_reply_received(
+        ReplyInfo {
+            step: 3,
+            client_id: cid,
+            req_id: 2,
+            has_result: true,
+            has_error: false,
+            error: None,
+        },
+        &server,
+    );
+    obs_keep.check_final(4, &server, &home, 0, &[], &HashSet::new());
+    assert!(
+        !obs_keep
+            .violations
+            .iter()
+            .any(|v| v.id == InvariantId::ClosedSessionEnds),
+        "keep_running with active turn must not violate ClosedSessionEnds: {:?}",
+        obs_keep.violations
+    );
+    obs_keep.record_session_event(
+        5,
+        0,
+        cid,
+        &SessionEvent {
+            seq: 3,
+            event: Event {
+                submission_id: None,
+                thread_id: tid.clone(),
+                epoch: SessionEpoch(0),
+                event: EventKind::TurnCompleted {
+                    turn: Turn {
+                        status: TurnStatus::Completed,
+                        ended_at: Some(2),
+                        ..busy_turn
+                    },
+                },
+            },
+        },
+        &server,
+    );
+    obs_keep.check_final(6, &server, &home, 0, &[], &HashSet::new());
+    assert!(
+        obs_keep
+            .violations
+            .iter()
+            .any(|v| v.id == InvariantId::ClosedSessionEnds),
+        "closed session remaining registered after turn completes must violate ClosedSessionEnds: {:?}",
+        obs_keep.violations
     );
 }
 

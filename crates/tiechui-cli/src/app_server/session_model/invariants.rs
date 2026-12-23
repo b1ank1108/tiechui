@@ -25,6 +25,7 @@ pub(super) enum InvariantId {
     UnexpectedErrorReply,
     GroupTurnOpensSession,
     OpenSessionStaysRegistered,
+    ClosedSessionEnds,
     NoStaleSessionClosed,
     LeasesAndReservationsZero,
     NoOldInstanceEvents,
@@ -51,6 +52,7 @@ pub(super) enum RequestKind {
     },
     Close {
         thread_id: ThreadId,
+        keep_running: bool,
     },
     Submit {
         thread_id: ThreadId,
@@ -89,7 +91,7 @@ impl RequestKind {
             Self::OpenPath { thread_id, .. }
             | Self::GroupSend { thread_id, .. }
             | Self::GroupReleaseSeat { thread_id, .. } => thread_id.as_ref(),
-            Self::Close { thread_id }
+            Self::Close { thread_id, .. }
             | Self::Submit { thread_id, .. }
             | Self::Reload { thread_id }
             | Self::Snapshot { thread_id } => Some(thread_id),
@@ -213,6 +215,13 @@ pub(super) struct ModelObserver {
     snapshot_path_threads: HashMap<PathBuf, ThreadId>,
     known_paths: HashSet<PathBuf>,
     held_sessions: HashSet<(u64, ThreadId)>,
+    disconnected_clients: HashSet<u64>,
+    client_last_close: HashMap<(u64, ThreadId), i64>,
+    client_last_open_ok: HashMap<(u64, ThreadId), i64>,
+    closed_sessions: HashSet<ThreadId>,
+    close_keep_running: HashMap<ThreadId, bool>,
+    observed_thread_proj: HashMap<ThreadId, (u64, SessionProjection)>,
+    group_held_threads: HashSet<ThreadId>,
     in_flight_closes: HashMap<ThreadId, usize>,
     in_flight_client_closes: HashMap<(u64, ThreadId), usize>,
     in_flight_replaces: HashMap<ThreadId, usize>,
@@ -264,6 +273,13 @@ impl ModelObserver {
             snapshot_path_threads: HashMap::new(),
             known_paths: HashSet::new(),
             held_sessions: HashSet::new(),
+            disconnected_clients: HashSet::new(),
+            client_last_close: HashMap::new(),
+            client_last_open_ok: HashMap::new(),
+            closed_sessions: HashSet::new(),
+            close_keep_running: HashMap::new(),
+            observed_thread_proj: HashMap::new(),
+            group_held_threads: HashSet::new(),
             in_flight_closes: HashMap::new(),
             in_flight_client_closes: HashMap::new(),
             in_flight_replaces: HashMap::new(),
@@ -311,8 +327,9 @@ impl ModelObserver {
                 .get(tid)
                 .filter(|live| !live.shutdown.is_cancelled())
                 .cloned();
-            let is_open_now = live_opt.is_some();
-            if !matches!(kind, RequestKind::OpenPath { .. }) && !is_open_now {
+            let open_and_held =
+                live_opt.is_some() && self.held_sessions.iter().any(|(_, held)| held == tid);
+            if !matches!(kind, RequestKind::OpenPath { .. }) && !open_and_held {
                 pre.session_unopened_or_closed = true;
             }
             if matches!(kind, RequestKind::OpenPath { .. })
@@ -362,12 +379,29 @@ impl ModelObserver {
                 pre.seat_released_or_non_derived = true;
             }
             RequestKind::GroupOpenSeat {
-                requested_count, ..
+                source_thread_id,
+                requested_count,
+                ..
             } => {
                 pre.room_at_capacity = exceeds_room_capacity(group_active_seats, *requested_count);
+                if let Some(tid) = source_thread_id
+                    && !self.released_threads.contains(tid)
+                {
+                    self.group_held_threads.insert(tid.clone());
+                }
             }
-            RequestKind::Close { thread_id } => {
-                self.held_sessions.remove(&(client_id, thread_id.clone()));
+            RequestKind::Close { thread_id, .. } => {
+                self.client_last_close
+                    .entry((client_id, thread_id.clone()))
+                    .and_modify(|cur| *cur = (*cur).max(req_id))
+                    .or_insert(req_id);
+                if self
+                    .client_last_open_ok
+                    .get(&(client_id, thread_id.clone()))
+                    .is_none_or(|&open_id| open_id < req_id)
+                {
+                    self.held_sessions.remove(&(client_id, thread_id.clone()));
+                }
                 *self.in_flight_closes.entry(thread_id.clone()).or_insert(0) += 1;
                 *self
                     .in_flight_client_closes
@@ -397,6 +431,9 @@ impl ModelObserver {
                 ..
             } => {
                 self.group_active_threads.insert(tid.clone());
+                if !self.released_threads.contains(tid) {
+                    self.group_held_threads.insert(tid.clone());
+                }
                 self.mark_thread_busy(tid);
             }
             _ => {}
@@ -429,6 +466,7 @@ impl ModelObserver {
     }
 
     pub(super) fn record_client_disconnected(&mut self, client_id: u64) {
+        self.disconnected_clients.insert(client_id);
         self.held_sessions.retain(|(cid, _)| *cid != client_id);
         self.client_streams.retain(|(cid, _), _| *cid != client_id);
         for req in self.requests.values_mut() {
@@ -474,6 +512,7 @@ impl ModelObserver {
             self.released_threads.insert(tid.clone());
             self.held_sessions.retain(|(_, t)| t != tid);
             self.group_active_threads.remove(tid);
+            self.group_held_threads.remove(tid);
             for req in self.requests.values_mut() {
                 if req.replies == 0 && req.kind.target_thread() == Some(tid) {
                     req.pre.session_unopened_or_closed = true;
@@ -490,9 +529,18 @@ impl ModelObserver {
     pub(super) fn set_group_thread_active(&mut self, thread_id: &ThreadId, active: bool) {
         if active {
             self.group_active_threads.insert(thread_id.clone());
+            if !self.released_threads.contains(thread_id) {
+                self.group_held_threads.insert(thread_id.clone());
+            }
             self.mark_thread_busy(thread_id);
         } else {
             self.group_active_threads.remove(thread_id);
+        }
+    }
+
+    pub(super) fn mark_group_seat_opened(&mut self, thread_id: &ThreadId) {
+        if !self.released_threads.contains(thread_id) {
+            self.group_held_threads.insert(thread_id.clone());
         }
     }
 
@@ -502,11 +550,14 @@ impl ModelObserver {
         thread_id: &ThreadId,
         error: &str,
     ) {
-        if error.contains("cannot acquire writer lock") {
+        if error.contains(INJECTED_OPEN_FAILURE_MARKER) {
+            self.injected_failure_threads.insert(thread_id.clone());
+        }
+        if error.contains("cannot acquire writer lock") || error.contains("session ended") {
             self.record(
                 InvariantId::GroupTurnOpensSession,
                 step,
-                "group turn failed on the writer lock of its own session",
+                "group turn could not use its own session",
                 format!("thread={} error={error:?}", thread_id.0),
             );
         }
@@ -532,7 +583,9 @@ impl ModelObserver {
                 if req.client_id == closing_client_id
                     && matches!(
                         req.kind,
-                        RequestKind::OpenPath { .. } | RequestKind::OpenNew
+                        RequestKind::OpenPath { .. }
+                            | RequestKind::OpenNew
+                            | RequestKind::Reload { .. }
                     )
                 {
                     req.closed_after_send = true;
@@ -608,7 +661,11 @@ impl ModelObserver {
                 detail,
             );
         }
-        if let RequestKind::Close { thread_id } = &req_clone.kind {
+        if let RequestKind::Close {
+            thread_id,
+            keep_running,
+        } = &req_clone.kind
+        {
             if let Some(count) = self.in_flight_closes.get_mut(thread_id) {
                 *count = count.saturating_sub(1);
             }
@@ -618,7 +675,18 @@ impl ModelObserver {
             {
                 *count = count.saturating_sub(1);
             }
-            self.held_sessions.remove(&(client_id, thread_id.clone()));
+            let superseded_by_newer_open = self
+                .client_last_open_ok
+                .get(&(client_id, thread_id.clone()))
+                .is_some_and(|&open_id| open_id > req_id);
+            if !superseded_by_newer_open {
+                self.held_sessions.remove(&(client_id, thread_id.clone()));
+                if has_result {
+                    self.closed_sessions.insert(thread_id.clone());
+                    self.close_keep_running
+                        .insert(thread_id.clone(), *keep_running);
+                }
+            }
         }
         if req_clone.kind.is_replace()
             && let Some(tid) = req_clone.kind.target_thread()
@@ -724,7 +792,7 @@ impl ModelObserver {
             }
             RequestKind::GroupSend { .. } => {
                 req.pre.seat_released_or_non_derived
-                    && (code == -32602 || code == -32014 || code == -32015)
+                    && matches!(code, -32602 | -32014 | -32015 | -32051)
             }
             RequestKind::GroupSetModel { .. } => {
                 req.pre.seat_released_or_non_derived && code == -32602
@@ -752,25 +820,32 @@ impl ModelObserver {
             .map(|live| Arc::as_ptr(live) as usize);
 
         let req_meta = self.requests.get(&(client_id, req_id)).cloned();
-        let has_in_flight_close = self
-            .in_flight_client_closes
+        let closed_after_own_send = self
+            .client_last_close
             .get(&(client_id, snap.thread_id.clone()))
-            .copied()
-            .unwrap_or(0)
-            > 0;
+            .is_some_and(|&close_id| close_id >= req_id);
         if let Some(req) = &req_meta
             && matches!(
                 req.kind,
                 RequestKind::OpenNew | RequestKind::OpenPath { .. } | RequestKind::Reload { .. }
             )
             && !req.closed_after_send
-            && !has_in_flight_close
-            && !self.released_threads.contains(&snap.thread_id)
-            && lock(&server.clients).contains_key(&client_id)
+            && !closed_after_own_send
         {
-            self.held_sessions
-                .insert((client_id, snap.thread_id.clone()));
-            self.injected_failure_threads.remove(&snap.thread_id);
+            self.client_last_open_ok
+                .entry((client_id, snap.thread_id.clone()))
+                .and_modify(|cur| *cur = (*cur).max(req_id))
+                .or_insert(req_id);
+            self.closed_sessions.remove(&snap.thread_id);
+            self.close_keep_running.remove(&snap.thread_id);
+            if !self.released_threads.contains(&snap.thread_id)
+                && !self.disconnected_clients.contains(&client_id)
+                && lock(&server.clients).contains_key(&client_id)
+            {
+                self.held_sessions
+                    .insert((client_id, snap.thread_id.clone()));
+                self.injected_failure_threads.remove(&snap.thread_id);
+            }
         }
 
         let resume_token = snap.resume_token.clone().unwrap_or_default();
@@ -822,6 +897,7 @@ impl ModelObserver {
                     (client_slot, resume_token.clone(), snap.seq),
                     fresh_proj.clone(),
                 );
+                self.update_observed_thread_proj(&snap.thread_id, snap.seq, &fresh_proj);
                 self.client_streams.insert(
                     (client_id, snap.thread_id.clone()),
                     ClientStreamState {
@@ -937,6 +1013,7 @@ impl ModelObserver {
             (client_slot, req_token.clone(), snap.seq),
             delta_proj.clone(),
         );
+        self.update_observed_thread_proj(&snap.thread_id, snap.seq, &delta_proj);
         let should_update = self
             .client_streams
             .get(&(client_id, snap.thread_id.clone()))
@@ -968,6 +1045,7 @@ impl ModelObserver {
         server: &Server,
     ) {
         let tid = &ev.event.thread_id;
+        self.apply_observed_thread_event(tid, ev.seq, &ev.event);
         self.check_thread_started_message_ids(step, tid, &ev.event);
         if matches!(ev.event.event, EventKind::TurnStarted { .. })
             || matches!(
@@ -1125,6 +1203,8 @@ impl ModelObserver {
                 .remove(&(client_id, closed.thread_id.clone()));
             self.held_sessions
                 .remove(&(client_id, closed.thread_id.clone()));
+            self.group_held_threads.remove(&closed.thread_id);
+            self.observed_thread_proj.remove(&closed.thread_id);
         }
     }
 
@@ -1224,6 +1304,7 @@ impl ModelObserver {
         expected_group_files: &HashSet<PathBuf>,
     ) {
         self.check_step(step, server);
+        self.check_closed_sessions_ended(step, server);
         self.check_session_files(step);
         self.check_quiescent_reservations(
             step,
@@ -1332,6 +1413,84 @@ impl ModelObserver {
         }
     }
 
+    fn update_observed_thread_proj(&mut self, tid: &ThreadId, seq: u64, proj: &SessionProjection) {
+        let should_replace = self
+            .observed_thread_proj
+            .get(tid)
+            .is_none_or(|(cur_seq, cur)| proj.epoch.0 > cur.epoch.0 || seq >= *cur_seq);
+        if should_replace {
+            self.observed_thread_proj
+                .insert(tid.clone(), (seq, proj.clone()));
+        }
+    }
+
+    fn apply_observed_thread_event(&mut self, tid: &ThreadId, seq: u64, ev: &Event) {
+        let is_new_start = matches!(ev.event, EventKind::ThreadStarted { .. }) && seq == 1;
+        if is_new_start {
+            let mut fresh = SessionProjection::default();
+            fresh.apply(ev);
+            self.observed_thread_proj.insert(tid.clone(), (seq, fresh));
+            return;
+        }
+        let entry = self
+            .observed_thread_proj
+            .entry(tid.clone())
+            .or_insert_with(|| (0, SessionProjection::default()));
+        if ev.epoch.0 > entry.1.epoch.0 || (ev.epoch == entry.1.epoch && seq > entry.0) {
+            entry.0 = seq;
+            entry.1.apply(ev);
+        }
+    }
+
+    fn has_observed_active_work(&self, tid: &ThreadId) -> bool {
+        self.observed_thread_proj.get(tid).is_some_and(|(_, proj)| {
+            proj.busy() || crate::app_server::projection::has_active_subagent(proj)
+        })
+    }
+
+    fn check_closed_sessions_ended(&mut self, step: usize, server: &Server) {
+        let registered: Vec<ThreadId> = {
+            let sessions = lock(&server.sessions);
+            sessions
+                .iter()
+                .filter(|(_, live)| !live.shutdown.is_cancelled())
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        };
+        let mut leaked = Vec::new();
+        for tid in registered {
+            if !self.closed_sessions.contains(&tid) {
+                continue;
+            }
+            let has_connected_holder = self
+                .held_sessions
+                .iter()
+                .any(|(cid, held)| held == &tid && !self.disconnected_clients.contains(cid));
+            if has_connected_holder {
+                continue;
+            }
+            if self.group_held_threads.contains(&tid) && !self.released_threads.contains(&tid) {
+                continue;
+            }
+            let protected_by_keep_running =
+                self.close_keep_running.get(&tid).copied().unwrap_or(false)
+                    && self.has_observed_active_work(&tid);
+            if protected_by_keep_running {
+                continue;
+            }
+            leaked.push(tid.0);
+        }
+        leaked.sort();
+        for tid in leaked {
+            self.record(
+                InvariantId::ClosedSessionEnds,
+                step,
+                "closed session remained registered at quiescence",
+                format!("thread_id={tid}"),
+            );
+        }
+    }
+
     fn check_open_sessions_stay_registered(&mut self, step: usize, server: &Server) {
         let connected = lock(&server.clients);
         let mut should_be_registered: HashSet<ThreadId> = HashSet::new();
@@ -1342,10 +1501,12 @@ impl ModelObserver {
         }
         drop(connected);
 
+        let replacing = self.threads_with_reserved_path(server);
         let sessions = lock(&server.sessions);
         let mut missing = Vec::new();
         for tid in should_be_registered {
-            if self.in_flight_replaces.get(&tid).copied().unwrap_or(0) > 0
+            if replacing.contains(&tid)
+                || self.in_flight_replaces.get(&tid).copied().unwrap_or(0) > 0
                 || self.released_threads.contains(&tid)
                 || self.injected_failure_threads.contains(&tid)
             {
@@ -1368,6 +1529,15 @@ impl ModelObserver {
                 format!("thread_id={tid}"),
             );
         }
+    }
+
+    fn threads_with_reserved_path(&self, server: &Server) -> HashSet<ThreadId> {
+        let opening = lock(&server.opening);
+        self.observed_lives
+            .values()
+            .filter(|live| opening.contains_key(&live.path))
+            .map(|live| live.thread_id.clone())
+            .collect()
     }
 
     fn check_step_leases(&mut self, step: usize, server: &Server) {

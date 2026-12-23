@@ -88,13 +88,15 @@ struct Changes {
 
 pub(super) struct ActiveTurn {
     job: QueuedTurnJob,
+    before_turn_ids: HashSet<TurnId>,
     deferred: Vec<seats::Opening>,
 }
 
 impl ActiveTurn {
-    pub(super) fn new(job: QueuedTurnJob) -> Self {
+    pub(super) fn new(job: QueuedTurnJob, before_turn_ids: HashSet<TurnId>) -> Self {
         Self {
             job,
+            before_turn_ids,
             deferred: Vec::new(),
         }
     }
@@ -105,6 +107,16 @@ impl BotGroupEngine {
         lock(&self.active)
             .get(session_id)
             .map(|turn| turn.job.clone())
+    }
+
+    pub(super) fn active_before_turn_ids(&self, turn: &BotGroupTurn) -> Option<HashSet<TurnId>> {
+        lock(&self.active)
+            .get(&turn.session_id)
+            .filter(|active| {
+                active.job.operation_id == turn.operation_id
+                    && active.job.turn_snapshot_seq == turn.snapshot_event_seq
+            })
+            .map(|active| active.before_turn_ids.clone())
     }
 }
 
@@ -1544,6 +1556,9 @@ pub(super) async fn finish_turn(
             }
             _ => Ok(Vec::new()),
         };
+        if deferred.is_err() && server.shutdown.is_cancelled() {
+            return;
+        }
         let job = job.clone();
         if let Err(err) = edit_room_snapshots(
             server,

@@ -1004,6 +1004,11 @@ impl World {
         {
             if let Some(group) = &mut self.group {
                 group.sync_from_record(&opened.group, &mut self.canonical, &mut self.observer);
+                for seat_id in &opened.seat_ids {
+                    if let Some(entry) = group.seats.iter().find(|s| &s.seat_id == seat_id) {
+                        self.observer.mark_group_seat_opened(&entry.session_id);
+                    }
+                }
             }
             return format!("bots/groups/open_seat:n={}", opened.seat_ids.len());
         }
@@ -1114,6 +1119,19 @@ impl World {
                             gw.active_ops.insert(op_key, turn.session_id.clone());
                             self.observer
                                 .set_group_thread_active(&turn.session_id, true);
+                            let will_switch = gw
+                                .seats
+                                .iter()
+                                .find(|s| s.session_id == turn.session_id)
+                                .is_some_and(|s| {
+                                    s.override_runtime
+                                        .as_ref()
+                                        .is_some_and(|rt| rt != &s.current_runtime)
+                                });
+                            if will_switch && gw.replacing_threads.insert(turn.session_id.clone()) {
+                                self.observer
+                                    .mark_group_replacing_thread(&turn.session_id, true);
+                            }
                         } else {
                             gw.active_ops.remove(&op_key);
                             let still_active =
@@ -1303,7 +1321,10 @@ impl World {
             client,
             "session/close",
             params,
-            RequestKind::Close { thread_id },
+            RequestKind::Close {
+                thread_id,
+                keep_running,
+            },
             None,
             false,
         ) {
@@ -1619,6 +1640,13 @@ impl World {
                 if let Some(s) = gw.seats.iter_mut().find(|s| s.seat_id == entry.seat_id) {
                     s.override_runtime = Some(runtime.to_owned());
                 }
+                if runtime != entry.current_runtime
+                    && gw.active_ops.values().any(|t| t == &entry.session_id)
+                    && gw.replacing_threads.insert(entry.session_id.clone())
+                {
+                    self.observer
+                        .mark_group_replacing_thread(&entry.session_id, true);
+                }
                 let params = json!({
                     "group_id": group_id,
                     "seat_id": entry.seat_id,
@@ -1768,16 +1796,17 @@ impl World {
 
     async fn settle_background_tasks(&mut self, gate: &mut BlockingGate) {
         let mut quiet_rounds = 0;
-        for _ in 0..64 {
+        for _ in 0..256 {
             let before = self.trace.len();
             self.yield_tokio().await;
             self.flush_blocking(gate).await;
             self.yield_tokio().await;
-            let has_busy_or_closing = lock(&self.server.sessions).values().any(|live| {
-                live.shutdown.is_cancelled()
-                    || live.has_in_flight_end_snapshots()
-                    || is_session_busy_or_waiting(live)
-            });
+            let has_busy_or_closing = !lock(&self.server.opening).is_empty()
+                || lock(&self.server.sessions).values().any(|live| {
+                    live.shutdown.is_cancelled()
+                        || live.has_in_flight_end_snapshots()
+                        || is_session_busy_or_waiting(live)
+                });
             #[cfg(feature = "workspace")]
             let has_group_work = self
                 .group

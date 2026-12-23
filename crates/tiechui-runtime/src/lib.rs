@@ -28,7 +28,7 @@ pub use backend::{
     BOT_SESSION_FILE_ENV, BUILTIN_MCP_TOKEN_ENV, Backend, BackendEvent, BackendItem,
     BuiltinMcpConfig, ChildOf, CommandAction, NativeOutcome, PermissionRank, ScopedKnownItem,
     StartParams, Started, Steered, SubagentUpdate, TASK_CHUI_ENV, TASK_CREDENTIAL_ENV,
-    TurnActivity, WaitReason, clamp_child_permission_mode,
+    TurnActivity, TurnStart, WaitReason, clamp_child_permission_mode,
 };
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;

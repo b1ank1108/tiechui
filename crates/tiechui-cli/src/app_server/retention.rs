@@ -1988,7 +1988,7 @@ mod tests {
                 super::super::Open::Path(archived_jsonl.clone()),
                 SessionEpoch(1),
                 None,
-                super::super::AttachHolder::Reload(None),
+                super::super::AttachHolder::Headless,
             )
             .await
             .unwrap();
@@ -2015,7 +2015,7 @@ mod tests {
                 super::super::Open::Path(archived_jsonl.clone()),
                 SessionEpoch(2),
                 None,
-                super::super::AttachHolder::Reload(None),
+                super::super::AttachHolder::Headless,
             )
             .await
             .unwrap();
