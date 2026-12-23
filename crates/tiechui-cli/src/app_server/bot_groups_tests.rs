@@ -1170,6 +1170,137 @@ async fn seat_release_kept_until_manually_stopped() {
     client.close().await;
 }
 
+async fn poll_once_ready<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        out = fut => Some(out),
+        _ = std::future::ready(()) => None,
+    }
+}
+
+async fn release_seat_while_turn_waits_without_session_turn_id(
+    client: &mut TestClient,
+    group: &BotGroupRecord,
+    seat: &tiechui_protocol::app::BotGroupMember,
+    params: Value,
+) -> BotGroupRecord {
+    use tiechui_protocol::EventKind;
+
+    let server = client.server_clone();
+    let group_mutex = server.bot_groups.group_mutex(&group.id);
+    let mut hold_fut = Box::pin(group_mutex.lock_owned());
+    let mut release_client = TestClient::new(server);
+    let mut release_fut = Box::pin(release_client.call("bots/groups/release_seat", params));
+
+    let held_guard = poll_once_ready(&mut hold_fut).await;
+    let release_done = poll_once_ready(&mut release_fut).await;
+    let held_guard = match held_guard {
+        Some(g) => g,
+        None => hold_fut.await,
+    };
+
+    while !matches!(
+        client.next_event(&seat.session_id).await,
+        EventKind::ApprovalRequested { .. }
+    ) {}
+    let pre_msgs = tiechui_workspace::read_group_room_messages(&group.path, None, |_| {
+        tiechui_workspace::BotGroupRequestContext::Turn
+    })
+    .unwrap();
+    assert!(
+        pre_msgs[1].turns[0].session_turn_id.is_none(),
+        "precondition: session_turn_id must still be unpersisted before release_seat runs"
+    );
+
+    drop(held_guard);
+    let release_val = match release_done {
+        Some(r) => {
+            drop(release_fut);
+            r
+        }
+        None => release_fut.await,
+    }
+    .expect("release_seat should succeed");
+    release_client.close().await;
+    serde_json::from_value(release_val).unwrap()
+}
+
+#[tokio::test]
+async fn seat_release_freezes_active_turn_before_session_turn_id_persists() {
+    use tiechui_protocol::EventKind;
+
+    let Some(home) = isolated_home_child(
+        "TC_SEAT_FREEZE_ORDER_HOME",
+        "app_server::bot_groups_tests::seat_release_freezes_active_turn_before_session_turn_id_persists",
+    ) else {
+        return;
+    };
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            hold_for_review("keep"),
+            sse_chat("已核查"),
+            hold_for_review("release"),
+        ],
+    )
+    .await;
+    let (group, dev, _) = audience_group(&mut client).await;
+    let _: Value = client
+        .call_ok("trust", json!({"cwd":dev.path,"allow":true}))
+        .await;
+    let opened: BotGroupOpenSeatResult = client
+        .call_ok(
+            "bots/groups/open_seat",
+            json!({"group_id":group.id,"kind":"fork","from_seat_id":dev.id,"brief":"核查"}),
+        )
+        .await;
+    let seat = &opened.group.members[2];
+    wait_waiting_member(&mut client, &group.id, &seat.seat_id).await;
+    let params = json!({"group_id":group.id,"seat_id":seat.seat_id});
+    let _: BotGroupRecord = client
+        .call_ok("bots/groups/keep_seat", params.clone())
+        .await;
+    decline_review(&mut client, &seat.session_path).await;
+    wait_group_settled(&mut client, &group.id, None).await;
+    client.drain_notices();
+
+    let sent: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({"group_id":group.id,"content":[{"kind":"text","text":"@开发-1 再查"}]}),
+        )
+        .await;
+    assert_eq!(sent.message.turns[0].seat_id, seat.seat_id);
+
+    while !matches!(
+        client.next_event(&seat.session_id).await,
+        EventKind::TurnStarted { .. }
+    ) {}
+
+    let released =
+        release_seat_while_turn_waits_without_session_turn_id(&mut client, &group, seat, params)
+            .await;
+    assert_eq!(released.released_seats[0].seat_id, seat.seat_id);
+
+    let read: BotGroupReadResult = client
+        .call_ok("bots/groups/read", json!({"group_id":group.id}))
+        .await;
+    assert_eq!(
+        read.messages[1].turns[0].status,
+        BotGroupTurnStatus::Interrupted
+    );
+    for row in &read.messages {
+        assert!(row.turns[0].revoked);
+        assert!(
+            row.turns[0].frozen_turn.is_some(),
+            "released seat turn {} lost frozen_turn (session_turn_id={:?})",
+            row.id,
+            row.turns[0].session_turn_id
+        );
+    }
+    client.close().await;
+}
+
 #[tokio::test]
 async fn seat_release_distinguishes_reports_failures_and_room_stop() {
     use crate::bot::{GroupAction, group_cli::RoomPost};
@@ -4136,6 +4267,73 @@ async fn wait_waiting_member(
 }
 
 #[tokio::test]
+async fn shutdown_keeps_the_running_group_turn_as_it_was() {
+    let Some(home) = isolated_home_child(
+        "TC_GROUP_SHUTDOWN_ROW_HOME",
+        "app_server::bot_groups_tests::shutdown_keeps_the_running_group_turn_as_it_was",
+    ) else {
+        return;
+    };
+    let approval = sse_tool_calls(&[(
+        "hold",
+        "bash",
+        json!({ "command": "echo approved > check.txt" }),
+    )]);
+    let (_mock, mut client) = setup_retry_mock_client(
+        &home,
+        ModelAndBotResponder::new(vec![("测试", vec![approval])]),
+    )
+    .await;
+    let (bot, group) = task_group(&mut client).await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "model": "fixture/m1" }),
+        )
+        .await;
+    let _: BotGroupSendResult = client
+        .call_ok(
+            "bots/groups/send",
+            json!({ "group_id": group.id, "content": [{"kind": "text", "text": "@测试 先检查"}] }),
+        )
+        .await;
+    let waiting = wait_waiting_member(&mut client, &group.id, &bot.id).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let read: BotGroupReadResult = client
+                .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+                .await;
+            if read.messages[0].turns[0].status == BotGroupTurnStatus::Waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn row must be saved as waiting");
+
+    let server = client.server_clone();
+    let sweeping = server.retention_lock.lock().await;
+    server.spawn_retention_sweep();
+    let release = async {
+        server.shutdown.cancelled().await;
+        assert!(server.live(&waiting.session_id).is_ok());
+        drop(sweeping);
+    };
+    tokio::join!(client.close(), release);
+
+    let mut reopened = TestClient::new(super::Server::new(home.clone()));
+    let read: BotGroupReadResult = reopened
+        .call_ok("bots/groups/read", json!({ "group_id": group.id }))
+        .await;
+    assert_eq!(
+        read.messages[0].turns[0].status,
+        BotGroupTurnStatus::Waiting
+    );
+    reopened.close().await;
+}
+
+#[tokio::test]
 async fn bot_groups_stop_publishes_the_cancellation_and_interruption_together() {
     let Some(home) = isolated_home_child(
         "TC_GROUP_STOP_VIEW_HOME",
@@ -5982,4 +6180,89 @@ async fn bot_groups_delete_thread_tolerates_already_missing_session_file() {
         assert!(listed.is_empty(), "{listed:?}");
     }
     client.close().await;
+}
+
+#[cfg(feature = "fake-runtime")]
+#[tokio::test]
+async fn group_open_seat_fork_joins_concurrent_viewer_open() {
+    use std::task::Poll;
+
+    use super::multi_client_tests::fake_lifecycle_harness::{
+        advance_blocking_polls, fake_home_child, poll_blocking_until, poll_once, server_with_fakes,
+    };
+
+    let Some((home, _work)) = fake_home_child(
+        "TC_GROUP_FORK_VIEWER_RACE_HOME",
+        "app_server::bot_groups_tests::group_open_seat_fork_joins_concurrent_viewer_open",
+    ) else {
+        return;
+    };
+    let server = server_with_fakes(home);
+    let mut c1 = TestClient::new(server.clone());
+    let mut c2 = TestClient::new(server.clone());
+
+    let dev: BotRecord = c1
+        .call_ok(
+            "bots/create",
+            json!({ "name": "开发", "runtime": "fake", "model": "fake-model" }),
+        )
+        .await;
+    let qa: BotRecord = c1
+        .call_ok(
+            "bots/create",
+            json!({ "name": "测试", "runtime": "fake", "model": "fake-model" }),
+        )
+        .await;
+    let group: BotGroupRecord = c1
+        .call_ok(
+            "bots/groups/create",
+            json!({ "name": "评审", "resident_seat_ids": [dev.id, qa.id] }),
+        )
+        .await;
+    let dev_member = group.members.iter().find(|m| m.seat_id == dev.id).unwrap();
+    let dev_path = dev_member.session_path.clone();
+
+    let (viewer_res, fork_res) = {
+        let viewer_fut = c1.call("session/open", json!({ "path": dev_path }));
+        let fork_fut = c2.call(
+            "bots/groups/open_seat",
+            json!({
+                "group_id": group.id,
+                "kind": "fork",
+                "from_seat_id": dev.id,
+                "brief": "核查并发打开"
+            }),
+        );
+        tokio::pin!(viewer_fut);
+        tokio::pin!(fork_fut);
+
+        let mut viewer_done = advance_blocking_polls(&mut viewer_fut, 2);
+        let mut fork_done = poll_blocking_until(&mut fork_fut, || {
+            super::lock(&server.opening).values().any(|w| !w.is_empty())
+        });
+        while viewer_done.is_none() || fork_done.is_none() {
+            if viewer_done.is_none()
+                && let Poll::Ready(res) = poll_once(&mut viewer_fut).await
+            {
+                viewer_done = Some(res);
+            }
+            if fork_done.is_none()
+                && let Poll::Ready(res) = poll_once(&mut fork_fut).await
+            {
+                fork_done = Some(res);
+            }
+            tokio::task::yield_now().await;
+        }
+        (viewer_done.unwrap(), fork_done.unwrap())
+    };
+
+    viewer_res.expect("viewer session/open should succeed");
+    let opened: BotGroupOpenSeatResult = serde_json::from_value(
+        fork_res.expect("bots/groups/open_seat must join concurrent viewer open"),
+    )
+    .unwrap();
+    assert_eq!(opened.seat_ids.len(), 1);
+
+    c2.disconnect();
+    c1.close().await;
 }
