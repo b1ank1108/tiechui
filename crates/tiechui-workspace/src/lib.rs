@@ -48,8 +48,8 @@ pub use bot_projects::{
 };
 pub use bots::{
     BotError, BotErrorKind, BotMemoryForgetResult, BotPromptContext, BotRegistry, BotResult,
-    MEMORY_PROMPT_MAX_LINES, bot_for_cwd, extract_memory_fact_lines, forget_bot_memory_fact,
-    is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+    MEMORY_PROMPT_MAX_LINES, bot_for_cwd, collect_missing_memory_facts, extract_memory_fact_lines,
+    forget_bot_memory_fact, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
     render_bot_memory_guidelines, render_first_run_fragment, render_hot_sync_fragment,
     restore_missing_memory_facts, slice_memory_lines, snapshot_bot_memory_facts,
 };

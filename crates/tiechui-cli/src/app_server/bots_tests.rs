@@ -1009,6 +1009,49 @@ async fn bots_p0_forget_counts_after_a_rewrite_dropped_the_fact() {
 }
 
 #[tokio::test]
+async fn bots_p0_repeated_forget_moves_on_to_facts_that_contain_the_text() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_P0_REPEATED_FORGET_HOME",
+        "app_server::bots_tests::bots_p0_repeated_forget_moves_on_to_facts_that_contain_the_text",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let forget = |id| sse_tool_calls(&[(id, "bot_memory_forget", json!({ "fact": "端口" }))]);
+    let (_mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            forget("call-first"),
+            forget("call-second"),
+            sse_chat("记忆已更新"),
+        ],
+    )
+    .await;
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "记忆助手" }))
+        .await;
+    let memory = bot.path.join("MEMORY.md");
+    std::fs::write(
+        &memory,
+        "# 长期记忆\n\n- 端口\n- 端口改为 5174\n- 保持零警告\n",
+    )
+    .unwrap();
+    let opened: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": "yolo" }))
+        .await;
+
+    let _ = run_user_turn(&mut client, &opened.thread_id, "忘掉端口").await;
+
+    assert_eq!(
+        std::fs::read_to_string(&memory).unwrap(),
+        "# 长期记忆\n\n- 保持零警告\n"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
 async fn bots_p0_worktree_adopt() {
     let Some(home) = isolated_home_child(
         "TC_BOTS_P0_WORKTREE_ADOPT_HOME",

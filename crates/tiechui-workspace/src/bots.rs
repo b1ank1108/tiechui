@@ -1077,7 +1077,8 @@ fn read_memory_file_optional(path: &Path) -> BotResult<Option<String>> {
     }
 }
 
-fn collect_missing_memory_facts(
+/// The baseline facts that `current_text` lacks and nobody forgot.
+pub fn collect_missing_memory_facts(
     current_text: &str,
     baseline_facts: &[String],
     forgotten_facts: &[String],

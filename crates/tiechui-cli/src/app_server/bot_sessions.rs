@@ -289,7 +289,13 @@ impl BotSessionHub {
         lock(&self.memory_turns)
             .values()
             .filter(|guard| guard.bot_id == bot_id)
-            .flat_map(|guard| guard.baseline_facts.iter().cloned())
+            .flat_map(|guard| {
+                tiechui_workspace::collect_missing_memory_facts(
+                    "",
+                    &guard.baseline_facts,
+                    &guard.forgotten_facts,
+                )
+            })
             .collect()
     }
 
