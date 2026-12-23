@@ -69,6 +69,50 @@ fn a_runtime_lacking_a_capability_refuses_exactly_its_entries() {
 }
 
 #[test]
+fn gated_methods_are_refused_without_their_capability() {
+    let cases = [
+        (
+            "session/branch",
+            RuntimeCapabilities {
+                branch: true,
+                ..RuntimeCapabilities::minimal()
+            },
+        ),
+        (
+            "session/fork",
+            RuntimeCapabilities {
+                fork: true,
+                ..RuntimeCapabilities::minimal()
+            },
+        ),
+        (
+            "session/rewind",
+            RuntimeCapabilities {
+                rewind: true,
+                ..RuntimeCapabilities::minimal()
+            },
+        ),
+        (
+            "btw/ask",
+            RuntimeCapabilities {
+                side_chat: true,
+                ..RuntimeCapabilities::minimal()
+            },
+        ),
+    ];
+    let minimal = RuntimeCapabilities::minimal();
+    for (method, allowed) in &cases {
+        assert_eq!(minimal.unsupported_method(method), Some(*method));
+        assert_eq!(allowed.unsupported_method(method), None);
+        for (other, _) in &cases {
+            if other != method {
+                assert_eq!(allowed.unsupported_method(other), Some(*other));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_permissions_command_is_gated_by_permissions_and_every_other_command_by_commands() {
     let run = |name: &str| Op::RunCommand {
         name: name.into(),

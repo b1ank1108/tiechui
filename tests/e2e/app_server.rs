@@ -507,6 +507,7 @@ case "$3" in
   5) echo '{"number":5,"url":"https://github.com/acme/toys/pull/5","title":"No counts","headRefOid":"0123456789abcdef0123456789abcdef01234567","deletions":null}' ;;
   6) echo '{"number":6,"url":"https://github.com.untrusted.invalid/acme/toys/pull/6","title":"Bogus","headRefOid":"0123456789abcdef0123456789abcdef01234567","additions":0,"deletions":0}' ;;
   7) echo 'redacted private data' >&2; exit 1 ;;
+  8) echo '{"number":8,"url":"https://github.com/acme/toys/pull/8","title":"Empty commit PR","headRefOid":"2222222222222222222222222222222222222222","headRefName":null,"additions":0,"deletions":0}' ;;
   *) exit 2 ;;
 esac
 "#,
@@ -533,6 +534,22 @@ esac
         client.ok("git/pr_details", input(5)).await["info"],
         json!({
             "status":"stats_missing","title":"No counts","head_sha":"0123456789abcdef0123456789abcdef01234567","head_branch":null
+        })
+    );
+    assert_eq!(
+        client.ok("git/pr_details", input(8)).await,
+        json!({
+            "repo": "acme/toys",
+            "number": 8,
+            "url": "https://github.com/acme/toys/pull/8",
+            "info": {
+                "status": "available",
+                "title": "Empty commit PR",
+                "head_sha": "2222222222222222222222222222222222222222",
+                "head_branch": null,
+                "additions": 0,
+                "deletions": 0
+            }
         })
     );
     for params in [

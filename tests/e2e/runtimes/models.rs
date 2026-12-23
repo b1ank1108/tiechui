@@ -262,6 +262,12 @@ async fn runtimes_models_fake_caches_refreshes_and_creates_no_sessions() {
             .contains("unknown runtime"),
         "{unknown}"
     );
+    let blank = client
+        .call("runtimes/models", json!({"runtime": "  "}))
+        .await
+        .unwrap_err();
+    assert_eq!(blank["code"], -32602);
+    assert_eq!(blank["message"], "runtime must not be empty");
     fixture.assert_no_sessions_created();
     client.finish().await;
 

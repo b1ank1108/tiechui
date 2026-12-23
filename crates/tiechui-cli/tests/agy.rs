@@ -9,8 +9,8 @@ use agy_support::{AgyFixture, Client, runtime_entry, snapshot};
 use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalRequest, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item, KnownItem,
-    PERMISSION_MODE_EVENT, QueuedInput, SteeringMode, SubagentState, SubagentStatus, Turn, TurnId,
-    TurnStatus,
+    PERMISSION_MODE_EVENT, QueuedInput, RUNTIME_UNSUPPORTED_CODE, SteeringMode, SubagentState,
+    SubagentStatus, Turn, TurnId, TurnStatus,
 };
 
 async fn submit_text(client: &mut Client, thread_id: &str, text: &str) {
@@ -1457,6 +1457,31 @@ async fn models_fallback_set_model_and_config_update_preserve_native_config() {
             )
         })
         .await;
+
+    for (op, feature) in [
+        (
+            json!({ "kind": "set_runtime_options", "options": { "effort": "high" } }),
+            "set_runtime_options",
+        ),
+        (
+            json!({ "kind": "set_thinking", "level": "high" }),
+            "set_thinking",
+        ),
+    ] {
+        let err = client
+            .call(
+                "session/submit",
+                json!({ "thread_id": thread_id, "op": op }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], RUNTIME_UNSUPPORTED_CODE);
+        assert_eq!(
+            err["message"],
+            format!("runtime agy does not support {feature}")
+        );
+        assert_eq!(err["data"], json!({ "runtime": "agy", "feature": feature }));
+    }
 
     client
         .ok(

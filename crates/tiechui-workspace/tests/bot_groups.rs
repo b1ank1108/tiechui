@@ -946,6 +946,72 @@ fn mention_spans_utf16_handles_cjk_punctuation_emojis_masks_and_member_relay() {
     assert!(scan_mention_spans("~~~bash\n@安全审计 @all", &members, true, None).is_empty());
 }
 
+#[test]
+fn mention_scanning_handles_slash_prefixes_dot_suffix_and_quoted_path_mask() {
+    let members = vec![
+        BotGroupNamedMember {
+            seat_id: "b1".into(),
+            name: "BotA".into(),
+        },
+        BotGroupNamedMember {
+            seat_id: "b2".into(),
+            name: "架构师".into(),
+        },
+    ];
+    let cases = [
+        (
+            "/@BotA",
+            false,
+            vec![BotGroupMentionSpan::Member {
+                start: 1,
+                end: 6,
+                seat_id: "b1".into(),
+            }],
+            vec!["b1"],
+        ),
+        (
+            r"\@架构师",
+            false,
+            vec![BotGroupMentionSpan::Member {
+                start: 1,
+                end: 5,
+                seat_id: "b2".into(),
+            }],
+            vec!["b2"],
+        ),
+        (
+            "@BotA.rs",
+            false,
+            vec![BotGroupMentionSpan::Member {
+                start: 0,
+                end: 5,
+                seat_id: "b1".into(),
+            }],
+            vec!["b1"],
+        ),
+        (r#"@"dir/BotA""#, true, vec![], vec![]),
+    ];
+    for (text, at_masked, expected_spans, expected_targets) in cases {
+        let at_byte = text.find('@').unwrap();
+        let masked = mask_non_mention_bytes(text);
+        assert_eq!(masked[at_byte], at_masked, "mask for {text}");
+        assert_eq!(
+            scan_mention_spans(text, &members, true, None),
+            expected_spans,
+            "spans for {text}"
+        );
+        let audience =
+            resolve_user_audience(text, &BotGroupReplyMode::Mentions, &members, |_| false);
+        assert_eq!(
+            audience.status,
+            BotGroupAudienceStatus::Ok,
+            "status for {text}"
+        );
+        assert_eq!(audience.targets, expected_targets, "targets for {text}");
+        assert_eq!(audience.invalid, vec![], "invalid for {text}");
+    }
+}
+
 const OLD_ROOM: &[u8] = include_bytes!("fixtures/bot-groups/messages.jsonl");
 const OLD_THREAD: &[u8] = include_bytes!("fixtures/bot-groups/thread-build.jsonl");
 const OLD_GROUP: &[u8] = include_bytes!("fixtures/bot-groups/group.json");

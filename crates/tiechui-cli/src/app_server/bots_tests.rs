@@ -490,7 +490,68 @@ async fn bots_session_list_isolation_archive_trash_and_dual_delete_policies() {
         .await;
     assert!(trashed.trashed);
 
+    let s_archived: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot_purge.path }))
+        .await;
+    let _: Value = client
+        .call_ok(
+            "session/close",
+            json!({ "thread_id": s_archived.thread_id }),
+        )
+        .await;
+    append_turn(Path::new(&s_archived.path), "归档会话待删除");
+    let _: Value = client
+        .call_ok(
+            "session/archive",
+            json!({ "path": s_archived.path, "archived": true }),
+        )
+        .await;
+    let _: Snapshot = client
+        .call_ok("session/open", json!({ "path": s_archived.path }))
+        .await;
+
     verify_dual_delete_policies(&mut client, &bot_keep, &bot_purge).await;
+
+    let snap_err = client
+        .call("session/snapshot", json!({ "thread_id": s1.thread_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(snap_err["code"], -32602);
+    assert_eq!(
+        snap_err["message"],
+        format!("session {} is not open", s1.thread_id.0)
+    );
+    let archived_snap_err = client
+        .call(
+            "session/snapshot",
+            json!({ "thread_id": s_archived.thread_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(archived_snap_err["code"], -32602);
+    assert_eq!(
+        archived_snap_err["message"],
+        format!("session {} is not open", s_archived.thread_id.0)
+    );
+
+    let recreated: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Purge Bot" }))
+        .await;
+    assert_eq!(recreated.path, bot_purge.path);
+    let after_active: Vec<SessionSummary> = client
+        .call_ok(
+            "session/list",
+            json!({ "cwd": recreated.path, "archived": false }),
+        )
+        .await;
+    assert_eq!(after_active, vec![]);
+    let after_archived: Vec<SessionSummary> = client
+        .call_ok(
+            "session/list",
+            json!({ "cwd": recreated.path, "archived": true }),
+        )
+        .await;
+    assert_eq!(after_archived, vec![]);
 
     set_mode_0600(&home.join("providers.toml"));
     assert_doctor_ok(&home).await;
@@ -581,6 +642,74 @@ async fn bots_update_resets_cross_runtime_model_when_switching_runtime_without_m
         .await
         .unwrap_err();
     assert_eq!(bad_explicit["code"], -32602);
+
+    let reset_bot: BotRecord = client
+        .call_ok(
+            "bots/create",
+            json!({
+                "name": "Reset Runtime Bot",
+                "runtime": "chui",
+                "model": "fixture/m1"
+            }),
+        )
+        .await;
+    let old_main: Snapshot = client
+        .call_ok(
+            "session/open",
+            json!({ "cwd": reset_bot.path, "runtime": "chui" }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": old_main.thread_id }))
+        .await;
+    append_turn(Path::new(&old_main.path), "旧运行时主对话");
+    let _: Snapshot = client
+        .call_ok("session/open", json!({ "path": old_main.path }))
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": reset_bot.id, "chat_session_id": old_main.thread_id }),
+        )
+        .await;
+
+    let reset: BotResetHomeResult = client
+        .call_ok(
+            "bots/reset_home",
+            json!({ "bot_id": reset_bot.id, "runtime": "codex" }),
+        )
+        .await;
+    assert_eq!(reset.previous_session_id, Some(old_main.thread_id.clone()));
+    assert_eq!(reset.bot.runtime, "codex");
+    assert_eq!(reset.bot.model, None);
+    assert_eq!(
+        reset.bot.chat_session_id,
+        Some(reset.session.thread_id.clone())
+    );
+    assert_ne!(reset.session.thread_id, old_main.thread_id);
+    assert_eq!(reset.session.runtime.as_deref(), Some("codex"));
+
+    let bots_after: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    let listed_bot = bots_after.iter().find(|b| b.id == reset_bot.id).unwrap();
+    assert_eq!(listed_bot.runtime, "codex");
+    assert_eq!(
+        listed_bot.chat_session_id,
+        Some(reset.session.thread_id.clone())
+    );
+
+    let sessions: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": reset_bot.path }))
+        .await;
+    let old_entry = sessions
+        .iter()
+        .find(|s| s.thread_id == old_main.thread_id)
+        .unwrap();
+    assert_eq!(old_entry.runtime.as_deref(), Some("chui"));
+    let new_entry = sessions
+        .iter()
+        .find(|s| s.thread_id == reset.session.thread_id)
+        .unwrap();
+    assert_eq!(new_entry.runtime.as_deref(), Some("codex"));
 
     client.close().await;
 }

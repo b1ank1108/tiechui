@@ -20,11 +20,12 @@ use runtime_e2e::{
 use runtime_e2e::{alive, gone_within, pid_in};
 use serde_json::{Value, json};
 use support::fake_runtime::{FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT, FAKE_CODEX_VERSION};
-use tiechui_protocol::app::{SessionEvent, Snapshot};
+use tiechui_protocol::app::{SessionEvent, SessionSummary, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, RuntimeModelOptions,
-    RuntimeOption, SubagentItem, SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, Question, QuestionOption, RuntimeCapabilities,
+    RuntimeModelOptions, RuntimeOption, SubagentItem, SubagentState, SubagentStatus, TokenUsage,
+    TurnId, TurnStatus,
 };
 
 const THREAD: &str = "thr-root";
@@ -5855,4 +5856,43 @@ async fn expired_interrupt_and_hung_turn_start_isolate_codex_group_and_resume_cl
         "{:?}",
         fixture.mismatches()
     );
+}
+
+#[tokio::test]
+async fn codex_open_snapshot_and_session_list_carry_codex_runtime_and_capabilities() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(successful_turn("hello"));
+    fixture.script(steps);
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    let expected = RuntimeCapabilities {
+        branch: true,
+        fork: true,
+        rewind: true,
+        model: true,
+        runtime_options: true,
+        commands: true,
+        permissions: true,
+        handoff: true,
+        ..RuntimeCapabilities::minimal()
+    };
+    assert_eq!(opened.runtime.as_deref(), Some("codex"));
+    assert_eq!(opened.capabilities, Some(expected));
+
+    complete_turn(&mut client, &opened.thread_id.0, "hello").await;
+
+    let sessions: Vec<SessionSummary> = serde_json::from_value(
+        client
+            .ok("session/list", json!({ "cwd": fixture.cwd }))
+            .await,
+    )
+    .unwrap();
+    let row = sessions
+        .iter()
+        .find(|s| s.thread_id == opened.thread_id)
+        .expect("codex session in session/list");
+    assert_eq!(row.runtime.as_deref(), Some("codex"));
+    assert_eq!(row.capabilities, Some(expected));
+    assert_script_followed(&fixture);
 }
