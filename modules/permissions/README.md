@@ -47,8 +47,10 @@ suppresses synthetic parse/wrapper asks while retaining explicit asks/denies.
 Inspection does not prove arbitrary dynamic scripts. Path extraction follows
 command semantics: read-only commands and pure input redirects mark path operands
 `read`; explicit file-writing commands (`touch`, `mkdir`, `rm`, `cp`, `mv`, `ln`,
-`tee`, `chmod`, `dd`, `sed -i`, …) and output redirects mark destinations `write`
-(with copy/move/link sources marked `read`); `git` extracts external and output
+`tee`, `chmod`, `dd`, `sed -i`, `sort -o`, `find -delete`, …) and output redirects mark
+destinations `write` (with copy/move/link sources marked `read`). A write destination that
+cannot be computed (`touch $(…)`, `find -exec rm {}`, `xargs rm`) asks even under a bash
+catch-all allow; `git` extracts external and output
 path arguments (`-C`, `--output`, `diff --no-index`, `worktree add`, `clone`);
 other non-file commands rely on `bash` command rules and redirects instead of
 treating arbitrary words as paths.
@@ -149,7 +151,9 @@ CLI host when the permissions module is disabled.
 ## Limitations
 
 Rules gate tool calls only; they do not hide skills from the catalogue or block
-explicit skill input. The workspace targets Unix: path patterns fold Windows
+explicit skill input. Static shell analysis misses some indirect writes (programs
+such as `tar` or `perl -i`, globbed destinations, scripts piped to `sh`); use an OS
+sandbox when you need a hard boundary. The workspace targets Unix: path patterns fold Windows
 separators and case, but this is untested.
 
 ## Verification
@@ -185,3 +189,8 @@ the CLI unit and process tests, and `tests/pty/smoke.py`. They cover:
   protected paths after reviewers, headless modes including end-to-end denial
   and continuation, inspection bounds under yolo, content-free auditing, and
   `/permissions` diagnostics.
+
+`scripts/permission_oracle.py run` generates shell commands from a seed, runs them in a
+disposable offline container, and compares the files they really change with the decision
+made here. It exits non-zero when an auto-allowed command wrote a file or a protected write
+was allowed. It needs Docker and is not part of `just check`.

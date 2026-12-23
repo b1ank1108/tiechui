@@ -118,17 +118,11 @@
     "move_session_to_trash": [
       12
     ],
-    "open_bot_group_session": [
-      10
-    ],
     "send_submission_at_epoch": [
       21
     ],
     "serve_socket": [
       28
-    ],
-    "start_external": [
-      11
     ]
   },
   "crates/tiechui-cli/src/app_server/prompts.rs": {
@@ -1153,10 +1147,7 @@
       12
     ],
     "decode": [
-      23
-    ],
-    "extract_operands": [
-      16
+      13
     ],
     "file_redirect": [
       10
@@ -1174,13 +1165,13 @@
       10
     ],
     "walk": [
-      25
+      22
     ],
     "walk_list": [
       21
     ],
     "words": [
-      11
+      10
     ]
   },
   "modules/permissions/src/lib.rs": {
@@ -1205,7 +1196,7 @@
   },
   "modules/permissions/src/path.rs": {
     "new": [
-      15
+      11
     ]
   },
   "modules/permissions/src/policy.rs": {

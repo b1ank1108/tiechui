@@ -475,7 +475,7 @@ impl BotGroupEngine {
         }
     }
 
-    fn has_inflight(&self, session_id: &ThreadId) -> bool {
+    pub(super) fn has_inflight(&self, session_id: &ThreadId) -> bool {
         lock(&self.queues).values().any(|queue| {
             queue.workers.contains_key(session_id)
                 || queue
@@ -996,25 +996,36 @@ async fn preview_audience(server: &Server, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
-fn snapshot_frozen_turn_from_session(
+fn find_turn_in_session(
     server: &Server,
     turn: &BotGroupTurn,
     cancel: &CancellationToken,
+    matches: impl Fn(&Turn) -> bool,
 ) -> Option<Turn> {
-    let target_turn_id = turn.session_turn_id.as_ref()?;
     if let Ok(live) = server.live(&turn.session_id) {
         let events = lock(&live.projection).snapshot();
         if let Some(found) = super::bot_sessions::fold_snapshot_turns(&events)
             .into_iter()
-            .find(|t| &t.id == target_turn_id)
+            .find(&matches)
         {
             return Some(found);
         }
     }
     let store = SessionStore::open_read_only(Path::new(&turn.session_path), cancel).ok()?;
-    tiechui_runtime::turns(&store)
-        .into_iter()
-        .find(|t| &t.id == target_turn_id)
+    tiechui_runtime::turns(&store).into_iter().find(matches)
+}
+
+#[cfg(feature = "workspace")]
+fn snapshot_frozen_turn_from_session(
+    server: &Server,
+    turn: &BotGroupTurn,
+    cancel: &CancellationToken,
+) -> Option<Turn> {
+    if let Some(target_turn_id) = turn.session_turn_id.as_ref() {
+        return find_turn_in_session(server, turn, cancel, |t| &t.id == target_turn_id);
+    }
+    let before_turn_ids = server.bot_groups.active_before_turn_ids(turn)?;
+    find_turn_in_session(server, turn, cancel, |t| !before_turn_ids.contains(&t.id))
 }
 
 #[cfg(feature = "workspace")]
@@ -2347,7 +2358,7 @@ async fn execute_queued_turn(
     {
         Ok(opened) => opened,
         Err(err) => {
-            if !engine.shutdown.is_cancelled() {
+            if !server.shutdown.is_cancelled() {
                 room::end_job(
                     server,
                     job,
@@ -2381,7 +2392,10 @@ async fn execute_queued_turn(
         delivery: InputDelivery::FollowUp,
         client_id: None,
     };
-    lock(&engine.active).insert(thread_id.clone(), room::ActiveTurn::new(job.clone()));
+    lock(&engine.active).insert(
+        thread_id.clone(),
+        room::ActiveTurn::new(job.clone(), before_turn_ids.clone()),
+    );
     let submitted = server.send_submission(&thread_id, &live, op, false).await;
     drop(guard);
     let submission_id = match submitted {

@@ -383,7 +383,7 @@ async fn launch_worker_session(
             cwd,
             config,
             false,
-            super::AttachHolder::Reload(None),
+            super::AttachHolder::Headless,
         )
         .await
         .map_err(|e| e.message)?;

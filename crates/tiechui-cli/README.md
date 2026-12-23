@@ -16,6 +16,10 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 且仍无持有者，服务端自动释放会话并广播 `session/closed` 与 `sessions/changed`；期间
 再次调用 `session/open` 会直接重新附着到当前活会话。
 
+关闭会使同一客户端更早发出、尚未完成的打开与重载失效，这些请求返回 `session ended`。
+重载或切换 Runtime 失败而导致会话结束时，所有打开该会话的客户端各收到一次带 `error`
+的 `session/closed`。没有打开该会话的客户端也可以切换 Runtime，但不会因此成为持有者。
+
 ## 群聊消息与开席
 
 `bots/groups/send` 识别正文中指向当前房间已有消息或发言的 `#序号`。

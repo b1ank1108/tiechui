@@ -97,6 +97,7 @@ impl Opening {
             server
                 .switch_runtime(
                     None,
+                    app_server::ReplaceKeeper::Group,
                     &id,
                     self.profile.runtime.clone(),
                     app_server::SessionConfigParams {
