@@ -285,6 +285,15 @@ impl BotSessionHub {
     }
 
     #[cfg(feature = "workspace")]
+    fn restorable_facts(&self, bot_id: &str) -> Vec<String> {
+        lock(&self.memory_turns)
+            .values()
+            .filter(|guard| guard.bot_id == bot_id)
+            .flat_map(|guard| guard.baseline_facts.iter().cloned())
+            .collect()
+    }
+
+    #[cfg(feature = "workspace")]
     pub(super) fn record_forgotten_facts(&self, bot_id: &str, removed: &[String]) {
         if removed.is_empty() {
             return;
@@ -510,8 +519,9 @@ async fn exec_memory_forget(
         let bot_dir = caller_bot.path.clone();
         let bot_id = caller_bot.id.clone();
         let fact_owned = fact.to_owned();
+        let baseline_facts = server.bot_sessions.restorable_facts(&bot_id);
         let res = tokio::task::spawn_blocking(move || {
-            tiechui_workspace::forget_bot_memory_fact(&bot_dir, &fact_owned)
+            tiechui_workspace::forget_bot_memory_fact(&bot_dir, &baseline_facts, &fact_owned)
         })
         .await
         .map_err(|e| e.to_string())?

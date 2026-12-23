@@ -755,7 +755,7 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
     assert_eq!(baseline.len(), 3);
 
     // Explicit forget removes only the targeted fact.
-    let forgot = forget_bot_memory_fact(&bot.path, "旧仓库已归档").unwrap();
+    let forgot = forget_bot_memory_fact(&bot.path, &baseline, "旧仓库已归档").unwrap();
     assert_eq!(forgot.removed, vec!["- 旧仓库已归档".to_owned()]);
     assert_eq!(forgot.remaining_facts, 2);
 
@@ -781,6 +781,26 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
             .any(|l| l.contains("发布前先跑 smoke 测试"))
     );
     assert!(!final_facts.iter().any(|l| l.contains("旧仓库已归档")));
+}
+
+#[test]
+fn forget_matches_facts_the_file_already_lost_by_the_same_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let mem_path = temp.path().join("MEMORY.md");
+    let baseline = vec![
+        "- 旧端口用 5173".to_owned(),
+        "- 发布前先跑 smoke 测试".to_owned(),
+    ];
+
+    fs::write(&mem_path, "# 长期记忆\n\n- 旧端口\n").unwrap();
+    let exact = forget_bot_memory_fact(temp.path(), &baseline, "旧端口").unwrap();
+    assert_eq!(exact.removed, vec!["- 旧端口".to_owned()]);
+    assert_eq!(exact.remaining_facts, 0);
+
+    fs::remove_file(&mem_path).unwrap();
+    let partial = forget_bot_memory_fact(temp.path(), &baseline, "5173").unwrap();
+    assert_eq!(partial.removed, vec!["- 旧端口用 5173".to_owned()]);
+    assert_eq!(partial.remaining_facts, 0);
 }
 
 #[test]
