@@ -519,8 +519,15 @@ fn continue_conflict(op: &str, expected: GitOperation, markers: &[&str]) {
     );
 
     let head = git(root, &["rev-parse", "HEAD"]);
-    write(root, "a.txt", "resolved\n");
     let env = BTreeMap::new();
+    assert!(ws::run_with_env(root, &GitOp::Continue, &env).is_err());
+    let still_conflicted = git_status(root);
+    assert_eq!(still_conflicted.operation, Some(expected));
+    assert_eq!(still_conflicted.conflicts, ["a.txt"]);
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert!(marker_exists());
+
+    write(root, "a.txt", "resolved\n");
     ws::run_with_env(
         root,
         &GitOp::Stage {

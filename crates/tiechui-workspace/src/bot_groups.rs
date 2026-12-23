@@ -3100,6 +3100,15 @@ mod tests {
         let open = rows[0].request_view.as_ref().expect("handoff view");
         assert_eq!(open.status, BotGroupRequestStatus::Open);
         assert!(open.result.is_none());
+        compute_group_request_views(&mut rows, |_| BotGroupRequestContext::Turn);
+        assert_eq!(
+            rows[0].request_view,
+            Some(BotGroupRequestView {
+                status: BotGroupRequestStatus::Done,
+                result: Some("已开始".into()),
+                late: false,
+            })
+        );
         rows.push(post(4, "b", BotGroupIntent::Blocked, "缺少权限", &[2]));
         compute_group_request_views(&mut rows, |_| BotGroupRequestContext::ActiveWorktree);
         let blocked = rows[0].request_view.as_ref().expect("handoff view");
@@ -3123,6 +3132,15 @@ mod tests {
         assert!(!stopped.late);
 
         rows.push(post(4, "b", BotGroupIntent::Done, "检查通过", &[2]));
+        compute_group_request_views(&mut rows, |_| MemberStopped { through_seq: 3 });
+        assert_eq!(
+            rows[0].request_view,
+            Some(BotGroupRequestView {
+                status: BotGroupRequestStatus::Blocked,
+                result: Some("检查通过".into()),
+                late: true,
+            })
+        );
         compute_group_request_views(&mut rows, |_| RoomStopped { through_seq: 3 });
         let canceled = rows[0].request_view.as_ref().expect("room stop");
         assert_eq!(canceled.status, BotGroupRequestStatus::Canceled);

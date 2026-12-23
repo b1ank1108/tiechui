@@ -2694,5 +2694,40 @@ async fn session_deferred_snapshot_and_on_demand_read_rpcs() {
         .unwrap_err();
     assert_eq!(missing_img["code"], -32602);
 
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": opened.thread_id }))
+        .await;
+    let reopened: Value = client
+        .call_ok(
+            "session/open",
+            json!({ "path": opened.path, "defer_outputs": true }),
+        )
+        .await;
+    let deferred_item = reopened["events"][0]["event"]["thread"]["turns"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["call_id"] == "call-big-out")
+        .unwrap();
+    let reopened_tool: ReadToolOutputResult = client
+        .call_ok(
+            "session/read_tool_output",
+            json!({
+                "thread_id": reopened["thread_id"],
+                "call_id": "call-big-out"
+            }),
+        )
+        .await;
+    assert_eq!(deferred_item["kind"], "tool_result");
+    assert_eq!(deferred_item["deferred"], true);
+    assert_eq!(deferred_item["total_bytes"], reopened_tool.total_bytes);
+    assert_ne!(deferred_item["output"], reopened_tool.output);
+    assert_eq!(reopened_tool.call_id, full_tool.call_id);
+    assert!(!reopened_tool.is_error);
+    assert_eq!(
+        reopened_tool.output["content"][0]["text"],
+        full_tool.output["content"][0]["text"]
+    );
+
     client.close().await;
 }
