@@ -6,8 +6,8 @@ lint:
     @if git grep --untracked -n 'clippy::unwrap_used' -- ':(glob)crates/*/src/**' ':(glob)modules/*/src/**'; then echo 'ERROR: redundant clippy::unwrap_used allow under src/ (clippy.toml sets allow-unwrap-in-tests = true)' >&2; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi
     @count=$( (git grep --untracked -n 'clippy::too_many_arguments' -- crates/ modules/ || true) | wc -l | tr -d ' '); if [ "$count" -gt 13 ]; then echo "ERROR: clippy::too_many_arguments count ($count) exceeds ratchet cap (13)" >&2; git grep --untracked -n 'clippy::too_many_arguments' -- crates/ modules/ >&2; exit 1; fi
 
-complexity *args:
-    python3 -B scripts/complexity.py {{args}}
+complexity:
+    python3 -B scripts/complexity.py
 
 test:
     cargo nextest run --workspace --all-features --locked

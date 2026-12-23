@@ -2,7 +2,7 @@
 """Cyclomatic complexity ratchet backed by lizard. Python 3.10+, standard library only."""
 import argparse
 import bisect
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,7 @@ SCAN_ROOTS = ("crates", "modules", "xtask", "scripts")
 BASELINE_REL = Path("scripts/complexity-baseline.json")
 FUNC_ROW_RE = re.compile(r"\s*\d+\s+(\d+)\s+\d+\s+\d+\s+\d+\s+(.+)@(\d+)-\d+@(.+)")
 SILENCING_RE = re.compile(r"\blizard\s+forgive|generated\s+code", re.IGNORECASE)
+UPDATE_HINT = "run python3 -B scripts/complexity.py --update"
 INSTALL_HINT = (
     f"install with: pip install lizard=={LIZARD_VERSION} "
     f"(or cache via: uvx lizard@{LIZARD_VERSION})"
@@ -196,7 +197,7 @@ def compare_entry(path, name, curr, base):
         elif idx >= len(curr):
             errors.append(
                 f"{path}:0: {name} CCN <= {MAX_CCN} < allowed {base[idx]} "
-                "(baseline entry gone; run --update)"
+                f"(baseline entry gone; {UPDATE_HINT})"
             )
         elif curr[idx][0] > base[idx]:
             ccn, lineno = curr[idx]
@@ -205,7 +206,7 @@ def compare_entry(path, name, curr, base):
             ccn, lineno = curr[idx]
             errors.append(
                 f"{path}:{lineno}: {name} CCN {ccn} < allowed {base[idx]} "
-                "(baseline stale; run --update)"
+                f"(baseline stale; {UPDATE_HINT})"
             )
     return errors
 
@@ -243,7 +244,12 @@ def format_exceeded(name, unmatched, remaining):
     return errors
 
 
-def collect_update_deltas(grouped, baseline):
+def moved_away(remaining, base_count, still_present):
+    """Entries that can have moved to another file; an improved function still in place cannot."""
+    return remaining[-(base_count - still_present):] if still_present < base_count else []
+
+
+def collect_update_deltas(grouped, baseline, present):
     errors = []
     added_by_name = defaultdict(list)
     removed_by_name = defaultdict(list)
@@ -258,12 +264,15 @@ def collect_update_deltas(grouped, baseline):
             elif unmatched:
                 added_by_name[name].extend(unmatched)
             elif remaining:
-                removed_by_name[name].extend(remaining)
+                removed_by_name[name].extend(
+                    moved_away(remaining, len(base_funcs[name]), present[path, name])
+                )
     return errors, added_by_name, removed_by_name
 
 
-def check_update(grouped, baseline):
-    errors, added_by_name, removed_by_name = collect_update_deltas(grouped, baseline)
+def check_update(functions, grouped, baseline):
+    present = Counter((path, name) for path, _, name, _ in functions)
+    errors, added_by_name, removed_by_name = collect_update_deltas(grouped, baseline, present)
     for name in sorted(added_by_name):
         unmatched, remaining = match_values(added_by_name[name], sorted(removed_by_name[name]))
         errors.extend(format_exceeded(name, unmatched, remaining))
@@ -281,7 +290,7 @@ def run_check(update):
     tool = resolve_lizard()
     functions = run_lizard(root, tool, files)
     grouped = group_over_limit(functions)
-    errors = check_update(grouped, baseline) if update else check_strict(grouped, baseline)
+    errors = check_update(functions, grouped, baseline) if update else check_strict(grouped, baseline)
     if errors:
         return errors, None
     if update:

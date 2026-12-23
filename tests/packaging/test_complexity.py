@@ -181,6 +181,16 @@ class ComplexityCheck(unittest.TestCase):
         self.assertIn("11", worsened_move.stderr)
         self.assertEqual(self.read_baseline(), {"crates/demo/src/dest.rs": {"moved": [11]}})
 
+    def test_update_rejects_worsening_behind_an_improved_namesake(self):
+        self.write("crates/demo/src/better.rs", rust_fn("run", 5))
+        self.write("crates/demo/src/worse.rs", rust_fn("run", 20))
+        baseline = {"crates/demo/src/better.rs": {"run": [21]}}
+        self.write_baseline(baseline)
+        result = self.run_check("--update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("crates/demo/src/worse.rs:1: run CCN 20", result.stderr)
+        self.assertEqual(self.read_baseline(), baseline)
+
     def test_duplicate_function_names_in_same_file(self):
         content = rust_fn("dup", 14) + "\n" + rust_fn("dup", 11)
         self.write("crates/demo/src/lib.rs", content)
@@ -292,7 +302,7 @@ class ComplexityCheck(unittest.TestCase):
         make_executable(bin_dir / "lizard", "#!/bin/sh\necho 1.25.0\n")
         result = self.run_check(env_overrides={"PATH": str(bin_dir)})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("1.25.0", result.stderr)
+        self.assertIn(f"expected lizard {complexity.LIZARD_VERSION}, got '1.25.0'", result.stderr)
         self.assertIn(f"lizard=={complexity.LIZARD_VERSION}", result.stderr)
 
     def test_tool_crash_unparseable_output_and_dropped_file_fail(self):
@@ -328,6 +338,15 @@ class ComplexityCheck(unittest.TestCase):
         dropped = self.run_check(env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
         self.assertNotEqual(dropped.returncode, 0)
         self.assertIn("analyzed 1 files, expected 2", dropped.stderr)
+
+    def test_recipe_leaves_the_following_recipes_to_just(self):
+        dry_run = subprocess.run(
+            ["just", "--dry-run", "complexity", "packaging-check"],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(
+            [line.split()[2] for line in dry_run.stderr.splitlines()], ["scripts/complexity.py", "-m"],
+        )
 
     def test_ci_workflow_pins_same_lizard_version_before_offline_checks(self):
         ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
