@@ -159,11 +159,24 @@ pub fn tree(root: &Path) -> Result<FileTree> {
 }
 
 pub fn tree_with_home(home: Option<&Path>, root: &Path) -> Result<FileTree> {
+    let excluded_wt = excluded_managed_worktrees(home, root);
+    let (mut entries, listed, dirs) = collect_walk_entries(root, &excluded_wt)?;
+    append_ignored_children(root, &dirs, &excluded_wt, &listed, &mut entries)?;
+    hide_worktrees_holder(root, &mut entries);
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let truncated = entries.len() >= MAX_ENTRIES;
+    entries.truncate(MAX_ENTRIES);
+    Ok(FileTree { entries, truncated })
+}
+
+fn collect_walk_entries(
+    root: &Path,
+    excluded_wt: &[PathBuf],
+) -> Result<(Vec<FileEntry>, HashSet<PathBuf>, Vec<PathBuf>)> {
     let mut entries = Vec::new();
     let mut listed = HashSet::new();
     let mut dirs = vec![root.to_owned()];
-    let excluded_wt = excluded_managed_worktrees(home, root);
-    let walk = workspace_walk(root, &excluded_wt).build();
+    let walk = workspace_walk(root, excluded_wt).build();
     for entry in walk {
         let entry = entry?;
         let Some(path) = relative(root, entry.path()) else {
@@ -183,11 +196,21 @@ pub fn tree_with_home(home: Option<&Path>, root: &Path) -> Result<FileTree> {
             break;
         }
     }
+    Ok((entries, listed, dirs))
+}
+
+fn append_ignored_children(
+    root: &Path,
+    dirs: &[PathBuf],
+    excluded_wt: &[PathBuf],
+    listed: &HashSet<PathBuf>,
+    entries: &mut Vec<FileEntry>,
+) -> Result<()> {
     for dir in dirs {
-        for child in std::fs::read_dir(&dir)? {
+        for child in std::fs::read_dir(dir)? {
             let child = child?;
             let path = child.path();
-            if should_skip_workspace_entry(root, &path, &excluded_wt) || listed.contains(&path) {
+            if should_skip_workspace_entry(root, &path, excluded_wt) || listed.contains(&path) {
                 continue;
             }
             if let Some(relative) = relative(root, &path) {
@@ -199,11 +222,7 @@ pub fn tree_with_home(home: Option<&Path>, root: &Path) -> Result<FileTree> {
             }
         }
     }
-    hide_worktrees_holder(root, &mut entries);
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let truncated = entries.len() >= MAX_ENTRIES;
-    entries.truncate(MAX_ENTRIES);
-    Ok(FileTree { entries, truncated })
+    Ok(())
 }
 
 fn hide_worktrees_holder(root: &Path, entries: &mut Vec<FileEntry>) {

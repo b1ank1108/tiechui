@@ -633,20 +633,38 @@ impl Translator {
         self.shared.root().as_deref() == Some(thread)
     }
 
-    async fn notification(&mut self, method: &str, params: Value) -> bool {
-        if method.starts_with("item/") {
-            return self.item_notification(method, params).await;
-        }
+    async fn turn_notification(&mut self, method: &str, params: Value) -> bool {
         match method {
             "turn/started" => self.on_turn_started(params).await,
             "turn/completed" => self.on_turn_completed(params).await,
             "turn/plan/updated" => self.on_plan(params).await,
+            _ => true,
+        }
+    }
+
+    async fn thread_notification(&mut self, method: &str, params: Value) -> bool {
+        match method {
             "thread/settings/updated" => self.on_thread_settings(params).await,
             "thread/goal/updated" | "thread/goal/cleared" => self.on_goal(method, params).await,
             "thread/tokenUsage/updated" => self.on_token_usage(params).await,
-            "serverRequest/resolved" => self.on_request_resolved(params).await,
             "thread/status/changed" => self.on_status_changed(params).await,
             "thread/closed" => self.on_thread_closed(params).await,
+            _ => true,
+        }
+    }
+
+    async fn notification(&mut self, method: &str, params: Value) -> bool {
+        if method.starts_with("item/") {
+            return self.item_notification(method, params).await;
+        }
+        if method.starts_with("turn/") {
+            return self.turn_notification(method, params).await;
+        }
+        if method.starts_with("thread/") {
+            return self.thread_notification(method, params).await;
+        }
+        match method {
+            "serverRequest/resolved" => self.on_request_resolved(params).await,
             "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
             _ => true,
         }
@@ -747,29 +765,34 @@ impl Translator {
             .await
     }
 
-    async fn root_started(&mut self, id: String, generation: Option<u64>) -> bool {
-        if self.shared.is_abandoned_turn(&id) || self.last_completed.as_ref() == Some(&id) {
-            return true;
-        }
+    fn claim_root_turn_start(&self, id: &str, generation: Option<u64>) -> (bool, Option<u64>) {
         let mut accepted = None;
         let started = self.shared.turn.send_if_modified(|state| {
-            if state.active.as_ref() == Some(&id) {
+            if state.active.as_ref().is_some_and(|active| active == id) {
                 return false;
             }
             if state.active.is_some()
                 || generation.is_some_and(|g| g != state.generation || g <= state.completed_gen)
             {
-                self.shared.record_abandoned_turn(id.clone());
+                self.shared.record_abandoned_turn(id.to_owned());
                 return false;
             }
             if state.awaiting_turn_started {
                 accepted = Some(state.generation);
             }
-            state.active = Some(id.clone());
+            state.active = Some(id.to_owned());
             state.awaiting_turn_started = false;
             state.started_gen = state.generation;
             true
         });
+        (started, accepted)
+    }
+
+    async fn root_started(&mut self, id: String, generation: Option<u64>) -> bool {
+        if self.shared.is_abandoned_turn(&id) || self.last_completed.as_ref() == Some(&id) {
+            return true;
+        }
+        let (started, accepted) = self.claim_root_turn_start(&id, generation);
         if !started {
             return true;
         }
@@ -811,6 +834,23 @@ impl Translator {
         }
     }
 
+    async fn on_sleep_item(&mut self, turn_id: Option<&str>, item: Value, started: bool) -> bool {
+        if turn_id.is_none() || turn_id != self.shared.turn.borrow().active.as_deref() {
+            return true;
+        }
+        let Some(item) = Self::parse::<SleepItem>(item, "sleep") else {
+            return true;
+        };
+        if started {
+            self.sleep = Some(item);
+        } else if self.sleep.as_ref().is_some_and(|sleep| sleep.id == item.id) {
+            self.sleep = None;
+        } else {
+            return true;
+        }
+        self.report_activity().await
+    }
+
     async fn on_item(&mut self, method: &str, params: Value) -> bool {
         let Some(note) = Self::parse::<ItemNotification>(params, method) else {
             return true;
@@ -830,20 +870,9 @@ impl Translator {
         }
         let kind = note.item["type"].as_str().unwrap_or_default();
         if kind == "sleep" {
-            if note.turn_id.is_none() || note.turn_id != self.shared.turn.borrow().active {
-                return true;
-            }
-            let Some(item) = Self::parse::<SleepItem>(note.item, "sleep") else {
-                return true;
-            };
-            if started {
-                self.sleep = Some(item);
-            } else if self.sleep.as_ref().is_some_and(|sleep| sleep.id == item.id) {
-                self.sleep = None;
-            } else {
-                return true;
-            }
-            return self.report_activity().await;
+            return self
+                .on_sleep_item(note.turn_id.as_deref(), note.item, started)
+                .await;
         }
         self.note_derived();
         if kind == "subAgentActivity" {

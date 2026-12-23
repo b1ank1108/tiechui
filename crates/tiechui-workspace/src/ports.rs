@@ -131,22 +131,8 @@ impl PortMonitor {
         client_id: u64,
         raw_roots: &[String],
     ) -> Result<Vec<PortEntry>> {
-        let mut seen = BTreeSet::new();
-        let mut caller_roots = Vec::with_capacity(raw_roots.len());
-        for item in raw_roots {
-            if seen.insert(item.clone()) {
-                caller_roots.push(RegisteredRoot::new(item.clone())?);
-            }
-        }
-        let union_roots = {
-            let mut state = lock(&self.state);
-            if caller_roots.is_empty() {
-                state.client_roots.remove(&client_id);
-            } else {
-                state.client_roots.insert(client_id, caller_roots.clone());
-            }
-            state.merged_roots()
-        };
+        let caller_roots = parse_unique_roots(raw_roots)?;
+        let union_roots = self.register_client_roots(client_id, &caller_roots);
         let union_ports = if union_roots.is_empty() {
             Vec::new()
         } else {
@@ -159,29 +145,47 @@ impl PortMonitor {
         } else {
             scan_attributed(&caller_roots, self.home.as_deref())
         };
-        let notify = {
-            let mut state = lock(&self.state);
-            let current_union = state.merged_roots();
-            if !same_roots(&current_union, &union_roots) {
-                false
-            } else {
-                let changed_from_prior = state
-                    .last
-                    .as_ref()
-                    .is_some_and(|previous| previous != &union_ports);
-                state.last = Some(union_ports.clone());
-                if !current_union.is_empty() && !state.started && !state.closed {
-                    state.started = true;
-                    spawn_watcher(Arc::clone(self));
-                }
-                self.wake.notify_all();
-                changed_from_prior
-            }
-        };
-        if notify {
+        if self.commit_list_scan(&union_roots, &union_ports) {
             (self.sink)("ports/changed", json!(PortsChanged { ports: union_ports }));
         }
         Ok(caller_ports)
+    }
+
+    fn register_client_roots(
+        &self,
+        client_id: u64,
+        caller_roots: &[RegisteredRoot],
+    ) -> Vec<RegisteredRoot> {
+        let mut state = lock(&self.state);
+        if caller_roots.is_empty() {
+            state.client_roots.remove(&client_id);
+        } else {
+            state.client_roots.insert(client_id, caller_roots.to_vec());
+        }
+        state.merged_roots()
+    }
+
+    fn commit_list_scan(
+        self: &Arc<Self>,
+        union_roots: &[RegisteredRoot],
+        union_ports: &[PortEntry],
+    ) -> bool {
+        let mut state = lock(&self.state);
+        let current_union = state.merged_roots();
+        if !same_roots(&current_union, union_roots) {
+            return false;
+        }
+        let changed_from_prior = state
+            .last
+            .as_ref()
+            .is_some_and(|previous| previous != union_ports);
+        state.last = Some(union_ports.to_vec());
+        if !current_union.is_empty() && !state.started && !state.closed {
+            state.started = true;
+            spawn_watcher(Arc::clone(self));
+        }
+        self.wake.notify_all();
+        changed_from_prior
     }
 
     pub(crate) fn remove_client(&self, client_id: u64) {
@@ -210,25 +214,9 @@ impl PortMonitor {
         if params.pid <= 1 || params.pid == std::process::id() {
             return fail("refusing to stop server or system process");
         }
-        let candidate_roots = {
-            let state = lock(&self.state);
-            let mut roots = state.merged_roots();
-            if !roots.iter().any(|r| r.same_target(&target_root)) {
-                roots.push(target_root.clone());
-            }
-            roots
-        };
+        let candidate_roots = self.candidate_roots_including(&target_root);
         let current = scan_attributed(&candidate_roots, self.home.as_deref());
-        let owned = current.iter().any(|entry| {
-            entry.pid == params.pid
-                && (entry.root == params.root
-                    || crate::win_path::paths_equal(
-                        Path::new(&entry.root),
-                        Path::new(&params.root),
-                    ))
-                && params.port.is_none_or(|port| entry.port == port)
-        });
-        if !owned {
+        if !process_owns_port(&current, params) {
             return fail(format!(
                 "process {} does not own a listening port in {}",
                 params.pid, params.root
@@ -237,18 +225,29 @@ impl PortMonitor {
 
         terminate_process(params.pid)?;
         self.rescan_now();
-        {
-            let mut state = lock(&self.state);
-            if !state.client_roots.is_empty() && !state.closed {
-                state.rescan_at = Some(Instant::now() + RESCAN_DELAY);
-                if !state.started {
-                    state.started = true;
-                    spawn_watcher(Arc::clone(self));
-                }
-                self.wake.notify_all();
-            }
-        }
+        self.schedule_delayed_rescan();
         Ok(())
+    }
+
+    fn candidate_roots_including(&self, target_root: &RegisteredRoot) -> Vec<RegisteredRoot> {
+        let state = lock(&self.state);
+        let mut roots = state.merged_roots();
+        if !roots.iter().any(|r| r.same_target(target_root)) {
+            roots.push(target_root.clone());
+        }
+        roots
+    }
+
+    fn schedule_delayed_rescan(self: &Arc<Self>) {
+        let mut state = lock(&self.state);
+        if !state.client_roots.is_empty() && !state.closed {
+            state.rescan_at = Some(Instant::now() + RESCAN_DELAY);
+            if !state.started {
+                state.started = true;
+                spawn_watcher(Arc::clone(self));
+            }
+            self.wake.notify_all();
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -291,50 +290,74 @@ impl PortMonitor {
     }
 }
 
+fn parse_unique_roots(raw_roots: &[String]) -> Result<Vec<RegisteredRoot>> {
+    let mut seen = BTreeSet::new();
+    let mut caller_roots = Vec::with_capacity(raw_roots.len());
+    for item in raw_roots {
+        if seen.insert(item.clone()) {
+            caller_roots.push(RegisteredRoot::new(item.clone())?);
+        }
+    }
+    Ok(caller_roots)
+}
+
+fn process_owns_port(entries: &[PortEntry], params: &PortStopParams) -> bool {
+    entries.iter().any(|entry| {
+        entry.pid == params.pid
+            && (entry.root == params.root
+                || crate::win_path::paths_equal(Path::new(&entry.root), Path::new(&params.root)))
+            && params.port.is_none_or(|port| entry.port == port)
+    })
+}
+
 fn same_roots(a: &[RegisteredRoot], b: &[RegisteredRoot]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.raw == y.raw)
 }
 
+fn watcher_wait_duration(rescan_at: Option<Instant>, now: Instant) -> Duration {
+    match rescan_at {
+        Some(at) if at <= now => Duration::ZERO,
+        Some(at) => (at - now).min(POLL_INTERVAL),
+        None => POLL_INTERVAL,
+    }
+}
+
+fn next_watcher_roots(monitor: &PortMonitor) -> Option<Vec<RegisteredRoot>> {
+    loop {
+        let mut state = lock(&monitor.state);
+        while !state.closed && state.client_roots.is_empty() {
+            state = monitor
+                .wake
+                .wait(state)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+        if state.closed {
+            return None;
+        }
+        let wait = watcher_wait_duration(state.rescan_at, Instant::now());
+        if !wait.is_zero() {
+            let (next, _) = monitor
+                .wake
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|err| err.into_inner());
+            state = next;
+        }
+        if state.closed {
+            return None;
+        }
+        if state.rescan_at.is_some_and(|at| Instant::now() >= at) {
+            state.rescan_at = None;
+        }
+        let merged = state.merged_roots();
+        if !merged.is_empty() {
+            return Some(merged);
+        }
+    }
+}
+
 fn spawn_watcher(monitor: Arc<PortMonitor>) {
     std::thread::spawn(move || {
-        loop {
-            let roots = {
-                let mut state = lock(&monitor.state);
-                while !state.closed && state.client_roots.is_empty() {
-                    state = monitor
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(|err| err.into_inner());
-                }
-                if state.closed {
-                    return;
-                }
-                let now = Instant::now();
-                let wait = match state.rescan_at {
-                    Some(at) if at <= now => Duration::ZERO,
-                    Some(at) => (at - now).min(POLL_INTERVAL),
-                    None => POLL_INTERVAL,
-                };
-                if !wait.is_zero() {
-                    let (next, _) = monitor
-                        .wake
-                        .wait_timeout(state, wait)
-                        .unwrap_or_else(|err| err.into_inner());
-                    state = next;
-                }
-                if state.closed {
-                    return;
-                }
-                if state.rescan_at.is_some_and(|at| Instant::now() >= at) {
-                    state.rescan_at = None;
-                }
-                let merged = state.merged_roots();
-                if merged.is_empty() {
-                    continue;
-                }
-                merged
-            };
-
+        while let Some(roots) = next_watcher_roots(&monitor) {
             monitor.apply_scan(&roots);
         }
     });
@@ -541,6 +564,51 @@ fn prefers_address(candidate: &str, current: &str) -> bool {
     rank(candidate) > rank(current)
 }
 
+const IGNORED_PROCESS_NAMES: &[&str] = &[
+    "chui",
+    "tiechui",
+    "tiechui-desktop",
+    "electron",
+    "electron helper",
+    "electron helper (renderer)",
+    "electron helper (gpu)",
+    "electron helper (plugin)",
+    "chromium",
+    "chrome",
+    "google chrome",
+    "google chrome helper",
+    "firefox",
+    "safari",
+    "msedge",
+    "webview2",
+    "agent-browser",
+    "launchd",
+    "systemd",
+    "rapportd",
+    "controlcenter",
+    "ardagent",
+    "sharingd",
+    "mdnsresponder",
+    "sshd",
+    "ssh",
+    "git",
+    "lsof",
+    "ps",
+];
+
+const IGNORED_CMDLINE_SUBSTRINGS: &[&str] = &[
+    "--remote-debugging-port",
+    "--type=renderer",
+    "--type=gpu-process",
+    "--type=utility",
+    "--type=zygote",
+    "--type=extensionHost",
+    "/.vscode-server/",
+    "/.cursor-server/",
+    r"\.vscode-server\",
+    r"\.cursor-server\",
+];
+
 fn should_ignore_process(pid: u32, process: &str, cmdline: &str) -> bool {
     if pid <= 1 || pid == std::process::id() {
         return true;
@@ -551,50 +619,10 @@ fn should_ignore_process(pid: u32, process: &str, cmdline: &str) -> bool {
         .unwrap_or(process)
         .trim_end_matches(".exe")
         .to_ascii_lowercase();
-    if matches!(
-        base.as_str(),
-        "chui"
-            | "tiechui"
-            | "tiechui-desktop"
-            | "electron"
-            | "electron helper"
-            | "electron helper (renderer)"
-            | "electron helper (gpu)"
-            | "electron helper (plugin)"
-            | "chromium"
-            | "chrome"
-            | "google chrome"
-            | "google chrome helper"
-            | "firefox"
-            | "safari"
-            | "msedge"
-            | "webview2"
-            | "agent-browser"
-            | "launchd"
-            | "systemd"
-            | "rapportd"
-            | "controlcenter"
-            | "ardagent"
-            | "sharingd"
-            | "mdnsresponder"
-            | "sshd"
-            | "ssh"
-            | "git"
-            | "lsof"
-            | "ps"
-    ) {
-        return true;
-    }
-    cmdline.contains("--remote-debugging-port")
-        || cmdline.contains("--type=renderer")
-        || cmdline.contains("--type=gpu-process")
-        || cmdline.contains("--type=utility")
-        || cmdline.contains("--type=zygote")
-        || cmdline.contains("--type=extensionHost")
-        || cmdline.contains("/.vscode-server/")
-        || cmdline.contains("/.cursor-server/")
-        || cmdline.contains(r"\.vscode-server\")
-        || cmdline.contains(r"\.cursor-server\")
+    IGNORED_PROCESS_NAMES.contains(&base.as_str())
+        || IGNORED_CMDLINE_SUBSTRINGS
+            .iter()
+            .any(|needle| cmdline.contains(needle))
 }
 
 fn attribute_process(proc_info: &ListenerProcess, roots: &[RegisteredRoot]) -> Option<usize> {
@@ -602,14 +630,26 @@ fn attribute_process(proc_info: &ListenerProcess, roots: &[RegisteredRoot]) -> O
         .cwd
         .as_deref()
         .and_then(|cwd| best_root_for_path(cwd, roots));
+    let cmd_match = best_cmdline_root(proc_info, roots);
+    match (cwd_match, cmd_match) {
+        (Some(ci), Some(mi))
+            if roots[ci].contains_root(&roots[mi]) && roots[mi].score > roots[ci].score =>
+        {
+            Some(mi)
+        }
+        (Some(ci), _) => Some(ci),
+        (None, Some(mi)) => Some(mi),
+        (None, None) => None,
+    }
+}
 
+fn best_cmdline_root(proc_info: &ListenerProcess, roots: &[RegisteredRoot]) -> Option<usize> {
     let mut cmd_match: Option<usize> = None;
     let mut consider_idx = |idx: usize| {
         if cmd_match.is_none_or(|best| roots[idx].score > roots[best].score) {
             cmd_match = Some(idx);
         }
     };
-
     for idx in roots_in_cmdline_text(&proc_info.cmdline, roots) {
         consider_idx(idx);
     }
@@ -625,17 +665,7 @@ fn attribute_process(proc_info: &ListenerProcess, roots: &[RegisteredRoot]) -> O
             consider_idx(idx);
         }
     }
-
-    match (cwd_match, cmd_match) {
-        (Some(ci), Some(mi))
-            if roots[ci].contains_root(&roots[mi]) && roots[mi].score > roots[ci].score =>
-        {
-            Some(mi)
-        }
-        (Some(ci), _) => Some(ci),
-        (None, Some(mi)) => Some(mi),
-        (None, None) => None,
-    }
+    cmd_match
 }
 
 fn best_root_for_path(path: &Path, roots: &[RegisteredRoot]) -> Option<usize> {
@@ -698,30 +728,31 @@ fn posix_cmdline_contains_root(cmdline: &str, form: &Path) -> bool {
         .any(|(pos, _)| is_left(pos) && is_right(pos + needle.len()))
 }
 
+fn push_cleaned_token(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim_matches(|c| c == '"' || c == '\'');
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    if let Some((_, rhs)) = trimmed.split_once('=') {
+        let rhs = rhs.trim_matches(|c| c == '"' || c == '\'');
+        if !rhs.is_empty() {
+            out.push(rhs.to_owned());
+        }
+    }
+}
+
 fn candidate_arg_tokens(args: &[String], cmdline: &str, win_roots: bool) -> Vec<String> {
     let mut out = Vec::new();
-    let push_cleaned = |raw: &str, out: &mut Vec<String>| {
-        let trimmed = raw.trim_matches(|c| c == '"' || c == '\'');
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_owned());
-        }
-        if let Some((_, rhs)) = trimmed.split_once('=') {
-            let rhs = rhs.trim_matches(|c| c == '"' || c == '\'');
-            if !rhs.is_empty() {
-                out.push(rhs.to_owned());
-            }
-        }
-    };
     for arg in args {
-        push_cleaned(arg, &mut out);
+        push_cleaned_token(arg, &mut out);
     }
     if win_roots && args.is_empty() {
         for parsed in crate::win_path::parse_windows_cmdline(cmdline) {
-            push_cleaned(&parsed, &mut out);
+            push_cleaned_token(&parsed, &mut out);
         }
     }
     for part in cmdline.split_whitespace() {
-        push_cleaned(part, &mut out);
+        push_cleaned_token(part, &mut out);
     }
     out
 }
@@ -939,117 +970,20 @@ fn find_unix_tool<'a>(fallback: &'a str, candidates: &[&'a str]) -> &'a str {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn collect_listeners() -> Vec<ListenerProcess> {
-    use std::collections::HashMap;
-
     let lsof = find_unix_tool("lsof", &["/usr/sbin/lsof", "/usr/bin/lsof", "/bin/lsof"]);
     let ps = find_unix_tool("ps", &["/bin/ps", "/usr/bin/ps"]);
 
-    let Ok(output) = Command::new(lsof)
-        .args(["+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN", "-F0pcn"])
-        .output()
-    else {
-        return Vec::new();
-    };
-
-    let self_pid = std::process::id();
-    let mut by_pid: BTreeMap<u32, (String, Vec<(u16, String)>)> = BTreeMap::new();
-    let mut current_pid: Option<u32> = None;
-
-    for line in output.stdout.split(|&b| b == b'\n') {
-        for field in line.split(|&b| b == 0) {
-            if field.is_empty() {
-                continue;
-            }
-            let tag = field[0];
-            let body = String::from_utf8_lossy(&field[1..]);
-            match tag {
-                b'p' => {
-                    current_pid = body
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|&pid| pid > 1 && pid != self_pid);
-                    if let Some(pid) = current_pid {
-                        by_pid.entry(pid).or_default();
-                    }
-                }
-                b'c' => {
-                    if let Some(pid) = current_pid
-                        && let Some(entry) = by_pid.get_mut(&pid)
-                    {
-                        entry.0 = body.into_owned();
-                    }
-                }
-                b'n' => {
-                    if let Some(pid) = current_pid
-                        && let Some((addr, port)) = normalize_listen_endpoint(&body)
-                        && let Some(entry) = by_pid.get_mut(&pid)
-                    {
-                        entry.1.push((port, addr));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    by_pid.retain(|_, (_, sockets)| !sockets.is_empty());
+    let by_pid = collect_lsof_listeners(lsof, std::process::id());
     if by_pid.is_empty() {
         return Vec::new();
     }
-
     let pid_csv = by_pid
         .keys()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let mut cwds: HashMap<u32, PathBuf> = HashMap::new();
-    if let Ok(cwd_out) = Command::new(lsof)
-        .args(["-a", "-d", "cwd", "-p", &pid_csv, "-F0pn"])
-        .output()
-    {
-        let mut pid: Option<u32> = None;
-        for line in cwd_out.stdout.split(|&b| b == b'\n') {
-            for field in line.split(|&b| b == 0) {
-                if field.is_empty() {
-                    continue;
-                }
-                match field[0] {
-                    b'p' => {
-                        pid = std::str::from_utf8(&field[1..])
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                    }
-                    b'n' => {
-                        if let Some(p) = pid {
-                            cwds.insert(
-                                p,
-                                PathBuf::from(String::from_utf8_lossy(&field[1..]).into_owned()),
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let mut cmdlines: HashMap<u32, String> = HashMap::new();
-    if let Ok(ps_out) = Command::new(ps)
-        .args(["-axww", "-o", "pid=,args="])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&ps_out.stdout).lines() {
-            let trimmed = line.trim_start();
-            let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
-                continue;
-            };
-            if let Ok(pid) = pid_str.parse::<u32>()
-                && by_pid.contains_key(&pid)
-            {
-                cmdlines.insert(pid, rest.trim_start().to_owned());
-            }
-        }
-    }
+    let mut cwds = collect_lsof_cwds(lsof, &pid_csv);
+    let mut cmdlines = collect_ps_cmdlines(ps, &by_pid);
 
     by_pid
         .into_iter()
@@ -1066,6 +1000,130 @@ fn collect_listeners() -> Vec<ListenerProcess> {
             }
         })
         .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+type LsofListenersByPid = BTreeMap<u32, (String, Vec<(u16, String)>)>;
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn collect_lsof_listeners(lsof: &str, self_pid: u32) -> LsofListenersByPid {
+    let Ok(output) = Command::new(lsof)
+        .args(["+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN", "-F0pcn"])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    let mut by_pid = LsofListenersByPid::new();
+    let mut current_pid: Option<u32> = None;
+    for line in output.stdout.split(|&b| b == b'\n') {
+        for field in line.split(|&b| b == 0) {
+            parse_lsof_listen_field(field, self_pid, &mut current_pid, &mut by_pid);
+        }
+    }
+    by_pid.retain(|_, (_, sockets)| !sockets.is_empty());
+    by_pid
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parse_lsof_listen_field(
+    field: &[u8],
+    self_pid: u32,
+    current_pid: &mut Option<u32>,
+    by_pid: &mut LsofListenersByPid,
+) {
+    let Some((&tag, rest)) = field.split_first() else {
+        return;
+    };
+    let body = String::from_utf8_lossy(rest);
+    match tag {
+        b'p' => {
+            *current_pid = body
+                .parse::<u32>()
+                .ok()
+                .filter(|&pid| pid > 1 && pid != self_pid)
+                .inspect(|&pid| {
+                    by_pid.entry(pid).or_default();
+                });
+        }
+        b'c' => {
+            if let Some(entry) = current_pid.and_then(|pid| by_pid.get_mut(&pid)) {
+                entry.0 = body.into_owned();
+            }
+        }
+        b'n' => {
+            if let Some((entry, (addr, port))) = current_pid
+                .and_then(|pid| by_pid.get_mut(&pid))
+                .zip(normalize_listen_endpoint(&body))
+            {
+                entry.1.push((port, addr));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn collect_lsof_cwds(lsof: &str, pid_csv: &str) -> std::collections::HashMap<u32, PathBuf> {
+    let mut cwds = std::collections::HashMap::new();
+    let Ok(cwd_out) = Command::new(lsof)
+        .args(["-a", "-d", "cwd", "-p", pid_csv, "-F0pn"])
+        .output()
+    else {
+        return cwds;
+    };
+    let mut pid: Option<u32> = None;
+    for line in cwd_out.stdout.split(|&b| b == b'\n') {
+        for field in line.split(|&b| b == 0) {
+            parse_lsof_cwd_field(field, &mut pid, &mut cwds);
+        }
+    }
+    cwds
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parse_lsof_cwd_field(
+    field: &[u8],
+    pid: &mut Option<u32>,
+    cwds: &mut std::collections::HashMap<u32, PathBuf>,
+) {
+    let Some((&tag, rest)) = field.split_first() else {
+        return;
+    };
+    match tag {
+        b'p' => *pid = std::str::from_utf8(rest).ok().and_then(|s| s.parse().ok()),
+        b'n' => {
+            if let Some(p) = *pid {
+                cwds.insert(p, PathBuf::from(String::from_utf8_lossy(rest).into_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn collect_ps_cmdlines(
+    ps: &str,
+    by_pid: &LsofListenersByPid,
+) -> std::collections::HashMap<u32, String> {
+    let mut cmdlines = std::collections::HashMap::new();
+    let Ok(ps_out) = Command::new(ps)
+        .args(["-axww", "-o", "pid=,args="])
+        .output()
+    else {
+        return cmdlines;
+    };
+    for line in String::from_utf8_lossy(&ps_out.stdout).lines() {
+        let trimmed = line.trim_start();
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if let Ok(pid) = pid_str.parse::<u32>()
+            && by_pid.contains_key(&pid)
+        {
+            cmdlines.insert(pid, rest.trim_start().to_owned());
+        }
+    }
+    cmdlines
 }
 
 #[cfg(windows)]
@@ -1410,49 +1468,59 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
 #[cfg(unix)]
-fn terminate_process(pid: u32) -> Result<()> {
+fn send_unix_signal(raw_pid: i32, sig: i32, fail_invalid: bool) -> Result<bool> {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
+    if unsafe { kill(raw_pid, sig) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            || (fail_invalid && err.kind() == std::io::ErrorKind::InvalidInput)
+        {
+            return Err(err.into());
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn wait_unix_process_exit(raw_pid: i32, timeout: Duration, poll: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !unix_process_running(raw_pid) {
+            return true;
+        }
+        std::thread::sleep(poll);
+    }
+    false
+}
+
+#[cfg(unix)]
+fn terminate_process(pid: u32) -> Result<()> {
     let raw_pid = i32::try_from(pid).map_err(|_| "invalid pid")?;
     if raw_pid <= 1 {
         return fail("refusing to signal system process");
     }
-
-    if unsafe { kill(raw_pid, SIGTERM) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::PermissionDenied
-            || err.kind() == std::io::ErrorKind::InvalidInput
-        {
-            return Err(err.into());
-        }
+    if !send_unix_signal(raw_pid, SIGTERM, true)? {
         return Ok(());
     }
-
-    let grace_deadline = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < grace_deadline {
-        if !unix_process_running(raw_pid) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    if unsafe { kill(raw_pid, SIGKILL) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            return Err(err.into());
-        }
+    if wait_unix_process_exit(
+        raw_pid,
+        Duration::from_millis(300),
+        Duration::from_millis(20),
+    ) {
         return Ok(());
     }
-
-    let kill_deadline = Instant::now() + Duration::from_millis(150);
-    while Instant::now() < kill_deadline {
-        if !unix_process_running(raw_pid) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if !send_unix_signal(raw_pid, SIGKILL, false)? {
+        return Ok(());
     }
+    let _ = wait_unix_process_exit(
+        raw_pid,
+        Duration::from_millis(150),
+        Duration::from_millis(10),
+    );
     Ok(())
 }
 

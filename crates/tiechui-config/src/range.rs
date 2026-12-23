@@ -151,6 +151,10 @@ impl crate::CompactionConfig {
         self.validate_nudge_ratios()?;
         self.validate_limits()?;
         self.validate_safe_integers()?;
+        self.validate_protected_tools()
+    }
+
+    fn validate_protected_tools(&self) -> Result<(), (&'static str, String)> {
         if self.protected_tools.iter().any(|v| {
             v.is_empty()
                 || v.chars().any(char::is_whitespace)

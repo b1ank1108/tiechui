@@ -493,20 +493,22 @@ OAuth 令牌自动刷新，以 0600 权限保存。登出会删除本地令牌�
 你需要：
 
 - Rust 1.95.0、Git、Python 3.10+（仅标准库）、Node 25（可选）；
-- `just`、`cargo-nextest`、`cargo-deny`；
+- `just`、`cargo-nextest`、`cargo-deny`、`lizard` 1.26.2（或执行一次 `uvx lizard@1.26.2 --version` 留下缓存）；
 - `rg`，用于内容搜索测试。
 
 测试不联网，也不使用真实凭据。
 
 ```sh
 cargo fetch --locked && cargo deny fetch    # 离线检查前执行一次
-just check     # fmt、clippy、nextest、deny、schema 与 TypeScript 漂移、打包测试
+just check     # fmt、clippy、圈复杂度、nextest、deny、schema 与 TypeScript 漂移、打包测试
 just pty       # 针对本地模拟 provider 的终端模拟器测试
 just pty resume approval                    # 选定的 PTY 用例
 ```
 
-- `check` 的每一部分都是独立 recipe：`fmt`、`lint`、`test`、`deny`、`schema-check`、
-  `ts-check` 和 `packaging-check`。
+- `check` 的每一部分都是独立 recipe：`fmt`、`lint`、`complexity`、`test`、`deny`、
+  `schema-check`、`ts-check` 和 `packaging-check`。
+- `just complexity` 拒绝圈复杂度超过 9 的函数，已登记在 `scripts/complexity-baseline.json` 的除外。
+  函数变简单或搬走后，执行 `python3 -B scripts/complexity.py --update` 收紧清单。
 - `just fmt` 只检查；`cargo fmt --all` 会改写。
 - 磁盘较小时设置 `CARGO_INCREMENTAL=0`。
 - PTY 测试见 [tests/pty](tests/pty/README.md)。

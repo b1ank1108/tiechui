@@ -156,6 +156,39 @@ impl Translator {
         }
     }
 
+    async fn confirm_turn_start(&mut self, incoming: &Incoming) -> bool {
+        // The child can reply before the writer task reports its successful write.
+        if !incoming.is_root()
+            || incoming.is_replay
+            || !matches!(
+                incoming.kind.as_str(),
+                "stream_event" | "assistant" | "result"
+            )
+        {
+            return true;
+        }
+        let starting = self.shared.starting().take();
+        match starting {
+            Some(id) => {
+                self.out
+                    .emit_after_flush(BackendEvent::TurnStartAccepted { id })
+                    .await
+            }
+            None => true,
+        }
+    }
+
+    async fn auth_status(&mut self, incoming: Incoming) -> bool {
+        if incoming.is_root()
+            && !incoming.is_replay
+            && self.shared.user_message_sent.load(Ordering::SeqCst)
+        {
+            self.shared.invalidate_turn_identity();
+            return self.reset_cache(IdleCompactionSkip::AccountChanged).await;
+        }
+        true
+    }
+
     async fn frame(&mut self, frame: &[u8]) -> bool {
         let incoming: Incoming = match serde_json::from_slice(frame) {
             Ok(incoming) => incoming,
@@ -165,33 +198,11 @@ impl Translator {
                 return true;
             }
         };
-        // The child can reply before the writer task reports its successful write.
-        if incoming.is_root()
-            && !incoming.is_replay
-            && matches!(
-                incoming.kind.as_str(),
-                "stream_event" | "assistant" | "result"
-            )
-        {
-            let starting = self.shared.starting().take();
-            if let Some(id) = starting
-                && !self
-                    .out
-                    .emit_after_flush(BackendEvent::TurnStartAccepted { id })
-                    .await
-            {
-                return false;
-            }
+        if !self.confirm_turn_start(&incoming).await {
+            return false;
         }
         match incoming.kind.as_str() {
-            "auth_status"
-                if incoming.is_root()
-                    && !incoming.is_replay
-                    && self.shared.user_message_sent.load(Ordering::SeqCst) =>
-            {
-                self.shared.invalidate_turn_identity();
-                self.reset_cache(IdleCompactionSkip::AccountChanged).await
-            }
+            "auth_status" => self.auth_status(incoming).await,
             "control_request" => self.control_request(incoming).await,
             "control_cancel_request" => self.cancel_request(incoming).await,
             "control_response" => self.control_response(incoming).await,
@@ -213,34 +224,42 @@ impl Translator {
         }
     }
 
+    async fn compact_boundary(&mut self) -> bool {
+        if !self.shared.user_message_sent.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.shared.compacted();
+        self.reset_cache(IdleCompactionSkip::ContextReset).await
+    }
+
+    async fn commands_changed(&mut self, incoming: Incoming) -> bool {
+        let Some(commands) = incoming.commands else {
+            return true;
+        };
+        let menu = self.catalogue.lock().set_commands(commands);
+        self.out
+            .emit_after_flush(BackendEvent::Commands(menu))
+            .await
+    }
+
     async fn system(&mut self, incoming: Incoming) -> bool {
+        if incoming.is_replay {
+            return true;
+        }
+        if matches!(
+            incoming.subtype.as_deref(),
+            Some("task_started" | "task_notification")
+        ) {
+            return self.task(incoming).await;
+        }
+        if !incoming.is_root() {
+            return true;
+        }
         match incoming.subtype.as_deref() {
-            Some("compact_boundary")
-                if incoming.is_root()
-                    && !incoming.is_replay
-                    && self.shared.user_message_sent.load(Ordering::SeqCst) =>
-            {
-                self.shared.compacted();
-                self.reset_cache(IdleCompactionSkip::ContextReset).await
-            }
-            Some("init") if incoming.is_root() && !incoming.is_replay => {
-                self.turn_init(incoming).await
-            }
-            Some("commands_changed") if incoming.is_root() && !incoming.is_replay => {
-                let Some(commands) = incoming.commands else {
-                    return true;
-                };
-                let menu = self.catalogue.lock().set_commands(commands);
-                self.out
-                    .emit_after_flush(BackendEvent::Commands(menu))
-                    .await
-            }
-            Some("background_tasks_changed") if incoming.is_root() && !incoming.is_replay => {
-                self.background_tasks_changed(incoming).await
-            }
-            Some("task_started" | "task_notification") if !incoming.is_replay => {
-                self.task(incoming).await
-            }
+            Some("compact_boundary") => self.compact_boundary().await,
+            Some("init") => self.turn_init(incoming).await,
+            Some("commands_changed") => self.commands_changed(incoming).await,
+            Some("background_tasks_changed") => self.background_tasks_changed(incoming).await,
             _ => true,
         }
     }
@@ -345,26 +364,26 @@ impl Translator {
         }
     }
 
-    async fn permission_request(&mut self, request_id: &str, request: &Request) -> bool {
-        let id = approval_id(request_id);
-        if self.shared.approvals().contains_key(&id) {
-            return true;
-        }
-        let mut card_input = request.input.clone();
+    async fn resolve_permission_call_id(
+        &mut self,
+        request_id: &str,
+        request: &Request,
+        card_input: &mut Value,
+    ) -> Option<String> {
         let tool = request.tool_name.as_deref().unwrap_or_default();
-        let call_id = match (&request.tool_use_id, &request.agent_id) {
+        match (&request.tool_use_id, &request.agent_id) {
             (Some(call), Some(agent)) => {
                 if !self
                     .announce_child_once(agent, call, tool, &request.input)
                     .await
                 {
-                    return false;
+                    return None;
                 }
-                runtime_agents::scoped(agent, call).into_string()
+                Some(runtime_agents::scoped(agent, call).into_string())
             }
             (Some(call), None) => {
                 if !self.announce_once(call, tool, &request.input).await {
-                    return false;
+                    return None;
                 }
                 // `ExitPlanMode` asks with an empty input: the plan is only in its `tool_use` block.
                 if card_input
@@ -375,11 +394,25 @@ impl Translator {
                         .iter()
                         .find(|unresolved| unresolved.id == *call)
                 {
-                    card_input = unresolved.input.clone();
+                    *card_input = unresolved.input.clone();
                 }
-                call.clone()
+                Some(call.clone())
             }
-            (None, _) => request_id.to_owned(),
+            (None, _) => Some(request_id.to_owned()),
+        }
+    }
+
+    async fn permission_request(&mut self, request_id: &str, request: &Request) -> bool {
+        let id = approval_id(request_id);
+        if self.shared.approvals().contains_key(&id) {
+            return true;
+        }
+        let mut card_input = request.input.clone();
+        let Some(call_id) = self
+            .resolve_permission_call_id(request_id, request, &mut card_input)
+            .await
+        else {
+            return false;
         };
         let (pending, approval) = items::ask(request_id, request, &card_input, &call_id);
         self.shared.approvals().insert(id.clone(), pending);
@@ -723,31 +756,13 @@ impl Translator {
         true
     }
 
-    async fn result(&mut self, incoming: Incoming) -> bool {
-        let (failed, message) = outcome(&incoming);
-        if failed
-            && self
-                .shared
-                .try_finish_handshake(Handshake::Failed(message.clone()))
-        {
-            return true;
-        }
-        if !self
-            .withdraw_approvals_where(|pending| pending.subagent_id.is_none())
-            .await
-            || !self.finish_open_items().await
-            || !self.report_context_window(&incoming).await
-        {
-            return false;
-        }
-        let aborted = self.aborted(&incoming, failed);
-        self.shared.claude_turn.store(false, Ordering::SeqCst);
-        let turn = self.shared.turn().take();
-        let Some(turn) = turn else {
-            return self
-                .end_result_outside_session_turn(failed, aborted, message)
-                .await;
-        };
+    async fn finish_active_turn(
+        &mut self,
+        turn: ActiveTurn,
+        failed: bool,
+        aborted: bool,
+        message: String,
+    ) -> bool {
         self.outside_turn_output_seen = false;
         if failed && !aborted && turn == ActiveTurn::IdleCompaction {
             return self
@@ -776,6 +791,38 @@ impl Translator {
         self.out
             .send_now(BackendEvent::TurnCompleted { status, error })
             .await
+    }
+
+    async fn result(&mut self, incoming: Incoming) -> bool {
+        let (failed, message) = outcome(&incoming);
+        if failed
+            && self
+                .shared
+                .try_finish_handshake(Handshake::Failed(message.clone()))
+        {
+            return true;
+        }
+        if !self
+            .withdraw_approvals_where(|pending| pending.subagent_id.is_none())
+            .await
+            || !self.finish_open_items().await
+            || !self.report_context_window(&incoming).await
+        {
+            return false;
+        }
+        let aborted = self.aborted(&incoming, failed);
+        self.shared.claude_turn.store(false, Ordering::SeqCst);
+        let turn = self.shared.turn().take();
+        match turn {
+            Some(turn) => {
+                self.finish_active_turn(turn, failed, aborted, message)
+                    .await
+            }
+            None => {
+                self.end_result_outside_session_turn(failed, aborted, message)
+                    .await
+            }
+        }
     }
 
     async fn reset_cache(&mut self, reason: IdleCompactionSkip) -> bool {

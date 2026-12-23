@@ -59,16 +59,8 @@ impl Commands {
         if depth > 3 {
             return None;
         }
-        let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_bash::LANGUAGE.into())
-            .ok()?;
-        let tree = parser.parse(script, None)?;
-        let root = tree.root_node();
-        if root.has_error() {
-            return None;
-        }
-        let mut nodes = vec![root];
+        let tree = parse_bash_tree(script)?;
+        let mut nodes = vec![tree.root_node()];
         while let Some(node) = nodes.pop() {
             match node.kind() {
                 "program" | "list" | "redirected_statement" => {
@@ -123,18 +115,29 @@ fn excludes_push(flag: &str) -> bool {
         || (flag.starts_with('-') && !flag.starts_with("--") && flag.contains(['n', 'd']))
 }
 
+fn parse_bash_tree(script: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(script, None)?;
+    (!tree.root_node().has_error()).then_some(tree)
+}
+
+fn strip_env_assignments<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+    while let [assignment, tail @ ..] = words
+        && assignment.contains('=')
+    {
+        words = tail;
+    }
+    words
+}
+
 fn invocation<'a>(mut words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
     loop {
         let (head, args) = words.split_first()?;
         match unquote(head).rsplit('/').next()? {
-            "env" => {
-                words = args;
-                while let [assignment, tail @ ..] = words
-                    && assignment.contains('=')
-                {
-                    words = tail;
-                }
-            }
+            "env" => words = strip_env_assignments(args),
             "command" | "time" | "nohup" => words = args,
             "timeout" => words = args.get(1..)?,
             program => return Some((program, args)),
@@ -154,15 +157,29 @@ fn create_repo(args: &[&str]) -> Option<Option<String>> {
     let mut words = args.iter().map(|word| unquote(word));
     let mut positional = Vec::new();
     while let Some(word) = words.next() {
-        match word {
-            "--dry-run" | "--help" | "-h" => return None,
-            "--repo" | "-R" => repo = Some(repository(words.next()?)?),
-            _ if word.starts_with("--repo=") => repo = Some(repository(&word[7..])?),
-            _ if positional.len() < 2 => positional.push(word),
-            _ => {}
-        }
+        consume_create_arg(word, &mut words, &mut repo, &mut positional)?;
     }
     (positional == ["pr", "create"]).then_some(repo)
+}
+
+fn consume_create_arg<'a>(
+    word: &'a str,
+    words: &mut impl Iterator<Item = &'a str>,
+    repo: &mut Option<String>,
+    positional: &mut Vec<&'a str>,
+) -> Option<()> {
+    if matches!(word, "--dry-run" | "--help" | "-h") {
+        return None;
+    }
+    if let Some(arg) = match word {
+        "--repo" | "-R" => Some(words.next()?),
+        _ => word.strip_prefix("--repo="),
+    } {
+        *repo = Some(repository(arg)?);
+    } else if positional.len() < 2 {
+        positional.push(word);
+    }
+    Some(())
 }
 
 fn pushed_refs(output: &str) -> Vec<Change> {
@@ -192,17 +209,28 @@ fn pushed_refs(output: &str) -> Vec<Change> {
     changes
 }
 
-fn branch_update(line: &str) -> Option<(String, String)> {
-    let fields: Vec<_> = line.split_whitespace().collect();
-    let (range, branch) = match fields.as_slice() {
+fn parse_push_ref_fields<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    match fields {
         [range, _, "->", branch] | ["+", range, _, "->", branch, "(forced", "update)"] => {
-            (*range, *branch)
+            Some((*range, *branch))
         }
         [refs, range] | ["+", refs, range, "(forced", "update)"] => {
-            (*range, refs.split_once(":refs/heads/")?.1)
+            Some((*range, refs.split_once(":refs/heads/")?.1))
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+fn is_valid_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with(['-', '+'])
+        && !branch.starts_with("refs/")
+        && !branch.contains("..")
+}
+
+fn branch_update(line: &str) -> Option<(String, String)> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    let (range, branch) = parse_push_ref_fields(&fields)?;
     let (before, after) = range.split_once("...").or_else(|| range.split_once(".."))?;
     if ![before, after]
         .into_iter()
@@ -211,11 +239,7 @@ fn branch_update(line: &str) -> Option<(String, String)> {
         return None;
     }
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    if branch.is_empty()
-        || branch.starts_with(['-', '+'])
-        || branch.starts_with("refs/")
-        || branch.contains("..")
-    {
+    if !is_valid_branch_name(branch) {
         return None;
     }
     Some((after.to_ascii_lowercase(), branch.to_owned()))

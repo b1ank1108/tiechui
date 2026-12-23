@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tiechui_protocol::{ContextItem, ContextSnapshot, ContextView, cache_lines, overview};
 
 use crate::{
-    pager::Pager,
+    pager::{Pager, page_key},
     sheet,
     status::{category_style, compact_tokens as n},
     syntax,
@@ -68,47 +68,45 @@ impl ContextPanel {
     pub fn needs_input(&mut self, pending: bool) {
         self.needs_input = pending;
     }
+    fn mouse_scroll(&mut self, up: bool) {
+        let code = if up { KeyCode::Up } else { KeyCode::Down };
+        let steps = if self.text_view() { 3 } else { 1 };
+        for _ in 0..steps {
+            self.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+    }
+
+    fn mouse_click(&mut self, row: usize, column: usize) {
+        let Some((_, _, _, index)) = self
+            .targets
+            .iter()
+            .find(|(x, y, width, _)| row == *y && (*x..x + width).contains(&column))
+            .copied()
+        else {
+            return;
+        };
+        if self.dashboard() {
+            self.overview_selected = index;
+        } else {
+            self.selected = index;
+        }
+        let now = Instant::now();
+        let double = self.last_click.is_some_and(|(last, at)| {
+            last == index && now.duration_since(at) < Duration::from_millis(400)
+        });
+        self.last_click = Some((index, now));
+        if double {
+            self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            self.last_click = None;
+        }
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) {
         match event.kind {
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let code = if event.kind == MouseEventKind::ScrollUp {
-                    KeyCode::Up
-                } else {
-                    KeyCode::Down
-                };
-                for _ in 0..if self.detail.is_some() || self.information {
-                    3
-                } else {
-                    1
-                } {
-                    self.key(KeyEvent::new(code, KeyModifiers::NONE));
-                }
-            }
+            MouseEventKind::ScrollUp => self.mouse_scroll(true),
+            MouseEventKind::ScrollDown => self.mouse_scroll(false),
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((_, _, _, index)) = self
-                    .targets
-                    .iter()
-                    .find(|(x, y, width, _)| {
-                        usize::from(event.row) == *y
-                            && (*x..x + width).contains(&usize::from(event.column))
-                    })
-                    .copied()
-                {
-                    if self.dashboard() {
-                        self.overview_selected = index;
-                    } else {
-                        self.selected = index;
-                    }
-                    let now = Instant::now();
-                    let double = self.last_click.is_some_and(|(last, at)| {
-                        last == index && now.duration_since(at) < Duration::from_millis(400)
-                    });
-                    self.last_click = Some((index, now));
-                    if double {
-                        self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                        self.last_click = None;
-                    }
-                }
+                self.mouse_click(usize::from(event.row), usize::from(event.column));
             }
             _ => {}
         }
@@ -256,6 +254,98 @@ impl ContextPanel {
         self.reset_list();
     }
 
+    fn search_key(&mut self, key: KeyEvent, control: bool) {
+        match key.code {
+            KeyCode::Esc => {
+                self.searching = false;
+                self.query.clear();
+            }
+            KeyCode::Enter => self.searching = false,
+            KeyCode::Backspace => {
+                self.query.pop();
+            }
+            KeyCode::Char(ch) if !control => self.query.push(ch),
+            _ => {}
+        }
+        self.selected = 0;
+        self.list_offset = 0;
+    }
+
+    fn escape_key(&mut self) -> bool {
+        if self.detail.take().is_some() {
+            if self.category.is_some() && self.entries().len() == 1 {
+                self.back();
+            }
+            self.reset_detail();
+            return true;
+        }
+        if self.category.is_some() || self.information {
+            self.back();
+            return true;
+        }
+        false
+    }
+
+    fn switch_tab(&mut self, back: bool) {
+        let current = TABS.iter().position(|view| *view == self.view).unwrap_or(0);
+        let delta = if back { TABS.len() - 1 } else { 1 };
+        self.view = TABS[(current + delta) % TABS.len()];
+        self.detail = None;
+        self.category = None;
+        self.information = false;
+        self.reset_list();
+    }
+
+    fn dashboard_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('z' | 'Z') if self.can_zoom => self.zoom = !self.zoom,
+            KeyCode::Char('i' | 'I' | 'c' | 'C') => {
+                self.information = true;
+                if matches!(key.code, KeyCode::Char('c' | 'C')) {
+                    self.view = ContextView::Cache;
+                }
+                self.reset_detail();
+            }
+            KeyCode::Enter => {
+                if let Some(category) = self.categories.get(self.overview_selected) {
+                    self.view = category.view;
+                    self.category = Some(self.overview_selected);
+                    self.reset_list();
+                    if self.entries().len() == 1 {
+                        self.detail = self.entries().first().cloned().cloned();
+                    }
+                }
+            }
+            _ => {
+                self.overview_selected = movement(
+                    key,
+                    self.overview_selected,
+                    self.categories.len(),
+                    self.height,
+                );
+            }
+        }
+    }
+
+    fn text_view_key(&mut self, key: KeyEvent) {
+        // Context uses layered Escape and Ctrl+C; the shared pager owns scrolling.
+        if !matches!(key.code, KeyCode::Char('q')) {
+            let code = page_key(key);
+            self.pager.key(KeyEvent { code, ..key });
+        }
+    }
+
+    fn list_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('/') => self.searching = true,
+            KeyCode::Enter => {
+                self.detail = self.entries().get(self.selected).cloned().cloned();
+                self.reset_detail();
+            }
+            _ => self.selected = movement(key, self.selected, self.entry_count(), self.height),
+        }
+    }
+
     /// False closes the overlay; no operation is sent to the actor.
     pub fn key(&mut self, key: KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
@@ -267,100 +357,25 @@ impl ContextPanel {
             return false;
         }
         if self.searching {
-            match key.code {
-                KeyCode::Esc => {
-                    self.searching = false;
-                    self.query.clear();
-                }
-                KeyCode::Enter => self.searching = false,
-                KeyCode::Backspace => {
-                    self.query.pop();
-                }
-                KeyCode::Char(ch) if !control => self.query.push(ch),
-                _ => {}
-            }
-            self.selected = 0;
-            self.list_offset = 0;
+            self.search_key(key, control);
             return true;
         }
         if key.code == KeyCode::Esc {
-            if self.detail.take().is_some() {
-                if self.category.is_some() && self.entries().len() == 1 {
-                    self.back();
-                }
-                self.reset_detail();
-            } else if self.category.is_some() || self.information {
-                self.back();
-            } else {
-                return false;
-            }
-            return true;
+            return self.escape_key();
         }
         if matches!(
             key.code,
             KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab
         ) {
-            let current = TABS.iter().position(|view| *view == self.view).unwrap_or(0);
-            let delta = if matches!(key.code, KeyCode::Left | KeyCode::BackTab) {
-                TABS.len() - 1
-            } else {
-                1
-            };
-            self.view = TABS[(current + delta) % TABS.len()];
-            self.detail = None;
-            self.category = None;
-            self.information = false;
-            self.reset_list();
+            self.switch_tab(matches!(key.code, KeyCode::Left | KeyCode::BackTab));
             return true;
         }
         if self.dashboard() {
-            match key.code {
-                KeyCode::Char('z' | 'Z') if self.can_zoom => self.zoom = !self.zoom,
-                KeyCode::Char('i' | 'I' | 'c' | 'C') => {
-                    self.information = true;
-                    if matches!(key.code, KeyCode::Char('c' | 'C')) {
-                        self.view = ContextView::Cache;
-                    }
-                    self.reset_detail();
-                }
-                KeyCode::Enter => {
-                    if let Some(category) = self.categories.get(self.overview_selected) {
-                        self.view = category.view;
-                        self.category = Some(self.overview_selected);
-                        self.reset_list();
-                        if self.entries().len() == 1 {
-                            self.detail = self.entries().first().cloned().cloned();
-                        }
-                    }
-                }
-                _ => {
-                    self.overview_selected = movement(
-                        key,
-                        self.overview_selected,
-                        self.categories.len(),
-                        self.height,
-                    )
-                }
-            }
-        } else if self.detail.is_some() || self.information {
-            // Context uses layered Escape and Ctrl+C; the shared pager owns scrolling.
-            if !matches!(key.code, KeyCode::Char('q')) {
-                let code = match key.code {
-                    KeyCode::Char('u') if control => KeyCode::PageUp,
-                    KeyCode::Char('d') if control => KeyCode::PageDown,
-                    code => code,
-                };
-                self.pager.key(KeyEvent { code, ..key });
-            }
+            self.dashboard_key(key);
+        } else if self.text_view() {
+            self.text_view_key(key);
         } else {
-            match key.code {
-                KeyCode::Char('/') => self.searching = true,
-                KeyCode::Enter => {
-                    self.detail = self.entries().get(self.selected).cloned().cloned();
-                    self.reset_detail();
-                }
-                _ => self.selected = movement(key, self.selected, self.entry_count(), self.height),
-            }
+            self.list_key(key);
         }
         true
     }
@@ -435,6 +450,155 @@ impl ContextPanel {
         sheet::hints(theme, &pairs, self.position.as_deref(), width)
     }
 
+    fn pinned_source(
+        &self,
+        width: usize,
+        rows: usize,
+        theme: &Theme,
+    ) -> Option<Vec<Line<'static>>> {
+        self.detail
+            .as_ref()
+            .filter(|_| rows >= 18)
+            .map(|item| wrapped(&item.source, width, theme.dim))
+            .filter(|lines| lines.len() <= 2)
+    }
+
+    fn subject_header_line(&self, room: usize, theme: &Theme) -> Option<Line<'static>> {
+        if let Some(detail) = &self.detail {
+            (room >= 6).then(|| {
+                Line::styled(
+                    format!("  {} · ~{} tokens", detail.label, n(detail.tokens)),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )
+            })
+        } else {
+            self.category
+                .map(|index| Line::styled(format!("  {}", self.categories[index].name), theme.dim))
+        }
+    }
+
+    fn build_header(
+        &self,
+        width: usize,
+        rows: usize,
+        room: usize,
+        theme: &Theme,
+    ) -> (Vec<Line<'static>>, bool) {
+        let mut header = vec![];
+        if self.needs_input && room >= 2 {
+            header.push(Line::styled(
+                "  Main needs input · close context to respond",
+                theme.warning,
+            ));
+        }
+        header.extend(self.subject_header_line(room, theme));
+        if !self.query.is_empty() && !self.searching && room >= 6 {
+            header.push(Line::styled(format!("  Search: {}", self.query), theme.dim));
+        }
+        let pinned = self.pinned_source(width, rows, theme);
+        let source_pinned = pinned.is_some();
+        if let Some(lines) = pinned {
+            header.extend(lines);
+        }
+        if room >= 5 && !header.is_empty() {
+            header.push(Line::default());
+        }
+        (header, source_pinned)
+    }
+
+    fn view_description_text(&self) -> &'static str {
+        match self.view {
+            ContextView::System => "Effective system prompt and sections in the current branch.",
+            ContextView::Tools => {
+                "Tool definitions declared in this snapshot, grouped by known source."
+            }
+            ContextView::Injections => {
+                "References already counted in System / Messages, plus changes from the last observed request. Not added to the total."
+            }
+            ContextView::Messages => "Current branch messages in chronological order.",
+            _ => "",
+        }
+    }
+
+    fn view_description(
+        &self,
+        width: usize,
+        rows: usize,
+        header_len: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        if self.dashboard() || self.text_view() || rows < 18 {
+            return vec![];
+        }
+        let lines = wrapped(self.view_description_text(), width, theme.dim);
+        if lines.len() <= 3 && rows.saturating_sub(header_len + lines.len()) >= 12 {
+            lines
+        } else {
+            vec![]
+        }
+    }
+
+    fn info_report_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut report = if self.view == ContextView::Cache {
+            cache_lines(&self.snapshot.cache)
+        } else {
+            overview(&self.snapshot)
+        };
+        if self.view == ContextView::Cache {
+            let start = self.snapshot.cache.responses.len().saturating_sub(12);
+            for (index, response) in self.snapshot.cache.responses.iter().enumerate().skip(start) {
+                report.push(format!(
+                    "#{}: {} input · {} cached · ~{} fresh{} · {} unattributed",
+                    index + 1,
+                    response.input,
+                    response.cached,
+                    response.fresh,
+                    if self.snapshot.cache.folds > 0 {
+                        format!(" · ~{} compression", response.compression)
+                    } else {
+                        String::new()
+                    },
+                    response.unattributed
+                ));
+            }
+        }
+        report
+            .iter()
+            .flat_map(|line| wrapped(line, width, Style::default()))
+            .collect()
+    }
+
+    fn render_text_view(
+        &mut self,
+        width: usize,
+        theme: &Theme,
+        include_source: bool,
+    ) -> Vec<Line<'static>> {
+        let stale = self
+            .detail_cache
+            .as_ref()
+            .is_none_or(|(w, source, t, _)| *w != width || *source != include_source || t != theme);
+        if stale {
+            let lines = match &self.detail {
+                Some(item) => detail_lines(item, width, theme, include_source),
+                None => self.info_report_lines(width),
+            };
+            self.detail_cache = Some((width, include_source, theme.clone(), lines));
+        }
+        let lines = self
+            .detail_cache
+            .as_ref()
+            .map(|(_, _, _, lines)| lines.as_slice())
+            .unwrap_or_default();
+        let overflow = lines.len() > self.height;
+        let body = self.pager.viewport(lines, self.height);
+        if overflow {
+            let (start, end, count) = self.pager.position();
+            self.position = Some(format!("{start}–{end} / {count}"));
+        }
+        body
+    }
+
     pub fn render(&mut self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         self.targets.clear();
         if rows == 0 || width == 0 {
@@ -451,122 +615,14 @@ impl ContextPanel {
             };
         }
         let room = rows - 3;
-        let dashboard = self.dashboard();
-        let mut header = vec![];
-        if self.needs_input && room >= 2 {
-            header.push(Line::styled(
-                "  Main needs input · close context to respond",
-                theme.warning,
-            ));
-        }
-        if let Some(detail) = &self.detail {
-            if room >= 6 {
-                header.push(Line::styled(
-                    format!("  {} · ~{} tokens", detail.label, n(detail.tokens)),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ));
-            }
-        } else if let Some(index) = self.category {
-            header.push(Line::styled(
-                format!("  {}", self.categories[index].name),
-                theme.dim,
-            ));
-        }
-        if !self.query.is_empty() && !self.searching && room >= 6 {
-            header.push(Line::styled(format!("  Search: {}", self.query), theme.dim));
-        }
-        let pinned = self
-            .detail
-            .as_ref()
-            .filter(|_| rows >= 18)
-            .map(|item| wrapped(&item.source, width, theme.dim))
-            .filter(|lines| lines.len() <= 2);
-        if let Some(lines) = &pinned {
-            header.extend(lines.clone());
-        }
-        if room >= 5 && !header.is_empty() {
-            header.push(Line::default());
-        }
-        let description = if !dashboard && self.detail.is_none() && !self.information && rows >= 18
-        {
-            let text = match self.view {
-                ContextView::System => {
-                    "Effective system prompt and sections in the current branch."
-                }
-                ContextView::Tools => {
-                    "Tool definitions declared in this snapshot, grouped by known source."
-                }
-                ContextView::Injections => {
-                    "References already counted in System / Messages, plus changes from the last observed request. Not added to the total."
-                }
-                ContextView::Messages => "Current branch messages in chronological order.",
-                _ => "",
-            };
-            let lines = wrapped(text, width, theme.dim);
-            if lines.len() <= 3 && rows.saturating_sub(header.len() + lines.len()) >= 12 {
-                lines
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+        let (mut header, source_pinned) = self.build_header(width, rows, room, theme);
+        let description = self.view_description(width, rows, header.len(), theme);
         let footer_size = description.len() + usize::from(!description.is_empty());
         self.height = room.saturating_sub(header.len() + footer_size).max(1);
-        let body = if dashboard {
+        let body = if self.dashboard() {
             self.dashboard_lines(width, self.height, theme)
-        } else if self.detail.is_some() || self.information {
-            let stale = self.detail_cache.as_ref().is_none_or(|(w, source, t, _)| {
-                *w != width || *source != pinned.is_none() || t != theme
-            });
-            if stale {
-                let lines = if let Some(item) = &self.detail {
-                    detail_lines(item, width, theme, pinned.is_none())
-                } else {
-                    let mut report = if self.view == ContextView::Cache {
-                        cache_lines(&self.snapshot.cache)
-                    } else {
-                        overview(&self.snapshot)
-                    };
-                    if self.view == ContextView::Cache {
-                        let start = self.snapshot.cache.responses.len().saturating_sub(12);
-                        for (index, response) in
-                            self.snapshot.cache.responses.iter().enumerate().skip(start)
-                        {
-                            report.push(format!(
-                                "#{}: {} input · {} cached · ~{} fresh{} · {} unattributed",
-                                index + 1,
-                                response.input,
-                                response.cached,
-                                response.fresh,
-                                if self.snapshot.cache.folds > 0 {
-                                    format!(" · ~{} compression", response.compression)
-                                } else {
-                                    String::new()
-                                },
-                                response.unattributed
-                            ));
-                        }
-                    }
-                    report
-                        .iter()
-                        .flat_map(|line| wrapped(line, width, Style::default()))
-                        .collect()
-                };
-                self.detail_cache = Some((width, pinned.is_none(), theme.clone(), lines));
-            }
-            let lines = &self
-                .detail_cache
-                .as_ref()
-                .map(|(_, _, _, lines)| lines.as_slice())
-                .unwrap_or_default();
-            let overflow = lines.len() > self.height;
-            let body = self.pager.viewport(lines, self.height);
-            if overflow {
-                let (start, end, count) = self.pager.position();
-                self.position = Some(format!("{start}–{end} / {count}"));
-            }
-            body
+        } else if self.text_view() {
+            self.render_text_view(width, theme, !source_pinned)
         } else {
             self.list_lines(width, self.height, theme)
         };
@@ -584,48 +640,84 @@ impl ContextPanel {
         sheet::frame(theme.accent, title, fit(header, width), hints, width)
     }
 
-    fn list_lines(&mut self, width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
-        if self.view == ContextView::Messages {
-            return self.message_lines(width, height, theme);
-        }
-        let entries = self.entries();
-        if entries.is_empty() {
-            return vec![Line::styled(
-                if self.query.is_empty() {
-                    "  No items in this snapshot."
+    fn empty_list_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
+        vec![Line::styled(
+            if self.query.is_empty() {
+                "  No items in this snapshot."
+            } else {
+                "  No matching items. Change / search."
+            },
+            theme.dim,
+        )]
+    }
+
+    fn group_label(&self, item: &ContextItem) -> String {
+        match self.view {
+            ContextView::Tools => item.group.clone(),
+            ContextView::Messages => "Current branch · chronological order".into(),
+            ContextView::Injections => format!(
+                "{} · {}",
+                item.category,
+                if matches!(
+                    item.category.as_str(),
+                    "Request-only" | "Removed / replaced"
+                ) {
+                    "Last observed request"
                 } else {
-                    "  No matching items. Change / search."
-                },
-                theme.dim,
-            )];
+                    "System reference"
+                }
+            ),
+            _ => item.category.clone(),
         }
-        let mut groups: Vec<(String, Vec<(usize, &ContextItem)>)> = vec![];
+    }
+
+    fn group_entries<'a>(
+        &self,
+        entries: &[&'a ContextItem],
+    ) -> Vec<(String, Vec<(usize, &'a ContextItem)>)> {
+        let mut groups: Vec<(String, Vec<(usize, &'a ContextItem)>)> = vec![];
         for (index, item) in entries.iter().enumerate() {
-            let label = match self.view {
-                ContextView::Tools => item.group.clone(),
-                ContextView::Messages => "Current branch · chronological order".into(),
-                ContextView::Injections => format!(
-                    "{} · {}",
-                    item.category,
-                    if matches!(
-                        item.category.as_str(),
-                        "Request-only" | "Removed / replaced"
-                    ) {
-                        "Last observed request"
-                    } else {
-                        "System reference"
-                    }
-                ),
-                _ => item.category.clone(),
-            };
+            let label = self.group_label(item);
             if let Some((_, group)) = groups.iter_mut().find(|(name, _)| name == &label) {
                 group.push((index, item));
             } else {
                 groups.push((label, vec![(index, item)]));
             }
         }
+        groups
+    }
+
+    fn sync_list_offset(
+        &mut self,
+        selected_line: usize,
+        total_lines: usize,
+        count: usize,
+        available: usize,
+    ) {
+        if total_lines > available {
+            self.position = Some(format!("{} / {count}", self.selected + 1));
+        }
+        if selected_line < self.list_offset {
+            self.list_offset = selected_line.saturating_sub(1);
+        } else if selected_line >= self.list_offset + available {
+            self.list_offset = selected_line + 1 - available;
+        }
+        if self.selected + 1 == count && total_lines - selected_line <= available {
+            self.list_offset = total_lines.saturating_sub(available);
+        }
+        self.list_offset = self.list_offset.min(total_lines.saturating_sub(available));
+    }
+
+    fn grouped_list_rows(
+        &self,
+        entries: &[&ContextItem],
+        width: usize,
+        theme: &Theme,
+    ) -> (Vec<Line<'static>>, usize, Vec<(usize, usize)>) {
+        let groups = self.group_entries(entries);
         let total: u64 = entries.iter().map(|item| item.tokens).sum();
         let value_width = format!("~{}", n(total)).len();
+        let row_width = width.min(76);
         let mut lines = vec![];
         let mut selected_line = 0;
         let mut entry_rows = vec![];
@@ -643,40 +735,24 @@ impl ContextPanel {
                 &format!("{label} ({})", group.len()),
                 &amount,
                 value_width,
-                width.min(76),
+                row_width,
                 theme.dim,
             ));
             for (position, (index, item)) in group.iter().enumerate() {
                 entry_rows.push((lines.len(), *index));
-                if *index == self.selected {
+                let is_selected = *index == self.selected;
+                if is_selected {
                     selected_line = lines.len();
                 }
-                let prefix = format!(
-                    "{}{}",
-                    if *index == self.selected {
-                        "› "
-                    } else {
-                        "  "
-                    },
-                    if width < 16 {
-                        ""
-                    } else if position + 1 == group.len() {
-                        "└─ "
-                    } else {
-                        "├─ "
-                    }
-                );
+                let prefix = list_row_prefix(is_selected, position + 1 == group.len(), width);
+                let style = list_row_style(is_selected, theme);
                 lines.push(value_row(
                     &prefix,
                     &item.label,
                     &format!("~{}", n(item.tokens)),
                     value_width,
-                    width.min(76),
-                    if *index == self.selected {
-                        theme.accent.add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    },
+                    row_width,
+                    style,
                 ));
             }
         }
@@ -687,120 +763,112 @@ impl ContextPanel {
                 "TOTAL",
                 &format!("~{}", n(total)),
                 value_width,
-                width.min(76),
+                row_width,
                 theme.dim,
             ));
         }
+        (lines, selected_line, entry_rows)
+    }
+
+    fn list_lines(&mut self, width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
+        if self.view == ContextView::Messages {
+            return self.message_lines(width, height, theme);
+        }
+        let entries = self.entries();
+        if entries.is_empty() {
+            return self.empty_list_lines(theme);
+        }
         let count = entries.len();
-        let available = height;
-        if lines.len() > height {
-            self.position = Some(format!("{} / {count}", self.selected + 1));
-        }
-        if selected_line < self.list_offset {
-            self.list_offset = selected_line.saturating_sub(1);
-        } else if selected_line >= self.list_offset + available {
-            self.list_offset = selected_line + 1 - available;
-        }
-        if self.selected + 1 == count && lines.len() - selected_line <= available {
-            self.list_offset = lines.len().saturating_sub(available);
-        }
-        self.list_offset = self.list_offset.min(lines.len().saturating_sub(available));
+        let (lines, selected_line, entry_rows) = self.grouped_list_rows(&entries, width, theme);
+        self.sync_list_offset(selected_line, lines.len(), count, height);
         self.targets.extend(
             entry_rows
                 .into_iter()
-                .filter(|(row, _)| *row >= self.list_offset && *row < self.list_offset + available)
+                .filter(|(row, _)| *row >= self.list_offset && *row < self.list_offset + height)
                 .map(|(row, index)| (0, row - self.list_offset, width, index)),
         );
         lines
             .into_iter()
             .skip(self.list_offset)
-            .take(available)
+            .take(height)
             .collect()
+    }
+
+    fn message_row(
+        &self,
+        row: usize,
+        indices: &[usize],
+        total: u64,
+        value_width: usize,
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let count = indices.len();
+        let row_width = width.min(76);
+        if row == 0 {
+            return value_row(
+                "  ",
+                &format!("Current branch · chronological order ({count})"),
+                &format!("~{}", n(total)),
+                value_width,
+                row_width,
+                theme.dim,
+            );
+        }
+        if row <= count {
+            let index = row - 1;
+            let item = &self.snapshot.messages[indices[index]];
+            let is_selected = index == self.selected;
+            let prefix = list_row_prefix(is_selected, index + 1 == count, width);
+            return value_row(
+                &prefix,
+                &item.label,
+                &format!("~{}", n(item.tokens)),
+                value_width,
+                row_width,
+                list_row_style(is_selected, theme),
+            );
+        }
+        if row == count + 1 {
+            return Line::default();
+        }
+        value_row(
+            "  ",
+            "TOTAL",
+            &format!("~{}", n(total)),
+            value_width,
+            row_width,
+            theme.dim,
+        )
     }
 
     fn message_lines(&mut self, width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
         self.message_indices();
-        let Some((_, _, indices, total)) = &self.message_cache else {
+        let Some((count, total)) = self
+            .message_cache
+            .as_ref()
+            .map(|(_, _, indices, total)| (indices.len(), *total))
+        else {
             return vec![];
         };
-        let count = indices.len();
         if count == 0 {
-            return vec![Line::styled(
-                if self.query.is_empty() {
-                    "  No items in this snapshot."
-                } else {
-                    "  No matching items. Change / search."
-                },
-                theme.dim,
-            )];
+            return self.empty_list_lines(theme);
         }
         let rows = count + 3;
-        let available = height;
-        if rows > height {
-            self.position = Some(format!("{} / {count}", self.selected + 1));
-        }
-        let selected_row = self.selected + 1;
-        if selected_row < self.list_offset {
-            self.list_offset = selected_row.saturating_sub(1);
-        } else if selected_row >= self.list_offset + available {
-            self.list_offset = selected_row + 1 - available;
-        }
-        if self.selected + 1 == count && rows - selected_row <= available {
-            self.list_offset = rows.saturating_sub(available);
-        }
-        self.list_offset = self.list_offset.min(rows.saturating_sub(available));
-        let value_width = format!("~{}", n(*total)).len();
+        self.sync_list_offset(self.selected + 1, rows, count, height);
+        let value_width = format!("~{}", n(total)).len();
         let mut lines = Vec::new();
-        for row in self.list_offset..(self.list_offset + available).min(rows) {
-            let line = if row == 0 {
-                value_row(
-                    "  ",
-                    &format!("Current branch · chronological order ({count})"),
-                    &format!("~{}", n(*total)),
-                    value_width,
-                    width.min(76),
-                    theme.dim,
-                )
-            } else if row <= count {
-                let index = row - 1;
-                let item = &self.snapshot.messages[indices[index]];
-                self.targets.push((0, row - self.list_offset, width, index));
-                let prefix = format!(
-                    "{}{}",
-                    if index == self.selected { "› " } else { "  " },
-                    if width < 16 {
-                        ""
-                    } else if index + 1 == count {
-                        "└─ "
-                    } else {
-                        "├─ "
-                    }
-                );
-                value_row(
-                    &prefix,
-                    &item.label,
-                    &format!("~{}", n(item.tokens)),
-                    value_width,
-                    width.min(76),
-                    if index == self.selected {
-                        theme.accent.add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    },
-                )
-            } else if row == count + 1 {
-                Line::default()
-            } else {
-                value_row(
-                    "  ",
-                    "TOTAL",
-                    &format!("~{}", n(*total)),
-                    value_width,
-                    width.min(76),
-                    theme.dim,
-                )
-            };
-            lines.push(line);
+        for row in self.list_offset..(self.list_offset + height).min(rows) {
+            if row > 0 && row <= count {
+                self.targets
+                    .push((0, row - self.list_offset, width, row - 1));
+            }
+            let indices = self
+                .message_cache
+                .as_ref()
+                .map(|(_, _, indices, _)| indices.as_slice())
+                .unwrap_or_default();
+            lines.push(self.message_row(row, indices, total, value_width, width, theme));
         }
         lines
     }
@@ -1109,17 +1177,34 @@ fn used_percent(total: u64, window: u64) -> String {
     }
 }
 
+fn list_row_prefix(selected: bool, last: bool, width: usize) -> String {
+    let cursor = if selected { "› " } else { "  " };
+    let branch = if width < 16 {
+        ""
+    } else if last {
+        "└─ "
+    } else {
+        "├─ "
+    };
+    format!("{cursor}{branch}")
+}
+
+fn list_row_style(selected: bool, theme: &Theme) -> Style {
+    if selected {
+        theme.accent.add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    }
+}
+
 fn movement(key: KeyEvent, selected: usize, count: usize, height: usize) -> usize {
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let next = match key.code {
+    let next = match page_key(key) {
         KeyCode::Up | KeyCode::Char('k') => selected.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => selected.saturating_add(1),
         KeyCode::Home => 0,
         KeyCode::End => count,
         KeyCode::PageUp => selected.saturating_sub(height),
         KeyCode::PageDown => selected.saturating_add(height),
-        KeyCode::Char('u') if control => selected.saturating_sub(height),
-        KeyCode::Char('d') if control => selected.saturating_add(height),
         _ => selected,
     };
     next.min(count.saturating_sub(1))

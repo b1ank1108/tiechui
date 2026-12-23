@@ -92,7 +92,201 @@ fn joined(parts: &Value, kinds: &[&str], separator: &str) -> String {
         .join(separator)
 }
 
+fn finalize_thinking_item(text: &mut String, opaque: &mut Option<String>, item: &Value) {
+    let summary = joined(&item["summary"], &["summary_text"], "\n\n");
+    let content = joined(&item["content"], &["reasoning_text"], "\n\n");
+    if !summary.is_empty() || !content.is_empty() {
+        *text = if summary.is_empty() { content } else { summary };
+    }
+    if item["encrypted_content"].is_string() {
+        let mut replay = item.clone();
+        if let Some(fields) = replay.as_object_mut() {
+            fields.remove("id");
+            fields.remove("status");
+        }
+        *opaque = Some(replay.to_string());
+    }
+}
+
+fn finalize_done_block(index: u32, block: &mut Block, item: &Value, events: &mut Vec<StreamEvent>) {
+    match block {
+        Block::Text(text) => {
+            if item["content"].is_array() {
+                *text = joined(&item["content"], &["output_text", "refusal"], "");
+            }
+        }
+        Block::Thinking { text, opaque } => finalize_thinking_item(text, opaque, item),
+        Block::Tool { arguments, .. } => {
+            if let Some(complete) = item["arguments"].as_str() {
+                if let Some(rest) = complete.strip_prefix(arguments.as_str())
+                    && !rest.is_empty()
+                {
+                    events.push(StreamEvent::ToolCallArgumentsDelta {
+                        index,
+                        delta: rest.into(),
+                    });
+                }
+                *arguments = complete.into();
+            }
+        }
+    }
+}
+
 impl State {
+    fn on_output_item_added(
+        &mut self,
+        output: Option<u64>,
+        item: &Value,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        let output = output.ok_or_else(|| ProviderError::stream("output item without an index"))?;
+        let mut events = Vec::new();
+        self.add(output, item, &mut events)?;
+        Ok(events)
+    }
+
+    fn on_reasoning_summary_part_added(
+        &mut self,
+        output: Option<u64>,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        // Summary parts read as paragraphs.
+        let mut events = Vec::new();
+        let (index, block) = self.block(output)?;
+        if let Block::Thinking { text, .. } = block
+            && !text.is_empty()
+        {
+            text.push_str("\n\n");
+            events.push(StreamEvent::ThinkingDelta {
+                index,
+                delta: "\n\n".into(),
+            });
+        }
+        Ok(events)
+    }
+
+    fn on_item_delta(
+        &mut self,
+        kind: &str,
+        output: Option<u64>,
+        delta_value: &Value,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        let raw_delta = delta_value.as_str().unwrap_or_default();
+        let delta = raw_delta.to_owned();
+        let (index, block) = self.block(output)?;
+        let event = match (kind, block) {
+            ("response.output_text.delta" | "response.refusal.delta", Block::Text(text)) => {
+                text.push_str(&delta);
+                StreamEvent::TextDelta { index, delta }
+            }
+            (
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta",
+                Block::Thinking { text, .. },
+            ) => {
+                text.push_str(&delta);
+                StreamEvent::ThinkingDelta { index, delta }
+            }
+            ("response.function_call_arguments.delta", Block::Tool { arguments, .. }) => {
+                arguments.push_str(&delta);
+                StreamEvent::ToolCallArgumentsDelta { index, delta }
+            }
+            _ => return Err(ProviderError::stream("delta for another output item type")),
+        };
+        Ok(if raw_delta.is_empty() {
+            Vec::new()
+        } else {
+            vec![event]
+        })
+    }
+
+    fn on_output_item_done(
+        &mut self,
+        output: Option<u64>,
+        item: &Value,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        // The completed item is authoritative, and also starts an item never announced.
+        let output = output.ok_or_else(|| ProviderError::stream("output item without an index"))?;
+        let mut events = Vec::new();
+        if !self.items.contains_key(&output) {
+            self.add(output, item, &mut events)?;
+        }
+        let Some(&index) = self.items.get(&output) else {
+            return Ok(events);
+        };
+        finalize_done_block(index as u32, &mut self.blocks[index], item, &mut events);
+        Ok(events)
+    }
+
+    fn on_response_completed(
+        &mut self,
+        response: &Value,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        self.record(response);
+        let tools = self
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::Tool { .. }));
+        self.complete(if tools {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        })
+    }
+
+    fn on_response_incomplete(
+        &mut self,
+        response: &Value,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        self.record(response);
+        match response["incomplete_details"]["reason"].as_str() {
+            Some("max_output_tokens") => self.complete(StopReason::Length),
+            Some("content_filter") => Err(ProviderError::new(
+                ErrorKind::InvalidRequest,
+                "provider refused to complete the response",
+            )
+            .with_terminal_rejection(TerminalRejection::ContentPolicy)),
+            _ => Err(ProviderError::stream("unrecognized incomplete reason")),
+        }
+    }
+
+    fn on_response_failed(
+        &mut self,
+        response: &Value,
+        delay: Option<Duration>,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        self.record(response);
+        let error = &response["error"];
+        Err(if error.is_object() {
+            classify(None, &json!({"error":error}), delay)
+        } else {
+            ProviderError::stream("the response failed without an error")
+        })
+    }
+
+    fn dispatch_event(
+        &mut self,
+        kind: &str,
+        output: Option<u64>,
+        value: &Value,
+        delay: Option<Duration>,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        match kind {
+            "response.output_item.added" => self.on_output_item_added(output, &value["item"]),
+            "response.reasoning_summary_part.added" => self.on_reasoning_summary_part_added(output),
+            "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta" => {
+                self.on_item_delta(kind, output, &value["delta"])
+            }
+            "response.output_item.done" => self.on_output_item_done(output, &value["item"]),
+            "response.completed" => self.on_response_completed(&value["response"]),
+            "response.incomplete" => self.on_response_incomplete(&value["response"]),
+            "response.failed" => self.on_response_failed(&value["response"], delay),
+            "error" => Err(classify(None, value, delay)),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// Starts the block of a known output item; other item types are skipped.
     fn add(
         &mut self,
@@ -206,142 +400,8 @@ impl Decoder for State {
         let value: Value = serde_json::from_str(data)
             .map_err(|_| ProviderError::stream("invalid SSE event JSON"))?;
         let output = value["output_index"].as_u64();
-        let mut events = Vec::new();
-        match value["type"].as_str().unwrap_or(name) {
-            "response.output_item.added" => {
-                let output =
-                    output.ok_or_else(|| ProviderError::stream("output item without an index"))?;
-                self.add(output, &value["item"], &mut events)?;
-            }
-            // Summary parts read as paragraphs.
-            "response.reasoning_summary_part.added" => {
-                let (index, block) = self.block(output)?;
-                if let Block::Thinking { text, .. } = block
-                    && !text.is_empty()
-                {
-                    text.push_str("\n\n");
-                    events.push(StreamEvent::ThinkingDelta {
-                        index,
-                        delta: "\n\n".into(),
-                    });
-                }
-            }
-            kind @ ("response.output_text.delta"
-            | "response.refusal.delta"
-            | "response.reasoning_summary_text.delta"
-            | "response.reasoning_text.delta"
-            | "response.function_call_arguments.delta") => {
-                let delta = value["delta"].as_str().unwrap_or_default().to_owned();
-                let (index, block) = self.block(output)?;
-                let event = match (kind, block) {
-                    (
-                        "response.output_text.delta" | "response.refusal.delta",
-                        Block::Text(text),
-                    ) => {
-                        text.push_str(&delta);
-                        StreamEvent::TextDelta { index, delta }
-                    }
-                    (
-                        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta",
-                        Block::Thinking { text, .. },
-                    ) => {
-                        text.push_str(&delta);
-                        StreamEvent::ThinkingDelta { index, delta }
-                    }
-                    ("response.function_call_arguments.delta", Block::Tool { arguments, .. }) => {
-                        arguments.push_str(&delta);
-                        StreamEvent::ToolCallArgumentsDelta { index, delta }
-                    }
-                    _ => return Err(ProviderError::stream("delta for another output item type")),
-                };
-                if !value["delta"].as_str().unwrap_or_default().is_empty() {
-                    events.push(event);
-                }
-            }
-            // The completed item is authoritative, and also starts an item never announced.
-            "response.output_item.done" => {
-                let output =
-                    output.ok_or_else(|| ProviderError::stream("output item without an index"))?;
-                let item = &value["item"];
-                if !self.items.contains_key(&output) {
-                    self.add(output, item, &mut events)?;
-                }
-                let Some(&index) = self.items.get(&output) else {
-                    return Ok(events);
-                };
-                match &mut self.blocks[index] {
-                    Block::Text(text) => {
-                        if item["content"].is_array() {
-                            *text = joined(&item["content"], &["output_text", "refusal"], "");
-                        }
-                    }
-                    Block::Thinking { text, opaque } => {
-                        let summary = joined(&item["summary"], &["summary_text"], "\n\n");
-                        let content = joined(&item["content"], &["reasoning_text"], "\n\n");
-                        if !summary.is_empty() || !content.is_empty() {
-                            *text = if summary.is_empty() { content } else { summary };
-                        }
-                        if item["encrypted_content"].is_string() {
-                            let mut replay = item.clone();
-                            if let Some(fields) = replay.as_object_mut() {
-                                fields.remove("id");
-                                fields.remove("status");
-                            }
-                            *opaque = Some(replay.to_string());
-                        }
-                    }
-                    Block::Tool { arguments, .. } => {
-                        if let Some(complete) = item["arguments"].as_str() {
-                            if let Some(rest) = complete.strip_prefix(arguments.as_str())
-                                && !rest.is_empty()
-                            {
-                                events.push(StreamEvent::ToolCallArgumentsDelta {
-                                    index: index as u32,
-                                    delta: rest.into(),
-                                });
-                            }
-                            *arguments = complete.into();
-                        }
-                    }
-                }
-            }
-            "response.completed" => {
-                self.record(&value["response"]);
-                let tools = self
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, Block::Tool { .. }));
-                return self.complete(if tools {
-                    StopReason::ToolUse
-                } else {
-                    StopReason::EndTurn
-                });
-            }
-            "response.incomplete" => {
-                self.record(&value["response"]);
-                return match value["response"]["incomplete_details"]["reason"].as_str() {
-                    Some("max_output_tokens") => self.complete(StopReason::Length),
-                    Some("content_filter") => Err(ProviderError::new(
-                        ErrorKind::InvalidRequest,
-                        "provider refused to complete the response",
-                    )
-                    .with_terminal_rejection(TerminalRejection::ContentPolicy)),
-                    _ => Err(ProviderError::stream("unrecognized incomplete reason")),
-                };
-            }
-            "response.failed" => {
-                self.record(&value["response"]);
-                let error = &value["response"]["error"];
-                return Err(if error.is_object() {
-                    classify(None, &json!({"error":error}), delay)
-                } else {
-                    ProviderError::stream("the response failed without an error")
-                });
-            }
-            "error" => return Err(classify(None, &value, delay)),
-            _ => {}
-        }
-        Ok(events)
+        let kind = value["type"].as_str().unwrap_or(name);
+        self.dispatch_event(kind, output, &value, delay)
     }
 
     fn eof(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {

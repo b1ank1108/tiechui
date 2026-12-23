@@ -74,14 +74,41 @@ impl Rewind {
             ),
         })
     }
+    fn messages_key(&mut self, code: KeyCode) -> Outcome {
+        let max = self.panel.rows.len().saturating_sub(1);
+        if let Some(next) = nav_index(code, self.panel.selected, max) {
+            let changed = next != self.panel.selected;
+            self.panel.selected = next;
+            return if changed {
+                self.answer("move")
+            } else {
+                Outcome::Open
+            };
+        }
+        if code == KeyCode::Enter {
+            return self.answer("preview");
+        }
+        Outcome::Open
+    }
+
+    fn actions_key(&mut self, code: KeyCode) -> Outcome {
+        let actions = self.actions();
+        let max = actions.len().saturating_sub(1);
+        if let Some(next) = nav_index(code, self.action, max) {
+            self.action = next;
+            return Outcome::Open;
+        }
+        match code {
+            KeyCode::Enter => self.answer(actions[self.action].0),
+            KeyCode::Char(number @ '1'..='4') => actions
+                .get(number as usize - '1' as usize)
+                .map_or(Outcome::Open, |action| self.answer(action.0)),
+            _ => Outcome::Open,
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Outcome {
-        if key.kind == KeyEventKind::Release
-            || (key.kind == KeyEventKind::Repeat
-                && matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('1'..='4')
-                ))
-        {
+        if should_ignore_key(key) {
             return Outcome::Open;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -94,270 +121,333 @@ impl Rewind {
                 self.answer("back")
             };
         }
-        if self.panel.page == RewindPage::Checking {
-            return Outcome::Open;
+        match self.panel.page {
+            RewindPage::Checking => Outcome::Open,
+            RewindPage::Messages => self.messages_key(key.code),
+            RewindPage::Actions | RewindPage::Recovery => self.actions_key(key.code),
         }
-        let list = self.panel.page == RewindPage::Messages;
-        let max = if list {
-            self.panel.rows.len()
-        } else {
-            self.actions().len()
-        }
-        .saturating_sub(1);
-        let index = if list {
-            self.panel.selected
-        } else {
-            self.action
-        };
-        let next = match key.code {
-            KeyCode::Up => index.saturating_sub(1),
-            KeyCode::Down => (index + 1).min(max),
-            KeyCode::Home => 0,
-            KeyCode::End => max,
-            KeyCode::PageUp => index.saturating_sub(5),
-            KeyCode::PageDown => (index + 5).min(max),
-            KeyCode::Enter if list => return self.answer("preview"),
-            KeyCode::Enter => return self.answer(self.actions()[self.action].0),
-            KeyCode::Char(number @ '1'..='4') if !list => {
-                if let Some(action) = self.actions().get(number as usize - '1' as usize) {
-                    return self.answer(action.0);
-                }
-                return Outcome::Open;
-            }
-            _ => return Outcome::Open,
-        };
-        if list {
-            self.panel.selected = next;
-            if next != index {
-                return self.answer("move");
-            }
-        } else {
-            self.action = next;
-        }
-        Outcome::Open
     }
+
+    fn message_row_line(
+        &self,
+        index: usize,
+        row: &tiechui_protocol::RewindRow,
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let chosen = index == self.panel.selected;
+        let accent = theme.accent.add_modifier(Modifier::BOLD);
+        let text = if row.text.is_empty() {
+            "(attachment)".into()
+        } else {
+            clean(&row.text)
+        };
+        let mut left = vec![
+            Span::raw("  "),
+            if chosen {
+                Span::styled("› ", accent)
+            } else {
+                Span::raw("  ")
+            },
+            if chosen {
+                Span::styled(text, accent)
+            } else {
+                Span::raw(text)
+            },
+        ];
+        if index + 1 == self.panel.rows.len() {
+            left.push(Span::styled("  latest", theme.dim));
+        }
+        let mut right = summary(row.stats.as_ref(), width > 90, theme);
+        let at = time(row.timestamp);
+        if !at.is_empty() {
+            right.push(Span::styled(format!("   {at}"), theme.dim));
+        }
+        sheet::split(left, right, width)
+    }
+
+    fn render_messages_page(
+        &self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let room = height.saturating_sub(3).max(1);
+        let mut body = dim_lines(
+            "Pick a prompt to go back to the point before it.",
+            2,
+            width,
+            theme,
+        );
+        body.push(Line::default());
+        let rows = &self.panel.rows;
+        let count = room.saturating_sub(body.len()).max(1);
+        let start = self
+            .panel
+            .selected
+            .saturating_sub(count / 2)
+            .min(rows.len().saturating_sub(count));
+        let position =
+            (rows.len() > count).then(|| format!("{} / {}", self.panel.selected + 1, rows.len()));
+        for (index, row) in rows.iter().enumerate().skip(start).take(count) {
+            body.push(self.message_row_line(index, row, width, theme));
+        }
+        let meta = format!(
+            "{} prompt{}",
+            rows.len(),
+            if rows.len() == 1 { "" } else { "s" }
+        );
+        let title = sheet::rule(
+            theme.accent,
+            &[sheet::title("Rewind")],
+            &[vec![Span::styled(meta, theme.dim)]],
+            width,
+        );
+        let hints = sheet::hints(
+            theme,
+            &[("enter", "choose"), ("home/end", "jump"), ("esc", "cancel")],
+            position.as_deref(),
+            width,
+        );
+        finish_frame(title, body, hints, width, height, theme)
+    }
+
+    fn prompt_quote(&self, width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
+        let text = self
+            .panel
+            .rows
+            .get(self.panel.selected)
+            .map(|row| row.text.as_str())
+            .filter(|text| !text.is_empty())
+            .unwrap_or("(attachment)");
+        let quote = [Span::raw("  "), Span::styled("│ ", theme.separator)];
+        let mut body = wrap::wrap(
+            &[Span::styled(clean(text), theme.secondary)],
+            width,
+            &quote,
+            &quote,
+        );
+        body.truncate(if height < 28 { 1 } else { 3 });
+        body.push(Line::default());
+        body
+    }
+
+    fn render_checking_page(
+        &self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let mut body = self.prompt_quote(width, height, theme);
+        body.extend(dim_lines("Checking checkpoint…", 1, width, theme));
+        let title = sheet::rule(
+            theme.accent,
+            &[
+                sheet::title("Restore to before this prompt?"),
+                sheet::title("Restore?"),
+            ],
+            &[vec![Span::styled("checking…", theme.dim)]],
+            width,
+        );
+        let hints = sheet::hints(theme, &[("esc", "back")], None, width);
+        finish_frame(title, body, hints, width, height, theme)
+    }
+
+    fn render_actions_page(
+        &self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let room = height.saturating_sub(3).max(1);
+        let mut body = self.prompt_quote(width, height, theme);
+        let actions = self.actions();
+        let rows: Vec<Row> = actions
+            .iter()
+            .map(|(_, label, _)| Row::new(*label, "", theme))
+            .collect();
+        let options = sheet::options(&rows, self.action, width, false, theme);
+        let mut notes = vec![Line::default()];
+        notes.extend(dim_lines(actions[self.action].2, 2, width, theme));
+        notes.extend(dim_lines(
+            "Bash, manual and other-session edits are not guaranteed to rewind.",
+            2,
+            width,
+            theme,
+        ));
+        let stats = self.panel.preview.as_ref();
+        if let Some(error) = stats.and_then(|stats| stats.error.as_ref()) {
+            let indent = [Span::raw("  ")];
+            body.extend(
+                wrap::wrap(
+                    &[Span::styled(clean(error), theme.warning)],
+                    width,
+                    &indent,
+                    &indent,
+                )
+                .into_iter()
+                .take(2),
+            );
+            body.push(Line::default());
+        }
+        // The files fill what the actions and notes leave.
+        let notes_fit = body.len() + options.len() + notes.len() + 2 <= room;
+        let spare = room
+            .saturating_sub(body.len() + options.len() + if notes_fit { notes.len() } else { 0 })
+            .saturating_sub(1);
+        if let Some(stats) = stats.filter(|stats| stats.error.is_none()) {
+            append_checkpoint_files(stats, width, spare, theme, &mut body);
+        }
+        body.extend(options);
+        if notes_fit {
+            body.extend(notes);
+        }
+        let range = format!("1-{}", actions.len());
+        let meta = summary(self.panel.preview.as_ref(), false, theme);
+        let metas: Vec<Vec<Span<'static>>> = if meta.is_empty() { vec![] } else { vec![meta] };
+        let title = sheet::rule(
+            theme.accent,
+            &[
+                sheet::title("Restore to before this prompt?"),
+                sheet::title("Restore?"),
+            ],
+            &metas,
+            width,
+        );
+        let hints = sheet::hints(
+            theme,
+            &[
+                ("enter", "confirm"),
+                (range.as_str(), "pick"),
+                ("esc", "back"),
+            ],
+            None,
+            width,
+        );
+        finish_frame(title, body, hints, width, height, theme)
+    }
+
+    fn render_recovery_page(
+        &self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let actions = self.actions();
+        let rows: Vec<Row> = actions
+            .iter()
+            .map(|(_, label, _)| Row::new(*label, "", theme))
+            .collect();
+        let mut body = dim_lines(actions[0].2, 3, width, theme);
+        body.push(Line::default());
+        body.extend(sheet::options(&rows, self.action, width, false, theme));
+        let range = format!("1-{}", actions.len());
+        let title = sheet::rule(theme.accent, &[sheet::title("Recovery")], &[], width);
+        let hints = sheet::hints(
+            theme,
+            &[
+                ("enter", "confirm"),
+                (range.as_str(), "pick"),
+                ("esc", "cancel"),
+            ],
+            None,
+            width,
+        );
+        finish_frame(title, body, hints, width, height, theme)
+    }
+
     pub fn render(&self, width: usize, height: usize, theme: &Theme) -> Vec<Line<'static>> {
         let width = width.max(1);
-        let room = height.saturating_sub(3).max(1);
-        let dim = |text: &str, rows: usize| {
-            let indent = [Span::raw("  ")];
-            wrap::wrap(
-                &[Span::styled(clean(text), theme.dim)],
-                width,
-                &indent,
-                &indent,
-            )
-            .into_iter()
-            .take(rows)
-            .collect::<Vec<_>>()
-        };
-        let mut position = None;
-        let range = format!("1-{}", self.actions().len());
-        let (title, alt, meta, body, pairs): (_, _, _, Vec<Line<'static>>, Vec<(&str, &str)>) =
-            match self.panel.page {
-                RewindPage::Messages => {
-                    let mut body = dim("Pick a prompt to go back to the point before it.", 2);
-                    body.push(Line::default());
-                    let rows = &self.panel.rows;
-                    let count = room.saturating_sub(body.len()).max(1);
-                    let start = self
-                        .panel
-                        .selected
-                        .saturating_sub(count / 2)
-                        .min(rows.len().saturating_sub(count));
-                    if rows.len() > count {
-                        position = Some(format!("{} / {}", self.panel.selected + 1, rows.len()));
-                    }
-                    let accent = theme.accent.add_modifier(Modifier::BOLD);
-                    for (index, row) in rows.iter().enumerate().skip(start).take(count) {
-                        let chosen = index == self.panel.selected;
-                        let text = if row.text.is_empty() {
-                            "(attachment)".into()
-                        } else {
-                            clean(&row.text)
-                        };
-                        let mut left = vec![
-                            Span::raw("  "),
-                            if chosen {
-                                Span::styled("› ", accent)
-                            } else {
-                                Span::raw("  ")
-                            },
-                            if chosen {
-                                Span::styled(text, accent)
-                            } else {
-                                Span::raw(text)
-                            },
-                        ];
-                        if index + 1 == rows.len() {
-                            left.push(Span::styled("  latest", theme.dim));
-                        }
-                        let mut right = summary(row.stats.as_ref(), width > 90, theme);
-                        let at = time(row.timestamp);
-                        if !at.is_empty() {
-                            right.push(Span::styled(format!("   {at}"), theme.dim));
-                        }
-                        body.push(sheet::split(left, right, width));
-                    }
-                    let meta = format!(
-                        "{} prompt{}",
-                        rows.len(),
-                        if rows.len() == 1 { "" } else { "s" }
-                    );
-                    (
-                        "Rewind",
-                        None,
-                        vec![Span::styled(meta, theme.dim)],
-                        body,
-                        vec![("enter", "choose"), ("home/end", "jump"), ("esc", "cancel")],
-                    )
-                }
-                RewindPage::Checking | RewindPage::Actions => {
-                    let text = self
-                        .panel
-                        .rows
-                        .get(self.panel.selected)
-                        .map(|row| row.text.as_str())
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or("(attachment)");
-                    let quote = [Span::raw("  "), Span::styled("│ ", theme.separator)];
-                    let mut body = wrap::wrap(
-                        &[Span::styled(clean(text), theme.secondary)],
-                        width,
-                        &quote,
-                        &quote,
-                    );
-                    body.truncate(if height < 28 { 1 } else { 3 });
-                    body.push(Line::default());
-                    if self.panel.page == RewindPage::Checking {
-                        body.extend(dim("Checking checkpoint…", 1));
-                        (
-                            "Restore to before this prompt?",
-                            Some("Restore?"),
-                            vec![Span::styled("checking…", theme.dim)],
-                            body,
-                            vec![("esc", "back")],
-                        )
-                    } else {
-                        let actions = self.actions();
-                        let rows: Vec<Row> = actions
-                            .iter()
-                            .map(|(_, label, _)| Row::new(*label, "", theme))
-                            .collect();
-                        let options = sheet::options(&rows, self.action, width, false, theme);
-                        let mut notes = vec![Line::default()];
-                        notes.extend(dim(actions[self.action].2, 2));
-                        notes.extend(dim(
-                            "Bash, manual and other-session edits are not guaranteed to rewind.",
-                            2,
-                        ));
-                        let stats = self.panel.preview.as_ref();
-                        if let Some(error) = stats.and_then(|stats| stats.error.as_ref()) {
-                            let indent = [Span::raw("  ")];
-                            body.extend(
-                                wrap::wrap(
-                                    &[Span::styled(clean(error), theme.warning)],
-                                    width,
-                                    &indent,
-                                    &indent,
-                                )
-                                .into_iter()
-                                .take(2),
-                            );
-                            body.push(Line::default());
-                        }
-                        // The files fill what the actions and notes leave.
-                        let notes_fit = body.len() + options.len() + notes.len() + 2 <= room;
-                        let spare = room
-                            .saturating_sub(
-                                body.len()
-                                    + options.len()
-                                    + if notes_fit { notes.len() } else { 0 },
-                            )
-                            .saturating_sub(1);
-                        if let Some(stats) = stats.filter(|stats| stats.error.is_none()) {
-                            let names: Vec<String> = stats.files.keys().map(|f| clean(f)).collect();
-                            let column = names.iter().map(|n| wrap::width(n)).max().unwrap_or(0);
-                            let limit = if names.len() > spare {
-                                spare.saturating_sub(1)
-                            } else {
-                                names.len()
-                            };
-                            for (name, counts) in names.iter().zip(stats.files.values()).take(limit)
-                            {
-                                let mut spans = vec![Span::raw(format!(
-                                    "    {name}{}  ",
-                                    " ".repeat(column - wrap::width(name))
-                                ))];
-                                spans.extend(counts_text(counts.as_ref(), theme));
-                                body.push(wrap::fit(spans, width, true));
-                            }
-                            if limit < names.len() && spare > 0 {
-                                body.push(Line::from(Span::styled(
-                                    format!("    … {} more files", names.len() - limit),
-                                    theme.dim,
-                                )));
-                            }
-                            if limit > 0 || spare > 0 {
-                                body.push(Line::default());
-                            }
-                        }
-                        body.extend(options);
-                        if notes_fit {
-                            body.extend(notes);
-                        }
-                        (
-                            "Restore to before this prompt?",
-                            Some("Restore?"),
-                            summary(self.panel.preview.as_ref(), false, theme),
-                            body,
-                            vec![
-                                ("enter", "confirm"),
-                                (range.as_str(), "pick"),
-                                ("esc", "back"),
-                            ],
-                        )
-                    }
-                }
-                RewindPage::Recovery => {
-                    let actions = self.actions();
-                    let rows: Vec<Row> = actions
-                        .iter()
-                        .map(|(_, label, _)| Row::new(*label, "", theme))
-                        .collect();
-                    let mut body = dim(actions[0].2, 3);
-                    body.push(Line::default());
-                    body.extend(sheet::options(&rows, self.action, width, false, theme));
-                    (
-                        "Recovery",
-                        None,
-                        Vec::new(),
-                        body,
-                        vec![
-                            ("enter", "confirm"),
-                            (range.as_str(), "pick"),
-                            ("esc", "cancel"),
-                        ],
-                    )
-                }
-            };
-        let mut body = body;
-        body.truncate(room);
-        let mut titles = vec![sheet::title(title)];
-        titles.extend(alt.map(sheet::title));
-        let metas: Vec<Vec<Span<'static>>> = if meta.is_empty() { vec![] } else { vec![meta] };
-        sheet::frame(
-            theme.accent,
-            sheet::rule(theme.accent, &titles, &metas, width),
-            body,
-            sheet::hints(theme, &pairs, position.as_deref(), width),
-            width,
-        )
+        match self.panel.page {
+            RewindPage::Messages => self.render_messages_page(width, height, theme),
+            RewindPage::Checking => self.render_checking_page(width, height, theme),
+            RewindPage::Actions => self.render_actions_page(width, height, theme),
+            RewindPage::Recovery => self.render_recovery_page(width, height, theme),
+        }
+    }
+}
+
+fn should_ignore_key(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Release
+        || (key.kind == KeyEventKind::Repeat
+            && matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('1'..='4')
+            ))
+}
+
+fn nav_index(code: KeyCode, index: usize, max: usize) -> Option<usize> {
+    match code {
+        KeyCode::Up => Some(index.saturating_sub(1)),
+        KeyCode::Down => Some((index + 1).min(max)),
+        KeyCode::Home => Some(0),
+        KeyCode::End => Some(max),
+        KeyCode::PageUp => Some(index.saturating_sub(5)),
+        KeyCode::PageDown => Some((index + 5).min(max)),
+        _ => None,
+    }
+}
+
+fn dim_lines(text: &str, rows: usize, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let indent = [Span::raw("  ")];
+    wrap::wrap(
+        &[Span::styled(clean(text), theme.dim)],
+        width,
+        &indent,
+        &indent,
+    )
+    .into_iter()
+    .take(rows)
+    .collect()
+}
+
+fn append_checkpoint_files(
+    stats: &CheckpointStats,
+    width: usize,
+    spare: usize,
+    theme: &Theme,
+    body: &mut Vec<Line<'static>>,
+) {
+    let names: Vec<String> = stats.files.keys().map(|f| clean(f)).collect();
+    let column = names.iter().map(|n| wrap::width(n)).max().unwrap_or(0);
+    let limit = if names.len() > spare {
+        spare.saturating_sub(1)
+    } else {
+        names.len()
+    };
+    for (name, counts) in names.iter().zip(stats.files.values()).take(limit) {
+        let mut spans = vec![Span::raw(format!(
+            "    {name}{}  ",
+            " ".repeat(column - wrap::width(name))
+        ))];
+        spans.extend(counts_text(counts.as_ref(), theme));
+        body.push(wrap::fit(spans, width, true));
+    }
+    if limit < names.len() && spare > 0 {
+        body.push(Line::from(Span::styled(
+            format!("    … {} more files", names.len() - limit),
+            theme.dim,
+        )));
+    }
+    if limit > 0 || spare > 0 {
+        body.push(Line::default());
+    }
+}
+
+fn finish_frame(
+    title: Line<'static>,
+    mut body: Vec<Line<'static>>,
+    hints: Line<'static>,
+    width: usize,
+    height: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    body.truncate(height.saturating_sub(3).max(1));
+    sheet::frame(theme.accent, title, body, hints, width)
         .into_iter()
         .map(|line| wrap::fit(line.spans, width, true))
         .take(height.max(1))
         .collect()
-    }
 }
 pub(crate) fn clean(text: &str) -> String {
     text.chars()

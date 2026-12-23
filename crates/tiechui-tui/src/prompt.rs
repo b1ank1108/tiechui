@@ -140,30 +140,76 @@ impl Input {
         self.0.clear();
     }
 
-    /// False for keys the caller handles.
-    pub fn key(&mut self, key: &KeyEvent) -> bool {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Backspace if control || alt => self.0.delete_word_backward(),
+    fn delete_key(&mut self, code: KeyCode, word: bool) -> bool {
+        match code {
+            KeyCode::Backspace if word => self.0.delete_word_backward(),
             KeyCode::Backspace => self.0.backspace(),
             KeyCode::Delete => self.0.delete_forward(),
-            KeyCode::Left if control || alt => self.0.word_backward(),
-            KeyCode::Right if control || alt => self.0.word_forward(),
-            KeyCode::Left => self.0.left(),
-            KeyCode::Right => self.0.right(),
-            KeyCode::Home => self.0.home(),
-            KeyCode::End => self.0.end(),
-            KeyCode::Char('a') if control => self.0.home(),
-            KeyCode::Char('e') if control => self.0.end(),
-            KeyCode::Char('u') if control => self.0.delete_to_line_start(),
-            KeyCode::Char('k') if control => self.0.delete_to_line_end(),
-            KeyCode::Char('w') if control => self.0.delete_word_backward(),
-            KeyCode::Char('z') if control => self.0.undo(),
-            KeyCode::Char(c) if !control && !alt => self.0.insert(&c.to_string()),
             _ => return false,
         }
         true
+    }
+
+    fn nav_key(&mut self, code: KeyCode, word: bool) -> bool {
+        match code {
+            KeyCode::Left => {
+                if word {
+                    self.0.word_backward();
+                } else {
+                    self.0.left();
+                }
+            }
+            KeyCode::Right => {
+                if word {
+                    self.0.word_forward();
+                } else {
+                    self.0.right();
+                }
+            }
+            KeyCode::Home => self.0.home(),
+            KeyCode::End => self.0.end(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn ctrl_char_key(&mut self, ch: char) -> bool {
+        match ch {
+            'a' => self.0.home(),
+            'e' => self.0.end(),
+            'u' => self.0.delete_to_line_start(),
+            'k' => self.0.delete_to_line_end(),
+            'w' => self.0.delete_word_backward(),
+            'z' => self.0.undo(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn char_key(&mut self, ch: char, modifiers: KeyModifiers) -> bool {
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            return self.ctrl_char_key(ch);
+        }
+        if !modifiers.contains(KeyModifiers::ALT) {
+            self.0.insert(&ch.to_string());
+            return true;
+        }
+        false
+    }
+
+    /// False for keys the caller handles.
+    pub fn key(&mut self, key: &KeyEvent) -> bool {
+        let word = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Backspace | KeyCode::Delete => self.delete_key(key.code, word),
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
+                self.nav_key(key.code, word)
+            }
+            KeyCode::Char(c) => self.char_key(c, key.modifiers),
+            _ => false,
+        }
     }
 
     pub fn paste(&mut self, text: &str) {

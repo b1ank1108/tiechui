@@ -630,8 +630,7 @@ fn exact_pricing(normalized: &str) -> Option<ModelPricing> {
         .map(|entry| entry.pricing)
 }
 
-fn strip_prefixes_and_annotations(lower: &str) -> String {
-    let mut s = lower;
+fn strip_vendor_prefix(mut s: &str) -> &str {
     if let Some((_, tail)) = s.rsplit_once('/')
         && !tail.is_empty()
     {
@@ -641,41 +640,48 @@ fn strip_prefixes_and_annotations(lower: &str) -> String {
         if let Some(rest) = s.strip_prefix(prefix)
             && !rest.is_empty()
         {
-            s = rest;
-            break;
+            return rest;
         }
     }
-    if let Some(base) = strip_bracket_context(s) {
-        s = base;
+    s
+}
+
+fn strip_colon_tag(s: &str) -> Option<&str> {
+    let (base, tag) = s.rsplit_once(':')?;
+    let is_tag =
+        COLON_TAGS.contains(&tag) || (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit()));
+    (!base.is_empty() && is_tag).then_some(base)
+}
+
+fn strip_at_tag(s: &str) -> Option<&str> {
+    let (base, at_tag) = s.rsplit_once('@')?;
+    (!base.is_empty() && is_at_version_tag(at_tag)).then_some(base)
+}
+
+fn strip_claude_suffixes(mut s: &str) -> &str {
+    if !s.starts_with("claude-") {
+        return s;
     }
-    if let Some(base) = strip_parenthesized_tier(s) {
-        s = base;
-    }
-    if let Some((base, tag)) = s.rsplit_once(':')
+    if let Some(base) = s.strip_suffix("-v1").or_else(|| s.strip_suffix("-v2"))
         && !base.is_empty()
-        && (COLON_TAGS.contains(&tag)
-            || (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit())))
     {
         s = base;
     }
-    if let Some((base, at_tag)) = s.rsplit_once('@')
+    if let Some(base) = s.strip_suffix("-1m")
         && !base.is_empty()
-        && is_at_version_tag(at_tag)
     {
         s = base;
     }
-    if s.starts_with("claude-") {
-        if let Some(base) = s.strip_suffix("-v1").or_else(|| s.strip_suffix("-v2"))
-            && !base.is_empty()
-        {
-            s = base;
-        }
-        if let Some(base) = s.strip_suffix("-1m")
-            && !base.is_empty()
-        {
-            s = base;
-        }
-    }
+    s
+}
+
+fn strip_prefixes_and_annotations(lower: &str) -> String {
+    let mut s = strip_vendor_prefix(lower);
+    s = strip_bracket_context(s).unwrap_or(s);
+    s = strip_parenthesized_tier(s).unwrap_or(s);
+    s = strip_colon_tag(s).unwrap_or(s);
+    s = strip_at_tag(s).unwrap_or(s);
+    s = strip_claude_suffixes(s);
     s.trim().to_owned()
 }
 

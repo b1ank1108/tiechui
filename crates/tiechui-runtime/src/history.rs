@@ -680,10 +680,27 @@ impl TurnBuilder {
         });
     }
 
+    fn push_derived_entry(&mut self, entry: &Entry, data: &Value) {
+        if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) {
+            self.mark_open();
+        }
+    }
+
+    fn push_handoff_entry(&mut self, entry: &Entry, data: &Value) {
+        if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
+            && crate::handoff::handoff_valid_for_branch(&handoff, &self.seen_entry_ids)
+        {
+            self.turns.push(BuiltTurn {
+                turn: new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
+                fallback_model: None,
+            });
+        }
+    }
+
     fn push_custom(&mut self, entry: &Entry, kind: &str, data: &Value) {
         match kind {
-            THREAD_ENTRY if thread_tracks_turn_end(data) => {
-                self.tracks_turn_end = true;
+            THREAD_ENTRY => {
+                self.tracks_turn_end |= thread_tracks_turn_end(data);
             }
             TURN_END_ENTRY | NOTIFICATION_END_ENTRY => self.record_turn_end(entry, data),
             TURN_RETRY_ENTRY | NOTIFICATION_RETRY_ENTRY => {
@@ -694,11 +711,7 @@ impl TurnBuilder {
                     fallback_model: self.active_model.clone(),
                 });
             }
-            DERIVED_ENTRY
-                if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) =>
-            {
-                self.mark_open();
-            }
+            DERIVED_ENTRY => self.push_derived_entry(entry, data),
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
             tiechui_protocol::PLAN_EVENT => {
                 if let Some(built) = self.turns.last_mut() {
@@ -708,16 +721,7 @@ impl TurnBuilder {
                         .push(tiechui_protocol::plan_item(entry.id.clone(), data.clone()));
                 }
             }
-            HANDOFF_KIND => {
-                if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
-                    && crate::handoff::handoff_valid_for_branch(&handoff, &self.seen_entry_ids)
-                {
-                    self.turns.push(BuiltTurn {
-                        turn: new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
-                        fallback_model: None,
-                    });
-                }
-            }
+            HANDOFF_KIND => self.push_handoff_entry(entry, data),
             _ => {}
         }
     }
@@ -728,6 +732,38 @@ impl TurnBuilder {
         {
             built.turn.status = TurnStatus::Interrupted;
         }
+    }
+
+    fn fold_unmarked_steers(&mut self, pos: usize) {
+        // Older writers did not mark steers. The end record identifies their opening turn.
+        let steers = self.turns.split_off(pos + 1);
+        let steer_model = steers.iter().rev().find_map(|s| s.turn.model.clone());
+        if !steers.is_empty() {
+            let target_id = self.turns[pos].turn.id.clone();
+            let nested_ids: Vec<TurnId> = steers.iter().map(|s| s.turn.id.clone()).collect();
+            let mut latest = None;
+            let mut nested_turn_total = TokenUsage::default();
+            self.usage.retain(|item| {
+                if nested_ids.contains(&item.turn_id) {
+                    latest = Some((item.last, item.total));
+                    nested_turn_total.accumulate(item.turn_total);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some((last, total)) = latest {
+                self.upsert_usage(target_id, last, total, nested_turn_total);
+            }
+        }
+        self.turns[pos]
+            .turn
+            .items
+            .extend(steers.into_iter().flat_map(|s| s.turn.items));
+        if let Some(model) = steer_model {
+            self.turns[pos].turn.model = Some(model);
+        }
+        self.last_closed = Some(pos);
     }
 
     fn record_turn_end(&mut self, entry: &Entry, data: &Value) {
@@ -749,35 +785,7 @@ impl TurnBuilder {
             return;
         };
         if self.last_closed.is_none_or(|closed| pos > closed) {
-            // Older writers did not mark steers. The end record identifies their opening turn.
-            let steers = self.turns.split_off(pos + 1);
-            let steer_model = steers.iter().rev().find_map(|s| s.turn.model.clone());
-            if !steers.is_empty() {
-                let target_id = self.turns[pos].turn.id.clone();
-                let nested_ids: Vec<TurnId> = steers.iter().map(|s| s.turn.id.clone()).collect();
-                let mut latest = None;
-                let mut nested_turn_total = TokenUsage::default();
-                self.usage.retain(|item| {
-                    if nested_ids.contains(&item.turn_id) {
-                        latest = Some((item.last, item.total));
-                        nested_turn_total.accumulate(item.turn_total);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some((last, total)) = latest {
-                    self.upsert_usage(target_id, last, total, nested_turn_total);
-                }
-            }
-            self.turns[pos]
-                .turn
-                .items
-                .extend(steers.into_iter().flat_map(|s| s.turn.items));
-            if let Some(model) = steer_model {
-                self.turns[pos].turn.model = Some(model);
-            }
-            self.last_closed = Some(pos);
+            self.fold_unmarked_steers(pos);
         }
         let turn = &mut self.turns[pos].turn;
         turn.status = end.status;
@@ -823,6 +831,29 @@ fn push_runtime_item(turns: &mut [BuiltTurn], entry: &Entry, data: &Value) {
     }
 }
 
+fn is_steered_message(details: Option<&Value>, turns: &[BuiltTurn]) -> bool {
+    details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true))
+        || details
+            .and_then(|d| d.get("notification_turn"))
+            .and_then(Value::as_str)
+            .is_some_and(|anchor| turns.last().is_some_and(|b| b.turn.id.0 == anchor))
+}
+
+fn message_items(entry: &Entry, message: &Message, details: Option<&Value>) -> Vec<Item> {
+    if message.role == Role::User {
+        return replay_users(UserItemIds::Indexed(&entry.id), &message.content, details)
+            .into_iter()
+            .map(Item::Known)
+            .collect();
+    }
+    let mut items = Vec::new();
+    for (index, content) in message.content.iter().enumerate() {
+        let id = ItemId(format!("{}-{index}", entry.id));
+        items.extend(content_item(message.role, content, id, details));
+    }
+    items
+}
+
 fn push_message(
     turns: &mut Vec<BuiltTurn>,
     entry: &Entry,
@@ -835,11 +866,7 @@ fn push_message(
     {
         return false;
     }
-    let steer = details.and_then(|d| d.get("runtime.steer")) == Some(&Value::Bool(true))
-        || details
-            .and_then(|d| d.get("notification_turn"))
-            .and_then(Value::as_str)
-            .is_some_and(|anchor| turns.last().is_some_and(|b| b.turn.id.0 == anchor));
+    let steer = is_steered_message(details, turns);
     let opened = turns.is_empty() || (message.role == Role::User && !steer);
     if opened {
         turns.push(BuiltTurn {
@@ -847,19 +874,7 @@ fn push_message(
             fallback_model: active_model.map(str::to_owned),
         });
     }
-    let mut items = Vec::new();
-    if message.role == Role::User {
-        items.extend(
-            replay_users(UserItemIds::Indexed(&entry.id), &message.content, details)
-                .into_iter()
-                .map(Item::Known),
-        );
-    } else {
-        for (index, content) in message.content.iter().enumerate() {
-            let id = ItemId(format!("{}-{index}", entry.id));
-            items.extend(content_item(message.role, content, id, details));
-        }
-    }
+    let items = message_items(entry, message, details);
     if let Some(built) = turns.last_mut() {
         built.turn.items.extend(items);
         if message.role == Role::Assistant

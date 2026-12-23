@@ -72,6 +72,16 @@ impl TrustStore {
     ) -> Result<(), ConfigError> {
         let _lock = self.lock(cancel)?;
         let mut data = self.read()?;
+        self.apply_updates(&mut data, updates, cancel)?;
+        self.write_atomic(&data, cancel)
+    }
+
+    fn apply_updates(
+        &self,
+        data: &mut Decisions,
+        updates: &[(PathBuf, Option<bool>)],
+        cancel: &CancellationToken,
+    ) -> Result<(), ConfigError> {
         for (path, decision) in updates {
             self.check(cancel)?;
             let path = normalize(path)?;
@@ -81,9 +91,17 @@ impl TrustStore {
                 data.remove(&path);
             }
         }
+        Ok(())
+    }
+
+    fn write_atomic(
+        &self,
+        data: &Decisions,
+        cancel: &CancellationToken,
+    ) -> Result<(), ConfigError> {
         let parent = self.path.parent().unwrap_or(Path::new("."));
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| self.error(e))?;
-        serde_json::to_writer_pretty(&mut temporary, &data).map_err(|e| self.error(e))?;
+        serde_json::to_writer_pretty(&mut temporary, data).map_err(|e| self.error(e))?;
         temporary.write_all(b"\n").map_err(|e| self.error(e))?;
         temporary.as_file().sync_all().map_err(|e| self.error(e))?;
         self.check(cancel)?;

@@ -58,6 +58,16 @@ struct Prompt<'a> {
     checked: BTreeSet<usize>,
 }
 
+fn leaving_answer(key: KeyEvent) -> Option<Answer> {
+    match key.code {
+        KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(Answer::Interrupted)
+        }
+        KeyCode::Esc => Some(Answer::Dismissed),
+        _ => None,
+    }
+}
+
 impl<'a> Prompt<'a> {
     fn new(question: &'a Question) -> Self {
         Self {
@@ -85,55 +95,187 @@ impl<'a> Prompt<'a> {
             .collect()
     }
 
+    fn submit_answer(&self, shown: &[usize]) -> Option<Answer> {
+        if !self.checked.is_empty() {
+            return Some(Answer::Choices(self.checked.iter().copied().collect()));
+        }
+        let text = self.field.text().trim();
+        match shown.get(self.selected) {
+            Some(index) if self.question.multiple => Some(Answer::Choices(vec![*index])),
+            Some(index) => Some(Answer::Choice(*index)),
+            None if self.question.input.is_some() && !text.is_empty() => {
+                Some(Answer::Text(text.to_owned()))
+            }
+            None => None,
+        }
+    }
+
+    fn toggle_checked(&mut self, shown: &[usize]) {
+        if let Some(index) = shown.get(self.selected)
+            && !self.checked.remove(index)
+        {
+            self.checked.insert(*index);
+        }
+    }
+
+    fn edit_field(&mut self, key: &KeyEvent) {
+        let revision = self.field.revision();
+        if self.field.key(key) && self.field.revision() != revision {
+            self.selected = 0;
+        }
+    }
+
+    fn browse_key(&mut self, code: KeyCode, count: usize) {
+        if count == 0 {
+            return;
+        }
+        match code {
+            KeyCode::Char('k') => self.selected = (self.selected + count - 1) % count,
+            KeyCode::Char('j') => self.selected = (self.selected + 1) % count,
+            KeyCode::Char(digit @ '1'..='9') if digit as usize - ('1' as usize) < count => {
+                self.selected = digit as usize - '1' as usize;
+            }
+            _ => {}
+        }
+    }
+
+    fn move_selection(&mut self, up: bool, count: usize) {
+        if count > 0 {
+            let delta = if up { count - 1 } else { 1 };
+            self.selected = (self.selected + delta) % count;
+        }
+    }
+
     /// Without a text field only Enter picks a choice: these answers grant trust, so digits
     /// just move the selection.
     fn key(&mut self, key: KeyEvent) -> Option<Answer> {
         if key.kind != KeyEventKind::Press {
             return None;
         }
-        let typing = self.question.input.is_some();
+        if let Some(answer) = leaving_answer(key) {
+            return Some(answer);
+        }
         let shown = self.shown();
-        let count = shown.len();
         match key.code {
-            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Some(Answer::Interrupted);
+            KeyCode::Enter => return self.submit_answer(&shown),
+            KeyCode::Up | KeyCode::Down => {
+                self.move_selection(key.code == KeyCode::Up, shown.len());
             }
-            KeyCode::Esc => return Some(Answer::Dismissed),
-            KeyCode::Enter => {
-                let text = self.field.text().trim();
-                if !self.checked.is_empty() {
-                    return Some(Answer::Choices(self.checked.iter().copied().collect()));
-                }
-                return match shown.get(self.selected) {
-                    Some(index) if self.question.multiple => Some(Answer::Choices(vec![*index])),
-                    Some(index) => Some(Answer::Choice(*index)),
-                    None if typing && !text.is_empty() => Some(Answer::Text(text.to_owned())),
-                    None => None,
-                };
-            }
-            KeyCode::Up if count > 0 => self.selected = (self.selected + count - 1) % count,
-            KeyCode::Down if count > 0 => self.selected = (self.selected + 1) % count,
-            KeyCode::Char(' ') if self.question.multiple => {
-                if let Some(index) = shown.get(self.selected)
-                    && !self.checked.remove(index)
-                {
-                    self.checked.insert(*index);
-                }
-            }
-            _ if typing => {
-                let revision = self.field.revision();
-                if self.field.key(&key) && self.field.revision() != revision {
-                    self.selected = 0;
-                }
-            }
-            KeyCode::Char('k') if count > 0 => self.selected = (self.selected + count - 1) % count,
-            KeyCode::Char('j') if count > 0 => self.selected = (self.selected + 1) % count,
-            KeyCode::Char(digit @ '1'..='9') if digit as usize - ('1' as usize) < count => {
-                self.selected = digit as usize - '1' as usize;
-            }
-            _ => {}
+            KeyCode::Char(' ') if self.question.multiple => self.toggle_checked(&shown),
+            _ if self.question.input.is_some() => self.edit_field(&key),
+            _ => self.browse_key(key.code, shown.len()),
         }
         None
+    }
+
+    fn render_input_row(
+        &self,
+        input: &Input,
+        row: usize,
+        width: usize,
+        theme: &Theme,
+    ) -> (Line<'static>, (usize, usize)) {
+        let shown = |text: &str| {
+            if input.secret {
+                "•".repeat(text.chars().count())
+            } else {
+                clean(text)
+            }
+        };
+        let (before, after) = self.field.text().split_at(self.field.cursor());
+        // One row, scrolled so the cursor stays on it.
+        let room = width.saturating_sub(5);
+        let mut before: String = shown(before).chars().rev().collect();
+        while wrap::width(&before) > room {
+            before.pop();
+        }
+        let before: String = before.chars().rev().collect();
+        let cursor = (row, 4 + wrap::width(&before));
+        let line = wrap::fit(
+            vec![
+                Span::raw("  "),
+                Span::styled("> ", theme.dim),
+                Span::raw(before),
+                Span::raw(shown(after)),
+            ],
+            width,
+            false,
+        );
+        (line, cursor)
+    }
+
+    fn search_note(&self, shown_len: usize, rows: usize) -> Option<String> {
+        if self.question.input.is_none() || self.question.choices.is_empty() {
+            return None;
+        }
+        let mut note = match shown_len {
+            0 => "No matches; enter uses the text".to_owned(),
+            count if count > rows => format!("{}/{count}", self.selected + 1),
+            _ => String::new(),
+        };
+        if !self.checked.is_empty() {
+            let checked = format!("{} checked", self.checked.len());
+            note = [note, checked]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+        (!note.is_empty()).then_some(note)
+    }
+
+    fn render_choices(
+        &self,
+        shown: &[usize],
+        width: usize,
+        theme: &Theme,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let question = self.question;
+        let rows = if question.input.is_some() {
+            ROWS
+        } else {
+            shown.len()
+        };
+        let first = self
+            .selected
+            .saturating_sub(rows / 2)
+            .min(shown.len().saturating_sub(rows));
+        for (position, index) in shown.iter().enumerate().skip(first).take(rows) {
+            let mark = match (question.multiple, self.checked.contains(index)) {
+                (false, _) => "",
+                (true, false) => "[ ] ",
+                (true, true) => "[x] ",
+            };
+            lines.extend(choice(
+                position,
+                &format!("{mark}{}", clean(&question.choices[*index])),
+                None,
+                position == self.selected,
+                width,
+                theme,
+            ));
+        }
+        if let Some(note) = self.search_note(shown.len(), rows) {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(note, theme.dim),
+            ]));
+        }
+    }
+
+    fn hint_keys(&self) -> &'static str {
+        let question = self.question;
+        match (
+            &question.input,
+            question.choices.is_empty(),
+            question.multiple,
+        ) {
+            (None, _, _) => "↑↓ select · enter confirm",
+            (Some(_), false, false) => "type to search · ↑↓ select · enter confirm",
+            (Some(_), false, true) => "type to search · ↑↓ select · space check · enter confirm",
+            (Some(_), true, _) => "enter confirm",
+        }
     }
 
     /// The lines, and the cursor's place in the text field.
@@ -163,97 +305,23 @@ impl<'a> Prompt<'a> {
         lines.push(Line::default());
         let mut cursor = None;
         if let Some(input) = &question.input {
-            let shown = |text: &str| {
-                if input.secret {
-                    "•".repeat(text.chars().count())
-                } else {
-                    clean(text)
-                }
-            };
-            let (before, after) = self.field.text().split_at(self.field.cursor());
-            // One row, scrolled so the cursor stays on it.
-            let room = width.saturating_sub(5);
-            let mut before: String = shown(before).chars().rev().collect();
-            while wrap::width(&before) > room {
-                before.pop();
-            }
-            let before: String = before.chars().rev().collect();
-            cursor = Some((lines.len(), 4 + wrap::width(&before)));
-            lines.push(wrap::fit(
-                vec![
-                    indent[0].clone(),
-                    Span::styled("> ", theme.dim),
-                    Span::raw(before),
-                    Span::raw(shown(after)),
-                ],
-                width,
-                false,
-            ));
+            let (row, pos) = self.render_input_row(input, lines.len(), width, theme);
+            cursor = Some(pos);
+            lines.push(row);
             if !question.choices.is_empty() {
                 lines.push(Line::default());
             }
         }
         let shown = self.shown();
-        let rows = if question.input.is_some() {
-            ROWS
-        } else {
-            shown.len()
-        };
-        let first = self
-            .selected
-            .saturating_sub(rows / 2)
-            .min(shown.len().saturating_sub(rows));
-        for (position, index) in shown.iter().enumerate().skip(first).take(rows) {
-            let mark = match (question.multiple, self.checked.contains(index)) {
-                (false, _) => "",
-                (true, false) => "[ ] ",
-                (true, true) => "[x] ",
-            };
-            lines.extend(choice(
-                position,
-                &format!("{mark}{}", clean(&question.choices[*index])),
-                None,
-                position == self.selected,
-                width,
-                theme,
-            ));
-        }
-        if question.input.is_some() && !question.choices.is_empty() {
-            let mut note = match shown.len() {
-                0 => "No matches; enter uses the text".to_owned(),
-                count if count > rows => format!("{}/{count}", self.selected + 1),
-                _ => String::new(),
-            };
-            if !self.checked.is_empty() {
-                let checked = format!("{} checked", self.checked.len());
-                note = [note, checked]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-            }
-            if !note.is_empty() {
-                lines.push(Line::from(vec![
-                    indent[0].clone(),
-                    Span::styled(note, theme.dim),
-                ]));
-            }
-        }
+        self.render_choices(&shown, width, theme, &mut lines);
         lines.push(Line::default());
-        let keys = match (
-            &question.input,
-            question.choices.is_empty(),
-            question.multiple,
-        ) {
-            (None, _, _) => "↑↓ select · enter confirm",
-            (Some(_), false, false) => "type to search · ↑↓ select · enter confirm",
-            (Some(_), false, true) => "type to search · ↑↓ select · space check · enter confirm",
-            (Some(_), true, _) => "enter confirm",
-        };
         lines.push(wrap::fit(
             vec![
                 indent[0].clone(),
-                Span::styled(format!("{keys} · esc {}", question.dismiss), theme.dim),
+                Span::styled(
+                    format!("{} · esc {}", self.hint_keys(), question.dismiss),
+                    theme.dim,
+                ),
             ],
             width,
             true,
@@ -275,11 +343,16 @@ pub fn ask(question: &Question) -> io::Result<Answer> {
     result
 }
 
-fn run(question: &Question, out: &mut impl Write) -> io::Result<Answer> {
+fn drain_pending_events() -> io::Result<()> {
     // Keys typed before the question was visible must not answer it.
     while event::poll(Duration::ZERO)? {
         event::read()?;
     }
+    Ok(())
+}
+
+fn run(question: &Question, out: &mut impl Write) -> io::Result<Answer> {
+    drain_pending_events()?;
     let env = |key: &str| std::env::var(key).ok();
     let theme = Theme::new(Palette {
         level: detect_color_level(&env),

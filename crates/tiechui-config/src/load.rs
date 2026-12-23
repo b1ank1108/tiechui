@@ -595,46 +595,66 @@ pub(crate) fn parse_providers(
     )
     .map_err(|error| ConfigError::new(path, error.path().to_string(), error.inner().message()))?;
     for (name, provider) in &providers {
-        if let Some(env) = &provider.api_key_env {
-            validate_env_name(path, &format!("{name}.api_key_env"), env)?;
-            crate::register_secret_env_var(env);
-        }
-        let invalid_key = match (&provider.api_key, &provider.api_key_env) {
-            (Some(_), Some(_)) => Some("set api_key or api_key_env, not both"),
-            (Some(key), None) if key.0.is_empty() => Some("must not be empty"),
-            _ => None,
-        };
-        if let Some(message) = invalid_key {
-            return Err(ConfigError::new(path, format!("{name}.api_key"), message));
-        }
+        validate_provider_credentials(path, name, provider)?;
         for (index, model) in provider.models.iter().enumerate() {
-            if model.prices.is_some_and(|prices| !prices.valid()) {
-                return Err(ConfigError::new(
-                    path,
-                    format!("{name}.models[{index}].prices"),
-                    "prices must be finite, non-negative USD per million tokens",
-                ));
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for fallback in &model.fallback_models {
-                if provider.wire != Wire::AnthropicMessages
-                    || fallback == &model.id
-                    || !provider
-                        .models
-                        .iter()
-                        .any(|candidate| &candidate.id == fallback)
-                    || !seen.insert(fallback)
-                {
-                    return Err(ConfigError::new(
-                        path,
-                        format!("{name}.models[{index}].fallback_models"),
-                        "fallbacks must be distinct other models configured in the same Anthropic provider",
-                    ));
-                }
-            }
+            validate_provider_model(path, name, provider, index, model)?;
         }
     }
     Ok(providers)
+}
+
+fn validate_provider_credentials(
+    path: &Path,
+    name: &str,
+    provider: &ProviderConfig,
+) -> Result<(), ConfigError> {
+    if let Some(env) = &provider.api_key_env {
+        validate_env_name(path, &format!("{name}.api_key_env"), env)?;
+        crate::register_secret_env_var(env);
+    }
+    let invalid_key = match (&provider.api_key, &provider.api_key_env) {
+        (Some(_), Some(_)) => Some("set api_key or api_key_env, not both"),
+        (Some(key), None) if key.0.is_empty() => Some("must not be empty"),
+        _ => None,
+    };
+    if let Some(message) = invalid_key {
+        return Err(ConfigError::new(path, format!("{name}.api_key"), message));
+    }
+    Ok(())
+}
+
+fn validate_provider_model(
+    path: &Path,
+    name: &str,
+    provider: &ProviderConfig,
+    index: usize,
+    model: &crate::ModelConfig,
+) -> Result<(), ConfigError> {
+    if model.prices.is_some_and(|prices| !prices.valid()) {
+        return Err(ConfigError::new(
+            path,
+            format!("{name}.models[{index}].prices"),
+            "prices must be finite, non-negative USD per million tokens",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for fallback in &model.fallback_models {
+        if provider.wire != Wire::AnthropicMessages
+            || fallback == &model.id
+            || !provider
+                .models
+                .iter()
+                .any(|candidate| &candidate.id == fallback)
+            || !seen.insert(fallback)
+        {
+            return Err(ConfigError::new(
+                path,
+                format!("{name}.models[{index}].fallback_models"),
+                "fallbacks must be distinct other models configured in the same Anthropic provider",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_reserved_top_level(path: &Path, table: &Table) -> Result<(), ConfigError> {

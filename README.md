@@ -574,20 +574,22 @@ bound to each session; there is no public `chui mcp serve` command. See
 You need:
 
 - Rust 1.95.0, Git, Python 3.10+ (standard library only), Node 25 (optional);
-- `just`, `cargo-nextest`, `cargo-deny`;
+- `just`, `cargo-nextest`, `cargo-deny`, `lizard` 1.26.2 (or `uvx lizard@1.26.2 --version` once to cache it);
 - `rg` for content-search tests.
 
 Tests use no network and no real credentials.
 
 ```sh
 cargo fetch --locked && cargo deny fetch    # once, before offline checks
-just check     # fmt, clippy, nextest, deny, schema and TypeScript drift, packaging tests
+just check     # fmt, clippy, complexity, nextest, deny, schema and TypeScript drift, packaging tests
 just pty       # terminal emulator suite against a local mock provider
 just pty resume approval                    # selected PTY cases
 ```
 
-- Each part of `check` is its own recipe: `fmt`, `lint`, `test`, `deny`,
-  `schema-check`, `ts-check` and `packaging-check`.
+- Each part of `check` is its own recipe: `fmt`, `lint`, `complexity`, `test`,
+  `deny`, `schema-check`, `ts-check` and `packaging-check`.
+- `just complexity` rejects functions above 9 unless `scripts/complexity-baseline.json`
+  lists them. After simplifying or moving one, run `python3 -B scripts/complexity.py --update`.
 - `just fmt` only checks; `cargo fmt --all` rewrites.
 - On a small disk, set `CARGO_INCREMENTAL=0`.
 - The PTY suite is described in [tests/pty](tests/pty/README.md).

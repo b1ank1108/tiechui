@@ -229,14 +229,14 @@ impl SessionActor {
         }
     }
 
-    pub(super) async fn begin_turn(
+    async fn open_turn_submission(
         &mut self,
         submission: TurnRequest,
-    ) -> Result<ControlFlow<TurnSettlement, TurnLoopState>, String> {
-        let context = std::mem::take(&mut self.turn_context);
-        let previous_notification = self.notification_turn.take();
+        context: Vec<String>,
+        previous_notification: Option<String>,
+    ) -> Result<ControlFlow<TurnSettlement, bool>, String> {
         let model = super::model_display_id(&self.model);
-        let manual_retry = match submission {
+        match submission {
             TurnRequest::Retry(id) => {
                 self.open_turn(&id, model);
                 self.record_manual_retry_anchor(previous_notification)
@@ -245,7 +245,7 @@ impl SessionActor {
                 if self.overrides.system.is_none() {
                     self.system_stale = true;
                 }
-                true
+                Ok(ControlFlow::Continue(true))
             }
             TurnRequest::Input(input) => {
                 self.open_turn(&input.first().submission_id, model);
@@ -254,8 +254,41 @@ impl SessionActor {
                 if !self.user(input, InputDelivery::FollowUp).await? {
                     return Ok(ControlFlow::Break(self.cancelled_or_completed()));
                 }
-                false
+                Ok(ControlFlow::Continue(false))
             }
+        }
+    }
+
+    async fn apply_begin_turn_compaction(
+        &mut self,
+        state: &mut TurnLoopState,
+    ) -> Result<Option<TurnSettlement>, String> {
+        match self.auto_compact(true).await? {
+            CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                Ok(Some(TurnSettlement::Completed))
+            }
+            CompactOutcome::Terminal(message) => {
+                self.runtime(RuntimeEvent::Failure(message.clone())).await?;
+                Ok(Some(TurnSettlement::Failed(message)))
+            }
+            CompactOutcome::Compacted => self.apply_post_compaction_steering(state).await,
+            CompactOutcome::NotCompacted => Ok(None),
+        }
+    }
+
+    pub(super) async fn begin_turn(
+        &mut self,
+        submission: TurnRequest,
+    ) -> Result<ControlFlow<TurnSettlement, TurnLoopState>, String> {
+        let context = std::mem::take(&mut self.turn_context);
+        let previous_notification = self.notification_turn.take();
+        let manual_retry = match self
+            .open_turn_submission(submission, context, previous_notification)
+            .await?
+        {
+            ControlFlow::Continue(manual_retry) => manual_retry,
+            ControlFlow::Break(settlement) => return Ok(ControlFlow::Break(settlement)),
         };
         let turn_started = Instant::now();
         self.turn_deadline = self
@@ -273,21 +306,8 @@ impl SessionActor {
             turn_started,
             tool_steps: 0,
         };
-        match self.auto_compact(true).await? {
-            CompactOutcome::Stopped(message) => {
-                self.emit(EventKind::Error { message });
-                return Ok(ControlFlow::Break(TurnSettlement::Completed));
-            }
-            CompactOutcome::Terminal(message) => {
-                self.runtime(RuntimeEvent::Failure(message.clone())).await?;
-                return Ok(ControlFlow::Break(TurnSettlement::Failed(message)));
-            }
-            CompactOutcome::Compacted => {
-                if let Some(settlement) = self.apply_post_compaction_steering(&mut state).await? {
-                    return Ok(ControlFlow::Break(settlement));
-                }
-            }
-            CompactOutcome::NotCompacted => {}
+        if let Some(settlement) = self.apply_begin_turn_compaction(&mut state).await? {
+            return Ok(ControlFlow::Break(settlement));
         }
         if !self.cancel.is_cancelled()
             && let Some(reason) = self.duration_budget_exceeded(turn_started)
@@ -362,6 +382,32 @@ impl SessionActor {
         }
     }
 
+    async fn handle_budget_timeout(
+        &mut self,
+        output: AttemptOutput,
+        turn_started: Instant,
+    ) -> Result<RequestAttemptFlow, String> {
+        self.discard_staged_prefix_windows().await?;
+        self.clear_fork_snapshot();
+        self.audit_partial(
+            output.message,
+            output.origin,
+            output.usage,
+            output.reasoning,
+            true,
+        )
+        .await?;
+        self.clear_retry_available();
+        let reason = self
+            .duration_budget_exceeded(turn_started)
+            .unwrap_or_else(|| {
+                "Stopped tool loop after reaching session.max_turn_duration_sec.".into()
+            });
+        Ok(RequestAttemptFlow::Settle(TurnSettlement::BudgetExceeded(
+            reason,
+        )))
+    }
+
     async fn run_request_attempt(
         &mut self,
         state: &mut TurnLoopState,
@@ -401,25 +447,7 @@ impl SessionActor {
                     .await
             }
             RequestOutcome::BudgetTimeout => {
-                self.discard_staged_prefix_windows().await?;
-                self.clear_fork_snapshot();
-                self.audit_partial(
-                    output.message,
-                    output.origin,
-                    output.usage,
-                    output.reasoning,
-                    true,
-                )
-                .await?;
-                self.clear_retry_available();
-                let reason = self
-                    .duration_budget_exceeded(state.turn_started)
-                    .unwrap_or_else(|| {
-                        "Stopped tool loop after reaching session.max_turn_duration_sec.".into()
-                    });
-                Ok(RequestAttemptFlow::Settle(TurnSettlement::BudgetExceeded(
-                    reason,
-                )))
+                self.handle_budget_timeout(output, state.turn_started).await
             }
             RequestOutcome::Error(error) => Ok(self
                 .handle_request_error(output, error, state, attempt)
@@ -459,6 +487,34 @@ impl SessionActor {
         Ok(ControlFlow::Continue(response?))
     }
 
+    async fn settle_abnormal_completion(
+        &mut self,
+        response: RequestResponse,
+        error: ProviderError,
+        state: &mut TurnLoopState,
+    ) -> Result<RequestAttemptFlow, String> {
+        self.clear_fork_snapshot();
+        let cancelled = self.cancel.is_cancelled();
+        self.audit_partial(
+            response.message,
+            response.origin,
+            response.usage,
+            response.reasoning,
+            cancelled,
+        )
+        .await?;
+        if cancelled {
+            return Ok(RequestAttemptFlow::Settle(TurnSettlement::Interrupted));
+        }
+        if let Some(settlement) = self.budget_failure_settlement(state, &error.to_string()) {
+            return Ok(RequestAttemptFlow::Settle(settlement));
+        }
+        self.record_error_recovery_state(&error).await?;
+        Ok(RequestAttemptFlow::Settle(
+            self.fail_request_error(&error).await?,
+        ))
+    }
+
     async fn handle_request_completion(
         &mut self,
         response: RequestResponse,
@@ -488,26 +544,9 @@ impl SessionActor {
             self.cancel.is_cancelled(),
             self.config.retry.as_ref(),
         ) else {
-            self.clear_fork_snapshot();
-            let cancelled = self.cancel.is_cancelled();
-            self.audit_partial(
-                response.message,
-                response.origin,
-                response.usage,
-                response.reasoning,
-                cancelled,
-            )
-            .await?;
-            if cancelled {
-                return Ok(RequestAttemptFlow::Settle(TurnSettlement::Interrupted));
-            }
-            if let Some(settlement) = self.budget_failure_settlement(state, &error.to_string()) {
-                return Ok(RequestAttemptFlow::Settle(settlement));
-            }
-            self.record_error_recovery_state(&error).await?;
-            return Ok(RequestAttemptFlow::Settle(
-                self.fail_request_error(&error).await?,
-            ));
+            return self
+                .settle_abnormal_completion(response, error, state)
+                .await;
         };
         self.clear_fork_snapshot();
         self.audit_partial(
@@ -651,6 +690,18 @@ impl SessionActor {
         Ok(())
     }
 
+    fn check_error_duration_budget(&mut self, turn_started: Instant) -> Option<RequestErrorFlow> {
+        if !self.cancel.is_cancelled()
+            && let Some(reason) = self.duration_budget_exceeded(turn_started)
+        {
+            self.clear_retry_available();
+            return Some(RequestErrorFlow::Settle(TurnSettlement::BudgetExceeded(
+                reason,
+            )));
+        }
+        None
+    }
+
     async fn handle_request_error(
         &mut self,
         output: AttemptOutput,
@@ -672,13 +723,8 @@ impl SessionActor {
             cancelled,
         )
         .await?;
-        if !self.cancel.is_cancelled()
-            && let Some(reason) = self.duration_budget_exceeded(state.turn_started)
-        {
-            self.clear_retry_available();
-            return Ok(RequestErrorFlow::Settle(TurnSettlement::BudgetExceeded(
-                reason,
-            )));
+        if let Some(flow) = self.check_error_duration_budget(state.turn_started) {
+            return Ok(flow);
         }
         if let Some(flow) = self
             .try_overflow_recovery(&error, same_model, state, attempt)
@@ -805,34 +851,31 @@ impl SessionActor {
         }
     }
 
-    async fn try_overflow_recovery(
-        &mut self,
+    fn prepare_overflow_recovery(
+        &self,
         error: &ProviderError,
         same_model: bool,
         state: &mut TurnLoopState,
-        attempt: &mut RetryAttemptState,
-    ) -> Result<Option<RequestErrorFlow>, String> {
+    ) -> bool {
         if error.kind != ErrorKind::ContextOverflow || !same_model {
-            return Ok(None);
+            return false;
         }
         if state.overflow_retried {
             self.emit_overflow_recovery_failed(&error.message);
-            return Ok(None);
+            return false;
         }
         if !self.config.compaction.enabled || self.cancel.is_cancelled() {
-            return Ok(None);
+            return false;
         }
         state.overflow_retried = true;
-        let outcome = self.compact(CompactionReason::Overflow, None, true).await?;
-        if !self.cancel.is_cancelled()
-            && let Some(reason) = self.duration_budget_exceeded(state.turn_started)
-        {
-            self.clear_retry_available();
-            return Ok(Some(RequestErrorFlow::Settle(
-                TurnSettlement::BudgetExceeded(reason),
-            )));
-        }
-        let flow = self.settle_overflow_compaction(outcome, attempt);
+        true
+    }
+
+    async fn finalize_overflow_flow(
+        &mut self,
+        flow: Option<RequestErrorFlow>,
+        state: &mut TurnLoopState,
+    ) -> Result<Option<RequestErrorFlow>, String> {
         if matches!(flow, Some(RequestErrorFlow::RetryNow))
             && let Some(settlement) = self.apply_post_compaction_steering(state).await?
         {
@@ -845,6 +888,24 @@ impl SessionActor {
             self.runtime(RuntimeEvent::Failure(message.clone())).await?;
         }
         Ok(flow)
+    }
+
+    async fn try_overflow_recovery(
+        &mut self,
+        error: &ProviderError,
+        same_model: bool,
+        state: &mut TurnLoopState,
+        attempt: &mut RetryAttemptState,
+    ) -> Result<Option<RequestErrorFlow>, String> {
+        if !self.prepare_overflow_recovery(error, same_model, state) {
+            return Ok(None);
+        }
+        let outcome = self.compact(CompactionReason::Overflow, None, true).await?;
+        if let Some(flow) = self.check_error_duration_budget(state.turn_started) {
+            return Ok(Some(flow));
+        }
+        let flow = self.settle_overflow_compaction(outcome, attempt);
+        self.finalize_overflow_flow(flow, state).await
     }
 
     fn emit_overflow_recovery_failed(&self, error_message: &str) {
@@ -1018,7 +1079,7 @@ impl SessionActor {
         Ok(stop)
     }
 
-    async fn post_tools_maintenance(
+    async fn check_post_tools_limits(
         &mut self,
         has_tools: bool,
         state: &TurnLoopState,
@@ -1033,15 +1094,15 @@ impl SessionActor {
         if has_tools && let Some(reason) = self.steps_budget_exceeded(state.tool_steps) {
             return Ok(Some(TurnSettlement::BudgetExceeded(reason)));
         }
-        let steering = self.queue.steering_ready(&self.queue_target());
-        if has_tools && let Some(message) = self.pending_turn_stop(!steering)? {
-            if !steering {
-                self.emit(EventKind::Error { message });
-                return Ok(Some(TurnSettlement::Completed));
-            }
-            return Ok(None);
-        }
-        match self.auto_compact(has_tools && !steering).await? {
+        Ok(None)
+    }
+
+    async fn run_post_tools_compaction(
+        &mut self,
+        allow_project: bool,
+        turn_started: Instant,
+    ) -> Result<Option<TurnSettlement>, String> {
+        match self.auto_compact(allow_project).await? {
             CompactOutcome::Stopped(message) => {
                 self.emit(EventKind::Error { message });
                 return Ok(Some(TurnSettlement::Completed));
@@ -1059,8 +1120,66 @@ impl SessionActor {
             return Ok(Some(TurnSettlement::Interrupted));
         }
         Ok(self
-            .duration_budget_exceeded(state.turn_started)
+            .duration_budget_exceeded(turn_started)
             .map(TurnSettlement::BudgetExceeded))
+    }
+
+    async fn post_tools_maintenance(
+        &mut self,
+        has_tools: bool,
+        state: &TurnLoopState,
+    ) -> Result<Option<TurnSettlement>, String> {
+        if let Some(settlement) = self.check_post_tools_limits(has_tools, state).await? {
+            return Ok(Some(settlement));
+        }
+        let steering = self.queue.steering_ready(&self.queue_target());
+        if has_tools && let Some(message) = self.pending_turn_stop(!steering)? {
+            if !steering {
+                self.emit(EventKind::Error { message });
+                return Ok(Some(TurnSettlement::Completed));
+            }
+            return Ok(None);
+        }
+        self.run_post_tools_compaction(has_tools && !steering, state.turn_started)
+            .await
+    }
+
+    fn budget_tool_rejection_detail(
+        &self,
+        state: &TurnLoopState,
+        wrap_up: bool,
+    ) -> Option<(&'static str, bool)> {
+        if wrap_up {
+            return Some((
+                "tool calling is disabled during the final budget wrap-up step",
+                true,
+            ));
+        }
+        if self.steps_budget_exceeded(state.tool_steps).is_some() {
+            return Some(("tool-step budget has been reached", false));
+        }
+        if self.duration_budget_exceeded(state.turn_started).is_some() {
+            return Some(("turn duration budget has been exceeded", false));
+        }
+        None
+    }
+
+    async fn run_response_tool_calls(
+        &mut self,
+        response: &RequestResponse,
+        calls: Vec<tiechui_model::ToolCall>,
+    ) -> Result<(), String> {
+        self.capture_fork_snapshot(
+            &response.message,
+            &response.origin,
+            response.reason,
+            response.reasoning,
+        );
+        self.last_wire_request = None;
+        let fork_guard = ForkSnapshotReset(self.fork_snapshot.clone());
+        let exec_result = self.execute(calls, response.reason).await;
+        drop(fork_guard);
+        exec_result
     }
 
     async fn execute_response_tools(
@@ -1080,40 +1199,21 @@ impl SessionActor {
         )
         .await?;
         self.drain_submissions().await?;
-        if has_tools && wrap_up {
-            self.clear_fork_snapshot();
-            self.reject_budget_tool_calls(
-                &calls,
-                "tool calling is disabled during the final budget wrap-up step",
-            )
-            .await?;
-            state.tool_steps += 1;
-        } else if has_tools && self.steps_budget_exceeded(state.tool_steps).is_some() {
-            self.clear_fork_snapshot();
-            self.reject_budget_tool_calls(&calls, "tool-step budget has been reached")
-                .await?;
-        } else if has_tools && self.duration_budget_exceeded(state.turn_started).is_some() {
-            self.clear_fork_snapshot();
-            self.reject_budget_tool_calls(&calls, "turn duration budget has been exceeded")
-                .await?;
-        } else if has_tools {
-            self.capture_fork_snapshot(
-                &response.message,
-                &response.origin,
-                response.reason,
-                response.reasoning,
-            );
-            self.last_wire_request = None;
-            let fork_guard = ForkSnapshotReset(self.fork_snapshot.clone());
-            let exec_result = self.execute(calls, response.reason).await;
-            drop(fork_guard);
-            exec_result?;
-            state.tool_steps += 1;
-        } else {
+        if !has_tools {
             self.clear_fork_snapshot();
             if wrap_up {
                 state.tool_steps += 1;
             }
+        } else if let Some((detail, count_step)) = self.budget_tool_rejection_detail(state, wrap_up)
+        {
+            self.clear_fork_snapshot();
+            self.reject_budget_tool_calls(&calls, detail).await?;
+            if count_step {
+                state.tool_steps += 1;
+            }
+        } else {
+            self.run_response_tool_calls(&response, calls).await?;
+            state.tool_steps += 1;
         }
         Ok(has_tools)
     }

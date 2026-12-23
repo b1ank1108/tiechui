@@ -463,36 +463,51 @@ fn parse_param_image_target(param: &str) -> Option<ParamImageTarget> {
 }
 
 fn is_image_input_param(param: &str) -> bool {
+    const EXACT: &[&str] = &["image", "images", "image_url"];
+    const SUFFIXES: &[&str] = &[".image", ".image_url"];
+    const SUBSTRINGS: &[&str] = &[".image.", ".image_url", "image.source"];
+
     let lower = param.trim().to_ascii_lowercase();
     !lower.is_empty()
         && !is_non_media_param(&lower)
-        && (lower == "image"
-            || lower == "images"
-            || lower == "image_url"
-            || lower.ends_with(".image")
-            || lower.ends_with(".image_url")
-            || lower.contains(".image.")
-            || lower.contains(".image_url")
-            || lower.contains("image.source"))
+        && (EXACT.contains(&lower.as_str())
+            || SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+            || contains_any(&lower, SUBSTRINGS))
 }
 
 fn normalized_content_reason(code: Option<&str>, lower: &str) -> &'static str {
-    if matches!(code, Some("image_too_large"))
-        || lower.contains("too large")
-        || lower.contains("too small")
-        || lower.contains("dimensions")
-        || lower.contains("aspect ratio")
-        || lower.contains("image exceeds")
-        || lower.contains("image size")
-    {
+    const SIZE_PATTERNS: &[&str] = &[
+        "too large",
+        "too small",
+        "dimensions",
+        "aspect ratio",
+        "image exceeds",
+        "image size",
+    ];
+    const FORMAT_PATTERNS: &[&str] = &[
+        "unsupported",
+        "not support",
+        "not allowed",
+        "media type",
+        "image format",
+    ];
+    const DECODE_PATTERNS: &[&str] = &[
+        "decode",
+        "corrupt",
+        "malformed",
+        "invalid base64",
+        "invalid_base64",
+        "invalid image",
+        "could not process",
+        "unable to process",
+        "cannot process",
+    ];
+
+    if matches!(code, Some("image_too_large")) || contains_any(lower, SIZE_PATTERNS) {
         return "image too large or dimensions unsupported";
     }
     if matches!(code, Some("invalid_image_format" | "unsupported_image"))
-        || lower.contains("unsupported")
-        || lower.contains("not support")
-        || lower.contains("not allowed")
-        || lower.contains("media type")
-        || lower.contains("image format")
+        || contains_any(lower, FORMAT_PATTERNS)
     {
         return "unsupported image format or media type";
     }
@@ -505,32 +520,45 @@ fn normalized_content_reason(code: Option<&str>, lower: &str) -> &'static str {
                 | "image_parse_error"
                 | "invalid_base64"
         )
-    ) || lower.contains("decode")
-        || lower.contains("corrupt")
-        || lower.contains("malformed")
-        || lower.contains("invalid base64")
-        || lower.contains("invalid_base64")
-        || lower.contains("invalid image")
-        || lower.contains("could not process")
-        || lower.contains("unable to process")
-        || lower.contains("cannot process")
+    ) || contains_any(lower, DECODE_PATTERNS)
     {
         return "invalid or unreadable image data";
     }
     "provider rejected image"
 }
 
-fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
-    if error.is_terminal_rejection()
-        || !matches!(
+fn is_eligible_media_error(error: &ProviderError) -> bool {
+    !error.is_terminal_rejection()
+        && matches!(
             error.kind,
             ErrorKind::InvalidRequest | ErrorKind::AmbiguousRequest
         )
-        || tiechui_providers::is_terminal_rejection_message(&error.message)
-    {
-        return None;
+        && !tiechui_providers::is_terminal_rejection_message(&error.message)
+        && !error.param.as_deref().is_some_and(is_non_media_param)
+}
+
+fn classify_structured_media_rejection(
+    code: &str,
+    lower: &str,
+    message: &str,
+) -> Option<MediaRejection> {
+    if STRUCTURED_COUNT_LIMIT_CODES.contains(&code) {
+        return Some(MediaRejection::CountLimit {
+            limit: parse_image_count_limit(lower),
+            reason: summarize_reason(message),
+        });
     }
-    if error.param.as_deref().is_some_and(is_non_media_param) {
+    if STRUCTURED_CONTENT_REJECTION_CODES.contains(&code) {
+        return Some(MediaRejection::Content {
+            reason: summarize_reason(message),
+            normalized_reason: normalized_content_reason(Some(code), lower),
+        });
+    }
+    None
+}
+
+fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
+    if !is_eligible_media_error(error) {
         return None;
     }
     let lower = error.message.to_ascii_lowercase();
@@ -538,19 +566,11 @@ fn classify_media_rejection(error: &ProviderError) -> Option<MediaRejection> {
         return None;
     }
     let code_lower = error.code.as_deref().map(str::to_ascii_lowercase);
-    if let Some(code) = code_lower.as_deref() {
-        if STRUCTURED_COUNT_LIMIT_CODES.contains(&code) {
-            return Some(MediaRejection::CountLimit {
-                limit: parse_image_count_limit(&lower),
-                reason: summarize_reason(&error.message),
-            });
-        }
-        if STRUCTURED_CONTENT_REJECTION_CODES.contains(&code) {
-            return Some(MediaRejection::Content {
-                reason: summarize_reason(&error.message),
-                normalized_reason: normalized_content_reason(Some(code), &lower),
-            });
-        }
+    if let Some(rejection) = code_lower
+        .as_deref()
+        .and_then(|code| classify_structured_media_rejection(code, &lower, &error.message))
+    {
+        return Some(rejection);
     }
     if is_image_count_limit(&lower) {
         return Some(MediaRejection::CountLimit {

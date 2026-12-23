@@ -65,26 +65,46 @@ fn is_jpeg_sof_marker(marker: u8) -> bool {
     )
 }
 
+fn read_jpeg_marker(raw: &[u8], offset: &mut usize) -> Option<u8> {
+    let mut head = decode_base64_window(raw, *offset, 2)?;
+    if head[0] != 0xFF {
+        return None;
+    }
+    let mut fill = 0usize;
+    while head[1] == 0xFF {
+        fill += 1;
+        if fill > 16 {
+            return None;
+        }
+        *offset = offset.checked_add(1)?;
+        head = decode_base64_window(raw, *offset, 2)?;
+    }
+    Some(head[1])
+}
+
+fn read_jpeg_sof_dimensions(raw: &[u8], offset: usize) -> Option<(u32, u32)> {
+    let sof = decode_base64_window(raw, offset, 9)?;
+    let height = u32::from(u16::from_be_bytes([sof[5], sof[6]]));
+    let width = u32::from(u16::from_be_bytes([sof[7], sof[8]]));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn skip_jpeg_segment(raw: &[u8], offset: usize) -> Option<usize> {
+    let len_bytes = decode_base64_window(raw, offset.checked_add(2)?, 2)?;
+    let seg_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+    if seg_len < 2 {
+        return None;
+    }
+    offset.checked_add(2)?.checked_add(seg_len)
+}
+
 fn jpeg_dimensions_from_base64(raw: &[u8]) -> Option<(u32, u32)> {
     if !raw.starts_with(b"/9j/") {
         return None;
     }
     let mut offset = 2usize;
     for _ in 0..MAX_JPEG_MARKERS {
-        let mut head = decode_base64_window(raw, offset, 2)?;
-        if head[0] != 0xFF {
-            return None;
-        }
-        let mut fill = 0usize;
-        while head[1] == 0xFF {
-            fill += 1;
-            if fill > 16 {
-                return None;
-            }
-            offset = offset.checked_add(1)?;
-            head = decode_base64_window(raw, offset, 2)?;
-        }
-        let marker = head[1];
+        let marker = read_jpeg_marker(raw, &mut offset)?;
         if matches!(marker, 0x01 | 0xD0..=0xD8) {
             offset = offset.checked_add(2)?;
             continue;
@@ -93,17 +113,9 @@ fn jpeg_dimensions_from_base64(raw: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
         if is_jpeg_sof_marker(marker) {
-            let sof = decode_base64_window(raw, offset, 9)?;
-            let height = u32::from(u16::from_be_bytes([sof[5], sof[6]]));
-            let width = u32::from(u16::from_be_bytes([sof[7], sof[8]]));
-            return (width > 0 && height > 0).then_some((width, height));
+            return read_jpeg_sof_dimensions(raw, offset);
         }
-        let len_bytes = decode_base64_window(raw, offset.checked_add(2)?, 2)?;
-        let seg_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
-        if seg_len < 2 {
-            return None;
-        }
-        offset = offset.checked_add(2)?.checked_add(seg_len)?;
+        offset = skip_jpeg_segment(raw, offset)?;
     }
     None
 }

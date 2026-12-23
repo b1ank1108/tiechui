@@ -23,9 +23,24 @@ pub fn save_preference(path: &Path, key: &str, value: Value) -> Result<(), Confi
 pub fn save_preference_checked(
     path: &Path,
     key: &str,
-    mut value: Value,
+    value: Value,
     check: impl FnOnce(&Path, &str) -> Result<(), ConfigError>,
 ) -> Result<(), ConfigError> {
+    let Some((value, force_private)) = prepare_preference_value(path, key, value)? else {
+        return remove_preference_checked(path, key, check);
+    };
+    let original = read_optional(path)?;
+    let text = original.as_deref().unwrap_or("");
+    let rendered = render_preference_edit(path, key, text, value)?;
+    check(path, &rendered)?;
+    replace_with_mode(path, key, original, &rendered, force_private)
+}
+
+fn prepare_preference_value(
+    path: &Path,
+    key: &str,
+    value: Value,
+) -> Result<Option<(Value, bool)>, ConfigError> {
     if key == "worktrees.post_create_script" {
         return Err(ConfigError::new(
             path,
@@ -36,26 +51,28 @@ pub fn save_preference_checked(
     if key == "terminal.shell"
         && let Some(raw) = value.as_str()
     {
-        match crate::normalize_terminal_shell(Some(raw)) {
-            Some(normalized) => value = Value::from(normalized),
-            None => return remove_preference_checked(path, key, check),
-        }
+        return Ok(crate::normalize_terminal_shell(Some(raw))
+            .map(|normalized| (Value::from(normalized), false)));
     }
-    let mut force_private = false;
     if key == "network.proxy"
         && let Some(raw) = value.as_str()
     {
-        match crate::normalize_proxy_url(raw) {
-            Ok(Some(normalized)) => {
-                force_private = crate::proxy_has_credentials(&normalized);
-                value = Value::from(normalized);
-            }
-            Ok(None) => return remove_preference_checked(path, key, check),
-            Err(message) => return Err(ConfigError::new(path, "network", message)),
-        }
+        let normalized = crate::normalize_proxy_url(raw)
+            .map_err(|message| ConfigError::new(path, "network", message))?;
+        return Ok(normalized.map(|url| {
+            let force_private = crate::proxy_has_credentials(&url);
+            (Value::from(url), force_private)
+        }));
     }
-    let original = read_optional(path)?;
-    let text = original.as_deref().unwrap_or("");
+    Ok(Some((value, false)))
+}
+
+fn render_preference_edit(
+    path: &Path,
+    key: &str,
+    text: &str,
+    mut value: Value,
+) -> Result<String, ConfigError> {
     let document =
         Document::parse(text).map_err(|error| ConfigError::new(path, key, error.message()))?;
     let keys = Key::parse(key).map_err(|error| ConfigError::new(path, key, error.message()))?;
@@ -65,19 +82,17 @@ pub fn save_preference_checked(
         .and_then(Item::as_value)
         .and_then(Value::span);
     value.decor_mut().clear();
-    let rendered = if let Some(span) = span {
+    if let Some(span) = span {
         // Rendering a whole document normalizes newlines, including unrelated CRLF lines.
         let mut rendered = text.to_owned();
         rendered.replace_range(span, &value.to_string());
-        rendered
+        Ok(rendered)
     } else {
         let mut document = document.into_mut();
         set_value(document.as_item_mut(), &keys, value)
             .map_err(|message| ConfigError::new(path, key, message))?;
-        preserve_unchanged_text(text, &document.to_string())
-    };
-    check(path, &rendered)?;
-    replace_with_mode(path, key, original, &rendered, force_private)
+        Ok(preserve_unchanged_text(text, &document.to_string()))
+    }
 }
 
 /// Removes one dotted TOML key, retaining surrounding comments and unrelated formatting.
@@ -150,31 +165,38 @@ pub fn save_provider(
         ));
     }
     edit_providers(path, name, |document| {
-        let fresh = !document.contains_key(name);
-        let provider = document
-            .entry(name)
-            .or_insert(Item::Table(Table::new()))
-            .as_table_mut()
-            .ok_or("the provider is not a table")?;
-        if fresh {
-            provider.decor_mut().set_prefix("\n");
-        }
-        put(provider, "wire", wire.into());
-        match base_url {
-            Some(url) => put(provider, "base_url", url.into()),
-            None => drop(provider.remove("base_url")),
-        }
-        if let Some(key) = api_key {
-            put(provider, "api_key", key.into());
-            provider.remove("api_key_env");
-        }
-        Ok(())
+        upsert_provider_table(document, name, wire, base_url, api_key)
     })?;
-    #[cfg(unix)]
     if api_key.is_some() {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| ConfigError::new(path, name, error.to_string()))?;
+        set_private_permissions(path, name)?;
+    }
+    Ok(())
+}
+
+fn upsert_provider_table(
+    document: &mut DocumentMut,
+    name: &str,
+    wire: &str,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<(), &'static str> {
+    let fresh = !document.contains_key(name);
+    let provider = document
+        .entry(name)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_mut()
+        .ok_or("the provider is not a table")?;
+    if fresh {
+        provider.decor_mut().set_prefix("\n");
+    }
+    put(provider, "wire", wire.into());
+    match base_url {
+        Some(url) => put(provider, "base_url", url.into()),
+        None => drop(provider.remove("base_url")),
+    }
+    if let Some(key) = api_key {
+        put(provider, "api_key", key.into());
+        provider.remove("api_key_env");
     }
     Ok(())
 }
@@ -198,56 +220,76 @@ pub fn save_model(
 ) -> Result<(), ConfigError> {
     edit_providers(path, provider, |document| {
         let models = models(document, provider)?;
-        if previous != Some(model.id.as_str()) && position(models, &model.id).is_some() {
-            return Err("the model is already declared");
-        }
-        let table = match previous {
-            Some(id) => {
-                let index = position(models, id).ok_or("the model is not declared")?;
-                models.get_mut(index).ok_or("the model is not declared")?
-            }
-            None => {
-                let mut table = Table::new();
-                table.decor_mut().set_prefix("\n");
-                models.push(table);
-                let last = models.len() - 1;
-                models.get_mut(last).ok_or("the model is not declared")?
-            }
-        };
-        let count = |n: u64| {
-            i64::try_from(n)
-                .map(Value::from)
-                .map_err(|_| "a limit is too large")
-        };
-        put(table, "id", model.id.as_str().into());
-        put(table, "context_window", count(model.context_window)?);
-        put(table, "max_output", count(model.max_output)?);
-        put(table, "reasoning", model.reasoning.into());
-        match model
-            .thinking_levels
-            .as_ref()
-            .filter(|levels| !levels.is_empty())
-        {
-            Some(levels) => {
-                let mut inline = InlineTable::new();
-                for (level, value) in levels {
-                    let name = serde_json::to_value(level)
-                        .ok()
-                        .and_then(|name| name.as_str().map(str::to_owned))
-                        .ok_or("a thinking level has no name")?;
-                    let value = match value {
-                        ThinkingLevelValue::Wire(wire) => Value::from(wire.as_str()),
-                        ThinkingLevelValue::Unsupported(_) => Value::from(false),
-                    };
-                    inline.insert(&name, value);
-                }
-                put(table, "thinking_levels", Value::InlineTable(inline));
-            }
-            None => drop(table.remove("thinking_levels")),
-        }
-        put(table, "images", model.images.into());
-        Ok(())
+        let table = target_model_table(models, previous, &model.id)?;
+        write_model_fields(table, model)
     })
+}
+
+fn target_model_table<'a>(
+    models: &'a mut ArrayOfTables,
+    previous: Option<&str>,
+    id: &str,
+) -> Result<&'a mut Table, &'static str> {
+    if previous != Some(id) && position(models, id).is_some() {
+        return Err("the model is already declared");
+    }
+    match previous {
+        Some(prev) => {
+            let index = position(models, prev).ok_or("the model is not declared")?;
+            models.get_mut(index).ok_or("the model is not declared")
+        }
+        None => {
+            let mut table = Table::new();
+            table.decor_mut().set_prefix("\n");
+            models.push(table);
+            let last = models.len() - 1;
+            models.get_mut(last).ok_or("the model is not declared")
+        }
+    }
+}
+
+fn write_model_fields(table: &mut Table, model: &ModelConfig) -> Result<(), &'static str> {
+    let count = |n: u64| {
+        i64::try_from(n)
+            .map(Value::from)
+            .map_err(|_| "a limit is too large")
+    };
+    put(table, "id", model.id.as_str().into());
+    put(table, "context_window", count(model.context_window)?);
+    put(table, "max_output", count(model.max_output)?);
+    put(table, "reasoning", model.reasoning.into());
+    match model
+        .thinking_levels
+        .as_ref()
+        .filter(|levels| !levels.is_empty())
+    {
+        Some(levels) => put(
+            table,
+            "thinking_levels",
+            Value::InlineTable(encode_thinking_levels(levels)?),
+        ),
+        None => drop(table.remove("thinking_levels")),
+    }
+    put(table, "images", model.images.into());
+    Ok(())
+}
+
+fn encode_thinking_levels(
+    levels: &BTreeMap<crate::ThinkingLevel, ThinkingLevelValue>,
+) -> Result<InlineTable, &'static str> {
+    let mut inline = InlineTable::new();
+    for (level, value) in levels {
+        let name = serde_json::to_value(level)
+            .ok()
+            .and_then(|name| name.as_str().map(str::to_owned))
+            .ok_or("a thinking level has no name")?;
+        let value = match value {
+            ThinkingLevelValue::Wire(wire) => Value::from(wire.as_str()),
+            ThinkingLevelValue::Unsupported(_) => Value::from(false),
+        };
+        inline.insert(&name, value);
+    }
+    Ok(inline)
 }
 
 pub fn remove_model(path: &Path, provider: &str, id: &str) -> Result<(), ConfigError> {
@@ -300,40 +342,44 @@ pub fn save_mcp_server(
         let table = item
             .as_table_like_mut()
             .ok_or("the server is not a table")?;
-        let text = |text: &Option<String>| text.as_deref().map(Value::from);
-        let pairs = |pairs: &BTreeMap<String, String>| {
-            (!pairs.is_empty()).then(|| {
-                Value::InlineTable(
-                    pairs
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str()))
-                        .collect(),
-                )
-            })
-        };
-        let args = (!server.args.is_empty())
-            .then(|| Value::Array(server.args.iter().map(String::as_str).collect::<Array>()));
-        for (key, value) in [
-            ("command", text(&server.command)),
-            ("args", args),
-            ("env", pairs(&server.env)),
-            ("url", text(&server.url)),
-            ("http_headers", pairs(&server.http_headers)),
-            ("tool_timeout_sec", server.tool_timeout_sec.map(Value::from)),
-            (
-                "enabled",
-                (server.enabled == Some(false)).then(|| false.into()),
-            ),
-        ] {
-            match value {
-                Some(value) => put(table, key, value),
-                None => drop(table.remove(key)),
-            }
-        }
+        write_mcp_server_fields(table, server);
         servers.insert(name, item);
         Ok(())
     };
     edit_file(path, name, edit, check_layer)
+}
+
+fn write_mcp_server_fields(table: &mut dyn TableLike, server: &McpServerConfig) {
+    let text = |text: &Option<String>| text.as_deref().map(Value::from);
+    let pairs = |pairs: &BTreeMap<String, String>| {
+        (!pairs.is_empty()).then(|| {
+            Value::InlineTable(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect(),
+            )
+        })
+    };
+    let args = (!server.args.is_empty())
+        .then(|| Value::Array(server.args.iter().map(String::as_str).collect::<Array>()));
+    for (key, value) in [
+        ("command", text(&server.command)),
+        ("args", args),
+        ("env", pairs(&server.env)),
+        ("url", text(&server.url)),
+        ("http_headers", pairs(&server.http_headers)),
+        ("tool_timeout_sec", server.tool_timeout_sec.map(Value::from)),
+        (
+            "enabled",
+            (server.enabled == Some(false)).then(|| false.into()),
+        ),
+    ] {
+        match value {
+            Some(value) => put(table, key, value),
+            None => drop(table.remove(key)),
+        }
+    }
 }
 
 pub fn remove_mcp_server(path: &Path, name: &str) -> Result<(), ConfigError> {

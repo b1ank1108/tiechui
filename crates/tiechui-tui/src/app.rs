@@ -3,7 +3,7 @@
 mod follow_control;
 mod key_dispatch;
 
-pub(crate) use key_dispatch::normalize_ctrl_key;
+pub(crate) use key_dispatch::{composer_delete_key, composer_selection_key, normalize_ctrl_key};
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -311,6 +311,20 @@ const SHORTCUTS: [(&str, &str); 15] = [
     ("ctrl+d", "quit when empty"),
     ("ctrl+z", "suspend"),
 ];
+
+fn step_selection(key: &KeyEvent, selected: &mut usize, count: usize) -> bool {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let count = count.max(1);
+    if key.code == KeyCode::Up || (control && key.code == KeyCode::Char('p')) {
+        *selected = (*selected + count - 1) % count;
+        true
+    } else if key.code == KeyCode::Down || (control && key.code == KeyCode::Char('n')) {
+        *selected = (*selected + 1) % count;
+        true
+    } else {
+        false
+    }
+}
 
 fn is_ctrl_enter(key: &KeyEvent) -> bool {
     key.code == KeyCode::Enter
@@ -814,82 +828,208 @@ impl App {
         self.sync_follow_state();
     }
 
-    fn apply_event(&mut self, event: Event, now: Instant) {
-        if let Some((thread, epoch)) = &self.thread {
-            let stale = match event.epoch.0.cmp(&epoch.0) {
-                Ordering::Less => true,
-                Ordering::Equal => event.thread_id != *thread,
-                // A later epoch opens with its thread, which may be another session's.
-                Ordering::Greater => !matches!(event.event, EventKind::ThreadStarted { .. }),
-            };
-            if stale {
-                return;
-            }
+    fn is_stale_event(&self, event: &Event) -> bool {
+        let Some((thread, epoch)) = &self.thread else {
+            return false;
+        };
+        match event.epoch.0.cmp(&epoch.0) {
+            Ordering::Less => true,
+            Ordering::Equal => event.thread_id != *thread,
+            // A later epoch opens with its thread, which may be another session's.
+            Ordering::Greater => !matches!(event.event, EventKind::ThreadStarted { .. }),
         }
-        // The session reports its model right after the thread starts; anything else first
-        // releases the header with what is known.
-        if self.transcript.header_pending()
+    }
+
+    fn should_flush_pending_header(&self, kind: &EventKind) -> bool {
+        self.transcript.header_pending()
             && !matches!(
-                event.event,
+                kind,
                 EventKind::SessionUpdated { .. }
                     | EventKind::ComposerRestored { .. }
                     | EventKind::TokenUsageUpdated { .. }
             )
-        {
+    }
+
+    fn apply_event(&mut self, event: Event, now: Instant) {
+        if self.is_stale_event(&event) {
+            return;
+        }
+        // The session reports its model right after the thread starts; anything else first
+        // releases the header with what is known.
+        if self.should_flush_pending_header(&event.event) {
             self.print_header();
         }
         let submission_id = event.submission_id;
         match event.event {
+            EventKind::ThreadStarted { .. }
+            | EventKind::TurnStarted { .. }
+            | EventKind::ItemStarted { .. }
+            | EventKind::ItemDelta { .. }
+            | EventKind::ItemCompleted { .. }
+            | EventKind::TurnCompleted { .. } => {
+                self.apply_turn_event(submission_id.as_ref(), event.event, now);
+            }
+            EventKind::CompactionStarted { .. }
+            | EventKind::CompactionProgress { .. }
+            | EventKind::CompactionEnded { .. }
+            | EventKind::RetryAvailable { .. }
+            | EventKind::RequestRetry { .. } => self.apply_recovery_event(event.event, now),
+            EventKind::SessionUpdated { .. }
+            | EventKind::TokenUsageUpdated { .. }
+            | EventKind::ModelsUpdated { .. }
+            | EventKind::ResourcesUpdated { .. }
+            | EventKind::CommandsUpdated { .. } => self.apply_session_event(event.event),
+            EventKind::ApprovalRequested { .. }
+            | EventKind::ApprovalResolved { .. }
+            | EventKind::QueueUpdated { .. }
+            | EventKind::InputRetracted { .. } => self.apply_interaction_event(event.event, now),
+            EventKind::ComposerRestored { .. }
+            | EventKind::ComposerRefilled { .. }
+            | EventKind::DraftImagesDetached
+            | EventKind::CommandOutput { .. }
+            | EventKind::CommandPanel { .. }
+            | EventKind::Error { .. } => self.apply_ui_event(event.event),
+            EventKind::Extension { name, data } => self.on_extension_event(name, data, now),
+        }
+    }
+
+    fn apply_turn_event(
+        &mut self,
+        submission_id: Option<&SubmissionId>,
+        event: EventKind,
+        now: Instant,
+    ) {
+        match event {
             EventKind::ThreadStarted { thread, replay } => {
                 self.on_thread_started(thread, replay, now);
             }
-            EventKind::TurnStarted { turn } => {
-                self.has_turns = true;
-                self.composer.reset_escape();
-                self.clear_steer_guard();
-                self.compaction = None;
-                self.retry_waiting = false;
-                self.retry_countdown = None;
-                self.notice = None;
-                self.turn = Some(turn.id);
-                self.started = Some(now);
-                self.paused = None;
-                self.refresh_menu();
-            }
+            EventKind::TurnStarted { turn } => self.on_turn_started(turn.id, now),
             EventKind::ItemStarted {
                 item: Item::Known(item),
                 ..
             } => {
                 self.has_turns = true;
-                self.note_steer_item_receipt(submission_id.as_ref(), &item, now);
+                self.note_steer_item_receipt(submission_id, &item, now);
                 self.transcript.started(item, now);
             }
             EventKind::ItemDelta { item_id, delta, .. } => self.transcript.delta(&item_id, &delta),
             EventKind::ItemCompleted { item, .. } => {
-                self.on_item_completed(submission_id.as_ref(), item, now);
+                self.on_item_completed(submission_id, item, now);
             }
-            EventKind::TurnCompleted { turn } => {
-                self.has_turns = true;
-                self.release_index();
-                self.retry_waiting = false;
-                self.retry_countdown = None;
-                if self.retry_available {
-                    self.notice = Some("/retry retry the failed request".into());
-                }
-                self.close_prompt(now);
-                let worked = self.started.take().map(|started| now - started);
-                self.turn = None;
-                self.interrupting = false;
-                self.clear_steer_guard();
-                self.session.last = Some(turn.status);
-                // Tools may have committed or switched branches.
-                if self.git_fields.is_some_and(GitFields::any) {
-                    self.git_fields = None;
-                }
-                self.transcript.turn_completed(turn.status, worked);
-                self.refresh_menu();
-                self.refresh_mention();
+            EventKind::TurnCompleted { turn } => self.on_turn_completed(turn.status, now),
+            _ => {}
+        }
+    }
+
+    fn on_turn_started(&mut self, turn_id: TurnId, now: Instant) {
+        self.has_turns = true;
+        self.composer.reset_escape();
+        self.clear_steer_guard();
+        self.compaction = None;
+        self.retry_waiting = false;
+        self.retry_countdown = None;
+        self.notice = None;
+        self.turn = Some(turn_id);
+        self.started = Some(now);
+        self.paused = None;
+        self.refresh_menu();
+    }
+
+    fn on_turn_completed(&mut self, status: TurnStatus, now: Instant) {
+        self.has_turns = true;
+        self.release_index();
+        self.retry_waiting = false;
+        self.retry_countdown = None;
+        if self.retry_available {
+            self.notice = Some("/retry retry the failed request".into());
+        }
+        self.close_prompt(now);
+        let worked = self.started.take().map(|started| now - started);
+        self.turn = None;
+        self.interrupting = false;
+        self.clear_steer_guard();
+        self.session.last = Some(status);
+        // Tools may have committed or switched branches.
+        if self.git_fields.is_some_and(GitFields::any) {
+            self.git_fields = None;
+        }
+        self.transcript.turn_completed(status, worked);
+        self.refresh_menu();
+        self.refresh_mention();
+    }
+
+    fn compaction_step(
+        phase: tiechui_protocol::CompactionPhase,
+        retries: u32,
+        shrinks: u32,
+    ) -> String {
+        let mut step = vec![
+            match phase {
+                tiechui_protocol::CompactionPhase::Prepare => "preparing",
+                tiechui_protocol::CompactionPhase::Summarize => "summarizing",
+                tiechui_protocol::CompactionPhase::Restore => "restoring context",
+                tiechui_protocol::CompactionPhase::Commit => "saving",
             }
+            .to_owned(),
+        ];
+        if retries > 0 {
+            step.push(format!("retry {retries}"));
+        }
+        if shrinks > 0 {
+            step.push(format!("trimmed {shrinks}×"));
+        }
+        step.join(" · ")
+    }
+
+    fn on_compaction_ended(
+        &mut self,
+        reason: tiechui_protocol::CompactionReason,
+        aborted: bool,
+        error: Option<String>,
+        paused: Option<String>,
+        now: Instant,
+    ) {
+        self.compaction = None;
+        self.retry_waiting = false;
+        self.retry_countdown = None;
+        self.resume_activity(now);
+        if aborted {
+            self.transcript.error(
+                if reason == tiechui_protocol::CompactionReason::Manual {
+                    "Compaction cancelled"
+                } else {
+                    "Auto-compaction cancelled"
+                }
+                .into(),
+            );
+        } else if let Some(error) = error {
+            self.transcript.error(error);
+        }
+        if let Some(paused) = paused {
+            self.transcript.warning(paused);
+        }
+    }
+
+    fn on_request_retry(
+        &mut self,
+        attempt: u32,
+        max_retries: Option<u32>,
+        delay_ms: Option<u64>,
+        now: Instant,
+    ) {
+        self.retry_waiting = delay_ms.is_some();
+        self.retry_countdown =
+            delay_ms.map(|delay| (attempt, max_retries, now + Duration::from_millis(delay)));
+        if self.retry_waiting {
+            self.paused.get_or_insert(now);
+        } else {
+            self.resume_activity(now);
+        }
+        self.refresh_menu();
+    }
+
+    fn apply_recovery_event(&mut self, event: EventKind, now: Instant) {
+        match event {
             EventKind::CompactionStarted { reason } => {
                 self.compaction = Some((reason, now, String::new()));
                 self.retry_waiting = false;
@@ -902,23 +1042,12 @@ impl App {
                 retries,
                 shrinks,
             } => {
-                let mut step = vec![
-                    match phase {
-                        tiechui_protocol::CompactionPhase::Prepare => "preparing",
-                        tiechui_protocol::CompactionPhase::Summarize => "summarizing",
-                        tiechui_protocol::CompactionPhase::Restore => "restoring context",
-                        tiechui_protocol::CompactionPhase::Commit => "saving",
-                    }
-                    .to_owned(),
-                ];
-                if retries > 0 {
-                    step.push(format!("retry {retries}"));
-                }
-                if shrinks > 0 {
-                    step.push(format!("trimmed {shrinks}×"));
-                }
                 let started = self.compaction.as_ref().map_or(now, |(_, at, _)| *at);
-                self.compaction = Some((reason, started, step.join(" · ")));
+                self.compaction = Some((
+                    reason,
+                    started,
+                    Self::compaction_step(phase, retries, shrinks),
+                ));
             }
             EventKind::CompactionEnded {
                 reason,
@@ -926,27 +1055,7 @@ impl App {
                 error,
                 paused,
                 ..
-            } => {
-                self.compaction = None;
-                self.retry_waiting = false;
-                self.retry_countdown = None;
-                self.resume_activity(now);
-                if aborted {
-                    self.transcript.error(
-                        if reason == tiechui_protocol::CompactionReason::Manual {
-                            "Compaction cancelled"
-                        } else {
-                            "Auto-compaction cancelled"
-                        }
-                        .into(),
-                    );
-                } else if let Some(error) = error {
-                    self.transcript.error(error);
-                }
-                if let Some(paused) = paused {
-                    self.transcript.warning(paused);
-                }
-            }
+            } => self.on_compaction_ended(reason, aborted, error, paused, now),
             EventKind::RetryAvailable { available } => {
                 self.retry_available = available;
                 if available && !self.running() {
@@ -959,17 +1068,32 @@ impl App {
                 max_retries,
                 delay_ms,
                 ..
-            } => {
-                self.retry_waiting = delay_ms.is_some();
-                self.retry_countdown = delay_ms
-                    .map(|delay| (attempt, max_retries, now + Duration::from_millis(delay)));
-                if self.retry_waiting {
-                    self.paused.get_or_insert(now);
-                } else {
-                    self.resume_activity(now);
-                }
-                self.refresh_menu();
-            }
+            } => self.on_request_retry(attempt, max_retries, delay_ms, now),
+            _ => {}
+        }
+    }
+
+    fn on_commands_updated(&mut self, commands: Vec<tiechui_protocol::CommandInfo>) {
+        let chosen = self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.matches.get(menu.selected))
+            .map(|index| self.commands[*index].info.name.clone());
+        self.commands = commands::catalog(&commands);
+        self.refresh_menu();
+        self.refresh_arg_menu();
+        if let (Some(name), Some(menu)) = (chosen, &mut self.menu)
+            && let Some(at) = menu
+                .matches
+                .iter()
+                .position(|index| self.commands[*index].info.name == name)
+        {
+            menu.selected = at;
+        }
+    }
+
+    fn apply_session_event(&mut self, event: EventKind) {
+        match event {
             EventKind::SessionUpdated {
                 model,
                 thinking,
@@ -992,38 +1116,6 @@ impl App {
                 self.session.context = Some(last);
                 self.session.total = total;
             }
-            EventKind::ApprovalRequested {
-                turn_id,
-                approval_id,
-                request,
-            } => {
-                self.composer.reset_escape();
-                if let tiechui_protocol::ApprovalRequest::Rewind { panel } = &request
-                    && let Some((id, _, Prompt::Rewind(prompt))) = &mut self.prompt
-                    && *id == approval_id
-                {
-                    prompt.update(panel.clone());
-                    return;
-                }
-                self.close_prompt(now);
-                let prompt = Prompt::new(request, &self.cwd, self.home.as_deref());
-                self.prompt = Some((approval_id, turn_id, prompt));
-                self.paused.get_or_insert(now);
-            }
-            EventKind::ApprovalResolved { approval_id }
-                if self
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|(id, ..)| *id == approval_id) =>
-            {
-                self.close_prompt(now)
-            }
-            EventKind::QueueUpdated {
-                steering,
-                follow_up,
-                ..
-            } => self.on_queue_updated(steering, follow_up, now),
-            EventKind::InputRetracted { inputs } => self.backfill(&inputs),
             EventKind::ModelsUpdated { models } => {
                 self.models = models;
                 self.refresh_arg_menu();
@@ -1032,26 +1124,61 @@ impl App {
                 self.resources = resources;
                 self.refresh_mention();
             }
-            EventKind::CommandsUpdated { commands } => {
-                let chosen = self
-                    .menu
+            EventKind::CommandsUpdated { commands } => self.on_commands_updated(commands),
+            _ => {}
+        }
+    }
+
+    fn on_approval_requested(
+        &mut self,
+        turn_id: Option<TurnId>,
+        approval_id: ApprovalId,
+        request: tiechui_protocol::ApprovalRequest,
+        now: Instant,
+    ) {
+        self.composer.reset_escape();
+        if let tiechui_protocol::ApprovalRequest::Rewind { panel } = &request
+            && let Some((id, _, Prompt::Rewind(prompt))) = &mut self.prompt
+            && *id == approval_id
+        {
+            prompt.update(panel.clone());
+            return;
+        }
+        self.close_prompt(now);
+        let prompt = Prompt::new(request, &self.cwd, self.home.as_deref());
+        self.prompt = Some((approval_id, turn_id, prompt));
+        self.paused.get_or_insert(now);
+    }
+
+    fn apply_interaction_event(&mut self, event: EventKind, now: Instant) {
+        match event {
+            EventKind::ApprovalRequested {
+                turn_id,
+                approval_id,
+                request,
+            } => self.on_approval_requested(turn_id, approval_id, request, now),
+            EventKind::ApprovalResolved { approval_id }
+                if self
+                    .prompt
                     .as_ref()
-                    .and_then(|menu| menu.matches.get(menu.selected))
-                    .map(|index| self.commands[*index].info.name.clone());
-                self.commands = commands::catalog(&commands);
-                self.refresh_menu();
-                self.refresh_arg_menu();
-                if let (Some(name), Some(menu)) = (chosen, &mut self.menu)
-                    && let Some(at) = menu
-                        .matches
-                        .iter()
-                        .position(|index| self.commands[*index].info.name == name)
-                {
-                    menu.selected = at;
-                }
+                    .is_some_and(|(id, ..)| *id == approval_id) =>
+            {
+                self.close_prompt(now);
             }
+            EventKind::QueueUpdated {
+                steering,
+                follow_up,
+                ..
+            } => self.on_queue_updated(steering, follow_up, now),
+            EventKind::InputRetracted { inputs } => self.backfill(&inputs),
+            _ => {}
+        }
+    }
+
+    fn apply_ui_event(&mut self, event: EventKind) {
+        match event {
             EventKind::ComposerRestored { content } if self.composer.is_empty() => {
-                self.refill(content)
+                self.refill(content);
             }
             EventKind::ComposerRefilled { content } => {
                 self.clear_typeahead();
@@ -1062,126 +1189,136 @@ impl App {
                 self.saved_refill = false;
             }
             EventKind::CommandOutput { name, text } if !text.is_empty() => {
-                self.command_output(&name, text)
+                self.command_output(&name, text);
             }
             EventKind::CommandPanel { panel, view, .. } => {
                 self.composer.reset_escape();
                 self.context_epoch += 1;
                 self.context_panel = Some(crate::context::ContextPanel::new(*panel, view));
             }
-            EventKind::Extension { name, data }
-                if name == tiechui_protocol::RESOURCE_PICKER_EVENT =>
-            {
-                if let Ok(request) =
-                    serde_json::from_value::<tiechui_protocol::ResourcePickerRequest>(data)
-                {
-                    if self.resource_picker.is_none() {
-                        self.resource_picker = Some((self.composer.draft(), request.kind));
-                    }
-                    self.composer.set_text(
-                        if request.kind == tiechui_protocol::ResourceKind::Skill {
-                            "$"
-                        } else {
-                            "@"
-                        },
-                    );
-                    self.menu = None;
-                    self.dismissed = None;
-                    self.refresh_mention();
-                }
+            EventKind::Error { message } => self.transcript.error(message),
+            _ => {}
+        }
+    }
+
+    fn on_status_extension(&mut self, name: &str, data: &serde_json::Value) -> bool {
+        match name {
+            "tiechui.goal.status" => self.goal_status = data.as_str().map(str::to_owned),
+            "tiechui.loop.status" => self.loop_status = data.as_str().map(str::to_owned),
+            "module.notice" => self.notice = data.as_str().map(str::to_owned),
+            "rewind.closed" | "fork.closed" | "fork.completed" => {
+                self.on_transition_extension(name, data);
             }
-            EventKind::Extension { name, data } if name == "tiechui.goal.status" => {
-                self.goal_status = data.as_str().map(str::to_owned);
-            }
-            EventKind::Extension { name, data } if name == "tiechui.loop.status" => {
-                self.loop_status = data.as_str().map(str::to_owned);
-            }
-            EventKind::Extension { name, data } if name == "module.notice" => {
-                self.notice = data.as_str().map(str::to_owned);
-            }
-            EventKind::Extension { name, data }
-                if matches!(
-                    name.as_str(),
-                    "rewind.closed" | "fork.closed" | "fork.completed"
-                ) =>
-            {
-                self.on_transition_extension(&name, &data);
-            }
-            EventKind::Extension { name, data } if name == tiechui_protocol::SUBAGENTS_EVENT => {
-                self.on_subagents_event(data, now);
-            }
-            EventKind::Extension { name, data } if name == tiechui_protocol::SHELLS_EVENT => {
-                if let Ok(view) = serde_json::from_value::<tiechui_protocol::ShellsView>(data) {
-                    self.shell_indicator = crate::shells::indicator(&view);
-                    let open = view.open;
-                    match &mut self.shells {
-                        Some(panel) => panel.update(view),
-                        None => self.shells = Some(crate::shells::Panel::new(view)),
-                    }
-                    if open && self.can_open_fullscreen_panel() {
-                        self.shells_visible = true;
-                    }
-                    if self.shells_visible
-                        && let Some(data) = self.shells.as_mut().and_then(|panel| panel.follow())
-                    {
-                        self.send(Op::CommandInput {
-                            name: "shells".into(),
-                            data,
-                        });
-                    }
-                }
-            }
-            EventKind::Extension { name, data }
-                if name == tiechui_protocol::PERMISSION_MODE_EVENT =>
-            {
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_extension_event(&mut self, name: String, data: serde_json::Value, now: Instant) {
+        if self.on_status_extension(&name, &data) {
+            return;
+        }
+        match name.as_str() {
+            tiechui_protocol::RESOURCE_PICKER_EVENT => self.on_resource_picker_event(data),
+            tiechui_protocol::SUBAGENTS_EVENT => self.on_subagents_event(data, now),
+            tiechui_protocol::SHELLS_EVENT => self.on_shells_event(data),
+            tiechui_protocol::PERMISSION_MODE_EVENT => {
                 if let Ok(mode) = serde_json::from_value(data) {
                     self.permission = mode;
                 }
             }
-            EventKind::Extension { name, data } if name == tiechui_protocol::BTW_EVENT => {
-                if let Ok(event) = serde_json::from_value::<tiechui_protocol::BtwEvent>(data) {
-                    match event {
-                        tiechui_protocol::BtwEvent::Closed => {
-                            self.side = None;
-                            self.side_visible = false;
-                        }
-                        tiechui_protocol::BtwEvent::Update { view, open } => {
-                            if let Some(side) = &mut self.side {
-                                if side.view.id == view.id {
-                                    side.update(view);
-                                } else if open {
-                                    self.side_epoch += 1;
-                                    self.side = Some(crate::btw::Panel::new(view));
-                                }
-                            } else {
-                                self.side_epoch += 1;
-                                self.side = Some(crate::btw::Panel::new(view));
-                            }
-                            if open && self.can_open_fullscreen_panel() {
-                                self.side_visible = true;
-                            }
-                        }
-                        tiechui_protocol::BtwEvent::Models { models, current } => {
-                            let mut choices = select::models(&models, current.as_ref(), None);
-                            for choice in &mut choices {
-                                choice.op = Op::RunCommand {
-                                    name: "btw".into(),
-                                    arguments: format!("model {}", choice.name),
-                                };
-                                choice.thinking = None;
-                            }
-                            let meta = format!("{} models", choices.len());
-                            if let Err(select) =
-                                Select::open("Side conversation model", meta, choices, "")
-                            {
-                                self.select = Some(select);
-                            }
-                        }
-                    }
-                }
-            }
-            EventKind::Error { message } => self.transcript.error(message),
+            tiechui_protocol::BTW_EVENT => self.on_btw_event(data),
             _ => {}
+        }
+    }
+
+    fn on_resource_picker_event(&mut self, data: serde_json::Value) {
+        let Ok(request) = serde_json::from_value::<tiechui_protocol::ResourcePickerRequest>(data)
+        else {
+            return;
+        };
+        if self.resource_picker.is_none() {
+            self.resource_picker = Some((self.composer.draft(), request.kind));
+        }
+        self.composer
+            .set_text(if request.kind == tiechui_protocol::ResourceKind::Skill {
+                "$"
+            } else {
+                "@"
+            });
+        self.menu = None;
+        self.dismissed = None;
+        self.refresh_mention();
+    }
+
+    fn on_shells_event(&mut self, data: serde_json::Value) {
+        let Ok(view) = serde_json::from_value::<tiechui_protocol::ShellsView>(data) else {
+            return;
+        };
+        self.shell_indicator = crate::shells::indicator(&view);
+        let open = view.open;
+        match &mut self.shells {
+            Some(panel) => panel.update(view),
+            None => self.shells = Some(crate::shells::Panel::new(view)),
+        }
+        if open && self.can_open_fullscreen_panel() {
+            self.shells_visible = true;
+        }
+        if self.shells_visible
+            && let Some(data) = self.shells.as_mut().and_then(|panel| panel.follow())
+        {
+            self.send(Op::CommandInput {
+                name: "shells".into(),
+                data,
+            });
+        }
+    }
+
+    fn on_btw_update(&mut self, view: tiechui_protocol::BtwView, open: bool) {
+        if let Some(side) = &mut self.side {
+            if side.view.id == view.id {
+                side.update(view);
+            } else if open {
+                self.side_epoch += 1;
+                self.side = Some(crate::btw::Panel::new(view));
+            }
+        } else {
+            self.side_epoch += 1;
+            self.side = Some(crate::btw::Panel::new(view));
+        }
+        if open && self.can_open_fullscreen_panel() {
+            self.side_visible = true;
+        }
+    }
+
+    fn on_btw_models(&mut self, models: &[ModelInfo], current: Option<&ModelInfo>) {
+        let mut choices = select::models(models, current, None);
+        for choice in &mut choices {
+            choice.op = Op::RunCommand {
+                name: "btw".into(),
+                arguments: format!("model {}", choice.name),
+            };
+            choice.thinking = None;
+        }
+        let meta = format!("{} models", choices.len());
+        if let Err(select) = Select::open("Side conversation model", meta, choices, "") {
+            self.select = Some(select);
+        }
+    }
+
+    fn on_btw_event(&mut self, data: serde_json::Value) {
+        let Ok(event) = serde_json::from_value::<tiechui_protocol::BtwEvent>(data) else {
+            return;
+        };
+        match event {
+            tiechui_protocol::BtwEvent::Closed => {
+                self.side = None;
+                self.side_visible = false;
+            }
+            tiechui_protocol::BtwEvent::Update { view, open } => self.on_btw_update(view, open),
+            tiechui_protocol::BtwEvent::Models { models, current } => {
+                self.on_btw_models(&models, current.as_ref());
+            }
         }
     }
 
@@ -1633,21 +1770,14 @@ impl App {
 
     fn run_command(&mut self, name: String, action: Action, arguments: String) {
         match action {
-            Action::Builtin(Builtin::Compact) => {
-                self.send(Op::Compact {
-                    instructions: (!arguments.is_empty()).then_some(arguments),
-                });
-            }
-            Action::Builtin(Builtin::Retry) => {
-                if !arguments.is_empty() {
-                    self.notice = Some("Usage: /retry".into());
-                } else if self.prompt.is_some() {
-                    self.notice = Some("Finish the current interaction before retrying.".into());
-                } else {
-                    self.send(Op::Retry);
-                }
-            }
-            Action::Builtin(Builtin::Model) => {
+            Action::Module => self.run_module_command(name, arguments),
+            Action::Builtin(builtin) => self.run_builtin(builtin, arguments),
+        }
+    }
+
+    fn run_builtin(&mut self, builtin: Builtin, arguments: String) {
+        match builtin {
+            Builtin::Model => {
                 let choices = select::models(
                     &self.models,
                     self.session.model.as_ref(),
@@ -1656,38 +1786,18 @@ impl App {
                 let meta = format!("{} models", choices.len());
                 self.choose("Model", meta, choices, &arguments);
             }
-            Action::Builtin(Builtin::Thinking) => {
-                if arguments.is_empty() && !self.thinking_supported() {
-                    self.notice = Some("Current model does not support thinking levels.".into());
-                    return;
-                }
-                let levels = self
-                    .session
-                    .model
-                    .as_ref()
-                    .map_or_else(|| vec![ThinkingLevel::Off], |m| m.thinking_levels.clone());
-                let choices = select::thinking(&levels, self.session.thinking);
-                let meta = self
-                    .session
-                    .model
-                    .as_ref()
-                    .map_or_else(String::new, |m| m.id.clone());
-                self.choose("Thinking", meta, choices, &arguments);
-            }
-            Action::Builtin(Builtin::Statusline) => {
+            Builtin::Thinking => self.open_thinking_picker(&arguments),
+            Builtin::Statusline => {
                 self.picker = Some(StatusPicker::new(&self.status_line));
             }
-            Action::Builtin(Builtin::Theme) => {
+            Builtin::Theme => {
                 self.theme_picker = Some(crate::theme_picker::ThemePicker::new(
                     crate::theme_picker::catalog(self.themes_dir.as_deref()),
                     &self.theme_name,
                     &self.theme,
                 ));
             }
-            Action::Builtin(Builtin::Trust) => self.trust = Some(arguments),
-            Action::Builtin(Builtin::New) => self.new_session(),
-            Action::Builtin(Builtin::Reload) => self.switch = Some(Target::Reload),
-            Action::Builtin(Builtin::Resume) => {
+            Builtin::Resume => {
                 self.generation += 1;
                 self.resume = Some(Resume::new(
                     self.generation,
@@ -1697,33 +1807,89 @@ impl App {
                     now_ms(),
                 ));
             }
-            Action::Builtin(Builtin::Quit) => self.quit = true,
-            Action::Builtin(Builtin::Help) => {
-                let availability = self.command_availability();
-                let visible: Vec<_> = self
-                    .commands
-                    .iter()
-                    .filter(|c| availability.allows(c))
-                    .collect();
-                let width = visible
-                    .iter()
-                    .map(|c| wrap::width(&c.info.name) + 1)
-                    .max()
-                    .unwrap_or(0);
-                let mut text: Vec<String> = visible
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "{:<width$}  {}",
-                            format!("/{}", c.info.name),
-                            c.info.description
-                        )
-                    })
-                    .collect();
-                text.push("? on an empty draft shows the keyboard shortcuts".into());
-                self.transcript.info("Commands".into(), text.join("\n"));
+            Builtin::New
+            | Builtin::Reload
+            | Builtin::Help
+            | Builtin::Trust
+            | Builtin::Quit
+            | Builtin::Retry
+            | Builtin::Compact => self.run_session_command(builtin, arguments),
+        }
+    }
+
+    fn open_thinking_picker(&mut self, arguments: &str) {
+        if arguments.is_empty() && !self.thinking_supported() {
+            self.notice = Some("Current model does not support thinking levels.".into());
+            return;
+        }
+        let levels = self
+            .session
+            .model
+            .as_ref()
+            .map_or_else(|| vec![ThinkingLevel::Off], |m| m.thinking_levels.clone());
+        let choices = select::thinking(&levels, self.session.thinking);
+        let meta = self
+            .session
+            .model
+            .as_ref()
+            .map_or_else(String::new, |m| m.id.clone());
+        self.choose("Thinking", meta, choices, arguments);
+    }
+
+    fn run_retry_command(&mut self, arguments: &str) {
+        if !arguments.is_empty() {
+            self.notice = Some("Usage: /retry".into());
+        } else if self.prompt.is_some() {
+            self.notice = Some("Finish the current interaction before retrying.".into());
+        } else {
+            self.send(Op::Retry);
+        }
+    }
+
+    fn show_commands_help(&mut self) {
+        let availability = self.command_availability();
+        let visible: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|c| availability.allows(c))
+            .collect();
+        let width = visible
+            .iter()
+            .map(|c| wrap::width(&c.info.name) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut text: Vec<String> = visible
+            .iter()
+            .map(|c| {
+                format!(
+                    "{:<width$}  {}",
+                    format!("/{}", c.info.name),
+                    c.info.description
+                )
+            })
+            .collect();
+        text.push("? on an empty draft shows the keyboard shortcuts".into());
+        self.transcript.info("Commands".into(), text.join("\n"));
+    }
+
+    fn run_session_command(&mut self, builtin: Builtin, arguments: String) {
+        match builtin {
+            Builtin::Compact => {
+                self.send(Op::Compact {
+                    instructions: (!arguments.is_empty()).then_some(arguments),
+                });
             }
-            Action::Module => self.run_module_command(name, arguments),
+            Builtin::Retry => self.run_retry_command(&arguments),
+            Builtin::Trust => self.trust = Some(arguments),
+            Builtin::New => self.new_session(),
+            Builtin::Reload => self.switch = Some(Target::Reload),
+            Builtin::Quit => self.quit = true,
+            Builtin::Help => self.show_commands_help(),
+            Builtin::Model
+            | Builtin::Thinking
+            | Builtin::Statusline
+            | Builtin::Theme
+            | Builtin::Resume => {}
         }
     }
 
@@ -1917,17 +2083,7 @@ impl App {
         let Some(menu) = self.arg_menu.as_mut() else {
             return false;
         };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let count = menu.completion.choices.len().max(1);
-        if key.code == KeyCode::Up || (control && key.code == KeyCode::Char('p')) {
-            menu.selected = (menu.selected + count - 1) % count;
-            true
-        } else if key.code == KeyCode::Down || (control && key.code == KeyCode::Char('n')) {
-            menu.selected = (menu.selected + 1) % count;
-            true
-        } else {
-            false
-        }
+        step_selection(key, &mut menu.selected, menu.completion.choices.len())
     }
 
     fn run_arg_menu(&mut self) -> Option<Exit> {
@@ -1957,49 +2113,64 @@ impl App {
         }
     }
 
-    /// Menu keys come before queueing: Tab completes, Enter runs the selection.
-    fn menu_key(&mut self, key: &KeyEvent) -> Option<Exit> {
-        let menu = self.menu.as_mut()?;
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let count = menu.matches.len().max(1);
-        let chosen = menu
-            .matches
+    fn move_menu(&mut self, key: &KeyEvent) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        step_selection(key, &mut menu.selected, menu.matches.len())
+    }
+
+    fn selected_menu_command(&self) -> Option<String> {
+        let menu = self.menu.as_ref()?;
+        menu.matches
             .get(menu.selected)
-            .map(|index| self.commands[*index].info.name.clone());
-        match key.code {
-            KeyCode::Up => menu.selected = (menu.selected + count - 1) % count,
-            KeyCode::Char('p') if control => menu.selected = (menu.selected + count - 1) % count,
-            KeyCode::Down => menu.selected = (menu.selected + 1) % count,
-            KeyCode::Char('n') if control => menu.selected = (menu.selected + 1) % count,
-            KeyCode::Tab if key.modifiers.is_empty() => {
-                if let Some(name) = chosen {
-                    self.notice = self
-                        .commands
-                        .iter()
-                        .find(|command| command.info.name == name)
-                        .and_then(|command| command.info.argument_hint.as_ref())
-                        .map(|hint| format!("/{name} {hint}"));
-                    self.composer.set_text(&format!("/{name} "));
-                }
-                self.menu = None;
-            }
-            KeyCode::Enter if key.modifiers.is_empty() => {
-                let name = chosen?;
-                self.composer.set_text(&format!("/{name}"));
-                self.menu = None;
-                self.submit(InputDelivery::FollowUp);
-            }
-            KeyCode::Esc => {
-                self.menu_dismissed = Some(self.composer.text().to_owned());
-                self.menu = None;
-            }
-            _ => return None,
+            .map(|index| self.commands[*index].info.name.clone())
+    }
+
+    fn complete_menu(&mut self) {
+        if let Some(name) = self.selected_menu_command() {
+            self.notice = self
+                .commands
+                .iter()
+                .find(|command| command.info.name == name)
+                .and_then(|command| command.info.argument_hint.as_ref())
+                .map(|hint| format!("/{name} {hint}"));
+            self.composer.set_text(&format!("/{name} "));
         }
+        self.menu = None;
+    }
+
+    fn run_menu(&mut self) -> Option<Exit> {
+        let name = self.selected_menu_command()?;
+        self.composer.set_text(&format!("/{name}"));
+        self.menu = None;
+        self.submit(InputDelivery::FollowUp);
         Some(if std::mem::take(&mut self.quit) {
             Exit::Quit
         } else {
             Exit::Running
         })
+    }
+
+    /// Menu keys come before queueing: Tab completes, Enter runs the selection.
+    fn menu_key(&mut self, key: &KeyEvent) -> Option<Exit> {
+        self.menu.as_ref()?;
+        if self.move_menu(key) {
+            return Some(Exit::Running);
+        }
+        match key.code {
+            KeyCode::Tab if key.modifiers.is_empty() => {
+                self.complete_menu();
+                Some(Exit::Running)
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => self.run_menu(),
+            KeyCode::Esc => {
+                self.menu_dismissed = Some(self.composer.text().to_owned());
+                self.menu = None;
+                Some(Exit::Running)
+            }
+            _ => None,
+        }
     }
 
     fn interrupt(&mut self) {
@@ -2137,25 +2308,94 @@ impl App {
         }
     }
 
-    fn refresh_mention(&mut self) {
+    fn active_mention_token(&mut self) -> Option<(std::ops::Range<usize>, String, bool)> {
         let recalled = self
             .browsing
             .is_some_and(|(_, revision)| revision == self.composer.revision());
         if recalled {
             self.mention = None;
-            return;
+            return None;
         }
         let Some((range, query, skills)) = self.composer.resource_token() else {
             self.mention = None;
             self.dismissed = None;
-            return;
+            return None;
         };
         let token = self.composer.text()[range.clone()].to_owned();
         if self.dismissed.as_ref() == Some(&(range.start, token)) {
             self.mention = None;
-            return;
+            return None;
         }
         self.dismissed = None;
+        Some((range, query, skills))
+    }
+
+    fn extend_file_matches(&mut self, query: &str, matches: &mut Vec<Match>) {
+        let (root, prefix, query) = mentions::scope(&self.cwd, query, self.home.as_deref());
+        if self.index_root.as_ref().is_some_and(|old| old != &root) {
+            self.release_index();
+        }
+        self.index_root = Some(root);
+        if self.index.is_none() && self.index_state == IndexState::Idle {
+            self.index_state = IndexState::Requested;
+        }
+        if let Some(index) = &mut self.index {
+            index.query(&query, &prefix);
+            matches.extend(index.rows());
+        }
+    }
+
+    fn resolve_mention_selection(
+        &self,
+        previous: Option<&Mention>,
+        matches: &mut Vec<Match>,
+    ) -> usize {
+        let Some(old) = previous
+            .filter(|m| m.navigated)
+            .and_then(|m| m.matches.get(m.selected))
+        else {
+            return 0;
+        };
+        matches
+            .iter()
+            .position(|m| {
+                m.path == old.path
+                    && m.resource.as_ref().map(|r| &r.id) == old.resource.as_ref().map(|r| &r.id)
+            })
+            .unwrap_or_else(|| {
+                // A streamed ranking can push the chosen file beyond the visible results.
+                if old.resource.is_none() && self.index.is_some() {
+                    let at = previous.map_or(0, |m| m.selected).min(matches.len());
+                    matches.insert(at, old.clone());
+                    at
+                } else {
+                    0
+                }
+            })
+    }
+
+    fn catalog_matches(
+        &self,
+        query: &str,
+        skills: bool,
+        picker_kind: Option<tiechui_protocol::ResourceKind>,
+    ) -> Vec<Match> {
+        let mode = if picker_kind.is_some() {
+            mentions::Mode::All
+        } else {
+            self.search_mode
+        };
+        let mut matches = mentions::catalog(&self.resources, query, mode, skills);
+        if let Some(kind) = picker_kind {
+            matches.retain(|m| m.resource.as_ref().is_some_and(|r| r.kind == kind));
+        }
+        matches
+    }
+
+    fn refresh_mention(&mut self) {
+        let Some((range, query, skills)) = self.active_mention_token() else {
+            return;
+        };
         let previous = self
             .mention
             .take()
@@ -2164,65 +2404,16 @@ impl App {
             self.search_mode = mentions::Mode::default();
         }
         let picker_kind = self.resource_picker.as_ref().map(|(_, kind)| *kind);
-        let mut matches = mentions::catalog(
-            &self.resources,
-            &query,
-            if picker_kind.is_some() {
-                mentions::Mode::All
-            } else {
-                self.search_mode
-            },
-            skills,
-        );
-        if let Some(kind) = picker_kind {
-            matches.retain(|m| m.resource.as_ref().is_some_and(|r| r.kind == kind));
-        }
+        let mut matches = self.catalog_matches(&query, skills, picker_kind);
         if skills && matches.is_empty() && query.starts_with(|c: char| c.is_ascii_digit()) {
             return;
         }
         if !skills && picker_kind.is_none() {
-            let (root, prefix, query) = mentions::scope(&self.cwd, &query, self.home.as_deref());
-            if self.index_root.as_ref().is_some_and(|old| old != &root) {
-                self.release_index();
-            }
-            self.index_root = Some(root);
-            if self.index.is_none() && self.index_state == IndexState::Idle {
-                self.index_state = IndexState::Requested;
-            }
-            if let Some(index) = &mut self.index {
-                index.query(&query, &prefix);
-                matches.extend(index.rows());
-            }
+            self.extend_file_matches(&query, &mut matches);
         }
         let previous = previous.filter(|m| m.query == query);
         let navigated = previous.as_ref().is_some_and(|m| m.navigated);
-        let mut selected = 0;
-        if let Some(old) = previous
-            .as_ref()
-            .filter(|_| navigated)
-            .and_then(|m| m.matches.get(m.selected))
-        {
-            selected = matches
-                .iter()
-                .position(|m| {
-                    m.path == old.path
-                        && m.resource.as_ref().map(|r| &r.id)
-                            == old.resource.as_ref().map(|r| &r.id)
-                })
-                .unwrap_or_else(|| {
-                    // A streamed ranking can push the chosen file beyond the visible results.
-                    if old.resource.is_none() && self.index.is_some() {
-                        let at = previous
-                            .as_ref()
-                            .map_or(0, |m| m.selected)
-                            .min(matches.len());
-                        matches.insert(at, old.clone());
-                        at
-                    } else {
-                        0
-                    }
-                });
-        }
+        let selected = self.resolve_mention_selection(previous.as_ref(), &mut matches);
         self.mention = Some(Mention {
             query,
             range,
@@ -2244,86 +2435,133 @@ impl App {
         self.refresh_mention();
     }
 
-    /// Popup keys take precedence over queueing; `None` lets the key through.
-    fn mention_key(&mut self, key: &KeyEvent) -> Option<()> {
-        if self.resource_picker.is_some()
-            && (key.code == KeyCode::Esc
-                || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+    fn resource_picker_key(&mut self, key: &KeyEvent) -> Option<()> {
+        self.resource_picker.as_ref()?;
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             self.close_resource_picker();
             return Some(());
         }
-        if self.resource_picker.is_some()
-            && self.mention.is_none()
+        if self.mention.is_none()
             && !is_ctrl_enter(key)
             && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
         {
             return Some(());
         }
-        let mention = self.mention.as_mut()?;
+        None
+    }
+
+    fn move_mention(&mut self, key: &KeyEvent) -> bool {
+        let Some(mention) = self.mention.as_mut() else {
+            return false;
+        };
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let count = mention.matches.len().max(1);
-        match key.code {
-            KeyCode::BackTab if !mention.skills && self.resource_picker.is_none() => {
-                self.search_mode = self.search_mode.cycle();
-                self.refresh_mention();
-            }
-            KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || control => {
-                mention.selected = (mention.selected + count - 1) % count;
-                mention.navigated = true;
-            }
-            KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || control => {
-                mention.selected = (mention.selected + 1) % count;
-                mention.navigated = true;
-            }
-            KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                match mention.matches.get(mention.selected).cloned() {
-                    Some(chosen) => {
-                        let mut range = mention.range.clone();
-                        if self.resource_picker.is_some() {
-                            self.close_resource_picker();
-                            let at = self.composer.cursor();
-                            if at > 0 && !self.composer.text()[..at].ends_with(char::is_whitespace)
-                            {
-                                self.composer.insert(" ");
-                            }
-                            let at = self.composer.cursor();
-                            range = at..at;
-                        }
-                        if let Some(resource) = chosen.resource {
-                            let sigil = if resource.kind == tiechui_protocol::ResourceKind::Skill {
-                                '$'
-                            } else {
-                                '@'
-                            };
-                            self.composer.replace_reference(
-                                range,
-                                format!("{sigil}{}", resource.name),
-                                resource.reference,
-                            );
-                        } else {
-                            let text = mentions::insertion(&chosen.path);
-                            if chosen.path.ends_with('/') && key.code == KeyCode::Tab {
-                                self.composer.complete_path(range, &text);
-                                if text.ends_with('"') {
-                                    self.composer.left();
-                                }
-                                self.refresh_mention();
-                                return Some(());
-                            }
-                            self.composer.replace_reference(range, text.clone(), text);
-                        }
-                        self.mention = None;
-                    }
-                    None if key.code == KeyCode::Tab => {}
-                    None if self.resource_picker.is_some() => {}
-                    None => return None,
-                }
-            }
-            KeyCode::Esc => self.dismiss(),
-            _ => return None,
+        if key.code == KeyCode::Up || (control && key.code == KeyCode::Char('p')) {
+            mention.selected = (mention.selected + count - 1) % count;
+            mention.navigated = true;
+            true
+        } else if key.code == KeyCode::Down || (control && key.code == KeyCode::Char('n')) {
+            mention.selected = (mention.selected + 1) % count;
+            mention.navigated = true;
+            true
+        } else {
+            false
         }
+    }
+
+    fn prepare_mention_range(&mut self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        if self.resource_picker.is_none() {
+            return range;
+        }
+        self.close_resource_picker();
+        let at = self.composer.cursor();
+        if at > 0 && !self.composer.text()[..at].ends_with(char::is_whitespace) {
+            self.composer.insert(" ");
+        }
+        let at = self.composer.cursor();
+        at..at
+    }
+
+    fn insert_mention_match(
+        &mut self,
+        chosen: Match,
+        range: std::ops::Range<usize>,
+        key_code: KeyCode,
+    ) {
+        if let Some(resource) = chosen.resource {
+            let sigil = if resource.kind == tiechui_protocol::ResourceKind::Skill {
+                '$'
+            } else {
+                '@'
+            };
+            self.composer.replace_reference(
+                range,
+                format!("{sigil}{}", resource.name),
+                resource.reference,
+            );
+            self.mention = None;
+            return;
+        }
+        let text = mentions::insertion(&chosen.path);
+        if chosen.path.ends_with('/') && key_code == KeyCode::Tab {
+            self.composer.complete_path(range, &text);
+            if text.ends_with('"') {
+                self.composer.left();
+            }
+            self.refresh_mention();
+            return;
+        }
+        self.composer.replace_reference(range, text.clone(), text);
+        self.mention = None;
+    }
+
+    fn accept_mention(&mut self, key_code: KeyCode) -> Option<()> {
+        let (chosen, range) = {
+            let mention = self.mention.as_ref()?;
+            (
+                mention.matches.get(mention.selected).cloned(),
+                mention.range.clone(),
+            )
+        };
+        let Some(chosen) = chosen else {
+            return (key_code == KeyCode::Tab || self.resource_picker.is_some()).then_some(());
+        };
+        let range = self.prepare_mention_range(range);
+        self.insert_mention_match(chosen, range, key_code);
         Some(())
+    }
+
+    fn cycle_mention_search_mode(&mut self, skills: bool) -> Option<()> {
+        if skills || self.resource_picker.is_some() {
+            return None;
+        }
+        self.search_mode = self.search_mode.cycle();
+        self.refresh_mention();
+        Some(())
+    }
+
+    /// Popup keys take precedence over queueing; `None` lets the key through.
+    fn mention_key(&mut self, key: &KeyEvent) -> Option<()> {
+        if self.resource_picker_key(key).is_some() {
+            return Some(());
+        }
+        let skills = self.mention.as_ref()?.skills;
+        if self.move_mention(key) {
+            return Some(());
+        }
+        match key.code {
+            KeyCode::BackTab => self.cycle_mention_search_mode(skills),
+            KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
+                self.accept_mention(key.code)
+            }
+            KeyCode::Esc => {
+                self.dismiss();
+                Some(())
+            }
+            _ => None,
+        }
     }
 
     fn close_resource_picker(&mut self) {
@@ -2744,16 +2982,10 @@ impl App {
         }
     }
 
-    fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent, now: Instant) -> bool {
-        use crossterm::event::{MouseButton, MouseEventKind};
-        if !self.fullscreen || self.has_bottom_modal() {
-            self.composer.end_selection_drag();
-            return false;
-        }
-        let Some(rect) = self.composer_rect.clone() else {
-            self.composer.end_selection_drag();
-            return false;
-        };
+    fn composer_mouse_coords(
+        rect: &ComposerRect,
+        event: crossterm::event::MouseEvent,
+    ) -> (usize, isize, usize) {
         let row = usize::from(event.row);
         let col = usize::from(event.column);
         let row_offset = (row as isize - rect.rows.start as isize) + rect.first_visible as isize;
@@ -2761,40 +2993,92 @@ impl App {
         if rect.shell_stripped_first_row && row_offset == 0 {
             content_col = content_col.saturating_add(1);
         }
+        (row, row_offset, content_col)
+    }
+
+    fn composer_mouse_down(
+        &mut self,
+        rect: &ComposerRect,
+        event: crossterm::event::MouseEvent,
+        row: usize,
+        row_offset: isize,
+        content_col: usize,
+        now: Instant,
+    ) -> bool {
+        if event.modifiers.is_empty() && rect.rows.contains(&row) {
+            self.flush_paste_burst_immediately();
+            self.paste_burst.clear_window_after_non_char();
+            self.selection.clear();
+            self.follow.hide();
+            self.composer
+                .mouse_down(rect.content_width, row_offset, content_col, now);
+            self.refresh_popups();
+            true
+        } else {
+            self.composer.clear_selection();
+            false
+        }
+    }
+
+    fn composer_mouse_up(
+        &mut self,
+        rect: &ComposerRect,
+        row_offset: isize,
+        content_col: usize,
+    ) -> bool {
+        if !self.composer.is_dragging_selection() {
+            return false;
+        }
+        if let Some(text) = self
+            .composer
+            .mouse_up(rect.content_width, row_offset, content_col)
+            && self.copy_on_select
+        {
+            self.composer_copy = Some(text);
+        }
+        self.refresh_popups();
+        true
+    }
+
+    fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent, now: Instant) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let active = self.fullscreen && !self.has_bottom_modal();
+        let Some(rect) = active.then(|| self.composer_rect.clone()).flatten() else {
+            self.composer.end_selection_drag();
+            return false;
+        };
+        let (row, row_offset, content_col) = Self::composer_mouse_coords(&rect, event);
         match event.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if event.modifiers.is_empty() && rect.rows.contains(&row) =>
-            {
-                self.flush_paste_burst_immediately();
-                self.paste_burst.clear_window_after_non_char();
-                self.selection.clear();
-                self.follow.hide();
-                self.composer
-                    .mouse_down(rect.content_width, row_offset, content_col, now);
-                self.refresh_popups();
-                true
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.composer_mouse_down(&rect, event, row, row_offset, content_col, now)
             }
             MouseEventKind::Drag(MouseButton::Left) if self.composer.is_dragging_selection() => {
                 self.composer
                     .mouse_drag(rect.content_width, row_offset, content_col);
                 true
             }
-            MouseEventKind::Up(MouseButton::Left) if self.composer.is_dragging_selection() => {
-                if let Some(text) =
-                    self.composer
-                        .mouse_up(rect.content_width, row_offset, content_col)
-                    && self.copy_on_select
-                {
-                    self.composer_copy = Some(text);
-                }
-                self.refresh_popups();
-                true
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.composer.clear_selection();
-                false
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.composer_mouse_up(&rect, row_offset, content_col)
             }
             _ => false,
+        }
+    }
+
+    fn mouse_doc_click(
+        &mut self,
+        source: crate::selection::DocSource,
+        pressed: crossterm::event::MouseEvent,
+    ) {
+        use crate::selection::DocSource;
+        use crossterm::event::{MouseButton, MouseEventKind};
+        self.composer.reset_escape();
+        if source == DocSource::Main
+            && pressed.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(control) =
+                self.control_at(usize::from(pressed.row), usize::from(pressed.column))
+        {
+            self.transcript.unfold(control.cell);
+            self.main_view.reveal(control.start);
         }
     }
 
@@ -2805,7 +3089,6 @@ impl App {
         now: Instant,
     ) {
         use crate::selection::{DocSource, MouseAction};
-        use crossterm::event::{MouseButton, MouseEventKind};
         if source == DocSource::Main && self.handle_composer_mouse(event, now) {
             return;
         }
@@ -2823,17 +3106,7 @@ impl App {
         };
         match action {
             MouseAction::Handled => self.composer.reset_escape(),
-            MouseAction::Click(pressed) => {
-                self.composer.reset_escape();
-                if source == DocSource::Main
-                    && pressed.kind == MouseEventKind::Down(MouseButton::Left)
-                    && let Some(control) =
-                        self.control_at(usize::from(pressed.row), usize::from(pressed.column))
-                {
-                    self.transcript.unfold(control.cell);
-                    self.main_view.reveal(control.start);
-                }
-            }
+            MouseAction::Click(pressed) => self.mouse_doc_click(source, pressed),
             MouseAction::Pass => self.mouse_doc_scroll_pass(event.kind),
         }
         self.sync_follow_state();
@@ -3110,31 +3383,41 @@ impl App {
         })
     }
 
+    fn paste_ticket_matches(ticket: &PasteTicket, current: &PasteTicket) -> bool {
+        ticket.revision == current.revision
+            && ticket.side_id == current.side_id
+            && ticket.draft == current.draft
+            && ticket.side == current.side
+            && ticket.thread == current.thread
+            && ticket.generation == current.generation
+    }
+
+    fn insert_clipboard_image(&mut self, mime: String, data: String) -> bool {
+        let composer = if self.side_visible {
+            let Some(side) = &mut self.side else {
+                return false;
+            };
+            &mut side.composer
+        } else {
+            &mut self.composer
+        };
+        if !composer.text().trim_start().starts_with('!') {
+            composer.insert_image(mime, data);
+        }
+        true
+    }
+
     pub fn clipboard_received(&mut self, ticket: PasteTicket, content: Option<paste::Clipboard>) {
         let Some(current) = self.clipboard_ticket() else {
             return;
         };
-        if ticket.revision != current.revision
-            || ticket.side_id != current.side_id
-            || ticket.draft != current.draft
-            || ticket.side != current.side
-            || ticket.thread != current.thread
-            || ticket.generation != current.generation
-        {
+        if !Self::paste_ticket_matches(&ticket, &current) {
             return;
         }
         match content {
             Some(paste::Clipboard::Image(mime, data)) => {
-                let composer = if self.side_visible {
-                    let Some(side) = &mut self.side else {
-                        return;
-                    };
-                    &mut side.composer
-                } else {
-                    &mut self.composer
-                };
-                if !composer.text().trim_start().starts_with('!') {
-                    composer.insert_image(mime, data);
+                if !self.insert_clipboard_image(mime, data) {
+                    return;
                 }
             }
             Some(paste::Clipboard::Text(text)) => self.paste(&text),
@@ -3161,28 +3444,33 @@ impl App {
         self.paste_inner(text);
         self.sync_follow_state();
     }
-    fn paste_inner(&mut self, text: &str) {
+
+    fn paste_into_panel(&mut self, text: &str) -> bool {
         if self.agents_visible || self.shells_visible {
-            return;
+            return true;
         }
         if self.side_visible
             && let Some(side) = &mut self.side
         {
             side.paste_with_path(text, &self.cwd);
-            return;
+            return true;
         }
         if let Some(panel) = &mut self.context_panel {
             panel.paste(text);
-            return;
+            return true;
         }
         if let Some(resume) = &mut self.resume {
             resume.paste(&paste::normalize(text));
-            return;
+            return true;
         }
         if let Some((_, _, prompt)) = &mut self.prompt {
             prompt.paste(&paste::normalize(text));
-            return;
+            return true;
         }
+        false
+    }
+
+    fn paste_into_composer(&mut self, text: &str) {
         self.help = false;
         self.notice = None;
         let text = paste::normalize(text);
@@ -3202,6 +3490,12 @@ impl App {
             self.composer.insert(&text);
         }
         self.refresh_popups();
+    }
+
+    fn paste_inner(&mut self, text: &str) {
+        if !self.paste_into_panel(text) {
+            self.paste_into_composer(text);
+        }
     }
 
     fn composer_rows(&self) -> usize {
@@ -3305,6 +3599,13 @@ impl App {
         self.running()
             || (self.side_visible && self.side.as_ref().is_some_and(|side| side.view.busy))
     }
+
+    pub(crate) fn needs_ui_tick(&self) -> bool {
+        self.animating()
+            || self.escape_pending()
+            || self.reflow_pending()
+            || self.copy_hint_pending()
+    }
     pub fn page_cursor(&self) -> Option<(usize, usize)> {
         self.side
             .as_ref()
@@ -3324,67 +3625,64 @@ impl App {
         })
     }
 
-    fn page_inner(&mut self, rows: usize) -> Option<Vec<Line<'static>>> {
-        if self.shells_visible
-            && let Some(panel) = &mut self.shells
-        {
-            return Some(panel.render(self.width, rows, &self.theme));
+    fn render_agents_page(&mut self, rows: usize) -> Option<Vec<Line<'static>>> {
+        if !self.agents_visible {
+            return None;
         }
-        if self.agents_visible
-            && let Some(mut panel) = self.agents.take()
-        {
-            let width = crate::subagents::Panel::main_width(self.width);
-            self.cache_expanded(width);
-            let committed = self.expanded.2.len();
-            self.expanded.2.extend(self.transcript.expanded_live(width));
-            let page = panel.render(
-                self.width,
-                rows,
-                &self.theme,
-                &self.expanded.2,
-                self.waiting_prompt_behind(key_dispatch::PanelSlot::Agents),
-            );
-            self.expanded.2.truncate(committed);
-            self.agents = Some(panel);
-            return Some(page);
+        let mut panel = self.agents.take()?;
+        let width = crate::subagents::Panel::main_width(self.width);
+        self.cache_expanded(width);
+        let committed = self.expanded.2.len();
+        self.expanded.2.extend(self.transcript.expanded_live(width));
+        let page = panel.render(
+            self.width,
+            rows,
+            &self.theme,
+            &self.expanded.2,
+            self.waiting_prompt_behind(key_dispatch::PanelSlot::Agents),
+        );
+        self.expanded.2.truncate(committed);
+        self.agents = Some(panel);
+        Some(page)
+    }
+
+    fn side_main_status(&self) -> &'static str {
+        if matches!(&self.prompt, Some((_, _, Prompt::Permission(_)))) {
+            "needs approval"
+        } else if self.prompt.is_some() {
+            "needs input"
+        } else if self.running() {
+            ""
+        } else {
+            match self.session.last {
+                Some(TurnStatus::Completed) => "done",
+                Some(TurnStatus::Interrupted) => "interrupted",
+                Some(TurnStatus::Failed) => "failed",
+                _ => "",
+            }
         }
-        if self.side_visible
-            && let Some(mut side) = self.side.take()
-        {
-            let main_status = if matches!(&self.prompt, Some((_, _, Prompt::Permission(_)))) {
-                "needs approval"
-            } else if self.prompt.is_some() {
-                "needs input"
-            } else if self.running() {
-                ""
-            } else {
-                match self.session.last {
-                    Some(TurnStatus::Completed) => "done",
-                    Some(TurnStatus::Interrupted) => "interrupted",
-                    Some(TurnStatus::Failed) => "failed",
-                    _ => "",
-                }
-            };
-            side.focused = self.focused;
-            let lines = side.render(
-                self.width,
-                rows,
-                &self.theme,
-                &self.snapshot(),
-                &self.status_line,
-                main_status,
-            );
-            self.side = Some(side);
-            return Some(lines);
+    }
+
+    fn render_side_page(&mut self, rows: usize) -> Option<Vec<Line<'static>>> {
+        if !self.side_visible {
+            return None;
         }
-        let context_needs_input = self.waiting_prompt_behind(key_dispatch::PanelSlot::Context);
-        if let Some(panel) = &mut self.context_panel {
-            panel.needs_input(context_needs_input);
-            return Some(panel.render(self.width, rows, &self.theme));
-        }
-        if let Some(resume) = &mut self.resume {
-            return Some(resume.render(self.width, rows, &self.theme));
-        }
+        let mut side = self.side.take()?;
+        let main_status = self.side_main_status();
+        side.focused = self.focused;
+        let lines = side.render(
+            self.width,
+            rows,
+            &self.theme,
+            &self.snapshot(),
+            &self.status_line,
+            main_status,
+        );
+        self.side = Some(side);
+        Some(lines)
+    }
+
+    fn render_pager_page(&mut self, rows: usize) -> Option<Vec<Line<'static>>> {
         self.pager.as_ref()?;
         let width = self.width;
         let theme = self.theme.clone();
@@ -3405,6 +3703,29 @@ impl App {
             .map(|pager| pager.render(&self.expanded.2, width, rows, &theme));
         self.expanded.2.truncate(committed);
         page
+    }
+
+    fn page_inner(&mut self, rows: usize) -> Option<Vec<Line<'static>>> {
+        if self.shells_visible
+            && let Some(panel) = &mut self.shells
+        {
+            return Some(panel.render(self.width, rows, &self.theme));
+        }
+        if let Some(page) = self.render_agents_page(rows) {
+            return Some(page);
+        }
+        if let Some(page) = self.render_side_page(rows) {
+            return Some(page);
+        }
+        let context_needs_input = self.waiting_prompt_behind(key_dispatch::PanelSlot::Context);
+        if let Some(panel) = &mut self.context_panel {
+            panel.needs_input(context_needs_input);
+            return Some(panel.render(self.width, rows, &self.theme));
+        }
+        if let Some(resume) = &mut self.resume {
+            return Some(resume.render(self.width, rows, &self.theme));
+        }
+        self.render_pager_page(rows)
     }
 
     fn cache_expanded(&mut self, width: usize) {
@@ -3647,15 +3968,7 @@ impl App {
         (!items.is_empty()).then(|| wrap::fit(spans, width, true))
     }
 
-    fn bottom(
-        &mut self,
-        mut lines: Vec<Line<'static>>,
-        now: Instant,
-    ) -> (
-        Vec<Line<'static>>,
-        Option<(usize, usize)>,
-        Option<ComposerLayout>,
-    ) {
+    fn push_bottom_preface(&self, lines: &mut Vec<Line<'static>>, now: Instant) {
         if let Some(side) = &self.side {
             lines.push(Line::from(Span::styled(
                 if side.view.busy {
@@ -3683,12 +3996,12 @@ impl App {
             );
         }
         self.preview(
-            &mut lines,
+            lines,
             "Messages to be submitted after next tool call",
             &self.steering,
             false,
         );
-        self.preview(&mut lines, "Queued follow-up inputs", &self.follow_up, true);
+        self.preview(lines, "Queued follow-up inputs", &self.follow_up, true);
         if !self.follow_up.is_empty() {
             let indent = [Span::raw("      ")];
             lines.extend(wrap::wrap(
@@ -3702,6 +4015,12 @@ impl App {
             ));
         }
         lines.push(Line::default());
+    }
+
+    fn render_bottom_modal(
+        &mut self,
+        lines: &mut Vec<Line<'static>>,
+    ) -> Option<Option<(usize, usize)>> {
         if let Some(picker) = &self.theme_picker {
             lines.extend(picker.render(
                 self.width,
@@ -3714,19 +4033,19 @@ impl App {
                 self.width,
                 &self.theme,
             ));
-            return (lines, None, None);
+            return Some(None);
         }
         if let Some((_, _, prompt)) = &mut self.prompt {
             let top = lines.len();
             let (rows, cursor) = prompt.render(self.width, self.height, &self.theme);
             lines.extend(rows);
-            return (lines, cursor.map(|(row, column)| (top + row, column)), None);
+            return Some(cursor.map(|(row, column)| (top + row, column)));
         }
         if let Some(select) = &self.select {
             let top = lines.len();
             let (rows, cursor) = select.render(self.width, self.height, &self.theme);
             lines.extend(rows);
-            return (lines, cursor.map(|(row, column)| (top + row, column)), None);
+            return Some(cursor.map(|(row, column)| (top + row, column)));
         }
         if let Some(mut picker) = self.picker.take() {
             let top = lines.len();
@@ -3735,8 +4054,12 @@ impl App {
                 picker.render(&self.snapshot(), self.width, self.height, &self.theme);
             lines.extend(rows);
             self.picker = Some(picker);
-            return (lines, Some((top + row, column)), None);
+            return Some(Some((top + row, column)));
         }
+        None
+    }
+
+    fn render_composer_block(&mut self) -> (composer::Rendered, ComposerLayout) {
         let shell = self.composer.text().trim_start().starts_with('!');
         let marker = if shell {
             Span::styled("! ", self.theme.error.add_modifier(Modifier::BOLD))
@@ -3745,9 +4068,10 @@ impl App {
         };
         let indent = wrap::width(MARKER);
         let content_width = self.width.saturating_sub(indent).max(1);
-        let element = self.theme.accent;
         let rows = self.composer_rows();
-        let mut rendered = self.composer.render(self.width, rows, marker, element);
+        let mut rendered = self
+            .composer
+            .render(self.width, rows, marker, self.theme.accent);
         let mut shell_stripped_first_row = false;
         // A leading `!` becomes the marker itself.
         if shell
@@ -3764,20 +4088,17 @@ impl App {
                 }
             }
         }
-        let rendered_len = rendered.lines.len();
-        let budget = (self.height * 2 / 3).max(8).min(self.height);
-        let footer = 3
-            + usize::from(self.has_activity_row())
-            + usize::from(self.stash.is_some())
-            + usize::from(self.notice.is_some())
-            + usize::from(self.retry_countdown.is_some())
-            + usize::from(self.composer.escape_pending());
-        let menu_height = budget.saturating_sub(rendered.lines.len() + footer);
-        lines.extend(self.render_popup(menu_height));
-        lines.push(self.rule(rendered.above, "↑"));
-        let top = lines.len();
-        lines.extend(rendered.lines);
-        lines.push(self.rule(rendered.below, "↓"));
+        let layout = ComposerLayout {
+            top: 0,
+            len: rendered.lines.len(),
+            indent,
+            content_width,
+            shell_stripped_first_row,
+        };
+        (rendered, layout)
+    }
+
+    fn push_bottom_footer(&self, lines: &mut Vec<Line<'static>>, now: Instant) {
         if self.composer.escape_pending() {
             let hint = if self.composer.is_empty() {
                 "esc again to rewind"
@@ -3811,7 +4132,7 @@ impl App {
                 &[Span::raw("  ")],
             ));
         }
-        if self.menu.is_none() && self.arg_menu.is_none() && self.mention.is_none() && self.help {
+        if self.help && self.popup_hints().is_none() {
             lines.extend(self.help_lines());
         }
         // An open menu takes the status line's row for its keys.
@@ -3830,18 +4151,38 @@ impl App {
                 true,
             ));
         }
+    }
+
+    fn bottom(
+        &mut self,
+        mut lines: Vec<Line<'static>>,
+        now: Instant,
+    ) -> (
+        Vec<Line<'static>>,
+        Option<(usize, usize)>,
+        Option<ComposerLayout>,
+    ) {
+        self.push_bottom_preface(&mut lines, now);
+        if let Some(cursor) = self.render_bottom_modal(&mut lines) {
+            return (lines, cursor, None);
+        }
+        let (rendered, mut layout) = self.render_composer_block();
+        let budget = (self.height * 2 / 3).max(8).min(self.height);
+        let footer = 3
+            + usize::from(self.has_activity_row())
+            + usize::from(self.stash.is_some())
+            + usize::from(self.notice.is_some())
+            + usize::from(self.retry_countdown.is_some())
+            + usize::from(self.composer.escape_pending());
+        let menu_height = budget.saturating_sub(layout.len + footer);
+        lines.extend(self.render_popup(menu_height));
+        lines.push(self.rule(rendered.above, "↑"));
+        layout.top = lines.len();
+        lines.extend(rendered.lines);
+        lines.push(self.rule(rendered.below, "↓"));
+        self.push_bottom_footer(&mut lines, now);
         let (row, column) = rendered.cursor;
-        (
-            lines,
-            Some((top + row, column)),
-            Some(ComposerLayout {
-                top,
-                len: rendered_len,
-                indent,
-                content_width,
-                shell_stripped_first_row,
-            }),
-        )
+        (lines, Some((layout.top + row, column)), Some(layout))
     }
 
     fn popup_hints(&self) -> Option<&'static [(&'static str, &'static str)]> {

@@ -63,46 +63,47 @@ impl Agent {
         self.running() || self.message.is_none() || source > self.message_source
     }
 
-    fn transition(
+    fn update_same_state_message(
+        &mut self,
+        message: Option<String>,
+        source: SummarySource,
+    ) -> bool {
+        if self.takes_message(&message, source) {
+            self.message = message;
+            self.message_source = source;
+            return true;
+        }
+        if message.is_some() && message == self.message && source > self.message_source {
+            self.message_source = source;
+        }
+        false
+    }
+
+    fn transition_to_running(&mut self) -> bool {
+        if self.state == SubagentState::Running {
+            return false;
+        }
+        let restarting = !self.running();
+        self.state = SubagentState::Running;
+        self.message = None;
+        self.message_source = SummarySource::None;
+        if restarting {
+            self.clear_turn_fallbacks();
+        }
+        true
+    }
+
+    fn transition_to_terminal(
         &mut self,
         state: SubagentState,
         message: Option<String>,
         source: SummarySource,
     ) -> bool {
-        if state == SubagentState::Running {
-            if self.state == SubagentState::Running {
-                return false;
-            }
-            let restarting = !self.running();
-            self.state = SubagentState::Running;
-            self.message = None;
-            self.message_source = SummarySource::None;
-            if restarting {
-                self.clear_turn_fallbacks();
-            }
-            return true;
-        }
-        if state == SubagentState::Waiting {
-            if self.state == SubagentState::Waiting {
-                return false;
-            }
-            self.state = SubagentState::Waiting;
-            return true;
-        }
         if !self.running() && self.state != state {
             return false;
         }
-        let new_message = self.takes_message(&message, source);
         if self.state == state {
-            if new_message {
-                self.message = message;
-                self.message_source = source;
-                return true;
-            }
-            if message.is_some() && message == self.message && source > self.message_source {
-                self.message_source = source;
-            }
-            return false;
+            return self.update_same_state_message(message, source);
         }
         self.state = state;
         if message.is_some() {
@@ -113,6 +114,27 @@ impl Agent {
             self.message_source = SummarySource::None;
         }
         true
+    }
+
+    fn transition(
+        &mut self,
+        state: SubagentState,
+        message: Option<String>,
+        source: SummarySource,
+    ) -> bool {
+        match state {
+            SubagentState::Running => self.transition_to_running(),
+            SubagentState::Waiting => {
+                if self.state == SubagentState::Waiting {
+                    return false;
+                }
+                self.state = SubagentState::Waiting;
+                true
+            }
+            SubagentState::Completed | SubagentState::Failed | SubagentState::Interrupted => {
+                self.transition_to_terminal(state, message, source)
+            }
+        }
     }
 
     fn settle_turn(
@@ -131,15 +153,7 @@ impl Agent {
             self.message = message;
             return true;
         }
-        if self.takes_message(&message, source) {
-            self.message = message;
-            self.message_source = source;
-            return true;
-        }
-        if message.is_some() && message == self.message && source > self.message_source {
-            self.message_source = source;
-        }
-        false
+        self.update_same_state_message(message, source)
     }
 }
 
@@ -521,6 +535,31 @@ impl Translator {
         true
     }
 
+    async fn start_sub_agent_activity(
+        &mut self,
+        sender: &str,
+        id: &str,
+        agent: &str,
+        path: &str,
+    ) -> bool {
+        if self.agents.contains_key(agent) {
+            return true;
+        }
+        let stub = ToolStub {
+            id: id.to_owned(),
+            name: "spawn_agent".into(),
+            arguments: json!({"agent": path}),
+        };
+        if !self
+            .complete_call_in(sender, stub, &format!("Started {path}"))
+            .await
+        {
+            return false;
+        }
+        let name = path.rsplit('/').next().filter(|name| !name.is_empty());
+        self.register_agent(sender, agent, id, name).await
+    }
+
     pub(super) async fn sub_agent_activity(&mut self, sender: &str, item: &Value) -> bool {
         let (Some(id), Some(agent)) = (item["id"].as_str(), item["agentThreadId"].as_str()) else {
             return true;
@@ -528,22 +567,7 @@ impl Translator {
         let path = item["agentPath"].as_str().unwrap_or_default();
         let kind = item["kind"].as_str().unwrap_or_default();
         if kind == "started" {
-            if self.agents.contains_key(agent) {
-                return true;
-            }
-            let stub = ToolStub {
-                id: id.to_owned(),
-                name: "spawn_agent".into(),
-                arguments: json!({"agent": path}),
-            };
-            if !self
-                .complete_call_in(sender, stub, &format!("Started {path}"))
-                .await
-            {
-                return false;
-            }
-            let name = path.rsplit('/').next().filter(|name| !name.is_empty());
-            return self.register_agent(sender, agent, id, name).await;
+            return self.start_sub_agent_activity(sender, id, agent, path).await;
         }
         let Some(existing) = self.agents.get(agent) else {
             return true;
@@ -605,6 +629,28 @@ impl Translator {
         self.apply_agents_states(thread, turn_id, item).await
     }
 
+    fn can_apply_agent_state(
+        &self,
+        agent_id: &str,
+        source_thread: &str,
+        turn_id: Option<&str>,
+        next: SubagentState,
+    ) -> bool {
+        let Some(agent) = self.agents.get(agent_id) else {
+            return false;
+        };
+        if source_thread == agent_id {
+            if !self.shared.matches_agent_turn(agent_id, turn_id) {
+                return false;
+            }
+        } else if source_thread != agent.parent_thread_id
+            || (agent.running() && agent.completed_turns > 0)
+        {
+            return false;
+        }
+        agent.running() || agent.state == next
+    }
+
     async fn apply_agents_states(
         &mut self,
         source_thread: &str,
@@ -620,21 +666,7 @@ impl Translator {
             let Some(next) = state["status"].as_str().and_then(state_of) else {
                 continue;
             };
-            let allowed = self.agents.get(agent_id).is_some_and(|agent| {
-                let valid_source =
-                    source_thread == agent.parent_thread_id || source_thread == agent_id;
-                if !valid_source {
-                    return false;
-                }
-                if source_thread == agent_id && !self.shared.matches_agent_turn(agent_id, turn_id) {
-                    return false;
-                }
-                if source_thread != agent_id && agent.running() && agent.completed_turns > 0 {
-                    return false;
-                }
-                agent.running() || agent.state == next
-            });
-            if !allowed {
+            if !self.can_apply_agent_state(agent_id, source_thread, turn_id, next) {
                 continue;
             }
             let message = non_empty_str(&state["message"]);

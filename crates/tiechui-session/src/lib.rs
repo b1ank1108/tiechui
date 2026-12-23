@@ -35,6 +35,15 @@ pub use storage::{
 /// Creates `dir` privately (`0700` on Unix) and atomically writes `bytes` to `dir/file_name`
 /// (`0600` on Unix), rejecting path separators or an existing symlink at the target.
 pub fn write_private_file(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    validate_private_file_name(file_name)?;
+    tiechui_config::private::create_dir_all(dir)?;
+    let target = dir.join(file_name);
+    reject_symlink_target(&target)?;
+    tiechui_config::private::write_atomic(&target, bytes)?;
+    Ok(target)
+}
+
+fn validate_private_file_name(file_name: &str) -> std::io::Result<()> {
     if file_name.is_empty()
         || file_name == "."
         || file_name == ".."
@@ -47,21 +56,19 @@ pub fn write_private_file(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io:
             format!("invalid private file name {file_name:?}"),
         ));
     }
-    tiechui_config::private::create_dir_all(dir)?;
-    let target = dir.join(file_name);
-    match std::fs::symlink_metadata(&target) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing to overwrite symlink {}", target.display()),
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    Ok(())
+}
+
+fn reject_symlink_target(target: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink {}", target.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
-    tiechui_config::private::write_atomic(&target, bytes)?;
-    Ok(target)
 }
 
 #[derive(Debug)]
@@ -474,26 +481,24 @@ impl SessionStore {
             self.header.inline_visuals,
             cancel,
         )?;
-        let result = (|| {
-            for entry in path {
-                check_cancel(&self.path, cancel)?;
-                let line = &self.lines[self.by_id[&entry.id]];
-                fork.write_entry(entry.clone(), line, cancel)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let path = fork.path.clone();
-            drop(fork);
-            std::fs::remove_file(&path).map_err(|cleanup| {
-                SessionError::new(
-                    &path,
-                    format!("{error}; failed to remove incomplete fork: {cleanup}"),
-                )
-            })?;
-            return Err(error);
+        if let Err(error) = self.copy_entries_into(&mut fork, &path, cancel) {
+            return Err(cleanup_incomplete_fork(fork, error));
         }
         Ok(fork)
+    }
+
+    fn copy_entries_into(
+        &self,
+        fork: &mut Self,
+        entries: &[&Entry],
+        cancel: &CancellationToken,
+    ) -> Result<(), SessionError> {
+        for entry in entries {
+            check_cancel(&self.path, cancel)?;
+            let line = &self.lines[self.by_id[&entry.id]];
+            fork.write_entry((*entry).clone(), line, cancel)?;
+        }
+        Ok(())
     }
 
     pub fn append(
@@ -546,45 +551,7 @@ impl SessionStore {
         {
             return Err("parent must name an earlier entry");
         }
-        if let EntryKind::Message {
-            message,
-            model: None,
-            ..
-        } = &entry.kind
-            && message.role == Role::Assistant
-        {
-            return Err("assistant message requires an originating model");
-        }
-        if let EntryKind::Unknown { kind, fields } = &entry.kind {
-            if matches!(
-                kind.as_str(),
-                "message"
-                    | "model_change"
-                    | "thinking_change"
-                    | "usage"
-                    | "compaction"
-                    | "label"
-                    | "custom"
-                    | "custom_message"
-            ) {
-                return Err("unknown entry must not use a known kind");
-            }
-            if fields
-                .keys()
-                .any(|key| matches!(key.as_str(), "id" | "parent_id" | "timestamp" | "kind"))
-            {
-                return Err("unknown fields must not replace entry metadata");
-            }
-        }
-        if let EntryKind::Compaction {
-            system_message: Some(message),
-            ..
-        } = &entry.kind
-            && message.role != Role::System
-        {
-            return Err("compaction checkpoint must be a system message");
-        }
-        Ok(())
+        validate_entry_kind(&entry.kind)
     }
 
     fn remember(&mut self, entry: Entry, line: Vec<u8>) {
@@ -592,6 +559,60 @@ impl SessionStore {
         self.by_id.insert(entry.id.clone(), self.entries.len());
         self.entries.push(entry);
         self.lines.push(line);
+    }
+}
+
+fn validate_entry_kind(kind: &EntryKind) -> Result<(), &'static str> {
+    if let EntryKind::Message {
+        message,
+        model: None,
+        ..
+    } = kind
+        && message.role == Role::Assistant
+    {
+        return Err("assistant message requires an originating model");
+    }
+    if let EntryKind::Unknown { kind, fields } = kind {
+        if matches!(
+            kind.as_str(),
+            "message"
+                | "model_change"
+                | "thinking_change"
+                | "usage"
+                | "compaction"
+                | "label"
+                | "custom"
+                | "custom_message"
+        ) {
+            return Err("unknown entry must not use a known kind");
+        }
+        if fields
+            .keys()
+            .any(|key| matches!(key.as_str(), "id" | "parent_id" | "timestamp" | "kind"))
+        {
+            return Err("unknown fields must not replace entry metadata");
+        }
+    }
+    if let EntryKind::Compaction {
+        system_message: Some(message),
+        ..
+    } = kind
+        && message.role != Role::System
+    {
+        return Err("compaction checkpoint must be a system message");
+    }
+    Ok(())
+}
+
+fn cleanup_incomplete_fork(fork: SessionStore, error: SessionError) -> SessionError {
+    let path = fork.path.clone();
+    drop(fork);
+    match std::fs::remove_file(&path) {
+        Ok(()) => error,
+        Err(cleanup) => SessionError::new(
+            &path,
+            format!("{error}; failed to remove incomplete fork: {cleanup}"),
+        ),
     }
 }
 

@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::pager::page_key;
 use crate::prompt::Input;
 use crate::sheet;
 use crate::status::compact_path;
@@ -257,53 +258,56 @@ impl Resume {
         std::mem::take(&mut self.reads)
     }
 
+    fn loaded_list(&mut self, all: bool, sessions: Result<Vec<Summary>, String>) {
+        self.loading[usize::from(all)] = false;
+        match sessions {
+            Ok(sessions) => {
+                self.lists[usize::from(all)] = Some(sessions);
+                if all == self.all {
+                    self.last_click = None;
+                    self.reconcile(true);
+                    self.follow();
+                }
+            }
+            Err(error) if all == self.all => {
+                self.error = Some(format!("Failed to load sessions: {}", single_line(&error)));
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn loaded_preview(&mut self, path: PathBuf, parts: Result<Vec<Part>, String>) {
+        // A preview dropped since it was asked for is not wanted any more.
+        let Some(preview) = self.previews.get_mut(&path) else {
+            return;
+        };
+        let waiting = self
+            .full
+            .as_mut()
+            .filter(|full| full.path == path && !full.ready);
+        match parts {
+            Ok(parts) => {
+                *preview = Preview::Ready(parts);
+                if let Some(full) = waiting {
+                    full.ready = true;
+                    self.scroll = 0;
+                }
+            }
+            Err(error) => {
+                let error = single_line(&error);
+                if waiting.is_some() {
+                    self.full = None;
+                    self.error = Some(format!("Failed to read conversation: {error}"));
+                }
+                *preview = Preview::Failed(error);
+            }
+        }
+    }
+
     pub fn loaded(&mut self, loaded: Loaded) {
         match loaded {
-            Loaded::List { all, sessions } => {
-                self.loading[usize::from(all)] = false;
-                match sessions {
-                    Ok(sessions) => {
-                        self.lists[usize::from(all)] = Some(sessions);
-                        if all == self.all {
-                            self.last_click = None;
-                            self.reconcile(true);
-                            self.follow();
-                        }
-                    }
-                    Err(error) if all == self.all => {
-                        self.error =
-                            Some(format!("Failed to load sessions: {}", single_line(&error)));
-                    }
-                    Err(_) => {}
-                }
-            }
-            Loaded::Preview { path, parts } => {
-                // A preview dropped since it was asked for is not wanted any more.
-                let Some(preview) = self.previews.get_mut(&path) else {
-                    return;
-                };
-                let waiting = self
-                    .full
-                    .as_mut()
-                    .filter(|full| full.path == path && !full.ready);
-                match parts {
-                    Ok(parts) => {
-                        *preview = Preview::Ready(parts);
-                        if let Some(full) = waiting {
-                            full.ready = true;
-                            self.scroll = 0;
-                        }
-                    }
-                    Err(error) => {
-                        let error = single_line(&error);
-                        if waiting.is_some() {
-                            self.full = None;
-                            self.error = Some(format!("Failed to read conversation: {error}"));
-                        }
-                        *preview = Preview::Failed(error);
-                    }
-                }
-            }
+            Loaded::List { all, sessions } => self.loaded_list(all, sessions),
+            Loaded::Preview { path, parts } => self.loaded_preview(path, parts),
         }
     }
 
@@ -410,6 +414,88 @@ impl Resume {
         }
     }
 
+    fn escape_key(&mut self) -> Outcome {
+        if self.full.take().is_some() {
+            self.lines = 0;
+            return Outcome::Open;
+        }
+        if self.query.text().is_empty() {
+            return Outcome::Cancel;
+        }
+        self.touched = true;
+        self.query.clear();
+        self.reconcile(true);
+        self.follow();
+        Outcome::Open
+    }
+
+    fn full_view_key(&mut self, key: KeyEvent) {
+        if !self.full.as_ref().is_some_and(|full| full.ready) {
+            return;
+        }
+        let page = self.height.max(1);
+        match page_key(key) {
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll += 1,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::PageDown => self.scroll += page,
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = self.lines,
+            _ => {}
+        }
+    }
+
+    fn open_full_view(&mut self) {
+        self.touched = true;
+        if let Some(session) = self.current() {
+            let full = Full {
+                path: session.path.clone(),
+                title: title(session),
+                id: session.id.clone(),
+                ready: matches!(self.previews.get(&session.path), Some(Preview::Ready(_))),
+            };
+            self.request(&full.path.clone());
+            self.full = Some(full);
+            self.scroll = 0;
+            self.lines = 0;
+            self.hits.clear();
+        }
+    }
+
+    fn list_nav_key(&mut self, key: KeyEvent) -> bool {
+        let step = self.height.max(1);
+        let last = self.filtered.len().saturating_sub(1);
+        match page_key(key) {
+            KeyCode::Up => self.select(self.selected.saturating_sub(1)),
+            KeyCode::Down => self.select(self.selected + 1),
+            KeyCode::PageUp => self.select(self.selected.saturating_sub(step)),
+            KeyCode::PageDown => self.select(self.selected + step),
+            KeyCode::Home => self.select(0),
+            KeyCode::End => self.select(last),
+            _ => return false,
+        }
+        true
+    }
+
+    fn list_key(&mut self, key: KeyEvent, control: bool) -> Outcome {
+        if !self.list_nav_key(key) {
+            match key.code {
+                KeyCode::Enter => return self.pick_current(),
+                KeyCode::Tab | KeyCode::BackTab => self.sort_focused = !self.sort_focused,
+                KeyCode::Left | KeyCode::Right => self.toggle_option(),
+                KeyCode::Char('t') if control => self.open_full_view(),
+                _ => {
+                    if self.query.key(&key) {
+                        self.reconcile(false);
+                    }
+                }
+            }
+        }
+        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+        self.follow();
+        Outcome::Open
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Outcome {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
@@ -419,75 +505,13 @@ impl Resume {
         self.pressed_hit = false;
         self.error = None;
         if key.code == KeyCode::Esc {
-            if self.full.take().is_none() {
-                if self.query.text().is_empty() {
-                    return Outcome::Cancel;
-                }
-                self.touched = true;
-                self.query.clear();
-                self.reconcile(true);
-                self.follow();
-            } else {
-                self.lines = 0;
-            }
+            return self.escape_key();
+        }
+        if self.full.is_some() {
+            self.full_view_key(key);
             return Outcome::Open;
         }
-        if let Some(full) = &self.full {
-            if full.ready {
-                let page = self.height.max(1);
-                match key.code {
-                    KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-                    KeyCode::Down => self.scroll += 1,
-                    KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
-                    KeyCode::Char('u') if control => self.scroll = self.scroll.saturating_sub(page),
-                    KeyCode::PageDown => self.scroll += page,
-                    KeyCode::Char('d') if control => self.scroll += page,
-                    KeyCode::Home => self.scroll = 0,
-                    KeyCode::End => self.scroll = self.lines,
-                    _ => {}
-                }
-            }
-            return Outcome::Open;
-        }
-        let step = self.height.max(1);
-        let last = self.filtered.len().saturating_sub(1);
-        match key.code {
-            KeyCode::Enter => return self.pick_current(),
-            KeyCode::Tab | KeyCode::BackTab => self.sort_focused = !self.sort_focused,
-            KeyCode::Left | KeyCode::Right => self.toggle_option(),
-            KeyCode::Char('t') if control => {
-                self.touched = true;
-                if let Some(session) = self.current() {
-                    let full = Full {
-                        path: session.path.clone(),
-                        title: title(session),
-                        id: session.id.clone(),
-                        ready: matches!(self.previews.get(&session.path), Some(Preview::Ready(_))),
-                    };
-                    self.request(&full.path.clone());
-                    self.full = Some(full);
-                    self.scroll = 0;
-                    self.lines = 0;
-                    self.hits.clear();
-                }
-            }
-            KeyCode::Up => self.select(self.selected.saturating_sub(1)),
-            KeyCode::Down => self.select(self.selected + 1),
-            KeyCode::PageUp => self.select(self.selected.saturating_sub(step)),
-            KeyCode::Char('u') if control => self.select(self.selected.saturating_sub(step)),
-            KeyCode::PageDown => self.select(self.selected + step),
-            KeyCode::Char('d') if control => self.select(self.selected + step),
-            KeyCode::Home => self.select(0),
-            KeyCode::End => self.select(last),
-            _ => {
-                if self.query.key(&key) {
-                    self.reconcile(false);
-                }
-            }
-        }
-        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
-        self.follow();
-        Outcome::Open
+        self.list_key(key, control)
     }
 
     fn pick_session(&mut self, index: usize) -> Outcome {
@@ -618,6 +642,38 @@ impl Resume {
         self.select(next);
     }
 
+    fn render_body(
+        &mut self,
+        height: usize,
+        width: usize,
+        list_row: usize,
+        body_end: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        match &self.full {
+            Some(full) if !full.ready => vec![wrap::fit(
+                vec![
+                    Span::raw("  "),
+                    Span::styled("Loading conversation…", theme.dim),
+                ],
+                width,
+                true,
+            )],
+            Some(full) => {
+                let lines = self.conversation(&full.path.clone(), width, theme);
+                self.lines = lines.len();
+                self.scroll = self.scroll.min(lines.len().saturating_sub(height));
+                lines.into_iter().skip(self.scroll).take(height).collect()
+            }
+            None if self.filtered.is_empty() => vec![wrap::fit(
+                vec![Span::raw("  "), Span::styled(self.empty_label(), theme.dim)],
+                width,
+                true,
+            )],
+            None => self.sessions(height, width, list_row, body_end, theme),
+        }
+    }
+
     /// Exactly `rows` lines, or fewer on the smallest terminals.
     pub fn render(&mut self, width: usize, rows: usize, theme: &Theme) -> Vec<Line<'static>> {
         self.hits.clear();
@@ -647,28 +703,7 @@ impl Resume {
         self.height = height;
         let list_row = 1 + body.len();
         let body_end = 1 + room;
-        let rest = match &self.full {
-            Some(full) if !full.ready => vec![wrap::fit(
-                vec![
-                    Span::raw("  "),
-                    Span::styled("Loading conversation…", theme.dim),
-                ],
-                width,
-                true,
-            )],
-            Some(full) => {
-                let lines = self.conversation(&full.path.clone(), width, theme);
-                self.lines = lines.len();
-                self.scroll = self.scroll.min(lines.len().saturating_sub(height));
-                lines.into_iter().skip(self.scroll).take(height).collect()
-            }
-            None if self.filtered.is_empty() => vec![wrap::fit(
-                vec![Span::raw("  "), Span::styled(self.empty_label(), theme.dim)],
-                width,
-                true,
-            )],
-            None => self.sessions(height, width, list_row, body_end, theme),
-        };
+        let rest = self.render_body(height, width, list_row, body_end, theme);
         body.extend(rest);
         body.resize(room, Line::default());
         let hints = self.hints(width, theme);
@@ -1224,34 +1259,7 @@ impl Resume {
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            let (marker, rows, user, quiet) = match part {
-                Part::User(text) => (
-                    Span::styled(
-                        "› ",
-                        Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
-                    ),
-                    plain_rows(text, inner),
-                    true,
-                    false,
-                ),
-                Part::Assistant(text) => (
-                    Span::styled("• ", theme.dim),
-                    markdown_rows(text, inner, theme),
-                    false,
-                    false,
-                ),
-                Part::Call { name, arguments } => (
-                    Span::styled("◦ ", theme.dim),
-                    vec![Line::from(tools::summary(&finished_tool_call(
-                        name, arguments,
-                    )))],
-                    false,
-                    true,
-                ),
-                Part::Output(text) | Part::Compaction(text) | Part::Notice(text) => {
-                    (Span::raw("  "), plain_rows(text, inner), false, true)
-                }
-            };
+            let (marker, rows, user, quiet) = conversation_part(part, inner, theme);
             for (index, line) in rows.into_iter().enumerate() {
                 let mut spans = vec![if index == 0 {
                     marker.clone()
@@ -1281,6 +1289,41 @@ impl Resume {
             ));
         }
         lines
+    }
+}
+
+fn conversation_part(
+    part: &Part,
+    inner: usize,
+    theme: &Theme,
+) -> (Span<'static>, Vec<Line<'static>>, bool, bool) {
+    match part {
+        Part::User(text) => (
+            Span::styled(
+                "› ",
+                Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
+            ),
+            plain_rows(text, inner),
+            true,
+            false,
+        ),
+        Part::Assistant(text) => (
+            Span::styled("• ", theme.dim),
+            markdown_rows(text, inner, theme),
+            false,
+            false,
+        ),
+        Part::Call { name, arguments } => (
+            Span::styled("◦ ", theme.dim),
+            vec![Line::from(tools::summary(&finished_tool_call(
+                name, arguments,
+            )))],
+            false,
+            true,
+        ),
+        Part::Output(text) | Part::Compaction(text) | Part::Notice(text) => {
+            (Span::raw("  "), plain_rows(text, inner), false, true)
+        }
     }
 }
 

@@ -393,40 +393,31 @@ impl Select {
         (lines, None)
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Outcome {
-        if self.confirming.is_some() {
-            return self.confirm_key(key);
+    fn adjust_thinking(&mut self, left: bool) {
+        if let Some(index) = self.adjustable()
+            && let Some(thinking) = &mut self.choices[index].thinking
+        {
+            thinking.index = if left {
+                thinking.index.saturating_sub(1)
+            } else {
+                (thinking.index + 1).min(thinking.levels.len() - 1)
+            };
         }
-        let filtered = self.filtered();
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    }
+
+    fn nav_key(&mut self, key: KeyEvent, control: bool) -> bool {
         match key.code {
-            KeyCode::Esc => return Outcome::Cancel,
-            KeyCode::Char('c') if control => return Outcome::Cancel,
-            KeyCode::Enter => {
-                return filtered
-                    .get(self.selected)
-                    .map_or(Outcome::Open, |index| self.choose_index(*index));
-            }
-            KeyCode::Char(c @ '1'..='9') if self.direct_pick() && !control => {
-                if let Some(index) = filtered.get(c as usize - '1' as usize) {
-                    return self.choose_index(*index);
-                }
-            }
-            KeyCode::Left | KeyCode::Right => {
-                if let Some(index) = self.adjustable()
-                    && let Some(thinking) = &mut self.choices[index].thinking
-                {
-                    thinking.index = if key.code == KeyCode::Left {
-                        thinking.index.saturating_sub(1)
-                    } else {
-                        (thinking.index + 1).min(thinking.levels.len() - 1)
-                    };
-                }
-            }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Char('p') if control => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected += 1,
             KeyCode::Char('n') if control => self.selected += 1,
+            _ => return false,
+        }
+        true
+    }
+
+    fn edit_search(&mut self, key: KeyEvent, control: bool) {
+        match key.code {
             KeyCode::Backspace => {
                 self.search.pop();
                 self.selected = 0;
@@ -437,8 +428,38 @@ impl Select {
             }
             _ => {}
         }
+    }
+
+    fn list_key(&mut self, key: KeyEvent, control: bool, filtered: &[usize]) -> Outcome {
+        match key.code {
+            KeyCode::Enter => {
+                return filtered
+                    .get(self.selected)
+                    .map_or(Outcome::Open, |index| self.choose_index(*index));
+            }
+            KeyCode::Char(c @ '1'..='9') if self.direct_pick() && !control => {
+                if let Some(index) = filtered.get(c as usize - '1' as usize) {
+                    return self.choose_index(*index);
+                }
+            }
+            KeyCode::Left | KeyCode::Right => self.adjust_thinking(key.code == KeyCode::Left),
+            _ if !self.nav_key(key, control) => self.edit_search(key, control),
+            _ => {}
+        }
         self.selected = self.selected.min(self.filtered().len().saturating_sub(1));
         Outcome::Open
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Outcome {
+        if self.confirming.is_some() {
+            return self.confirm_key(key);
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && control) {
+            return Outcome::Cancel;
+        }
+        let filtered = self.filtered();
+        self.list_key(key, control, &filtered)
     }
 
     fn row(&self, choice: &Choice, selected: bool, widths: &[usize], theme: &Theme) -> Row {
@@ -483,6 +504,53 @@ impl Select {
         row
     }
 
+    fn column_widths(&self, width: usize) -> Vec<usize> {
+        // The provider column goes when narrow unless labels repeat; empty columns take no room.
+        let columns = self
+            .choices
+            .iter()
+            .map(|c| c.columns.len())
+            .max()
+            .unwrap_or(0);
+        let labels: std::collections::HashSet<&str> =
+            self.choices.iter().map(|c| c.label.as_str()).collect();
+        let narrow = width < 64 && labels.len() == self.choices.len();
+        (0..columns)
+            .map(|column| {
+                if column == 0 && columns > 1 && narrow {
+                    return 0;
+                }
+                self.choices
+                    .iter()
+                    .filter_map(|c| c.columns.get(column))
+                    .map(|text| wrap::width(text))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    fn render_hints(
+        &self,
+        filtered_len: usize,
+        count: usize,
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let range = format!("1-{}", filtered_len.max(1));
+        let mut pairs = vec![("enter", "select")];
+        if self.adjustable().is_some() {
+            pairs.push(("←→", "thinking"));
+        }
+        if self.direct_pick() {
+            pairs.push((&range, "pick"));
+        }
+        pairs.extend([("a-z", "search"), ("esc", "cancel")]);
+        let position =
+            (filtered_len > count).then(|| format!("{} / {}", self.selected + 1, filtered_len));
+        sheet::hints(theme, &pairs, position.as_deref(), width)
+    }
+
     /// At most `height` rows; the cursor sits in the search field while it is shown.
     pub fn render(
         &self,
@@ -518,29 +586,7 @@ impl Select {
             .selected
             .saturating_sub(count / 2)
             .min(filtered.len().saturating_sub(count));
-        // The provider column goes when narrow unless labels repeat; empty columns take no room.
-        let columns = self
-            .choices
-            .iter()
-            .map(|c| c.columns.len())
-            .max()
-            .unwrap_or(0);
-        let labels: std::collections::HashSet<&str> =
-            self.choices.iter().map(|c| c.label.as_str()).collect();
-        let narrow = width < 64 && labels.len() == self.choices.len();
-        let widths: Vec<usize> = (0..columns)
-            .map(|column| {
-                if column == 0 && columns > 1 && narrow {
-                    return 0;
-                }
-                self.choices
-                    .iter()
-                    .filter_map(|c| c.columns.get(column))
-                    .map(|text| wrap::width(text))
-                    .max()
-                    .unwrap_or(0)
-            })
-            .collect();
+        let widths = self.column_widths(width);
         let shown: Vec<(usize, usize)> = filtered
             .iter()
             .copied()
@@ -572,17 +618,7 @@ impl Select {
                 Span::styled("No matches", theme.dim),
             ]));
         }
-        let range = format!("1-{}", filtered.len().max(1));
-        let mut pairs = vec![("enter", "select")];
-        if self.adjustable().is_some() {
-            pairs.push(("←→", "thinking"));
-        }
-        if self.direct_pick() {
-            pairs.push((&range, "pick"));
-        }
-        pairs.extend([("a-z", "search"), ("esc", "cancel")]);
-        let position =
-            (filtered.len() > count).then(|| format!("{} / {}", self.selected + 1, filtered.len()));
+        let hints = self.render_hints(filtered.len(), count, width, theme);
         let meta = if self.meta.is_empty() {
             Vec::new()
         } else {
@@ -592,7 +628,7 @@ impl Select {
             theme.accent,
             sheet::rule(theme.accent, &[sheet::title(self.title)], &meta, width),
             body,
-            sheet::hints(theme, &pairs, position.as_deref(), width),
+            hints,
             width,
         );
         lines.truncate(height.max(1));

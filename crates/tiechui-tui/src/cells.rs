@@ -64,29 +64,26 @@ impl Cell {
         self.render(width, theme, View::History, false)
     }
 
-    /// The form in app-drawn transcripts, where a click can expand a cell in place: foldable
-    /// cells end in a dim control row, the activity disclosure, whose index is returned.
-    pub fn folded(
+    fn fold_kind(&self, width: usize, theme: &Theme) -> Option<Fold> {
+        match self {
+            Cell::Tools(tools) => tools::fold(tools, width, theme),
+            Cell::Compaction { summary, .. } if !summary.trim().is_empty() => Some(Fold::Summary),
+            Cell::ThinkingSummary(_) => Some(Fold::Thinking),
+            _ => None,
+        }
+    }
+
+    fn render_folded_body(
         &self,
         width: usize,
         theme: &Theme,
         unfolded: bool,
         show_thinking: bool,
-    ) -> (Vec<Line<'static>>, Option<usize>) {
-        let fold = match self {
-            Cell::Tools(tools) => tools::fold(tools, width, theme),
-            Cell::Compaction { summary, .. } if !summary.trim().is_empty() => Some(Fold::Summary),
-            Cell::ThinkingSummary(_) => Some(Fold::Thinking),
-            _ => None,
-        };
-        let Some(fold) = fold else {
-            return (
-                self.render(width, theme, View::History, show_thinking),
-                None,
-            );
-        };
-        let mut lines = match self {
-            _ if unfolded => self.render(width, theme, View::Transcript, true),
+    ) -> Vec<Line<'static>> {
+        if unfolded {
+            return self.render(width, theme, View::Transcript, true);
+        }
+        match self {
             Cell::Compaction {
                 summary,
                 tokens_before,
@@ -101,22 +98,31 @@ impl Cell {
                 theme,
             ),
             _ => self.render(width, theme, View::History, show_thinking),
+        }
+    }
+
+    /// The form in app-drawn transcripts, where a click can expand a cell in place: foldable
+    /// cells end in a dim control row, the activity disclosure, whose index is returned.
+    pub fn folded(
+        &self,
+        width: usize,
+        theme: &Theme,
+        unfolded: bool,
+        show_thinking: bool,
+    ) -> (Vec<Line<'static>>, Option<usize>) {
+        let Some(fold) = self.fold_kind(width, theme) else {
+            return (
+                self.render(width, theme, View::History, show_thinking),
+                None,
+            );
         };
+        let mut lines = self.render_folded_body(width, theme, unfolded, show_thinking);
         if lines.is_empty() {
             return (lines, None);
         }
-        let label = match (fold, unfolded) {
-            (Fold::Lines, false) => {
-                let row = lines.len() - 1;
-                return (lines, Some(row));
-            }
-            (Fold::Lines, true) => "− Show less",
-            (Fold::Details, false) => "+ Show details",
-            (Fold::Details, true) => "− Hide details",
-            (Fold::Summary, false) => "+ Show summary",
-            (Fold::Summary, true) => "− Hide summary",
-            (Fold::Thinking, false) => "+ Show thinking",
-            (Fold::Thinking, true) => "− Hide thinking",
+        let Some(label) = fold_label(fold, unfolded) else {
+            let row = lines.len() - 1;
+            return (lines, Some(row));
         };
         lines.push(wrap::fit(
             vec![
@@ -130,79 +136,24 @@ impl Cell {
         (lines, Some(row))
     }
 
-    pub fn render(
-        &self,
-        width: usize,
-        theme: &Theme,
-        view: View,
-        show_thinking: bool,
-    ) -> Vec<Line<'static>> {
+    fn render_status(&self, width: usize, theme: &Theme, expanded: bool) -> Vec<Line<'static>> {
         match self {
-            Cell::Header(_) if matches!(view, View::Transcript) => Vec::new(),
-            Cell::Header(header) => crate::header::render(header, width, theme),
+            Cell::Header(header) => render_header(header, width, theme, expanded),
             Cell::Compaction {
                 summary,
                 tokens_before,
                 degraded,
-            } => {
-                let expanded = matches!(view, View::Transcript);
-                checkpoint(
-                    summary,
-                    *tokens_before,
-                    *degraded,
-                    expanded,
-                    !expanded,
-                    width,
-                    theme,
-                )
-            }
-            Cell::User(text) => user(text, width, theme),
-            Cell::Assistant(source) => assistant(source, width, theme),
-            Cell::ThinkingSummary(text) if matches!(view, View::Transcript) => {
-                thinking(text, width, theme)
-            }
-            Cell::ThinkingSummary(text) => {
-                let Some(title) = activity::heading(text) else {
-                    return Vec::new();
-                };
-                wrap(
-                    &[Span::styled(
-                        format!("Thought · {}", tools::plain(title)),
-                        theme.dim,
-                    )],
-                    width,
-                    &[Span::styled("• ", theme.dim)],
-                    &[Span::raw("  ")],
-                )
-            }
-            Cell::Thinking(text) => {
-                let full = matches!(view, View::Transcript);
-                let (content, visible) = activity::reasoning(text);
-                match (full, visible, show_thinking) {
-                    (true, ..) => thinking(text, width, theme),
-                    (false, true, _) | (false, false, true) => thinking(&content, width, theme),
-                    _ => Vec::new(),
-                }
-            }
-            Cell::Tools(tools) => tools::render(tools, width, theme, view),
-            Cell::Notifications(items) => items
-                .iter()
-                .map(|item| notification_line(item, width, theme))
-                .collect(),
+            } => checkpoint(
+                summary,
+                *tokens_before,
+                *degraded,
+                expanded,
+                !expanded,
+                width,
+                theme,
+            ),
             Cell::Separator => vec![Line::from(Span::styled("─".repeat(width), theme.dim))],
-            Cell::Worked(duration) => {
-                let label = format!(" Worked for {} ", activity::elapsed(*duration));
-                let rule = width.saturating_sub(wrap::width(&label));
-                let left = rule / 2;
-                vec![wrap::fit(
-                    vec![Span::styled(
-                        format!("{}{label}{}", "─".repeat(left), "─".repeat(rule - left)),
-                        theme.dim,
-                    )],
-                    width,
-                    false,
-                )]
-            }
+            Cell::Worked(duration) => render_worked(*duration, width, theme),
             Cell::Error(message) => error_banner(message, theme, width),
             Cell::Warning(message) => wrap(
                 &[Span::styled(message.clone(), theme.warning)],
@@ -211,41 +162,162 @@ impl Cell {
                 &[Span::raw("  ")],
             ),
             Cell::Interrupted => error_banner(INTERRUPTED, theme, width),
-            Cell::Info { title, text } if title == "/goal" => {
-                crate::goal::report(text, width, theme)
-            }
-            Cell::Info { title, text }
-                if title == "/rewind" && is_rewind_checkpoint(text.trim()) =>
-            {
-                let body = tools::plain(text);
-                checkpoint_line(
-                    vec![Span::styled(body.trim().to_owned(), theme.dim)],
-                    width,
-                    theme,
-                )
-            }
-            Cell::Info { title, text } => {
-                let mut lines = wrap(
-                    &[Span::styled(
-                        title.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )],
-                    width,
-                    &[Span::styled("• ", theme.dim)],
-                    &[Span::raw("  ")],
-                );
-                for row in tools::plain(text).lines() {
-                    lines.extend(wrap(
-                        &[Span::styled(row.to_owned(), theme.dim)],
-                        width,
-                        &[Span::raw("  ")],
-                        &[Span::raw("  ")],
-                    ));
-                }
-                lines
-            }
+            Cell::Info { title, text } => render_info(title, text, width, theme),
+            Cell::User(_)
+            | Cell::Assistant(_)
+            | Cell::ThinkingSummary(_)
+            | Cell::Thinking(_)
+            | Cell::Tools(_)
+            | Cell::Notifications(_) => Vec::new(),
         }
     }
+
+    pub fn render(
+        &self,
+        width: usize,
+        theme: &Theme,
+        view: View,
+        show_thinking: bool,
+    ) -> Vec<Line<'static>> {
+        let expanded = matches!(view, View::Transcript);
+        match self {
+            Cell::User(text) => user(text, width, theme),
+            Cell::Assistant(source) => assistant(source, width, theme),
+            Cell::ThinkingSummary(text) => render_thinking_summary(text, width, theme, expanded),
+            Cell::Thinking(text) => render_thinking(text, width, theme, expanded, show_thinking),
+            Cell::Tools(tools) => tools::render(tools, width, theme, view),
+            Cell::Notifications(items) => items
+                .iter()
+                .map(|item| notification_line(item, width, theme))
+                .collect(),
+            Cell::Header(_)
+            | Cell::Compaction { .. }
+            | Cell::Separator
+            | Cell::Worked(_)
+            | Cell::Error(_)
+            | Cell::Warning(_)
+            | Cell::Interrupted
+            | Cell::Info { .. } => self.render_status(width, theme, expanded),
+        }
+    }
+}
+
+fn render_header(
+    header: &crate::header::Header,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+) -> Vec<Line<'static>> {
+    if expanded {
+        Vec::new()
+    } else {
+        crate::header::render(header, width, theme)
+    }
+}
+
+fn fold_label(fold: Fold, unfolded: bool) -> Option<&'static str> {
+    match fold {
+        Fold::Lines => unfolded.then_some("− Show less"),
+        Fold::Details => Some(if unfolded {
+            "− Hide details"
+        } else {
+            "+ Show details"
+        }),
+        Fold::Summary => Some(if unfolded {
+            "− Hide summary"
+        } else {
+            "+ Show summary"
+        }),
+        Fold::Thinking => Some(if unfolded {
+            "− Hide thinking"
+        } else {
+            "+ Show thinking"
+        }),
+    }
+}
+
+fn render_thinking_summary(
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+) -> Vec<Line<'static>> {
+    if expanded {
+        return thinking(text, width, theme);
+    }
+    let Some(title) = activity::heading(text) else {
+        return Vec::new();
+    };
+    wrap(
+        &[Span::styled(
+            format!("Thought · {}", tools::plain(title)),
+            theme.dim,
+        )],
+        width,
+        &[Span::styled("• ", theme.dim)],
+        &[Span::raw("  ")],
+    )
+}
+
+fn render_thinking(
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    expanded: bool,
+    show_thinking: bool,
+) -> Vec<Line<'static>> {
+    let (content, visible) = activity::reasoning(text);
+    match (expanded, visible, show_thinking) {
+        (true, ..) => thinking(text, width, theme),
+        (false, true, _) | (false, false, true) => thinking(&content, width, theme),
+        _ => Vec::new(),
+    }
+}
+
+fn render_worked(duration: Duration, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let label = format!(" Worked for {} ", activity::elapsed(duration));
+    let rule = width.saturating_sub(wrap::width(&label));
+    let left = rule / 2;
+    vec![wrap::fit(
+        vec![Span::styled(
+            format!("{}{label}{}", "─".repeat(left), "─".repeat(rule - left)),
+            theme.dim,
+        )],
+        width,
+        false,
+    )]
+}
+
+fn render_info(title: &str, text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    if title == "/goal" {
+        return crate::goal::report(text, width, theme);
+    }
+    if title == "/rewind" && is_rewind_checkpoint(text.trim()) {
+        let body = tools::plain(text);
+        return checkpoint_line(
+            vec![Span::styled(body.trim().to_owned(), theme.dim)],
+            width,
+            theme,
+        );
+    }
+    let mut lines = wrap(
+        &[Span::styled(
+            title.to_owned(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )],
+        width,
+        &[Span::styled("• ", theme.dim)],
+        &[Span::raw("  ")],
+    );
+    for row in tools::plain(text).lines() {
+        lines.extend(wrap(
+            &[Span::styled(row.to_owned(), theme.dim)],
+            width,
+            &[Span::raw("  ")],
+            &[Span::raw("  ")],
+        ));
+    }
+    lines
 }
 
 /// The label and two columns on either side share one hover and click target.

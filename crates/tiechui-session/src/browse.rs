@@ -766,18 +766,22 @@ impl SummaryAccumulator {
             return Ok(());
         }
         let message = entry.message.ok_or("message entry missing message")?;
+        self.apply_message(entry.timestamp, &message);
+        Ok(())
+    }
+
+    fn apply_message(&mut self, timestamp: u64, message: &ScanMessage) {
         if !matches!(message.role, Role::User | Role::Assistant) {
-            return Ok(());
+            return;
         }
-        self.modified = self.modified.max(Some(entry.timestamp));
+        self.modified = self.modified.max(Some(timestamp));
         if message.texts.iter().all(String::is_empty) {
-            return Ok(());
+            return;
         }
         if message.role == Role::User && self.first_message.is_none() {
             self.first_message = first_message_from_parts(&message.texts);
         }
         self.append_text(&message.texts);
-        Ok(())
     }
 }
 
@@ -969,38 +973,44 @@ pub fn preview(path: &Path, cancel: &CancellationToken) -> Result<Vec<Part>, Ses
     let leaf = store.current_leaf().unwrap_or(&store.header().id);
     let mut parts = Vec::new();
     for entry in store.path_to_root(leaf)? {
-        match &entry.kind {
-            EntryKind::Message { message, .. } => {
-                let part = match message.role {
-                    Role::System => continue,
-                    Role::User => Part::User,
-                    Role::Assistant => Part::Assistant,
-                    Role::Tool => Part::Output,
-                };
-                let text = contents(&message.content);
-                if !text.is_empty() {
-                    parts.push(part(text));
-                }
-                parts.extend(message.content.iter().filter_map(|content| match content {
-                    Content::ToolCall(call) => Some(Part::Call {
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    }),
-                    _ => None,
-                }));
-            }
-            EntryKind::Compaction { summary, .. } if !summary.is_empty() => {
-                parts.push(Part::Compaction(summary.clone()));
-            }
-            EntryKind::CustomMessage {
-                hidden: false,
-                text,
-                ..
-            } if !text.is_empty() => parts.push(Part::Notice(text.clone())),
-            _ => {}
-        }
+        append_preview_entry(&mut parts, &entry.kind);
     }
     Ok(parts)
+}
+
+fn append_preview_entry(parts: &mut Vec<Part>, kind: &EntryKind) {
+    match kind {
+        EntryKind::Message { message, .. } => append_message_preview(parts, message),
+        EntryKind::Compaction { summary, .. } if !summary.is_empty() => {
+            parts.push(Part::Compaction(summary.clone()));
+        }
+        EntryKind::CustomMessage {
+            hidden: false,
+            text,
+            ..
+        } if !text.is_empty() => parts.push(Part::Notice(text.clone())),
+        _ => {}
+    }
+}
+
+fn append_message_preview(parts: &mut Vec<Part>, message: &tiechui_model::Message) {
+    let part = match message.role {
+        Role::System => return,
+        Role::User => Part::User,
+        Role::Assistant => Part::Assistant,
+        Role::Tool => Part::Output,
+    };
+    let text = contents(&message.content);
+    if !text.is_empty() {
+        parts.push(part(text));
+    }
+    parts.extend(message.content.iter().filter_map(|content| match content {
+        Content::ToolCall(call) => Some(Part::Call {
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        }),
+        _ => None,
+    }));
 }
 
 fn contents(parts: &[Content]) -> String {

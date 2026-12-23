@@ -326,53 +326,77 @@ pub fn status_with_env(root: &Path, env: &BTreeMap<String, String>) -> Result<Op
         changes: vec![],
         conflicts: vec![],
     };
-    let local = |path: &str| path.strip_prefix(&repo.prefix).unwrap_or(path).to_owned();
     for fields in status_records(&text) {
-        match fields[..] {
-            ["#", "branch.oid", oid] => status.head = (oid != "(initial)").then(|| oid.into()),
-            ["#", "branch.head", head] => {
-                status.branch = (head != "(detached)").then(|| head.into())
-            }
-            ["#", "branch.upstream", upstream] => status.upstream = Some(upstream.into()),
-            ["#", "branch.ab", ahead, behind] => {
-                status.ahead = count(ahead.trim_start_matches('+'));
-                status.behind = count(behind.trim_start_matches('-'));
-            }
-            ["?", path] => {
-                let path = local(path);
-                status.changes.push(GitChange {
-                    added: lines(root, &path),
-                    path,
-                    status: GitFileStatus::Untracked,
-                    staged: false,
-                    removed: 0,
-                });
-            }
-            ["u", .., path] => status.conflicts.push(local(path)),
-            ["1" | "2", xy, .., path] => {
-                let path = local(path);
-                let mut codes = xy.chars();
-                for (code, staged, stats) in [
-                    (codes.next(), true, &index),
-                    (codes.next(), false, &worktree),
-                ] {
-                    if let Some(kind) = code.and_then(file_status) {
-                        let (added, removed) = stats.get(&path).copied().unwrap_or_default();
-                        status.changes.push(GitChange {
-                            path: path.clone(),
-                            status: kind,
-                            staged,
-                            added,
-                            removed,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
+        apply_status_record(root, &repo.prefix, &index, &worktree, &mut status, &fields);
     }
     status.changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Some(status))
+}
+
+fn apply_status_record(
+    root: &Path,
+    prefix: &str,
+    index: &HashMap<String, (u32, u32)>,
+    worktree: &HashMap<String, (u32, u32)>,
+    status: &mut GitStatus,
+    fields: &[&str],
+) {
+    let local = |path: &str| path.strip_prefix(prefix).unwrap_or(path).to_owned();
+    match fields {
+        ["#", ..] => apply_branch_header(status, fields),
+        ["?", path] => {
+            let path = local(path);
+            status.changes.push(GitChange {
+                added: lines(root, &path),
+                path,
+                status: GitFileStatus::Untracked,
+                staged: false,
+                removed: 0,
+            });
+        }
+        ["u", .., path] => status.conflicts.push(local(path)),
+        ["1" | "2", xy, .., path] => {
+            push_tracked_changes(status, &local(path), xy, index, worktree);
+        }
+        _ => {}
+    }
+}
+
+fn apply_branch_header(status: &mut GitStatus, fields: &[&str]) {
+    match fields {
+        ["#", "branch.oid", oid] => status.head = (oid != &"(initial)").then(|| (*oid).into()),
+        ["#", "branch.head", head] => {
+            status.branch = (head != &"(detached)").then(|| (*head).into())
+        }
+        ["#", "branch.upstream", upstream] => status.upstream = Some((*upstream).into()),
+        ["#", "branch.ab", ahead, behind] => {
+            status.ahead = count(ahead.trim_start_matches('+'));
+            status.behind = count(behind.trim_start_matches('-'));
+        }
+        _ => {}
+    }
+}
+
+fn push_tracked_changes(
+    status: &mut GitStatus,
+    path: &str,
+    xy: &str,
+    index: &HashMap<String, (u32, u32)>,
+    worktree: &HashMap<String, (u32, u32)>,
+) {
+    let mut codes = xy.chars();
+    for (code, staged, stats) in [(codes.next(), true, index), (codes.next(), false, worktree)] {
+        if let Some(kind) = code.and_then(file_status) {
+            let (added, removed) = stats.get(path).copied().unwrap_or_default();
+            status.changes.push(GitChange {
+                path: path.to_owned(),
+                status: kind,
+                staged,
+                added,
+                removed,
+            });
+        }
+    }
 }
 
 /// Files from `--name-status -z` with counts from `--numstat -z`.
@@ -636,39 +660,52 @@ fn check_checkout_status(root: &Path, create: bool, env: &BTreeMap<String, Strin
     let mut first = None;
     let mut count = 0;
     for fields in status_records(&text) {
-        match fields[..] {
-            ["#", "branch.head", "(detached)"] if !create => {
-                let unreferenced = git(
-                    root,
-                    &[
-                        "rev-list",
-                        "-n1",
-                        "HEAD",
-                        "--not",
-                        "--branches",
-                        "--remotes",
-                        "--tags",
-                    ],
-                    env,
-                )?;
-                if !unreferenced.is_empty() {
-                    return fail("分离 HEAD 上有不属于任何分支或标签的提交，无法切换分支");
-                }
-            }
-            ["#", "branch.oid", "(initial)"] if !create => {
-                return fail("仓库还没有提交，无法切换分支");
-            }
-            ["1" | "2" | "u", .., path] => {
-                first.get_or_insert(path);
-                count += 1;
-            }
-            _ => {}
-        }
+        inspect_checkout_record(root, create, env, &fields, &mut first, &mut count)?;
     }
     if let Some(path) = first {
         return fail(format!(
             "{count} 个文件有未提交改动，第一个是 {path}，无法切换分支"
         ));
+    }
+    Ok(())
+}
+
+fn inspect_checkout_record<'a>(
+    root: &Path,
+    create: bool,
+    env: &BTreeMap<String, String>,
+    fields: &[&'a str],
+    first: &mut Option<&'a str>,
+    count: &mut usize,
+) -> Result<()> {
+    match fields {
+        ["#", "branch.head", "(detached)"] if !create => check_detached_head_commits(root, env),
+        ["#", "branch.oid", "(initial)"] if !create => fail("仓库还没有提交，无法切换分支"),
+        ["1" | "2" | "u", .., path] => {
+            first.get_or_insert(path);
+            *count += 1;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_detached_head_commits(root: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+    let unreferenced = git(
+        root,
+        &[
+            "rev-list",
+            "-n1",
+            "HEAD",
+            "--not",
+            "--branches",
+            "--remotes",
+            "--tags",
+        ],
+        env,
+    )?;
+    if !unreferenced.is_empty() {
+        return fail("分离 HEAD 上有不属于任何分支或标签的提交，无法切换分支");
     }
     Ok(())
 }
@@ -723,99 +760,108 @@ pub fn run_with_checkout_check(
 }
 
 fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String> {
-    let mut out = String::new();
-    let mut step = |command: Command| -> Result<()> {
-        let (stdout, stderr) = output(command)?;
-        for text in [stdout, stderr] {
-            out.push_str(&text);
-        }
-        Ok(())
-    };
-    let git = |args: &[&str]| command("git", root, args, env);
-    let operation = || -> Result<GitOperation> {
-        repo(root, env)?
-            .and_then(|repo| repo.operation())
-            .ok_or_else(|| Error("No merge, rebase, cherry-pick, or revert is in progress".into()))
-    };
+    let git = |args: &[&str]| run_step(command("git", root, args, env));
     match op {
-        GitOp::Stage { paths } => {
-            git_with(root, &["add", "-A"], paths, env)?;
-        }
-        GitOp::Unstage { paths } => {
-            if git(&["rev-parse", "--verify", "-q", "HEAD"])
-                .output()?
-                .status
-                .success()
-            {
-                git_with(root, &["restore", "--staged"], paths, env)?;
-            } else {
-                git_with(root, &["rm", "--cached", "-r", "-q"], paths, env)?;
-            }
-        }
-        GitOp::Discard { paths } => {
-            // Unstaged, new files are untracked: delete those, then restore the rest.
-            if git(&["rev-parse", "--verify", "-q", "HEAD"])
-                .output()?
-                .status
-                .success()
-            {
-                git_with(root, &["reset", "-q"], paths, env)?;
-            }
-            git_with(root, &["clean", "-f", "-q"], paths, env)?;
-            let tracked: Vec<String> = git_with(root, &["ls-files", "-z"], paths, env)?
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if !tracked.is_empty() {
-                git_with(root, &["checkout", "-q"], &tracked, env)?;
-            }
-        }
-        GitOp::Commit { message } => step(git(&["commit", "-q", "-m", message]))?,
-        GitOp::Fetch => step(git(&["fetch"]))?,
-        GitOp::Pull { ff_only } => step(git(&[
-            "pull",
-            if *ff_only { "--ff-only" } else { "--no-rebase" },
-        ]))?,
-        GitOp::Push { force: true } => step(git(&["push", "--force-with-lease"]))?,
-        GitOp::Push { force: false } => step(git(&["push"]))?,
-        GitOp::Publish => step(git(&["push", "-u", "origin", "HEAD"]))?,
-        GitOp::Sync => {
-            step(git(&["pull", "--no-rebase"]))?;
-            step(git(&["push"]))?;
-        }
-        GitOp::Rebase { onto } => step(git(&["rebase", onto]))?,
-        GitOp::Abort => match operation()? {
-            GitOperation::Merge => step(git(&["merge", "--abort"]))?,
-            GitOperation::Rebase => step(git(&["rebase", "--abort"]))?,
-            GitOperation::CherryPick => step(git(&["cherry-pick", "--abort"]))?,
-            GitOperation::Revert => step(git(&["revert", "--abort"]))?,
-        },
-        GitOp::Continue => match operation()? {
-            GitOperation::Merge => step(git(&["commit", "--no-edit"]))?,
-            GitOperation::Rebase => step(git(&["rebase", "--continue"]))?,
-            GitOperation::CherryPick => step(git(&["cherry-pick", "--continue"]))?,
-            GitOperation::Revert => step(git(&["revert", "--continue"]))?,
-        },
+        GitOp::Stage { paths } => git_with(root, &["add", "-A"], paths, env).map(|_| String::new()),
+        GitOp::Unstage { paths } => unstage_paths(root, paths, env),
+        GitOp::Discard { paths } => discard_paths(root, paths, env),
+        GitOp::Commit { message } => git(&["commit", "-q", "-m", message]),
+        GitOp::Fetch => git(&["fetch"]),
+        GitOp::Pull { ff_only: true } => git(&["pull", "--ff-only"]),
+        GitOp::Pull { ff_only: false } => git(&["pull", "--no-rebase"]),
+        GitOp::Push { force: true } => git(&["push", "--force-with-lease"]),
+        GitOp::Push { force: false } => git(&["push"]),
+        GitOp::Publish => git(&["push", "-u", "origin", "HEAD"]),
+        GitOp::Sync => run_sync(root, env),
+        GitOp::Rebase { onto } => git(&["rebase", onto]),
+        GitOp::Abort => git(abort_args(active_operation(root, env)?)),
+        GitOp::Continue => git(continue_args(active_operation(root, env)?)),
         GitOp::Checkout { branch, create } => {
-            step(checkout_branch_command(root, branch, *create, env)?)?;
+            run_step(checkout_branch_command(root, branch, *create, env)?)
         }
-        GitOp::CheckoutCommit { hash } => step(git(&["switch", "--detach", commit_hash(hash)?]))?,
+        GitOp::CheckoutCommit { hash } => git(&["switch", "--detach", commit_hash(hash)?]),
         GitOp::CreateBranch { name, hash } => {
             check_new_branch(root, name, env)?;
-            step(git(&[
-                "branch",
-                "--no-track",
-                "--",
-                name,
-                commit_hash(hash)?,
-            ]))?;
+            git(&["branch", "--no-track", "--", name, commit_hash(hash)?])
         }
-        GitOp::CherryPick { hash } => return apply_commit(root, "cherry-pick", hash, env),
-        GitOp::Revert { hash } => return apply_commit(root, "revert", hash, env),
-        GitOp::CreatePr => step(command("gh", root, &["pr", "create", "--fill"], env))?,
+        GitOp::CherryPick { hash } => apply_commit(root, "cherry-pick", hash, env),
+        GitOp::Revert { hash } => apply_commit(root, "revert", hash, env),
+        GitOp::CreatePr => run_step(command("gh", root, &["pr", "create", "--fill"], env)),
     }
+}
+
+fn run_command_output(cmd: Command) -> Result<String> {
+    let (stdout, stderr) = output(cmd)?;
+    Ok(format!("{stdout}{stderr}"))
+}
+
+fn run_step(cmd: Command) -> Result<String> {
+    Ok(run_command_output(cmd)?.trim().to_owned())
+}
+
+fn has_head(root: &Path, env: &BTreeMap<String, String>) -> Result<bool> {
+    Ok(
+        command("git", root, &["rev-parse", "--verify", "-q", "HEAD"], env)
+            .output()?
+            .status
+            .success(),
+    )
+}
+
+fn unstage_paths(root: &Path, paths: &[String], env: &BTreeMap<String, String>) -> Result<String> {
+    if has_head(root, env)? {
+        git_with(root, &["restore", "--staged"], paths, env)?;
+    } else {
+        git_with(root, &["rm", "--cached", "-r", "-q"], paths, env)?;
+    }
+    Ok(String::new())
+}
+
+fn discard_paths(root: &Path, paths: &[String], env: &BTreeMap<String, String>) -> Result<String> {
+    // Unstaged, new files are untracked: delete those, then restore the rest.
+    if has_head(root, env)? {
+        git_with(root, &["reset", "-q"], paths, env)?;
+    }
+    git_with(root, &["clean", "-f", "-q"], paths, env)?;
+    let tracked: Vec<String> = git_with(root, &["ls-files", "-z"], paths, env)?
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !tracked.is_empty() {
+        git_with(root, &["checkout", "-q"], &tracked, env)?;
+    }
+    Ok(String::new())
+}
+
+fn run_sync(root: &Path, env: &BTreeMap<String, String>) -> Result<String> {
+    let mut out = run_command_output(command("git", root, &["pull", "--no-rebase"], env))?;
+    out.push_str(&run_command_output(command("git", root, &["push"], env))?);
     Ok(out.trim().to_owned())
+}
+
+fn active_operation(root: &Path, env: &BTreeMap<String, String>) -> Result<GitOperation> {
+    repo(root, env)?
+        .and_then(|repo| repo.operation())
+        .ok_or_else(|| Error("No merge, rebase, cherry-pick, or revert is in progress".into()))
+}
+
+fn abort_args(operation: GitOperation) -> &'static [&'static str] {
+    match operation {
+        GitOperation::Merge => &["merge", "--abort"],
+        GitOperation::Rebase => &["rebase", "--abort"],
+        GitOperation::CherryPick => &["cherry-pick", "--abort"],
+        GitOperation::Revert => &["revert", "--abort"],
+    }
+}
+
+fn continue_args(operation: GitOperation) -> &'static [&'static str] {
+    match operation {
+        GitOperation::Merge => &["commit", "--no-edit"],
+        GitOperation::Rebase => &["rebase", "--continue"],
+        GitOperation::CherryPick => &["cherry-pick", "--continue"],
+        GitOperation::Revert => &["revert", "--continue"],
+    }
 }
 
 fn checkout_branch_command(

@@ -535,12 +535,7 @@ mod platform {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(err) => return Err(err),
             };
-            if stat.kind != EntryKind::File
-                || !stat.owned_by_current_user
-                || stat.link_count != 1
-                || stat.identity != expected_identity
-                || expected_modified.is_some_and(|exp| stat.modified != Some(exp))
-            {
+            if !matches_verified_file(&stat, expected_identity, expected_modified) {
                 return Ok(false);
             }
             match check_posix(unsafe { libc::unlinkat(self.fd(), c_name.as_ptr(), 0) }) {
@@ -714,6 +709,18 @@ mod platform {
             )));
         }
         Ok(())
+    }
+
+    fn matches_verified_file(
+        stat: &EntryStat,
+        expected_identity: FileIdentity,
+        expected_modified: Option<SystemTime>,
+    ) -> bool {
+        stat.kind == EntryKind::File
+            && stat.owned_by_current_user
+            && stat.link_count == 1
+            && stat.identity == expected_identity
+            && expected_modified.is_none_or(|exp| stat.modified == Some(exp))
     }
 
     fn verify_owner(meta: &fs::Metadata, label: &str) -> io::Result<()> {

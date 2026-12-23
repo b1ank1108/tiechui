@@ -352,6 +352,89 @@ async fn execute_unavailable_stub(
     run_after_interceptors(registry, true, call, output, ctx).await
 }
 
+fn resolve_tool(
+    registry: &Registry,
+    stubs: Option<&StubResolver>,
+    tool_override: Option<Arc<dyn Tool>>,
+    name: &str,
+) -> ResolvedTool {
+    if let Some(tool) = tool_override {
+        return ResolvedTool::Live(tool);
+    }
+    let live = registry.tools().get(name);
+    match stubs {
+        Some(resolver) => resolver.resolve(name, live),
+        None => match live {
+            Some(tool) => ResolvedTool::Live(tool),
+            None => ResolvedTool::Missing,
+        },
+    }
+}
+
+async fn run_before_interceptors(
+    registry: &Registry,
+    delegated: bool,
+    resolved_tool: Option<&Arc<dyn Tool>>,
+    call: &mut ToolCall,
+    ctx: &ToolContext,
+) -> Option<ToolOutput> {
+    for registration in registry.interceptors() {
+        if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
+            continue;
+        }
+        match bounded(registration, ctx, |ctx| {
+            registration.interceptor.before(call, ctx)
+        })
+        .await
+        .into_result()
+        {
+            Ok(BeforeToolCall::Allow) => {}
+            Ok(BeforeToolCall::Deny(message)) => return Some(error_output(message)),
+            Ok(BeforeToolCall::Rewrite(arguments)) => {
+                call.arguments = arguments;
+                let validation = match resolved_tool {
+                    Some(tool) => validation::validate_tool(tool.as_ref(), call),
+                    None => Err(format!("Tool {} not found", call.name)),
+                };
+                match validation {
+                    Ok(arguments) => call.arguments = arguments,
+                    Err(error) => return Some(error_output(error)),
+                }
+            }
+            Err(error) => {
+                return Some(error_output(format!("Tool interceptor failed: {error}")));
+            }
+        }
+    }
+    None
+}
+
+async fn dispatch_resolved_tool(
+    scheduler: &ToolScheduler,
+    resolved_tool: Option<&Arc<dyn Tool>>,
+    call: &mut ToolCall,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    let Some(tool) = resolved_tool else {
+        return error_output(format!("Tool {} not found", call.name));
+    };
+    let arguments = match validation::validate_tool(tool.as_ref(), call) {
+        Ok(arguments) => arguments,
+        Err(error) => return error_output(error),
+    };
+    call.arguments = arguments;
+    if let Err(error) = tool.verify_dispatch() {
+        return error_output(error.to_string());
+    }
+    match scheduler
+        .run_resolved(Arc::clone(tool), call.clone(), ctx.clone())
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => error_output(error.to_string()),
+    }
+}
+
 async fn execute_inner(
     registry: &Registry,
     scheduler: &ToolScheduler,
@@ -360,19 +443,7 @@ async fn execute_inner(
     mut call: ToolCall,
     mut ctx: ToolContext,
 ) -> ToolOutput {
-    let resolved = if let Some(tool) = tool_override {
-        ResolvedTool::Live(tool)
-    } else {
-        let live = registry.tools().get(&call.name);
-        match stubs {
-            Some(resolver) => resolver.resolve(&call.name, live),
-            None => match live {
-                Some(tool) => ResolvedTool::Live(tool),
-                None => ResolvedTool::Missing,
-            },
-        }
-    };
-    let resolved_tool = match resolved {
+    let resolved_tool = match resolve_tool(registry, stubs, tool_override, &call.name) {
         ResolvedTool::Stub(stub) => {
             return execute_unavailable_stub(registry, stub, &call, &ctx).await;
         }
@@ -395,54 +466,12 @@ async fn execute_inner(
     let delegated = resolved_tool
         .as_ref()
         .is_some_and(|tool| tool.concurrency(&call.arguments) == Concurrency::Delegated);
-    for registration in registry.interceptors() {
-        if delegated && registration.interceptor.stage() == InterceptorStage::Policy {
-            continue;
-        }
-        match bounded(registration, &ctx, |ctx| {
-            registration.interceptor.before(&call, ctx)
-        })
-        .await
-        .into_result()
-        {
-            Ok(BeforeToolCall::Allow) => {}
-            Ok(BeforeToolCall::Deny(message)) => return error_output(message),
-            Ok(BeforeToolCall::Rewrite(arguments)) => {
-                call.arguments = arguments;
-                let validation = match &resolved_tool {
-                    Some(tool) => validation::validate_tool(tool.as_ref(), &call),
-                    None => Err(format!("Tool {} not found", call.name)),
-                };
-                match validation {
-                    Ok(arguments) => call.arguments = arguments,
-                    Err(error) => return error_output(error),
-                }
-            }
-            Err(error) => {
-                return error_output(format!("Tool interceptor failed: {error}"));
-            }
-        }
+    if let Some(denied) =
+        run_before_interceptors(registry, delegated, resolved_tool.as_ref(), &mut call, &ctx).await
+    {
+        return denied;
     }
-    let output = match &resolved_tool {
-        None => error_output(format!("Tool {} not found", call.name)),
-        Some(tool) => match validation::validate_tool(tool.as_ref(), &call) {
-            Err(error) => error_output(error),
-            Ok(arguments) => {
-                call.arguments = arguments;
-                if let Err(error) = tool.verify_dispatch() {
-                    error_output(error.to_string())
-                } else {
-                    match scheduler
-                        .run_resolved(Arc::clone(tool), call.clone(), ctx.clone())
-                        .await
-                    {
-                        Ok(output) => output,
-                        Err(error) => error_output(error.to_string()),
-                    }
-                }
-            }
-        },
-    };
+    let output = dispatch_resolved_tool(scheduler, resolved_tool.as_ref(), &mut call, &ctx).await;
     run_after_interceptors(registry, delegated, &call, output, &ctx).await
 }
 

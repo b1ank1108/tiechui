@@ -68,12 +68,22 @@ impl InputQueue {
         Ok(queue)
     }
 
-    fn replay(&mut self, data: &Value) -> Result<(), String> {
-        let owner = data["session_id"].as_str().ok_or("missing session id")?;
-        if owner != self.session_id {
-            return Ok(());
+    fn replay_dispatch(
+        &mut self,
+        message_ids: Vec<MessageId>,
+        delivery: InputDelivery,
+    ) -> Result<(), String> {
+        for id in message_ids {
+            let index = self.index(&id).ok_or("unknown dispatched message")?;
+            let entry = &mut self.entries[index];
+            entry.delivery = delivery;
+            entry.dispatch = Dispatch::InFlight;
         }
-        match Update::deserialize(&data["update"]).map_err(|e| e.to_string())? {
+        Ok(())
+    }
+
+    fn apply_update(&mut self, update: Update<'_>) -> Result<(), String> {
+        match update {
             Update::Enqueue { input, delivery } => self.insert(input.into_owned(), delivery),
             Update::Operation { op } => {
                 if !matches!(self.apply(&op, None), Some(Ok(QueueChange::Updated))) {
@@ -87,14 +97,7 @@ impl InputQueue {
             Update::Dispatch {
                 message_ids,
                 delivery,
-            } => {
-                for id in message_ids {
-                    let index = self.index(&id).ok_or("unknown dispatched message")?;
-                    let entry = &mut self.entries[index];
-                    entry.delivery = delivery;
-                    entry.dispatch = Dispatch::InFlight;
-                }
-            }
+            } => return self.replay_dispatch(message_ids, delivery),
             Update::Release {
                 message_ids,
                 failure,
@@ -104,6 +107,15 @@ impl InputQueue {
             Update::DeferSteering => self.defer_steering(),
         }
         Ok(())
+    }
+
+    fn replay(&mut self, data: &Value) -> Result<(), String> {
+        let owner = data["session_id"].as_str().ok_or("missing session id")?;
+        if owner != self.session_id {
+            return Ok(());
+        }
+        let update = Update::deserialize(&data["update"]).map_err(|e| e.to_string())?;
+        self.apply_update(update)
     }
 
     fn entry(&self, update: Update<'_>) -> EntryKind {

@@ -26,23 +26,11 @@ pub fn search_with_home(
     search_with_home_cancellable(home, root, params, None)
 }
 
-pub fn search_with_home_cancellable(
-    home: Option<&Path>,
-    root: &Path,
-    params: &SearchParams,
-    cancel: Option<&AtomicBool>,
-) -> Result<SearchResult> {
-    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    if cancelled() {
-        return fail("request cancelled");
-    }
-    if params.query.is_empty() {
-        return Ok(SearchResult {
-            groups: vec![],
-            total: 0,
-            truncated: false,
-        });
-    }
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn build_search_matcher(params: &SearchParams) -> Result<Regex> {
     let pattern = if params.regex {
         params.query.clone()
     } else {
@@ -53,12 +41,16 @@ pub fn search_with_home_cancellable(
     } else {
         pattern
     };
-    let Ok(matcher) = RegexBuilder::new(&pattern)
+    RegexBuilder::new(&pattern)
         .case_insensitive(!params.case_sensitive)
         .build()
-    else {
-        return fail("Invalid regular expression");
-    };
+        .map_err(|_| crate::Error("Invalid regular expression".into()))
+}
+
+fn build_search_overrides(
+    root: &Path,
+    params: &SearchParams,
+) -> Result<ignore::overrides::Override> {
     let mut overrides = OverrideBuilder::new(root);
     for (globs, prefix) in [(&params.include, ""), (&params.exclude, "!")] {
         for glob in globs
@@ -77,7 +69,75 @@ pub fn search_with_home_cancellable(
             overrides.add(&format!("{prefix}{deep}/**"))?;
         }
     }
-    let overrides = overrides.build()?;
+    Ok(overrides.build()?)
+}
+
+fn is_searchable_file(entry: &ignore::DirEntry) -> bool {
+    entry.file_type().is_some_and(|kind| kind.is_file())
+        && entry.metadata().is_ok_and(|meta| meta.len() <= MAX_FILE)
+}
+
+fn search_walk_entry(
+    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
+    root: &Path,
+    matcher: &Regex,
+    total: &AtomicU32,
+    truncated: &AtomicBool,
+    groups: &Mutex<Vec<SearchGroup>>,
+    cancel: Option<&AtomicBool>,
+) -> WalkState {
+    if is_cancelled(cancel) || truncated.load(Ordering::Relaxed) {
+        return WalkState::Quit;
+    }
+    let Ok(entry) = entry else {
+        return WalkState::Continue;
+    };
+    if !is_searchable_file(&entry) {
+        return WalkState::Continue;
+    }
+    if is_cancelled(cancel) {
+        return WalkState::Quit;
+    }
+    let file_hits = std::fs::read(entry.path())
+        .ok()
+        .and_then(fs::text)
+        .map(|text| hits(matcher, &text, total, truncated, cancel))
+        .unwrap_or_default();
+    if is_cancelled(cancel) {
+        return WalkState::Quit;
+    }
+    if file_hits.is_empty() {
+        return WalkState::Continue;
+    }
+    if let Ok(path) = entry.path().strip_prefix(root) {
+        lock(groups).push(SearchGroup {
+            path: path
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/"),
+            hits: file_hits,
+        });
+    }
+    WalkState::Continue
+}
+
+pub fn search_with_home_cancellable(
+    home: Option<&Path>,
+    root: &Path,
+    params: &SearchParams,
+    cancel: Option<&AtomicBool>,
+) -> Result<SearchResult> {
+    if is_cancelled(cancel) {
+        return fail("request cancelled");
+    }
+    if params.query.is_empty() {
+        return Ok(SearchResult {
+            groups: vec![],
+            total: 0,
+            truncated: false,
+        });
+    }
+    let matcher = build_search_matcher(params)?;
+    let overrides = build_search_overrides(root, params)?;
     let excluded_wt = fs::excluded_managed_worktrees(home, root);
     let groups = Mutex::new(Vec::new());
     let total = AtomicU32::new(0);
@@ -87,43 +147,10 @@ pub fn search_with_home_cancellable(
         .build_parallel()
         .run(|| {
             Box::new(|entry| {
-                if cancelled() || truncated.load(Ordering::Relaxed) {
-                    return WalkState::Quit;
-                }
-                let Ok(entry) = entry else {
-                    return WalkState::Continue;
-                };
-                if !entry.file_type().is_some_and(|kind| kind.is_file())
-                    || entry.metadata().map_or(true, |m| m.len() > MAX_FILE)
-                {
-                    return WalkState::Continue;
-                }
-                if cancelled() {
-                    return WalkState::Quit;
-                }
-                let hits = std::fs::read(entry.path())
-                    .ok()
-                    .and_then(fs::text)
-                    .map(|text| hits(&matcher, &text, &total, &truncated, cancel))
-                    .unwrap_or_default();
-                if cancelled() {
-                    return WalkState::Quit;
-                }
-                if hits.is_empty() {
-                    return WalkState::Continue;
-                }
-                if let Ok(path) = entry.path().strip_prefix(root) {
-                    lock(&groups).push(SearchGroup {
-                        path: path
-                            .to_string_lossy()
-                            .replace(std::path::MAIN_SEPARATOR, "/"),
-                        hits,
-                    });
-                }
-                WalkState::Continue
+                search_walk_entry(entry, root, &matcher, &total, &truncated, &groups, cancel)
             })
         });
-    if cancelled() {
+    if is_cancelled(cancel) {
         return fail("request cancelled");
     }
     let mut groups = groups.into_inner().unwrap_or_else(|e| e.into_inner());

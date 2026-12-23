@@ -194,19 +194,32 @@ enum SetupProbe {
     Reuse,
 }
 
-fn alternate(out: &mut impl Write, enter: bool) -> io::Result<()> {
-    if ALTERNATE.swap(enter, Ordering::SeqCst) != enter {
-        if !enter && ALT_ENHANCED.swap(false, Ordering::SeqCst) {
-            execute!(out, PopKeyboardEnhancementFlags)?;
-        }
-        write!(out, "{}", if enter { "\x1b[?1049h" } else { "\x1b[?1049l" })?;
-        // The alternate buffer has an independent keyboard-mode stack.
-        if enter && ENHANCED.load(Ordering::SeqCst) {
-            enhance(out)?;
-            ALT_ENHANCED.store(true, Ordering::SeqCst);
-        }
+fn enter_alternate(out: &mut impl Write) -> io::Result<()> {
+    write!(out, "\x1b[?1049h")?;
+    // The alternate buffer has an independent keyboard-mode stack.
+    if ENHANCED.load(Ordering::SeqCst) {
+        enhance(out)?;
+        ALT_ENHANCED.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+fn leave_alternate(out: &mut impl Write) -> io::Result<()> {
+    if ALT_ENHANCED.swap(false, Ordering::SeqCst) {
+        execute!(out, PopKeyboardEnhancementFlags)?;
+    }
+    write!(out, "\x1b[?1049l")
+}
+
+fn alternate(out: &mut impl Write, enter: bool) -> io::Result<()> {
+    if ALTERNATE.swap(enter, Ordering::SeqCst) == enter {
+        return Ok(());
+    }
+    if enter {
+        enter_alternate(out)
+    } else {
+        leave_alternate(out)
+    }
 }
 
 fn restore() {
@@ -320,6 +333,28 @@ pub async fn run(client: Option<Client>, host: Host, options: Options) -> io::Re
     result
 }
 
+enum BackgroundEvent {
+    Paste(app::PasteTicket, Option<paste::Clipboard>),
+    Read(u64, resume::Loaded),
+    Index(u64, mentions::Index),
+    Git(status::GitFields, status::Git),
+    Failure(String),
+    Report(&'static str, String),
+}
+
+enum SessionTick {
+    PasteOrReply,
+    Search,
+    Autoscroll,
+    Ui,
+}
+
+enum BackendEvent {
+    Protocol(Result<Event, broadcast::error::RecvError>),
+    Switched(Result<Opened, String>),
+    Background(BackgroundEvent),
+}
+
 async fn next_event(client: &mut Option<Client>) -> Result<Event, broadcast::error::RecvError> {
     match client {
         Some(client) => client.events.recv().await,
@@ -327,41 +362,387 @@ async fn next_event(client: &mut Option<Client>) -> Result<Event, broadcast::err
     }
 }
 
-async fn session(
-    mut client: Option<Client>,
-    mut host: Host,
-    mut options: Options,
-    capabilities: TerminalCapabilities,
+async fn next_switch(
+    switching: &mut Option<LocalBoxFuture<'static, Result<Opened, String>>>,
+) -> Result<Opened, String> {
+    match switching {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn tick_when(interval: &mut tokio::time::Interval, enabled: bool) {
+    if enabled {
+        interval.tick().await;
+    } else {
+        std::future::pending().await
+    }
+}
+
+async fn next_session_tick(
+    paste_or_reply: (&mut tokio::time::Interval, bool),
+    search: (&mut tokio::time::Interval, bool),
+    autoscroll: (&mut tokio::time::Interval, bool),
+    ui: (&mut tokio::time::Interval, bool),
+) -> SessionTick {
+    tokio::select! {
+        _ = tick_when(paste_or_reply.0, paste_or_reply.1) => SessionTick::PasteOrReply,
+        _ = tick_when(search.0, search.1) => SessionTick::Search,
+        _ = tick_when(autoscroll.0, autoscroll.1) => SessionTick::Autoscroll,
+        _ = tick_when(ui.0, ui.1) => SessionTick::Ui,
+    }
+}
+
+async fn next_backend_event(
+    client: &mut Option<Client>,
+    switching: &mut Option<LocalBoxFuture<'static, Result<Opened, String>>>,
+    bg_rx: &mut mpsc::Receiver<BackgroundEvent>,
+) -> BackendEvent {
+    tokio::select! {
+        event = next_event(client) => BackendEvent::Protocol(event),
+        opened = next_switch(switching) => BackendEvent::Switched(opened),
+        Some(event) = bg_rx.recv() => BackendEvent::Background(event),
+    }
+}
+
+fn query_initial_colors(
     out: &mut io::Stdout,
-) -> io::Result<()> {
-    let mut replies = terminal::ReplyFilter::default();
-    let can_query_colors = cfg!(not(windows)) && capabilities.terminal() != TerminalName::Dumb;
+    replies: &mut terminal::ReplyFilter,
+) -> io::Result<Option<Instant>> {
     // On Windows the replies arrive as plain keys that `ReplyFilter` does not recognize.
     #[cfg(not(windows))]
-    let mut last_color_query: Option<Instant> = {
+    {
         write!(out, "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")?;
         out.flush()?;
         let now = Instant::now();
         replies.expect_reply(now);
-        Some(now)
-    };
+        Ok(Some(now))
+    }
     #[cfg(windows)]
-    let mut last_color_query: Option<Instant> = None;
+    {
+        let _ = (out, replies);
+        Ok(None)
+    }
+}
+
+fn init_session_state(
+    out: &mut io::Stdout,
+    capabilities: &TerminalCapabilities,
+    mut options: Options,
+) -> io::Result<(App, usize, terminal::ReplyFilter, Option<Instant>)> {
+    let mut replies = terminal::ReplyFilter::default();
+    let last_color_query = query_initial_colors(out, &mut replies)?;
     let theme = Theme::new(Palette {
         level: capabilities.color_level(),
         foreground: None,
         background: None,
     });
     let (columns, rows) = size()?;
-    let mut height = usize::from(rows);
+    let height = usize::from(rows);
     options.queue_hint = options.queue_hint.or(Some(capabilities.queue_hint()));
     options.hostname = options.hostname.or_else(status::hostname);
     let mut app = App::new(theme, usize::from(columns), options);
     app.resize(usize::from(columns), height);
+    Ok((app, height, replies, last_color_query))
+}
+
+fn flush_copy(
+    app: &mut App,
+    out: &mut io::Stdout,
+    osc52_target: capabilities::Osc52Target,
+) -> io::Result<()> {
+    let Some(text) = app.take_copy() else {
+        return Ok(());
+    };
+    let sequence = copy::encode(&text, osc52_target);
+    if let Some(sequence) = &sequence {
+        out.write_all(sequence.as_bytes())?;
+        out.flush()?;
+    }
+    app.copy_finished(text.chars().count(), sequence.is_some(), Instant::now());
+    Ok(())
+}
+
+fn spawn_index_request(app: &mut App, bg_tx: &mpsc::Sender<BackgroundEvent>) {
+    let Some((cwd, generation, cancel)) = app.take_index_request() else {
+        return;
+    };
+    let bg_tx = bg_tx.clone();
+    tokio::spawn(async move {
+        let built = mentions::build(cwd, cancel.clone()).await;
+        if !cancel.is_cancelled() {
+            let _ = bg_tx.send(BackgroundEvent::Index(generation, built)).await;
+        }
+    });
+}
+
+fn spawn_git_request(app: &mut App, bg_tx: &mpsc::Sender<BackgroundEvent>) {
+    let Some((cwd, fields)) = app.take_git_request() else {
+        return;
+    };
+    let bg_tx = bg_tx.clone();
+    tokio::spawn(async move {
+        let facts = status::git(cwd, fields).await;
+        let _ = bg_tx.send(BackgroundEvent::Git(fields, facts)).await;
+    });
+}
+
+fn spawn_resume_reads(
+    app: &mut App,
+    services: &Arc<dyn Services>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
+) {
+    let Some(batch) = app.take_reads() else {
+        return;
+    };
+    for request in batch.reads {
+        let (bg_tx, cancel) = (bg_tx.clone(), batch.cancel.clone());
+        let services = services.clone();
+        let cwd = app.cwd().to_owned();
+        let generation = batch.generation;
+        tokio::task::spawn_blocking(move || {
+            let loaded = services.read(&cwd, request, &cancel);
+            if !cancel.is_cancelled() {
+                let _ = bg_tx.blocking_send(BackgroundEvent::Read(generation, loaded));
+            }
+        });
+    }
+}
+
+fn spawn_trust_request(
+    app: &mut App,
+    services: &Arc<dyn Services>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
+) {
+    let Some(arguments) = app.take_trust() else {
+        return;
+    };
+    let bg_tx = bg_tx.clone();
+    let services = services.clone();
+    let cwd = app.cwd().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let text = services.trust(&cwd, &arguments);
+        let _ = bg_tx.blocking_send(BackgroundEvent::Report("trust", text));
+    });
+}
+
+fn start_session_switch(
+    app: &mut App,
+    host: &mut Host,
+    client: &mut Option<Client>,
+    switching: &mut Option<LocalBoxFuture<'static, Result<Opened, String>>>,
+    ui: &mut TermUi<'_>,
+) -> io::Result<()> {
+    // One switch at a time: a later request waits in the app.
+    let shown = app.thread().is_some();
+    if switching.is_some() {
+        return Ok(());
+    }
+    let Some((target, epoch)) = app.take_switch() else {
+        return Ok(());
+    };
+    // The startup picker leaves the shell's output alone.
+    if shown && target != Target::Reload && !app.fullscreen() {
+        alternate(ui.out, false)?;
+        ui.screen.wipe(ui.out)?;
+    }
+    *client = None;
+    *switching = Some((host.switch)(target, epoch));
+    Ok(())
+}
+
+async fn flush_submissions(
+    client: &Option<Client>,
+    app: &mut App,
+    ui: &mut TermUi<'_>,
+) -> io::Result<bool> {
+    let Some(client) = client else {
+        return Ok(true);
+    };
+    for submission in app.take_submissions() {
+        if client.submissions.send(Box::new(submission)).await.is_err() {
+            if !app.fullscreen() {
+                ui.screen.clear(ui.out)?;
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn draw_inline_frame(app: &mut App, ui: &mut TermUi<'_>, reflow_cap: usize) -> io::Result<()> {
+    alternate(ui.out, false)?;
+    ui.canvas.invalidate();
+    let reflow = app.reflow(Instant::now(), reflow_cap);
+    if reflow.is_some() {
+        write!(ui.out, "\x1b[?2026h")?;
+        ui.screen.wipe(ui.out)?;
+    }
+    if reflow.is_some() || !app.reflow_pending() {
+        let (live, cursor) = app.live();
+        let history = reflow.unwrap_or_else(|| app.take_history());
+        ui.screen
+            .frame(ui.out, &history, &live, cursor, *ui.height)?;
+    }
+    Ok(())
+}
+
+fn draw_frame(app: &mut App, ui: &mut TermUi<'_>, reflow_cap: usize) -> io::Result<()> {
+    if let Some(page) = app.pager_frame(*ui.height) {
+        alternate(ui.out, true)?;
+        return ui.canvas.draw(ui.out, &page, app.page_cursor());
+    }
+    if app.fullscreen() {
+        let (frame, cursor) = app.main_frame();
+        return ui.canvas.draw(ui.out, &frame, cursor);
+    }
+    draw_inline_frame(app, ui, reflow_cap)
+}
+
+async fn sync_and_render(
+    app: &mut App,
+    host: &mut Host,
+    client: &mut Option<Client>,
+    switching: &mut Option<LocalBoxFuture<'static, Result<Opened, String>>>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
+    capabilities: &TerminalCapabilities,
+    ui: &mut TermUi<'_>,
+) -> io::Result<bool> {
+    sync_mouse(ui.out, ui.mouse, app.fullscreen() || app.context_open())?;
+    flush_copy(app, ui.out, capabilities.osc52_target())?;
+    // Requests first, so the startup picker's listing starts before any key.
+    spawn_index_request(app, bg_tx);
+    spawn_git_request(app, bg_tx);
+    spawn_preference_saves(app, &host.services, bg_tx);
+    start_session_switch(app, host, client, switching, ui)?;
+    spawn_resume_reads(app, &host.services, bg_tx);
+    spawn_trust_request(app, &host.services, bg_tx);
+    if !flush_submissions(client, app, ui).await? {
+        return Ok(false);
+    }
+    draw_frame(app, ui, capabilities.reflow_cap())?;
+    Ok(true)
+}
+
+fn handle_session_tick(
+    tick: SessionTick,
+    app: &mut App,
+    replies: &mut terminal::ReplyFilter,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
+    clipboard_cancel: &tokio_util::sync::CancellationToken,
+    ui: &mut TermUi<'_>,
+) -> io::Result<bool> {
+    match tick {
+        SessionTick::PasteOrReply => {
+            let now = Instant::now();
+            if app.has_pending_paste_burst() {
+                app.flush_paste_burst(now);
+            }
+            let flushed = replies.flush_expired(now);
+            if flushed.is_empty() {
+                return Ok(true);
+            }
+            dispatch_filtered_keys(flushed, app, bg_tx, clipboard_cancel, ui)
+        }
+        SessionTick::Search => {
+            app.search_step();
+            Ok(true)
+        }
+        SessionTick::Autoscroll => {
+            app.autoscroll_tick();
+            Ok(true)
+        }
+        SessionTick::Ui => {
+            let now = Instant::now();
+            app.expire_escape(now);
+            app.expire_copy_hint(now);
+            Ok(true)
+        }
+    }
+}
+
+fn handle_terminal_stream(
+    input: Option<io::Result<TerminalInput>>,
+    ctx: TerminalInputContext<'_, '_>,
+) -> io::Result<bool> {
+    match input {
+        Some(Ok(input)) => handle_terminal_input(input, ctx),
+        Some(Err(error)) => Err(error),
+        None => Ok(false),
+    }
+}
+
+fn apply_background_event(app: &mut App, event: BackgroundEvent) {
+    match event {
+        BackgroundEvent::Paste(ticket, content) => app.clipboard_received(ticket, content),
+        BackgroundEvent::Read(generation, loaded) => app.loaded(generation, loaded),
+        BackgroundEvent::Index(generation, built) => app.set_index_result(generation, built),
+        BackgroundEvent::Git(fields, facts) => app.set_git(fields, facts),
+        BackgroundEvent::Failure(message) => app.set_notice(message),
+        BackgroundEvent::Report(name, text) => app.command_output(name, text),
+    }
+}
+
+fn handle_backend_event(
+    event: BackendEvent,
+    app: &mut App,
+    client: &mut Option<Client>,
+    switching: &mut Option<LocalBoxFuture<'static, Result<Opened, String>>>,
+) -> io::Result<bool> {
+    match event {
+        BackendEvent::Protocol(Ok(event)) => {
+            app.event(event);
+            Ok(true)
+        }
+        BackendEvent::Protocol(Err(broadcast::error::RecvError::Lagged(_))) => Ok(true),
+        BackendEvent::Protocol(Err(broadcast::error::RecvError::Closed)) => Ok(false),
+        BackendEvent::Switched(opened) => {
+            *switching = None;
+            let opened = opened.map_err(io::Error::other)?;
+            *client = Some(opened.client);
+            app.reload_theme(opened.syntax_theme);
+            app.opened(
+                opened.cwd,
+                opened.status_line,
+                opened.copy_on_select,
+                opened.warnings,
+            );
+            Ok(true)
+        }
+        BackendEvent::Background(event) => {
+            apply_background_event(app, event);
+            Ok(true)
+        }
+    }
+}
+
+fn finish_session(
+    app: &mut App,
+    out: &mut io::Stdout,
+    screen: &mut Screen,
+    height: usize,
+) -> io::Result<()> {
+    if app.fullscreen() {
+        return Ok(());
+    }
+    alternate(out, false)?;
+    let history = app.take_history();
+    screen.frame(out, &history, &[], None, height)?;
+    screen.clear(out)
+}
+
+async fn session(
+    mut client: Option<Client>,
+    mut host: Host,
+    options: Options,
+    capabilities: TerminalCapabilities,
+    out: &mut io::Stdout,
+) -> io::Result<()> {
+    let can_query_colors = cfg!(not(windows)) && capabilities.terminal() != TerminalName::Dumb;
+    let (mut app, mut height, mut replies, mut last_color_query) =
+        init_session_state(out, &capabilities, options)?;
     let mut screen = Screen::default();
     let mut canvas = render::Canvas::default();
-    let reflow_cap = capabilities.reflow_cap();
-    let osc52_target = capabilities.osc52_target();
     let mut keys = EventBatcher::new(EventStream::new());
     let mut switching: Option<LocalBoxFuture<'static, Result<Opened, String>>> = None;
     // Fast enough for the working shimmer's two-second sweep.
@@ -374,194 +755,60 @@ async fn session(
     paste_burst_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let clipboard_cancel = tokio_util::sync::CancellationToken::new();
     let _clipboard_guard = clipboard_cancel.clone().drop_guard();
-    let (pasted, mut pastes) = mpsc::channel(1);
-    let (indexed, mut index) = mpsc::channel(1);
-    let (fetched, mut git) = mpsc::channel(1);
-    let (failed, mut failures) = mpsc::channel(1);
-    let (reported, mut reports) = mpsc::channel::<(&'static str, String)>(1);
-    let (read, mut reads) = mpsc::channel(8);
+    let (bg_tx, mut bg_rx) = mpsc::channel(16);
     let mut mouse = false;
-    'session: loop {
+    let mut keep_going = true;
+    while keep_going {
         flush_typeahead_if_requested(&mut app, &mut keys).await;
-        sync_mouse(out, &mut mouse, app.fullscreen() || app.context_open())?;
-        if let Some(text) = app.take_copy() {
-            let sequence = copy::encode(&text, osc52_target);
-            if let Some(sequence) = &sequence {
-                out.write_all(sequence.as_bytes())?;
-                out.flush()?;
-            }
-            app.copy_finished(text.chars().count(), sequence.is_some(), Instant::now());
-        }
-        // Requests first, so the startup picker's listing starts before any key.
-        if let Some((cwd, generation, cancel)) = app.take_index_request() {
-            let indexed = indexed.clone();
-            tokio::spawn(async move {
-                let built = mentions::build(cwd, cancel.clone()).await;
-                if !cancel.is_cancelled() {
-                    let _ = indexed.send((generation, built)).await;
-                }
-            });
-        }
-        if let Some((cwd, fields)) = app.take_git_request() {
-            let fetched = fetched.clone();
-            tokio::spawn(async move {
-                let _ = fetched.send((fields, status::git(cwd, fields).await)).await;
-            });
-        }
-        spawn_preference_saves(&mut app, &host.services, &failed);
-        // One switch at a time: a later request waits in the app.
-        let shown = app.thread().is_some();
-        if switching.is_none()
-            && let Some((target, epoch)) = app.take_switch()
+        let mut ui = TermUi {
+            out,
+            screen: &mut screen,
+            canvas: &mut canvas,
+            height: &mut height,
+            mouse: &mut mouse,
+        };
+        if !sync_and_render(
+            &mut app,
+            &mut host,
+            &mut client,
+            &mut switching,
+            &bg_tx,
+            &capabilities,
+            &mut ui,
+        )
+        .await?
         {
-            // The startup picker leaves the shell's output alone.
-            if shown && target != Target::Reload && !app.fullscreen() {
-                alternate(out, false)?;
-                screen.wipe(out)?;
-            }
-            client = None;
-            switching = Some((host.switch)(target, epoch));
+            return Ok(());
         }
-        if let Some(batch) = app.take_reads() {
-            for request in batch.reads {
-                let (read, cancel) = (read.clone(), batch.cancel.clone());
-                let services = host.services.clone();
-                let cwd = app.cwd().to_owned();
-                let generation = batch.generation;
-                tokio::task::spawn_blocking(move || {
-                    let loaded = services.read(&cwd, request, &cancel);
-                    if !cancel.is_cancelled() {
-                        let _ = read.blocking_send((generation, loaded));
-                    }
-                });
+        let paste_or_reply = app.has_pending_paste_burst() || replies.has_pending();
+        let searching = app.searching();
+        let autoscrolling = app.autoscrolling();
+        let ui_tick = app.needs_ui_tick();
+        keep_going = tokio::select! {
+            tick = next_session_tick(
+                (&mut paste_burst_tick, paste_or_reply),
+                (&mut search_tick, searching),
+                (&mut autoscroll_tick, autoscrolling),
+                (&mut tick, ui_tick),
+            ) => handle_session_tick(tick, &mut app, &mut replies, &bg_tx, &clipboard_cancel, &mut ui),
+            input = keys.next() => handle_terminal_stream(
+                input,
+                TerminalInputContext {
+                    app: &mut app,
+                    replies: &mut replies,
+                    can_query_colors,
+                    last_color_query: &mut last_color_query,
+                    bg_tx: &bg_tx,
+                    clipboard_cancel: &clipboard_cancel,
+                    ui: &mut ui,
+                },
+            ),
+            event = next_backend_event(&mut client, &mut switching, &mut bg_rx) => {
+                handle_backend_event(event, &mut app, &mut client, &mut switching)
             }
-        }
-        if let Some(arguments) = app.take_trust() {
-            let reported = reported.clone();
-            let services = host.services.clone();
-            let cwd = app.cwd().to_owned();
-            tokio::task::spawn_blocking(move || {
-                let text = services.trust(&cwd, &arguments);
-                let _ = reported.blocking_send(("trust", text));
-            });
-        }
-        if let Some(client) = &client {
-            for submission in app.take_submissions() {
-                if client.submissions.send(Box::new(submission)).await.is_err() {
-                    if !app.fullscreen() {
-                        screen.clear(out)?;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        if let Some(page) = app.pager_frame(height) {
-            alternate(out, true)?;
-            canvas.draw(out, &page, app.page_cursor())?;
-        } else if app.fullscreen() {
-            let (frame, cursor) = app.main_frame();
-            canvas.draw(out, &frame, cursor)?;
-        } else {
-            alternate(out, false)?;
-            canvas.invalidate();
-            let reflow = app.reflow(Instant::now(), reflow_cap);
-            if reflow.is_some() {
-                write!(out, "\x1b[?2026h")?;
-                screen.wipe(out)?;
-            }
-            if reflow.is_some() || !app.reflow_pending() {
-                let (live, cursor) = app.live();
-                let history = reflow.unwrap_or_else(|| app.take_history());
-                screen.frame(out, &history, &live, cursor, height)?;
-            }
-        }
-        tokio::select! {
-            _ = paste_burst_tick.tick(), if app.has_pending_paste_burst() || replies.has_pending() => {
-                let now = Instant::now();
-                if app.has_pending_paste_burst() {
-                    app.flush_paste_burst(now);
-                }
-                let flushed = replies.flush_expired(now);
-                if !flushed.is_empty() {
-                    let mut ui = TermUi {
-                        out,
-                        screen: &mut screen,
-                        canvas: &mut canvas,
-                        height: &mut height,
-                        mouse: &mut mouse,
-                    };
-                    if !dispatch_filtered_keys(
-                        flushed,
-                        &mut app,
-                        &pasted,
-                        &clipboard_cancel,
-                        &mut ui,
-                    )? {
-                        break 'session;
-                    }
-                }
-            }
-            _ = search_tick.tick(), if app.searching() => app.search_step(),
-            _ = autoscroll_tick.tick(), if app.autoscrolling() => { app.autoscroll_tick(); },
-            input = keys.next() => match input {
-                Some(Ok(input)) => {
-                    let mut ui = TermUi {
-                        out,
-                        screen: &mut screen,
-                        canvas: &mut canvas,
-                        height: &mut height,
-                        mouse: &mut mouse,
-                    };
-                    if !handle_terminal_input(
-                        input,
-                        TerminalInputContext {
-                            app: &mut app,
-                            replies: &mut replies,
-                            can_query_colors,
-                            last_color_query: &mut last_color_query,
-                            pasted: &pasted,
-                            clipboard_cancel: &clipboard_cancel,
-                            ui: &mut ui,
-                        },
-                    )? {
-                        break 'session;
-                    }
-                }
-                Some(Err(error)) => return Err(error),
-                None => break,
-            },
-            event = next_event(&mut client) => match event {
-                Ok(event) => app.event(event),
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
-            Some(opened) = async { Some(switching.as_mut()?.await) }, if switching.is_some() => {
-                switching = None;
-                let opened = opened.map_err(io::Error::other)?;
-                client = Some(opened.client);
-                app.reload_theme(opened.syntax_theme);
-                app.opened(opened.cwd, opened.status_line, opened.copy_on_select, opened.warnings);
-            }
-            Some((ticket, content)) = pastes.recv() => app.clipboard_received(ticket, content),
-            Some((generation, loaded)) = reads.recv() => app.loaded(generation, loaded),
-            Some((generation, built)) = index.recv() => app.set_index_result(generation, built),
-            Some((fields, facts)) = git.recv() => app.set_git(fields, facts),
-            Some(message) = failures.recv() => app.set_notice(message),
-            Some((name, text)) = reports.recv() => app.command_output(name, text),
-            _ = tick.tick(), if app.animating() || app.escape_pending() || app.reflow_pending() || app.copy_hint_pending() => {
-                let now = Instant::now();
-                app.expire_escape(now);
-                app.expire_copy_hint(now);
-            }
-        }
+        }?;
     }
-    if app.fullscreen() {
-        return Ok(());
-    }
-    alternate(out, false)?;
-    let history = app.take_history();
-    screen.frame(out, &history, &[], None, height)?;
-    screen.clear(out)
+    finish_session(&mut app, out, &mut screen, height)
 }
 
 #[cfg(unix)]
@@ -581,17 +828,19 @@ const MAX_TYPEAHEAD_DRAIN: usize = 256;
 fn spawn_save<T: Send + 'static>(
     value: Option<T>,
     services: &Arc<dyn Services>,
-    failed: &mpsc::Sender<String>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
     label: &'static str,
     save: fn(&dyn Services, &T) -> Result<(), String>,
 ) {
     let Some(value) = value else {
         return;
     };
-    let (services, failed) = (services.clone(), failed.clone());
+    let (services, bg_tx) = (services.clone(), bg_tx.clone());
     tokio::task::spawn_blocking(move || {
         if let Err(error) = save(services.as_ref(), &value) {
-            let _ = failed.blocking_send(format!("{label} not saved: {error}"));
+            let _ = bg_tx.blocking_send(BackgroundEvent::Failure(format!(
+                "{label} not saved: {error}"
+            )));
         }
     });
 }
@@ -599,40 +848,40 @@ fn spawn_save<T: Send + 'static>(
 fn spawn_preference_saves(
     app: &mut App,
     services: &Arc<dyn Services>,
-    failed: &mpsc::Sender<String>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
 ) {
     spawn_save(
         app.take_save(),
         services,
-        failed,
+        bg_tx,
         "Status line",
         |svc, line| svc.save_status_line(line),
     );
     spawn_save(
         app.take_theme_save(),
         services,
-        failed,
+        bg_tx,
         "Theme",
         |svc, name| svc.save_theme(name),
     );
     spawn_save(
         app.take_model_save(),
         services,
-        failed,
+        bg_tx,
         "Model",
         |svc, model| svc.save_model(model),
     );
     spawn_save(
         app.take_thinking_save(),
         services,
-        failed,
+        bg_tx,
         "Thinking level",
         |svc, level| svc.save_thinking(level),
     );
     spawn_save(
         app.take_permission_mode_save(),
         services,
-        failed,
+        bg_tx,
         "Permission mode",
         |svc, mode| svc.save_permission_mode(mode),
     );
@@ -720,18 +969,18 @@ const FOCUS_COLOR_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 fn dispatch_filtered_keys(
     keys: Vec<crossterm::event::KeyEvent>,
     app: &mut App,
-    pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
     clipboard_cancel: &tokio_util::sync::CancellationToken,
     ui: &mut TermUi<'_>,
 ) -> io::Result<bool> {
     for key in keys {
         if is_ctrl_v(key) {
             if let Some(ticket) = app.clipboard_ticket() {
-                let pasted = pasted.clone();
+                let bg_tx = bg_tx.clone();
                 let cancel = clipboard_cancel.child_token();
                 tokio::spawn(async move {
                     let content = paste::clipboard(cancel).await;
-                    let _ = pasted.send((ticket, content)).await;
+                    let _ = bg_tx.send(BackgroundEvent::Paste(ticket, content)).await;
                 });
             }
             continue;
@@ -752,7 +1001,7 @@ fn handle_key_event(
     key: crossterm::event::KeyEvent,
     app: &mut App,
     replies: &mut terminal::ReplyFilter,
-    pasted: &mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    bg_tx: &mpsc::Sender<BackgroundEvent>,
     clipboard_cancel: &tokio_util::sync::CancellationToken,
     ui: &mut TermUi<'_>,
 ) -> io::Result<bool> {
@@ -760,7 +1009,7 @@ fn handle_key_event(
     if let Some((foreground, background)) = colors {
         app.colors(foreground, background);
     }
-    dispatch_filtered_keys(keys, app, pasted, clipboard_cancel, ui)
+    dispatch_filtered_keys(keys, app, bg_tx, clipboard_cancel, ui)
 }
 
 struct TerminalInputContext<'a, 'ui> {
@@ -768,7 +1017,7 @@ struct TerminalInputContext<'a, 'ui> {
     replies: &'a mut terminal::ReplyFilter,
     can_query_colors: bool,
     last_color_query: &'a mut Option<Instant>,
-    pasted: &'a mpsc::Sender<(app::PasteTicket, Option<paste::Clipboard>)>,
+    bg_tx: &'a mpsc::Sender<BackgroundEvent>,
     clipboard_cancel: &'a tokio_util::sync::CancellationToken,
     ui: &'a mut TermUi<'ui>,
 }
@@ -782,14 +1031,14 @@ fn handle_terminal_input(
         replies,
         can_query_colors,
         last_color_query,
-        pasted,
+        bg_tx,
         clipboard_cancel,
         ui,
     } = ctx;
     match input {
         TerminalInput::Wheel { event, count } => dispatch_wheel(app, event, count),
         TerminalInput::Event(TermEvent::Key(key)) => {
-            return handle_key_event(key, app, replies, pasted, clipboard_cancel, ui);
+            return handle_key_event(key, app, replies, bg_tx, clipboard_cancel, ui);
         }
         TerminalInput::Event(TermEvent::FocusLost) => app.focus(false),
         TerminalInput::Event(TermEvent::FocusGained) => {

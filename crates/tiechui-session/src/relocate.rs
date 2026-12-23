@@ -70,27 +70,8 @@ fn rewrite_sessions_segment(
     let (stripped_rewritten, had_verbatim) = strip_windows_verbatim(rewritten);
     let (stripped_home, _) = strip_windows_verbatim(new_home);
     let rel = stripped_rewritten.strip_prefix(&stripped_home).ok()?;
-    let mut comps = rel.components();
-    match comps.next()? {
-        Component::Normal(name) if name == "sessions" => {}
-        _ => return None,
-    }
-    let dir_name = match comps.next()? {
-        Component::Normal(name) => name.to_str()?,
-        _ => return None,
-    };
-    let rest: PathBuf = comps.collect();
-    if rest.as_os_str().is_empty() {
-        return None;
-    }
-    let next_dir = dir_renames.get(dir_name).cloned().or_else(|| {
-        let decoded = decode_unhashed_cwd(dir_name)?;
-        let next_cwd = rewrite_path(&decoded)?;
-        Some(encode_cwd_dir_name(&next_cwd))
-    })?;
-    if next_dir == dir_name {
-        return None;
-    }
+    let (dir_name, rest) = split_session_rel_path(rel)?;
+    let next_dir = resolve_relocated_dir_name(dir_name, rewrite_path, dir_renames)?;
     #[cfg(windows)]
     let base = if had_verbatim {
         prepend_windows_verbatim(&stripped_home)
@@ -103,6 +84,32 @@ fn rewrite_sessions_segment(
         stripped_home
     };
     Some(base.join("sessions").join(next_dir).join(rest))
+}
+
+fn split_session_rel_path(rel: &Path) -> Option<(&str, PathBuf)> {
+    let mut comps = rel.components();
+    if comps.next()? != Component::Normal(std::ffi::OsStr::new("sessions")) {
+        return None;
+    }
+    let Component::Normal(name) = comps.next()? else {
+        return None;
+    };
+    let dir_name = name.to_str()?;
+    let rest: PathBuf = comps.collect();
+    (!rest.as_os_str().is_empty()).then_some((dir_name, rest))
+}
+
+fn resolve_relocated_dir_name(
+    dir_name: &str,
+    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    dir_renames: &BTreeMap<String, String>,
+) -> Option<String> {
+    let next_dir = dir_renames.get(dir_name).cloned().or_else(|| {
+        let decoded = decode_unhashed_cwd(dir_name)?;
+        let next_cwd = rewrite_path(&decoded)?;
+        Some(encode_cwd_dir_name(&next_cwd))
+    })?;
+    (next_dir != dir_name).then_some(next_dir)
 }
 
 fn decode_unhashed_cwd(encoded: &str) -> Option<PathBuf> {
@@ -148,29 +155,12 @@ pub fn relocate_sessions(
     extra_dir_renames: &BTreeMap<String, String>,
 ) -> Result<SessionRelocateReport, SessionError> {
     let sessions_root = home.join("sessions");
-    match fs::symlink_metadata(&sessions_root) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(SessionRelocateReport::default());
-        }
-        Err(err) => return Err(SessionError::new(&sessions_root, err)),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return Err(SessionError::new(
-                &sessions_root,
-                "sessions path must be a regular directory",
-            ));
-        }
-        Ok(_) => {}
+    if !ensure_sessions_root(&sessions_root)? {
+        return Ok(SessionRelocateReport::default());
     }
 
     let mut report = SessionRelocateReport::default();
-    let planned = plan_all_dir_renames(&sessions_root, rewrite_path)?;
-    for (old_name, new_name) in &planned {
-        rename_or_merge_dir(&sessions_root, old_name, new_name)?;
-        report.dirs_renamed += 1;
-        report
-            .dir_renames
-            .insert(old_name.clone(), new_name.clone());
-    }
+    apply_planned_dir_renames(&sessions_root, rewrite_path, &mut report)?;
 
     let mut combined_renames = extra_dir_renames.clone();
     combined_renames.extend(
@@ -179,19 +169,62 @@ pub fn relocate_sessions(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone())),
     );
+    rewrite_all_session_files(
+        &sessions_root,
+        home,
+        rewrite_path,
+        &combined_renames,
+        &mut report,
+    )?;
 
-    for dir_path in sorted_session_subdirs(&sessions_root)? {
+    Ok(report)
+}
+
+fn ensure_sessions_root(sessions_root: &Path) -> Result<bool, SessionError> {
+    match fs::symlink_metadata(sessions_root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(SessionError::new(sessions_root, err)),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(SessionError::new(
+            sessions_root,
+            "sessions path must be a regular directory",
+        )),
+        Ok(_) => Ok(true),
+    }
+}
+
+fn apply_planned_dir_renames(
+    sessions_root: &Path,
+    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    report: &mut SessionRelocateReport,
+) -> Result<(), SessionError> {
+    let planned = plan_all_dir_renames(sessions_root, rewrite_path)?;
+    for (old_name, new_name) in &planned {
+        rename_or_merge_dir(sessions_root, old_name, new_name)?;
+        report.dirs_renamed += 1;
+        report
+            .dir_renames
+            .insert(old_name.clone(), new_name.clone());
+    }
+    Ok(())
+}
+
+fn rewrite_all_session_files(
+    sessions_root: &Path,
+    home: &Path,
+    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    dir_renames: &BTreeMap<String, String>,
+    report: &mut SessionRelocateReport,
+) -> Result<(), SessionError> {
+    for dir_path in sorted_session_subdirs(sessions_root)? {
         for jsonl_path in sorted_jsonl_files(&dir_path)? {
-            let rewritten =
-                relocate_session_jsonl(&jsonl_path, home, rewrite_path, &combined_renames)?;
+            let rewritten = relocate_session_jsonl(&jsonl_path, home, rewrite_path, dir_renames)?;
             if rewritten > 0 {
                 report.files_rewritten += 1;
                 report.paths_rewritten += rewritten;
             }
         }
     }
-
-    Ok(report)
+    Ok(())
 }
 
 fn sorted_session_subdirs(sessions_root: &Path) -> Result<Vec<PathBuf>, SessionError> {
@@ -269,30 +302,13 @@ fn plan_single_dir_rename(
     let mut target: Option<String> = None;
     let mut saw_unrelocated = false;
     for file_path in &jsonl_files {
-        let file = File::open(file_path).map_err(|e| SessionError::new(file_path, e))?;
-        let mut reader = BufReader::new(file);
-        let mut first_line = Vec::new();
-        reader
-            .read_until(b'\n', &mut first_line)
-            .map_err(|e| SessionError::at_line(file_path, 1, e))?;
-        let header = parse_header(file_path, &first_line)?;
-        match rewrite_path(&header.cwd) {
-            Some(next_cwd) => {
-                let encoded = encode_cwd_dir_name(&next_cwd);
-                if let Some(prev) = &target
-                    && prev != &encoded
-                {
-                    return Err(SessionError::new(
-                        dir_path,
-                        format!("conflicting relocated session targets: {prev} vs {encoded}"),
-                    ));
-                }
-                target = Some(encoded);
-            }
-            None => {
-                saw_unrelocated = true;
-            }
-        }
+        record_file_target(
+            dir_path,
+            file_path,
+            rewrite_path,
+            &mut target,
+            &mut saw_unrelocated,
+        )?;
     }
     if target.is_some() && saw_unrelocated {
         return Err(SessionError::new(
@@ -301,6 +317,32 @@ fn plan_single_dir_rename(
         ));
     }
     Ok(target.filter(|next| next != old_name))
+}
+
+fn record_file_target(
+    dir_path: &Path,
+    file_path: &Path,
+    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    target: &mut Option<String>,
+    saw_unrelocated: &mut bool,
+) -> Result<(), SessionError> {
+    let (_, first_line) = read_header_line(file_path)?;
+    let header = parse_header(file_path, &first_line)?;
+    let Some(next_cwd) = rewrite_path(&header.cwd) else {
+        *saw_unrelocated = true;
+        return Ok(());
+    };
+    let encoded = encode_cwd_dir_name(&next_cwd);
+    if let Some(prev) = target
+        && prev != &encoded
+    {
+        return Err(SessionError::new(
+            dir_path,
+            format!("conflicting relocated session targets: {prev} vs {encoded}"),
+        ));
+    }
+    *target = Some(encoded);
+    Ok(())
 }
 
 fn rename_or_merge_dir(
@@ -319,21 +361,37 @@ fn rename_or_merge_dir(
             fs::rename(&old_path, &new_path).map_err(|e| SessionError::new(&old_path, e))?;
         }
         Err(err) => return Err(SessionError::new(&new_path, err)),
-        Ok(meta) => {
-            if is_same_dir_entry(&old_path, &new_path, old_name, new_name)? {
-                two_step_rename_dir(sessions_root, &old_path, &new_path)?;
-            } else {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(SessionError::new(
-                        &new_path,
-                        "relocation target exists and is not a regular directory",
-                    ));
-                }
-                merge_dir_entries(&old_path, &new_path)?;
-            }
-        }
+        Ok(meta) => resolve_existing_dir_target(
+            sessions_root,
+            &old_path,
+            &new_path,
+            old_name,
+            new_name,
+            &meta,
+        )?,
     }
     sync_dir(sessions_root).map_err(|e| SessionError::new(sessions_root, e))
+}
+
+fn resolve_existing_dir_target(
+    sessions_root: &Path,
+    old_path: &Path,
+    new_path: &Path,
+    old_name: &str,
+    new_name: &str,
+    meta: &fs::Metadata,
+) -> Result<(), SessionError> {
+    if is_same_dir_entry(old_path, new_path, old_name, new_name)? {
+        two_step_rename_dir(sessions_root, old_path, new_path)
+    } else {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SessionError::new(
+                new_path,
+                "relocation target exists and is not a regular directory",
+            ));
+        }
+        merge_dir_entries(old_path, new_path)
+    }
 }
 
 fn is_same_dir_entry(
@@ -411,28 +469,32 @@ fn merge_dir_entries(src_dir: &Path, dst_dir: &Path) -> Result<(), SessionError>
     fs::remove_dir(src_dir).map_err(|e| SessionError::new(src_dir, e))
 }
 
-fn relocate_session_jsonl(
-    file_path: &Path,
-    home: &Path,
-    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
-    dir_renames: &BTreeMap<String, String>,
-) -> Result<usize, SessionError> {
-    let meta = fs::symlink_metadata(file_path).map_err(|e| SessionError::new(file_path, e))?;
+fn read_header_line(file_path: &Path) -> Result<(BufReader<File>, Vec<u8>), SessionError> {
     let file = File::open(file_path).map_err(|e| SessionError::new(file_path, e))?;
     let mut reader = BufReader::new(file);
     let mut first_line = Vec::new();
     reader
         .read_until(b'\n', &mut first_line)
         .map_err(|e| SessionError::at_line(file_path, 1, e))?;
-    let line_ending: &[u8] = if first_line.ends_with(b"\r\n") {
+    Ok((reader, first_line))
+}
+
+fn detect_line_ending(line: &[u8]) -> &'static [u8] {
+    if line.ends_with(b"\r\n") {
         b"\r\n"
-    } else if first_line.ends_with(b"\n") {
+    } else if line.ends_with(b"\n") {
         b"\n"
     } else {
         b""
-    };
+    }
+}
 
-    let mut header = parse_header(file_path, &first_line)?;
+fn rewrite_header_paths(
+    header: &mut crate::Header,
+    home: &Path,
+    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    dir_renames: &BTreeMap<String, String>,
+) -> usize {
     let mut rewritten = 0_usize;
     if let Some(new_cwd) = rewrite_path(&header.cwd)
         && new_cwd != header.cwd
@@ -447,6 +509,21 @@ fn relocate_session_jsonl(
         header.parent_session = Some(new_parent);
         rewritten += 1;
     }
+    rewritten
+}
+
+fn relocate_session_jsonl(
+    file_path: &Path,
+    home: &Path,
+    rewrite_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    dir_renames: &BTreeMap<String, String>,
+) -> Result<usize, SessionError> {
+    let meta = fs::symlink_metadata(file_path).map_err(|e| SessionError::new(file_path, e))?;
+    let (reader, first_line) = read_header_line(file_path)?;
+    let line_ending = detect_line_ending(&first_line);
+
+    let mut header = parse_header(file_path, &first_line)?;
+    let rewritten = rewrite_header_paths(&mut header, home, rewrite_path, dir_renames);
     if rewritten == 0 {
         return Ok(0);
     }

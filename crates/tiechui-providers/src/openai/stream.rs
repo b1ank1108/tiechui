@@ -133,7 +133,227 @@ pub(super) struct State {
     finished: bool,
 }
 
+impl Delta {
+    fn has_content(&self) -> bool {
+        self.content.as_ref().is_some_and(|text| !text.is_empty())
+            || self.refusal.as_ref().is_some_and(|text| !text.is_empty())
+            || self
+                .reasoning_content
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+            || self.reasoning.as_ref().is_some_and(|text| !text.is_empty())
+            || self
+                .reasoning_text
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+            || self
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+    }
+
+    fn take_reasoning(&mut self) -> Option<(&'static str, String)> {
+        [
+            ("reasoning_content", self.reasoning_content.take()),
+            ("reasoning", self.reasoning.take()),
+            ("reasoning_text", self.reasoning_text.take()),
+        ]
+        .into_iter()
+        .find_map(|(field, text)| text.filter(|text| !text.is_empty()).map(|t| (field, t)))
+    }
+}
+
+fn parse_chunk(data: &str, delay: Option<Duration>) -> Result<Chunk, ProviderError> {
+    let value: Value =
+        serde_json::from_str(data).map_err(|_| ProviderError::stream("invalid SSE event JSON"))?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(classify(None, &value, delay));
+    }
+    serde_json::from_value(value).map_err(|_| ProviderError::stream("invalid completion chunk"))
+}
+
+fn parse_finish_reason(reason: &str) -> Result<StopReason, ProviderError> {
+    match reason {
+        "stop" | "end" => Ok(StopReason::EndTurn),
+        "length" => Ok(StopReason::Length),
+        "tool_calls" | "function_call" => Ok(StopReason::ToolUse),
+        "content_filter" => Err(ProviderError::new(
+            ErrorKind::InvalidRequest,
+            "provider refused to complete the response",
+        )
+        .with_terminal_rejection(TerminalRejection::ContentPolicy)),
+        _ => Err(ProviderError::stream("unrecognized stop reason")),
+    }
+}
+
+fn emit_tool_progress(
+    index: u32,
+    call: &ToolCall,
+    buffered: &mut Vec<String>,
+    started: &mut bool,
+    events: &mut Vec<StreamEvent>,
+) {
+    if !*started && !call.id.is_empty() && !call.name.is_empty() {
+        *started = true;
+        events.push(StreamEvent::ToolCallStart {
+            index,
+            id: call.id.clone(),
+            name: call.name.clone(),
+        });
+    }
+    if *started {
+        for delta in buffered.drain(..) {
+            events.push(StreamEvent::ToolCallArgumentsDelta { index, delta });
+        }
+    }
+}
+
 impl State {
+    fn record_usage(&mut self, usage: WireUsage) {
+        self.usage_seen = true;
+        self.usage = usage.neutral();
+        self.usage_update = Some(self.usage);
+    }
+
+    fn push_thinking_delta(
+        &mut self,
+        field: &'static str,
+        text: String,
+        events: &mut Vec<StreamEvent>,
+    ) {
+        let index = *self.thinking.get_or_insert_with(|| {
+            self.blocks.push(Block::Thinking {
+                text: String::new(),
+                field: field.into(),
+            });
+            self.blocks.len() - 1
+        });
+        if let Block::Thinking { text: full, .. } = &mut self.blocks[index] {
+            full.push_str(&text);
+        }
+        events.push(StreamEvent::ThinkingDelta {
+            index: index as u32,
+            delta: text,
+        });
+    }
+
+    fn push_text_deltas(&mut self, parts: [Option<String>; 2], events: &mut Vec<StreamEvent>) {
+        for text in parts.into_iter().flatten().filter(|text| !text.is_empty()) {
+            let index = *self.text.get_or_insert_with(|| {
+                self.blocks.push(Block::Text(String::new()));
+                self.blocks.len() - 1
+            });
+            if let Block::Text(full) = &mut self.blocks[index] {
+                full.push_str(&text);
+            }
+            events.push(StreamEvent::TextDelta {
+                index: index as u32,
+                delta: text,
+            });
+        }
+    }
+
+    fn resolve_tool_block(&mut self, stream_index: Option<u32>, id: Option<&str>) -> usize {
+        // An existing index takes priority; later ids alias its first identity.
+        stream_index
+            .and_then(|index| self.tools.get(&index).copied())
+            .or_else(|| id.and_then(|id| self.tool_ids.get(id).copied()))
+            .unwrap_or_else(|| {
+                self.blocks.push(Block::Tool {
+                    call: ToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: json!({}),
+                        opaque: None,
+                    },
+                    fragments: String::new(),
+                    buffered: Vec::new(),
+                    started: false,
+                    stream_index,
+                });
+                let index = self.blocks.len() - 1;
+                if let Some(stream_index) = stream_index {
+                    self.tools.insert(stream_index, index);
+                }
+                index
+            })
+    }
+
+    fn apply_tool_delta(&mut self, tool: ToolDelta, events: &mut Vec<StreamEvent>) {
+        let index = self.resolve_tool_block(tool.index, tool.id.as_deref());
+        let Block::Tool {
+            call,
+            fragments,
+            buffered,
+            started,
+            stream_index,
+        } = &mut self.blocks[index]
+        else {
+            unreachable!()
+        };
+        if stream_index.is_none()
+            && let Some(incoming) = tool.index
+        {
+            *stream_index = Some(incoming);
+            self.tools.insert(incoming, index);
+        }
+        update_thought_signature(&mut call.opaque, tool.extra_content.as_ref());
+        if let Some(id) = tool.id.filter(|id| !id.is_empty()) {
+            self.tool_ids.insert(id.clone(), index);
+            if call.id.is_empty() {
+                call.id = id;
+            }
+        }
+        let function = tool.function.unwrap_or_default();
+        if let Some(name) = function.name.filter(|name| !name.is_empty())
+            && call.name.is_empty()
+        {
+            call.name = name;
+        }
+        if let Some(delta) = function.arguments.filter(|text| !text.is_empty()) {
+            fragments.push_str(&delta);
+            buffered.push(delta);
+        }
+        emit_tool_progress(index as u32, call, buffered, started, events);
+    }
+
+    fn apply_delta(
+        &mut self,
+        mut delta: Delta,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if self.reason.is_some() && delta.has_content() {
+            return Err(ProviderError::stream("content after finish_reason"));
+        }
+        if let Some((field, text)) = delta.take_reasoning() {
+            self.push_thinking_delta(field, text, events);
+        }
+        self.push_text_deltas([delta.content, delta.refusal], events);
+        update_thought_signature(&mut self.text_opaque, delta.extra_content.as_ref());
+        for tool in delta.tool_calls.unwrap_or_default() {
+            self.apply_tool_delta(tool, events);
+        }
+        Ok(())
+    }
+
+    fn apply_choice(
+        &mut self,
+        choice: Choice,
+        has_usage: bool,
+    ) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut events = Vec::new();
+        if !has_usage && let Some(usage) = choice.usage {
+            self.record_usage(usage);
+        }
+        if let Some(delta) = choice.delta {
+            self.apply_delta(delta, &mut events)?;
+        }
+        if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
+            self.reason = Some(parse_finish_reason(&reason)?);
+        }
+        Ok(events)
+    }
+
     fn complete(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {
         let reason = self
             .reason
@@ -197,189 +417,17 @@ impl Decoder for State {
         if data.trim() == "[DONE]" {
             return self.complete();
         }
-        let value: Value = serde_json::from_str(data)
-            .map_err(|_| ProviderError::stream("invalid SSE event JSON"))?;
-        if value.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(classify(None, &value, delay));
-        }
-        let chunk: Chunk = serde_json::from_value(value)
-            .map_err(|_| ProviderError::stream("invalid completion chunk"))?;
-        let mut events = Vec::new();
+        let chunk = parse_chunk(data, delay)?;
         let choice = chunk.choices.into_iter().next();
         let has_usage = chunk.usage.is_some();
         // Usage-only chunks arrive after finish_reason, before the optional [DONE].
         if let Some(usage) = chunk.usage {
-            self.usage_seen = true;
-            self.usage = usage.neutral();
-            self.usage_update = Some(self.usage);
+            self.record_usage(usage);
         }
-        let Some(choice) = choice else {
-            return Ok(events);
-        };
-        if !has_usage && let Some(usage) = choice.usage {
-            self.usage_seen = true;
-            self.usage = usage.neutral();
-            self.usage_update = Some(self.usage);
+        match choice {
+            Some(choice) => self.apply_choice(choice, has_usage),
+            None => Ok(Vec::new()),
         }
-        if let Some(delta) = choice.delta {
-            let has_content = delta.content.as_ref().is_some_and(|text| !text.is_empty())
-                || delta.refusal.as_ref().is_some_and(|text| !text.is_empty())
-                || delta
-                    .reasoning_content
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty())
-                || delta
-                    .reasoning
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty())
-                || delta
-                    .reasoning_text
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty())
-                || delta
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty());
-            if self.reason.is_some() && has_content {
-                return Err(ProviderError::stream("content after finish_reason"));
-            }
-            let reasoning = [
-                ("reasoning_content", delta.reasoning_content),
-                ("reasoning", delta.reasoning),
-                ("reasoning_text", delta.reasoning_text),
-            ]
-            .into_iter()
-            .find(|(_, text)| text.as_ref().is_some_and(|text| !text.is_empty()));
-            if let Some((field, Some(text))) = reasoning {
-                let index = *self.thinking.get_or_insert_with(|| {
-                    self.blocks.push(Block::Thinking {
-                        text: String::new(),
-                        field: field.into(),
-                    });
-                    self.blocks.len() - 1
-                });
-                if let Block::Thinking { text: full, .. } = &mut self.blocks[index] {
-                    full.push_str(&text);
-                }
-                events.push(StreamEvent::ThinkingDelta {
-                    index: index as u32,
-                    delta: text,
-                });
-            }
-            for text in [delta.content, delta.refusal]
-                .into_iter()
-                .flatten()
-                .filter(|text| !text.is_empty())
-            {
-                let index = *self.text.get_or_insert_with(|| {
-                    self.blocks.push(Block::Text(String::new()));
-                    self.blocks.len() - 1
-                });
-                if let Block::Text(full) = &mut self.blocks[index] {
-                    full.push_str(&text);
-                }
-                events.push(StreamEvent::TextDelta {
-                    index: index as u32,
-                    delta: text,
-                });
-            }
-            update_thought_signature(&mut self.text_opaque, delta.extra_content.as_ref());
-            for tool in delta.tool_calls.unwrap_or_default() {
-                // An existing index takes priority; later ids alias its first identity.
-                let index = tool
-                    .index
-                    .and_then(|index| self.tools.get(&index).copied())
-                    .or_else(|| {
-                        tool.id
-                            .as_ref()
-                            .and_then(|id| self.tool_ids.get(id).copied())
-                    })
-                    .unwrap_or_else(|| {
-                        self.blocks.push(Block::Tool {
-                            call: ToolCall {
-                                id: String::new(),
-                                name: String::new(),
-                                arguments: json!({}),
-                                opaque: None,
-                            },
-                            fragments: String::new(),
-                            buffered: Vec::new(),
-                            started: false,
-                            stream_index: tool.index,
-                        });
-                        let index = self.blocks.len() - 1;
-                        if let Some(stream_index) = tool.index {
-                            self.tools.insert(stream_index, index);
-                        }
-                        index
-                    });
-                let Block::Tool {
-                    call,
-                    fragments,
-                    buffered,
-                    started,
-                    stream_index,
-                } = &mut self.blocks[index]
-                else {
-                    unreachable!()
-                };
-                if stream_index.is_none()
-                    && let Some(incoming) = tool.index
-                {
-                    *stream_index = Some(incoming);
-                    self.tools.insert(incoming, index);
-                }
-                update_thought_signature(&mut call.opaque, tool.extra_content.as_ref());
-                if let Some(id) = tool.id.filter(|id| !id.is_empty()) {
-                    self.tool_ids.insert(id.clone(), index);
-                    if call.id.is_empty() {
-                        call.id = id;
-                    }
-                }
-                let function = tool.function.unwrap_or_default();
-                if let Some(name) = function.name.filter(|name| !name.is_empty())
-                    && call.name.is_empty()
-                {
-                    call.name = name;
-                }
-                if let Some(delta) = function.arguments.filter(|text| !text.is_empty()) {
-                    fragments.push_str(&delta);
-                    buffered.push(delta);
-                }
-                if !*started && !call.id.is_empty() && !call.name.is_empty() {
-                    *started = true;
-                    events.push(StreamEvent::ToolCallStart {
-                        index: index as u32,
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                    });
-                }
-                if *started {
-                    for delta in buffered.drain(..) {
-                        events.push(StreamEvent::ToolCallArgumentsDelta {
-                            index: index as u32,
-                            delta,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
-            self.reason = Some(match reason.as_str() {
-                "stop" | "end" => StopReason::EndTurn,
-                "length" => StopReason::Length,
-                "tool_calls" | "function_call" => StopReason::ToolUse,
-                "content_filter" => {
-                    return Err(ProviderError::new(
-                        ErrorKind::InvalidRequest,
-                        "provider refused to complete the response",
-                    )
-                    .with_terminal_rejection(TerminalRejection::ContentPolicy));
-                }
-                _ => return Err(ProviderError::stream("unrecognized stop reason")),
-            });
-        }
-        Ok(events)
     }
 
     fn eof(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {

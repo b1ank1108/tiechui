@@ -375,19 +375,40 @@ pub fn relocate_worktree_registry(
     let bytes = fs::read(&reg_path)?;
     let mut root: Value = serde_json::from_slice(&bytes)
         .map_err(|e| Error(format!("{}: invalid JSON: {e}", reg_path.display())))?;
+    let items = worktree_registry_items_mut(&reg_path, &mut root)?;
+    let paths_rewritten = rewrite_worktree_registry_entries(items, relocator);
+    if paths_rewritten == 0 {
+        return Ok(FileRewriteStats::default());
+    }
+    let payload = serde_json::to_vec_pretty(&root)?;
+    write_atomic_preserving_mode(&reg_path, &meta, &payload)?;
+    Ok(FileRewriteStats {
+        files_rewritten: 1,
+        paths_rewritten,
+    })
+}
+
+fn worktree_registry_items_mut<'a>(
+    reg_path: &Path,
+    root: &'a mut Value,
+) -> Result<&'a mut Vec<Value>> {
     if root.get("version").and_then(Value::as_u64) != Some(1) {
         return fail(format!(
             "{}: invalid worktree registry schema",
             reg_path.display()
         ));
     }
-    let Some(items) = root.get_mut("worktrees").and_then(Value::as_array_mut) else {
-        return fail(format!(
-            "{}: invalid worktree registry schema",
-            reg_path.display()
-        ));
-    };
+    root.get_mut("worktrees")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            Error(format!(
+                "{}: invalid worktree registry schema",
+                reg_path.display()
+            ))
+        })
+}
 
+fn rewrite_worktree_registry_entries(items: &mut [Value], relocator: &PathRelocator) -> usize {
     let mut paths_rewritten = 0_usize;
     for item in items {
         let Some(obj) = item.as_object_mut() else {
@@ -402,16 +423,7 @@ pub fn relocate_worktree_registry(
             }
         }
     }
-
-    if paths_rewritten == 0 {
-        return Ok(FileRewriteStats::default());
-    }
-    let payload = serde_json::to_vec_pretty(&root)?;
-    write_atomic_preserving_mode(&reg_path, &meta, &payload)?;
-    Ok(FileRewriteStats {
-        files_rewritten: 1,
-        paths_rewritten,
-    })
+    paths_rewritten
 }
 
 /// Rewrite `session_path` fields in `$TIECHUI_HOME/bot-groups/*/group.json` (main & thread members)
@@ -449,6 +461,17 @@ fn relocate_single_bot_group(
         stats.paths_rewritten += json_rewritten;
     }
 
+    for log_path in sorted_group_log_files(group_dir)? {
+        let rewritten = relocate_group_log(&log_path, rewrite_session_path)?;
+        if rewritten > 0 {
+            stats.files_rewritten += 1;
+            stats.paths_rewritten += rewritten;
+        }
+    }
+    Ok(stats)
+}
+
+fn sorted_group_log_files(group_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut log_files = Vec::new();
     for entry in fs::read_dir(group_dir)? {
         let entry = entry?;
@@ -461,19 +484,20 @@ fn relocate_single_bot_group(
         }
     }
     log_files.sort();
-
-    for log_path in log_files {
-        let rewritten = relocate_group_log(&log_path, rewrite_session_path)?;
-        if rewritten > 0 {
-            stats.files_rewritten += 1;
-            stats.paths_rewritten += rewritten;
-        }
-    }
-    Ok(stats)
+    Ok(log_files)
 }
 
 fn is_bot_group_log_filename(name: &str) -> bool {
     name == "messages.jsonl" || (name.starts_with("thread-") && name.ends_with(".jsonl"))
+}
+
+fn read_group_disk_record(path: &Path, slug: &str) -> Result<BotGroupDiskRecord> {
+    let bytes = fs::read(path)?;
+    let disk: BotGroupDiskRecord = serde_json::from_slice(&bytes)
+        .map_err(|e| Error(format!("{}: invalid group.json: {e}", path.display())))?;
+    disk.validate(slug)
+        .map_err(|e| Error(format!("{}: invalid group.json: {e}", path.display())))?;
+    Ok(disk)
 }
 
 fn relocate_group_json(
@@ -484,25 +508,11 @@ fn relocate_group_json(
     let Some(meta) = inspect_existing_regular_file(path)? else {
         return Ok(0);
     };
-    let bytes = fs::read(path)?;
-    let mut disk: BotGroupDiskRecord = serde_json::from_slice(&bytes)
-        .map_err(|e| Error(format!("{}: invalid group.json: {e}", path.display())))?;
-    disk.validate(slug)
-        .map_err(|e| Error(format!("{}: invalid group.json: {e}", path.display())))?;
-
-    let mut changed = 0_usize;
-    for member in &mut disk.members {
-        changed += rewrite_member_session_path(&mut member.session_path, rewrite_session_path)?;
-    }
-    for thread in &mut disk.threads {
-        for member in &mut thread.members {
-            changed += rewrite_member_session_path(&mut member.session_path, rewrite_session_path)?;
-        }
-    }
+    let mut disk = read_group_disk_record(path, slug)?;
+    let changed = rewrite_group_disk_paths(&mut disk, rewrite_session_path)?;
     if changed == 0 {
         return Ok(0);
     }
-
     disk.validate(slug).map_err(|e| {
         Error(format!(
             "{}: invalid group.json after rewrite: {e}",
@@ -512,6 +522,22 @@ fn relocate_group_json(
     let mut out = serde_json::to_vec_pretty(&disk)?;
     out.push(b'\n');
     write_atomic_preserving_mode(path, &meta, &out)?;
+    Ok(changed)
+}
+
+fn rewrite_group_disk_paths(
+    disk: &mut BotGroupDiskRecord,
+    rewrite_session_path: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Result<usize> {
+    let mut changed = 0_usize;
+    for member in &mut disk.members {
+        changed += rewrite_member_session_path(&mut member.session_path, rewrite_session_path)?;
+    }
+    for thread in &mut disk.threads {
+        for member in &mut thread.members {
+            changed += rewrite_member_session_path(&mut member.session_path, rewrite_session_path)?;
+        }
+    }
     Ok(changed)
 }
 
@@ -529,36 +555,44 @@ fn relocate_group_log(
     let mut out = Vec::with_capacity(raw.len());
     let mut changed = 0_usize;
     for slice in split_lines_preserving_endings(&raw) {
-        let (body, ending) = split_line_ending(slice);
-        if body.iter().all(u8::is_ascii_whitespace) {
-            out.extend_from_slice(slice);
-            continue;
-        }
-        let mut msg: BotGroupMessage = serde_json::from_slice(body).map_err(|e| {
-            Error(format!(
-                "{}: invalid bot group message: {e}",
-                path.display()
-            ))
-        })?;
-        let mut line_changed = 0_usize;
-        for turn in &mut msg.turns {
-            line_changed +=
-                rewrite_member_session_path(&mut turn.session_path, rewrite_session_path)?;
-        }
-        if line_changed > 0 {
-            let serialized = serde_json::to_vec(&msg)?;
-            out.extend_from_slice(&serialized);
-            out.extend_from_slice(ending);
-            changed += line_changed;
-        } else {
-            out.extend_from_slice(slice);
-        }
+        changed += rewrite_group_log_line(path, slice, rewrite_session_path, &mut out)?;
     }
     if changed == 0 {
         return Ok(0);
     }
     write_atomic_preserving_mode(path, &meta, &out)?;
     Ok(changed)
+}
+
+fn rewrite_group_log_line(
+    path: &Path,
+    slice: &[u8],
+    rewrite_session_path: &dyn Fn(&Path) -> Option<PathBuf>,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let (body, ending) = split_line_ending(slice);
+    if body.iter().all(u8::is_ascii_whitespace) {
+        out.extend_from_slice(slice);
+        return Ok(0);
+    }
+    let mut msg: BotGroupMessage = serde_json::from_slice(body).map_err(|e| {
+        Error(format!(
+            "{}: invalid bot group message: {e}",
+            path.display()
+        ))
+    })?;
+    let mut line_changed = 0_usize;
+    for turn in &mut msg.turns {
+        line_changed += rewrite_member_session_path(&mut turn.session_path, rewrite_session_path)?;
+    }
+    if line_changed > 0 {
+        let serialized = serde_json::to_vec(&msg)?;
+        out.extend_from_slice(&serialized);
+        out.extend_from_slice(ending);
+    } else {
+        out.extend_from_slice(slice);
+    }
+    Ok(line_changed)
 }
 
 fn rewrite_member_session_path(
@@ -630,17 +664,7 @@ fn relocate_rewind_workspace_dir(
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_owned();
-    let mut pending_moves: Vec<(PathBuf, String)> = Vec::new();
-
-    for sess_dir in sorted_direct_subdirs(ws_dir)? {
-        let manifest_path = sess_dir.join("manifest.json");
-        let Some(new_ws) = relocate_single_manifest(&manifest_path, &ws_name, relocator, report)?
-        else {
-            continue;
-        };
-        pending_moves.push((sess_dir, new_ws));
-    }
-
+    let pending_moves = collect_pending_rewind_moves(ws_dir, &ws_name, relocator, report)?;
     if pending_moves.is_empty() {
         return Ok(());
     }
@@ -652,6 +676,23 @@ fn relocate_rewind_workspace_dir(
     Ok(())
 }
 
+fn collect_pending_rewind_moves(
+    ws_dir: &Path,
+    ws_name: &str,
+    relocator: &PathRelocator,
+    report: &mut RewindRelocateReport,
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut pending_moves = Vec::new();
+    for sess_dir in sorted_direct_subdirs(ws_dir)? {
+        let manifest_path = sess_dir.join("manifest.json");
+        if let Some(new_ws) = relocate_single_manifest(&manifest_path, ws_name, relocator, report)?
+        {
+            pending_moves.push((sess_dir, new_ws));
+        }
+    }
+    Ok(pending_moves)
+}
+
 fn relocate_single_manifest(
     manifest_path: &Path,
     ws_name: &str,
@@ -661,42 +702,52 @@ fn relocate_single_manifest(
     let Some(meta) = inspect_existing_regular_file(manifest_path)? else {
         return Ok(None);
     };
+    let mut val = read_manifest_json(manifest_path)?;
+    let Some((old_root, final_root)) = rewrite_manifest_root(&mut val, relocator) else {
+        return Ok(None);
+    };
+    let encoded = serde_json::to_vec(&val)?;
+    write_atomic_preserving_mode(manifest_path, &meta, &encoded)?;
+    report.files_rewritten += 1;
+    report.paths_rewritten += 1;
+    Ok(relocated_workspace_hash(ws_name, &old_root, &final_root))
+}
+
+fn read_manifest_json(manifest_path: &Path) -> Result<Value> {
     let bytes = fs::read(manifest_path)?;
-    let mut val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+    let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
         Error(format!(
             "{}: invalid manifest JSON: {e}",
             manifest_path.display()
         ))
     })?;
-    let Some(obj) = val.as_object_mut() else {
+    if !val.is_object() {
         return fail(format!(
             "{}: manifest must be a JSON object",
             manifest_path.display()
         ));
-    };
-    let Some(old_root) = obj.get("root").and_then(Value::as_str).map(str::to_owned) else {
-        return Ok(None);
-    };
-    let Some(rewritten) = relocator.rewrite_str(&old_root) else {
-        return Ok(None);
-    };
+    }
+    Ok(val)
+}
+
+fn rewrite_manifest_root(val: &mut Value, relocator: &PathRelocator) -> Option<(String, String)> {
+    let obj = val.as_object_mut()?;
+    let old_root = obj.get("root").and_then(Value::as_str)?.to_owned();
+    let rewritten = relocator.rewrite_str(&old_root)?;
     let final_root = canonicalize_if_exists(&rewritten);
     if final_root == old_root {
-        return Ok(None);
+        return None;
     }
     obj.insert("root".to_owned(), Value::String(final_root.clone()));
-    let encoded = serde_json::to_vec(&val)?;
-    write_atomic_preserving_mode(manifest_path, &meta, &encoded)?;
-    report.files_rewritten += 1;
-    report.paths_rewritten += 1;
+    Some((old_root, final_root))
+}
 
-    if ws_name == rewind_root_hash(old_root.as_bytes()) {
-        let new_ws = rewind_root_hash(final_root.as_bytes());
-        if new_ws != ws_name {
-            return Ok(Some(new_ws));
-        }
+fn relocated_workspace_hash(ws_name: &str, old_root: &str, final_root: &str) -> Option<String> {
+    if ws_name != rewind_root_hash(old_root.as_bytes()) {
+        return None;
     }
-    Ok(None)
+    let new_ws = rewind_root_hash(final_root.as_bytes());
+    (new_ws != ws_name).then_some(new_ws)
 }
 
 fn canonicalize_if_exists(path_str: &str) -> String {
