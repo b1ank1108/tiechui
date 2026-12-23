@@ -299,6 +299,183 @@ impl ModelObserver {
         self.known_paths.insert(normalize_path(path));
     }
 
+    fn populate_live_thread_preconditions(
+        &self,
+        tid: &ThreadId,
+        kind: &RequestKind,
+        server: &Server,
+        pre: &mut RequestPreconditions,
+    ) {
+        let live_opt = lock(&server.sessions)
+            .get(tid)
+            .filter(|live| !live.shutdown.is_cancelled())
+            .cloned();
+        let open_and_held =
+            live_opt.is_some() && self.held_sessions.iter().any(|(_, held)| held == tid);
+        if !matches!(kind, RequestKind::OpenPath { .. }) && !open_and_held {
+            pre.session_unopened_or_closed = true;
+        }
+        if let Some(live) = &live_opt {
+            if is_session_busy_or_waiting(live) {
+                pre.session_was_busy = true;
+            }
+            let clients = lock(&live.clients);
+            if clients.close_pending && clients.holders.is_empty() {
+                pre.session_unopened_or_closed = true;
+            }
+        }
+    }
+
+    fn populate_thread_preconditions(
+        &self,
+        tid: &ThreadId,
+        kind: &RequestKind,
+        server: &Server,
+        pre: &mut RequestPreconditions,
+    ) {
+        self.populate_live_thread_preconditions(tid, kind, server, pre);
+        if self.group_active_threads.contains(tid) {
+            pre.session_was_busy = true;
+            pre.group_source_busy = true;
+        }
+        if self.in_flight_replaces.get(tid).copied().unwrap_or(0) > 0 {
+            pre.session_reloaded_or_switched = true;
+            pre.session_unopened_or_closed = true;
+        }
+        if self.in_flight_closes.get(tid).copied().unwrap_or(0) > 0
+            || self.released_threads.contains(tid)
+        {
+            pre.session_unopened_or_closed = true;
+        }
+    }
+
+    fn record_close_request_sent(&mut self, client_id: u64, req_id: i64, thread_id: &ThreadId) {
+        self.client_last_close
+            .entry((client_id, thread_id.clone()))
+            .and_modify(|cur| *cur = (*cur).max(req_id))
+            .or_insert(req_id);
+        if self
+            .client_last_open_ok
+            .get(&(client_id, thread_id.clone()))
+            .is_none_or(|&open_id| open_id < req_id)
+        {
+            self.held_sessions.remove(&(client_id, thread_id.clone()));
+        }
+        *self.in_flight_closes.entry(thread_id.clone()).or_insert(0) += 1;
+        *self
+            .in_flight_client_closes
+            .entry((client_id, thread_id.clone()))
+            .or_insert(0) += 1;
+        self.mark_thread_closing(client_id, thread_id);
+    }
+
+    fn record_replace_request_sent(&mut self, thread_id: &ThreadId) {
+        *self
+            .in_flight_replaces
+            .entry(thread_id.clone())
+            .or_insert(0) += 1;
+        self.mark_thread_reloading(thread_id);
+    }
+
+    fn record_submit_request_sent(&mut self, thread_id: &ThreadId, op: SubmitOpKind) {
+        match op {
+            SubmitOpKind::SwitchRuntime { .. } => self.record_replace_request_sent(thread_id),
+            SubmitOpKind::UserInputFollowUp | SubmitOpKind::UserInputSteer => {
+                self.mark_thread_busy(thread_id);
+            }
+            SubmitOpKind::InputBlocked(_) | SubmitOpKind::Interrupt => {}
+        }
+    }
+
+    fn record_group_open_seat_sent(
+        &mut self,
+        source_thread_id: Option<&ThreadId>,
+        group_active_seats: usize,
+        requested_count: usize,
+        pre: &mut RequestPreconditions,
+    ) {
+        pre.room_at_capacity = exceeds_room_capacity(group_active_seats, requested_count);
+        if let Some(tid) = source_thread_id
+            && !self.released_threads.contains(tid)
+        {
+            self.group_held_threads.insert(tid.clone());
+        }
+    }
+
+    fn record_group_release_seat_sent(
+        &mut self,
+        seat_id: &str,
+        thread_id: Option<&ThreadId>,
+        seat_is_derived: bool,
+        pre: &mut RequestPreconditions,
+    ) {
+        if !seat_is_derived {
+            pre.seat_released_or_non_derived = true;
+        } else if let Some(tid) = thread_id {
+            self.mark_seat_released(seat_id, Some(tid));
+        }
+    }
+
+    fn record_group_send_sent(&mut self, thread_id: Option<&ThreadId>) {
+        if let Some(tid) = thread_id {
+            self.group_active_threads.insert(tid.clone());
+            if !self.released_threads.contains(tid) {
+                self.group_held_threads.insert(tid.clone());
+            }
+            self.mark_thread_busy(tid);
+        }
+    }
+
+    fn apply_sent_request_kind(
+        &mut self,
+        client_id: u64,
+        req_id: i64,
+        kind: &RequestKind,
+        group_active_seats: usize,
+        seat_is_derived: bool,
+        pre: &mut RequestPreconditions,
+    ) {
+        match kind {
+            RequestKind::OpenPath { path, .. } => {
+                self.known_paths.insert(normalize_path(path));
+            }
+            RequestKind::Close { thread_id, .. } => {
+                self.record_close_request_sent(client_id, req_id, thread_id);
+            }
+            RequestKind::Reload { thread_id } => self.record_replace_request_sent(thread_id),
+            RequestKind::Submit { thread_id, op } => {
+                self.record_submit_request_sent(thread_id, *op);
+            }
+            RequestKind::GroupSend { thread_id, .. } => {
+                self.record_group_send_sent(thread_id.as_ref());
+            }
+            RequestKind::GroupOpenSeat {
+                source_thread_id,
+                requested_count,
+                ..
+            } => self.record_group_open_seat_sent(
+                source_thread_id.as_ref(),
+                group_active_seats,
+                *requested_count,
+                pre,
+            ),
+            RequestKind::GroupReleaseSeat { seat_id, thread_id } => {
+                self.record_group_release_seat_sent(
+                    seat_id,
+                    thread_id.as_ref(),
+                    seat_is_derived,
+                    pre,
+                );
+            }
+            RequestKind::GroupKeepSeat { .. } => {
+                pre.seat_released_or_non_derived |= !seat_is_derived;
+            }
+            RequestKind::OpenNew
+            | RequestKind::Snapshot { .. }
+            | RequestKind::GroupSetModel { .. } => {}
+        }
+    }
+
     pub(super) fn record_request_sent(&mut self, sent: SentRequest<'_>, server: &Server) {
         let SentRequest {
             client_slot,
@@ -323,126 +500,21 @@ impl ModelObserver {
             ..Default::default()
         };
         if let Some(tid) = kind.target_thread() {
-            let live_opt = lock(&server.sessions)
-                .get(tid)
-                .filter(|live| !live.shutdown.is_cancelled())
-                .cloned();
-            let open_and_held =
-                live_opt.is_some() && self.held_sessions.iter().any(|(_, held)| held == tid);
-            if !matches!(kind, RequestKind::OpenPath { .. }) && !open_and_held {
-                pre.session_unopened_or_closed = true;
-            }
-            if matches!(kind, RequestKind::OpenPath { .. })
-                && (self.released_threads.contains(tid)
-                    || self.in_flight_replaces.get(tid).copied().unwrap_or(0) > 0)
-            {
-                pre.session_unopened_or_closed = true;
-            }
-            if let Some(live) = &live_opt {
-                if is_session_busy_or_waiting(live) {
-                    pre.session_was_busy = true;
-                }
-                let clients = lock(&live.clients);
-                if clients.close_pending && clients.holders.is_empty() {
-                    pre.session_unopened_or_closed = true;
-                }
-            }
-            if self.group_active_threads.contains(tid) {
-                pre.session_was_busy = true;
-                pre.group_source_busy = true;
-            }
-            if self.in_flight_replaces.get(tid).copied().unwrap_or(0) > 0 {
-                pre.session_reloaded_or_switched = true;
-                pre.session_unopened_or_closed = true;
-            }
-            if self.in_flight_closes.get(tid).copied().unwrap_or(0) > 0 {
-                pre.session_unopened_or_closed = true;
-            }
-            if self.released_threads.contains(tid) {
-                pre.session_unopened_or_closed = true;
-            }
+            self.populate_thread_preconditions(tid, &kind, server, &mut pre);
         }
         if let Some(seat_id) = kind.target_seat()
             && self.released_seats.contains(seat_id)
         {
             pre.seat_released_or_non_derived = true;
         }
-        match &kind {
-            RequestKind::GroupReleaseSeat { seat_id, thread_id } => {
-                if !seat_is_derived {
-                    pre.seat_released_or_non_derived = true;
-                } else if let Some(tid) = thread_id {
-                    self.mark_seat_released(seat_id, Some(tid));
-                }
-            }
-            RequestKind::GroupKeepSeat { .. } if !seat_is_derived => {
-                pre.seat_released_or_non_derived = true;
-            }
-            RequestKind::GroupOpenSeat {
-                source_thread_id,
-                requested_count,
-                ..
-            } => {
-                pre.room_at_capacity = exceeds_room_capacity(group_active_seats, *requested_count);
-                if let Some(tid) = source_thread_id
-                    && !self.released_threads.contains(tid)
-                {
-                    self.group_held_threads.insert(tid.clone());
-                }
-            }
-            RequestKind::Close { thread_id, .. } => {
-                self.client_last_close
-                    .entry((client_id, thread_id.clone()))
-                    .and_modify(|cur| *cur = (*cur).max(req_id))
-                    .or_insert(req_id);
-                if self
-                    .client_last_open_ok
-                    .get(&(client_id, thread_id.clone()))
-                    .is_none_or(|&open_id| open_id < req_id)
-                {
-                    self.held_sessions.remove(&(client_id, thread_id.clone()));
-                }
-                *self.in_flight_closes.entry(thread_id.clone()).or_insert(0) += 1;
-                *self
-                    .in_flight_client_closes
-                    .entry((client_id, thread_id.clone()))
-                    .or_insert(0) += 1;
-                self.mark_thread_closing(client_id, thread_id);
-            }
-            RequestKind::Reload { thread_id }
-            | RequestKind::Submit {
-                thread_id,
-                op: SubmitOpKind::SwitchRuntime { .. },
-            } => {
-                *self
-                    .in_flight_replaces
-                    .entry(thread_id.clone())
-                    .or_insert(0) += 1;
-                self.mark_thread_reloading(thread_id);
-            }
-            RequestKind::Submit {
-                thread_id,
-                op: SubmitOpKind::UserInputFollowUp | SubmitOpKind::UserInputSteer,
-            } => {
-                self.mark_thread_busy(thread_id);
-            }
-            RequestKind::GroupSend {
-                thread_id: Some(tid),
-                ..
-            } => {
-                self.group_active_threads.insert(tid.clone());
-                if !self.released_threads.contains(tid) {
-                    self.group_held_threads.insert(tid.clone());
-                }
-                self.mark_thread_busy(tid);
-            }
-            _ => {}
-        }
-
-        if let RequestKind::OpenPath { path, .. } = &kind {
-            self.known_paths.insert(normalize_path(path));
-        }
-
+        self.apply_sent_request_kind(
+            client_id,
+            req_id,
+            &kind,
+            group_active_seats,
+            seat_is_derived,
+            &mut pre,
+        );
         self.requests.insert(
             (client_id, req_id),
             TrackedRequest {
@@ -614,6 +686,59 @@ impl ModelObserver {
         }
     }
 
+    fn finish_close_reply(
+        &mut self,
+        client_id: u64,
+        req_id: i64,
+        thread_id: &ThreadId,
+        keep_running: bool,
+        has_result: bool,
+    ) {
+        if let Some(count) = self.in_flight_closes.get_mut(thread_id) {
+            *count = count.saturating_sub(1);
+        }
+        if let Some(count) = self
+            .in_flight_client_closes
+            .get_mut(&(client_id, thread_id.clone()))
+        {
+            *count = count.saturating_sub(1);
+        }
+        let superseded_by_newer_open = self
+            .client_last_open_ok
+            .get(&(client_id, thread_id.clone()))
+            .is_some_and(|&open_id| open_id > req_id);
+        if !superseded_by_newer_open {
+            self.held_sessions.remove(&(client_id, thread_id.clone()));
+            if has_result {
+                self.closed_sessions.insert(thread_id.clone());
+                self.close_keep_running
+                    .insert(thread_id.clone(), keep_running);
+            }
+        }
+    }
+
+    fn finish_reply_tracking(
+        &mut self,
+        client_id: u64,
+        req_id: i64,
+        has_result: bool,
+        kind: &RequestKind,
+    ) {
+        if let RequestKind::Close {
+            thread_id,
+            keep_running,
+        } = kind
+        {
+            self.finish_close_reply(client_id, req_id, thread_id, *keep_running, has_result);
+        }
+        if kind.is_replace()
+            && let Some(tid) = kind.target_thread()
+            && let Some(count) = self.in_flight_replaces.get_mut(tid)
+        {
+            *count = count.saturating_sub(1);
+        }
+    }
+
     pub(super) fn record_reply_received(&mut self, reply: ReplyInfo<'_>, server: &Server) {
         let ReplyInfo {
             step,
@@ -661,39 +786,7 @@ impl ModelObserver {
                 detail,
             );
         }
-        if let RequestKind::Close {
-            thread_id,
-            keep_running,
-        } = &req_clone.kind
-        {
-            if let Some(count) = self.in_flight_closes.get_mut(thread_id) {
-                *count = count.saturating_sub(1);
-            }
-            if let Some(count) = self
-                .in_flight_client_closes
-                .get_mut(&(client_id, thread_id.clone()))
-            {
-                *count = count.saturating_sub(1);
-            }
-            let superseded_by_newer_open = self
-                .client_last_open_ok
-                .get(&(client_id, thread_id.clone()))
-                .is_some_and(|&open_id| open_id > req_id);
-            if !superseded_by_newer_open {
-                self.held_sessions.remove(&(client_id, thread_id.clone()));
-                if has_result {
-                    self.closed_sessions.insert(thread_id.clone());
-                    self.close_keep_running
-                        .insert(thread_id.clone(), *keep_running);
-                }
-            }
-        }
-        if req_clone.kind.is_replace()
-            && let Some(tid) = req_clone.kind.target_thread()
-            && let Some(count) = self.in_flight_replaces.get_mut(tid)
-        {
-            *count = count.saturating_sub(1);
-        }
+        self.finish_reply_tracking(client_id, req_id, has_result, &req_clone.kind);
         if let Some((code, msg)) = error {
             self.judge_error_reply(step, &req_clone, code, msg, server);
         }
@@ -729,134 +822,152 @@ impl ModelObserver {
         msg: &str,
         server: &Server,
     ) -> bool {
-        if code == -32000 && msg == "client disconnected" {
-            return req.pre.client_disconnected
-                || !lock(&server.clients).contains_key(&req.client_id);
+        if let Some(ok) = is_legitimate_connection_or_open_error(req, code, msg, server) {
+            return ok;
         }
-        if msg.contains(INJECTED_OPEN_FAILURE_MARKER) {
-            return req.pre.open_failure_injected;
+        if let Some(ok) = is_legitimate_session_lifecycle_error(req, msg) {
+            return ok;
         }
-        if code == -32602 && msg.starts_with("unknown fake model ") {
-            return req.pre.invalid_model_override;
+        if let Some(ok) = is_legitimate_session_change_error(req, msg) {
+            return ok;
         }
-        if msg == "session is not open"
-            || (msg.starts_with("session ") && msg.ends_with(" is not open"))
+        is_legitimate_group_error(req, code, msg)
+    }
+
+    fn record_open_reply_holder(
+        &mut self,
+        client_id: u64,
+        req_id: i64,
+        thread_id: &ThreadId,
+        req_meta: Option<&TrackedRequest>,
+        server: &Server,
+    ) {
+        let closed_after_own_send = self
+            .client_last_close
+            .get(&(client_id, thread_id.clone()))
+            .is_some_and(|&close_id| close_id >= req_id);
+        let is_open_or_reload = req_meta.is_some_and(|req| {
+            matches!(
+                req.kind,
+                RequestKind::OpenNew | RequestKind::OpenPath { .. } | RequestKind::Reload { .. }
+            ) && !req.closed_after_send
+        });
+        if !is_open_or_reload || closed_after_own_send {
+            return;
+        }
+        self.client_last_open_ok
+            .entry((client_id, thread_id.clone()))
+            .and_modify(|cur| *cur = (*cur).max(req_id))
+            .or_insert(req_id);
+        self.closed_sessions.remove(thread_id);
+        self.close_keep_running.remove(thread_id);
+        if !self.released_threads.contains(thread_id)
+            && !self.disconnected_clients.contains(&client_id)
+            && lock(&server.clients).contains_key(&client_id)
         {
-            return req.pre.session_unopened_or_closed;
-        }
-        if msg == "session ended" || msg == "the session ended before it started" {
-            return req.pre.session_unopened_or_closed
-                || req.pre.client_disconnected
-                || req.pre.open_failure_injected;
-        }
-        if msg == "session changed while processing request" {
-            return matches!(
-                req.kind,
-                RequestKind::Submit { .. } | RequestKind::Reload { .. }
-            ) && (req.pre.session_reloaded_or_switched
-                || req.pre.session_unopened_or_closed);
-        }
-        if msg == "session epoch changed while processing request" {
-            return matches!(
-                req.kind,
-                RequestKind::Submit { .. } | RequestKind::Reload { .. }
-            ) && req.pre.session_reloaded_or_switched;
-        }
-        if msg.ends_with("，无法切换运行时") {
-            return matches!(
-                req.kind,
-                RequestKind::Submit {
-                    op: SubmitOpKind::SwitchRuntime { .. },
-                    ..
-                }
-            ) && req.pre.session_was_busy;
-        }
-        match &req.kind {
-            RequestKind::GroupOpenSeat { .. } => {
-                if msg == "源席位正在运行，无法分叉" {
-                    return req.pre.group_source_busy || req.pre.session_was_busy;
-                }
-                if msg == "源席位不在本房间" || msg == "找不到源席位" {
-                    return req.pre.seat_released_or_non_derived;
-                }
-                if msg.contains("最多") && msg.contains("个席位") {
-                    return req.pre.room_at_capacity;
-                }
-                false
-            }
-            RequestKind::GroupReleaseSeat { .. } => {
-                msg == "只能释放本房间的派生席" && req.pre.seat_released_or_non_derived
-            }
-            RequestKind::GroupKeepSeat { .. } => {
-                msg == "只能留下本房间的派生席" && req.pre.seat_released_or_non_derived
-            }
-            RequestKind::GroupSend { .. } => {
-                req.pre.seat_released_or_non_derived
-                    && matches!(code, -32602 | -32014 | -32015 | -32051)
-            }
-            RequestKind::GroupSetModel { .. } => {
-                req.pre.seat_released_or_non_derived && code == -32602
-            }
-            _ => false,
+            self.held_sessions.insert((client_id, thread_id.clone()));
+            self.injected_failure_threads.remove(thread_id);
         }
     }
 
-    pub(super) fn record_snapshot_reply(&mut self, info: SnapshotReplyInfo<'_>, server: &Server) {
-        let SnapshotReplyInfo {
-            step,
-            client_slot,
-            client_id,
-            req_id,
-            snap,
-        } = info;
-        let snap_path = PathBuf::from(&snap.path);
-        self.record_snapshot_identity(step, &snap_path, &snap.thread_id);
+    fn record_full_snapshot(
+        &mut self,
+        info: &SnapshotReplyInfo<'_>,
+        resume_token: String,
+        instance_key: String,
+        live_ptr: Option<usize>,
+        snap_epoch: SessionEpoch,
+    ) {
+        let (step, client_slot, client_id, snap) =
+            (info.step, info.client_slot, info.client_id, info.snap);
+        let mut fresh_proj = SessionProjection::default();
         for ev in &snap.events {
-            self.check_thread_started_message_ids(step, &snap.thread_id, ev);
+            fresh_proj.apply(ev);
+        }
+        if let Some(existing) = self
+            .client_streams
+            .get(&(client_id, snap.thread_id.clone()))
+            && existing.synced
+            && existing.instance_key == instance_key
+            && existing.seq == snap.seq
+        {
+            let folded = existing.proj.snapshot();
+            if folded != snap.events {
+                self.record(
+                    InvariantId::SnapshotDeltaEquivalence,
+                    step,
+                    "folded snapshot plus increments diverged from full snapshot",
+                    format!(
+                        "C{client_slot} thread={} seq={} folded_len={} full_len={}",
+                        snap.thread_id.0,
+                        snap.seq,
+                        folded.len(),
+                        snap.events.len()
+                    ),
+                );
+            }
+        }
+        self.checkpoints.insert(
+            (client_slot, resume_token.clone(), snap.seq),
+            fresh_proj.clone(),
+        );
+        self.update_observed_thread_proj(&snap.thread_id, snap.seq, &fresh_proj);
+        self.client_streams.insert(
+            (client_id, snap.thread_id.clone()),
+            ClientStreamState {
+                resume_token,
+                instance_key,
+                live_ptr,
+                seq: snap.seq,
+                last_verified_seq: snap.seq,
+                epoch: snap_epoch,
+                proj: fresh_proj,
+                synced: true,
+            },
+        );
+    }
+
+    pub(super) fn record_snapshot_reply(&mut self, info: SnapshotReplyInfo<'_>, server: &Server) {
+        let snap_path = PathBuf::from(&info.snap.path);
+        self.record_snapshot_identity(info.step, &snap_path, &info.snap.thread_id);
+        for ev in &info.snap.events {
+            self.check_thread_started_message_ids(info.step, &info.snap.thread_id, ev);
         }
 
         let live_ptr = lock(&server.sessions)
-            .get(&snap.thread_id)
+            .get(&info.snap.thread_id)
             .map(|live| Arc::as_ptr(live) as usize);
+        let req_meta = self.requests.get(&(info.client_id, info.req_id)).cloned();
+        self.record_open_reply_holder(
+            info.client_id,
+            info.req_id,
+            &info.snap.thread_id,
+            req_meta.as_ref(),
+            server,
+        );
 
-        let req_meta = self.requests.get(&(client_id, req_id)).cloned();
-        let closed_after_own_send = self
-            .client_last_close
-            .get(&(client_id, snap.thread_id.clone()))
-            .is_some_and(|&close_id| close_id >= req_id);
-        if let Some(req) = &req_meta
-            && matches!(
-                req.kind,
-                RequestKind::OpenNew | RequestKind::OpenPath { .. } | RequestKind::Reload { .. }
-            )
-            && !req.closed_after_send
-            && !closed_after_own_send
-        {
-            self.client_last_open_ok
-                .entry((client_id, snap.thread_id.clone()))
-                .and_modify(|cur| *cur = (*cur).max(req_id))
-                .or_insert(req_id);
-            self.closed_sessions.remove(&snap.thread_id);
-            self.close_keep_running.remove(&snap.thread_id);
-            if !self.released_threads.contains(&snap.thread_id)
-                && !self.disconnected_clients.contains(&client_id)
-                && lock(&server.clients).contains_key(&client_id)
-            {
-                self.held_sessions
-                    .insert((client_id, snap.thread_id.clone()));
-                self.injected_failure_threads.remove(&snap.thread_id);
-            }
-        }
-
-        let resume_token = snap.resume_token.clone().unwrap_or_default();
+        let resume_token = info.snap.resume_token.clone().unwrap_or_default();
         let instance_key = resume_instance_key(&resume_token);
-        let snap_epoch = snap.events.last().map_or(SessionEpoch(0), |ev| ev.epoch);
+        let snap_epoch = info
+            .snap
+            .events
+            .last()
+            .map_or(SessionEpoch(0), |ev| ev.epoch);
 
-        match snap.mode {
+        match info.snap.mode {
             Some(ResumeMode::Delta) => {
                 let req_resume = req_meta.as_ref().and_then(|r| match &r.kind {
                     RequestKind::OpenPath { resume, .. } => resume.clone(),
-                    _ => None,
+                    RequestKind::OpenNew
+                    | RequestKind::Close { .. }
+                    | RequestKind::Submit { .. }
+                    | RequestKind::Reload { .. }
+                    | RequestKind::Snapshot { .. }
+                    | RequestKind::GroupSend { .. }
+                    | RequestKind::GroupOpenSeat { .. }
+                    | RequestKind::GroupReleaseSeat { .. }
+                    | RequestKind::GroupKeepSeat { .. }
+                    | RequestKind::GroupSetModel { .. } => None,
                 });
                 self.verify_delta_snapshot(
                     &info,
@@ -866,65 +977,18 @@ impl ModelObserver {
                 );
             }
             Some(ResumeMode::Full) | None => {
-                let mut fresh_proj = SessionProjection::default();
-                for ev in &snap.events {
-                    fresh_proj.apply(ev);
-                }
-                if let Some(existing) = self
-                    .client_streams
-                    .get(&(client_id, snap.thread_id.clone()))
-                    && existing.synced
-                    && existing.instance_key == instance_key
-                    && existing.seq == snap.seq
-                {
-                    let folded = existing.proj.snapshot();
-                    if folded != snap.events {
-                        self.record(
-                            InvariantId::SnapshotDeltaEquivalence,
-                            step,
-                            "folded snapshot plus increments diverged from full snapshot",
-                            format!(
-                                "C{client_slot} thread={} seq={} folded_len={} full_len={}",
-                                snap.thread_id.0,
-                                snap.seq,
-                                folded.len(),
-                                snap.events.len()
-                            ),
-                        );
-                    }
-                }
-                self.checkpoints.insert(
-                    (client_slot, resume_token.clone(), snap.seq),
-                    fresh_proj.clone(),
-                );
-                self.update_observed_thread_proj(&snap.thread_id, snap.seq, &fresh_proj);
-                self.client_streams.insert(
-                    (client_id, snap.thread_id.clone()),
-                    ClientStreamState {
-                        resume_token,
-                        instance_key,
-                        live_ptr,
-                        seq: snap.seq,
-                        last_verified_seq: snap.seq,
-                        epoch: snap_epoch,
-                        proj: fresh_proj,
-                        synced: true,
-                    },
-                );
+                self.record_full_snapshot(&info, resume_token, instance_key, live_ptr, snap_epoch);
             }
         }
     }
 
-    fn verify_delta_snapshot(
+    fn validate_delta_header(
         &mut self,
         info: &SnapshotReplyInfo<'_>,
         req_resume: Option<(String, u64)>,
-        identity: (&str, &str, Option<usize>),
-        server: &Server,
-    ) {
-        let (step, client_slot, client_id, snap) =
-            (info.step, info.client_slot, info.client_id, info.snap);
-        let (resume_token, instance_key, live_ptr) = identity;
+        resume_token: &str,
+    ) -> Option<(String, u64)> {
+        let (step, client_slot, snap) = (info.step, info.client_slot, info.snap);
         let Some((req_token, since_seq)) = req_resume else {
             self.record(
                 InvariantId::SnapshotDeltaEquivalence,
@@ -935,7 +999,7 @@ impl ModelObserver {
                     snap.thread_id.0, snap.seq
                 ),
             );
-            return;
+            return None;
         };
         if resume_token != req_token
             || snap.seq < since_seq
@@ -952,21 +1016,21 @@ impl ModelObserver {
                     snap.events.len()
                 ),
             );
-            return;
+            return None;
         }
-        let Some(base_proj) = self
-            .checkpoints
-            .get(&(client_slot, req_token.clone(), since_seq))
-            .cloned()
-        else {
-            return;
-        };
-        let mut delta_proj = base_proj;
-        for ev in &snap.events {
-            delta_proj.apply(ev);
-        }
-        let delta_folded = delta_proj.snapshot();
+        Some((req_token, since_seq))
+    }
 
+    fn check_delta_against_live_state(
+        &mut self,
+        info: &SnapshotReplyInfo<'_>,
+        req_token: &str,
+        since_seq: u64,
+        delta_folded: &[Event],
+        server: &Server,
+    ) {
+        let (step, client_slot, client_id, snap) =
+            (info.step, info.client_slot, info.client_id, info.snap);
         if let Some(existing) = self
             .client_streams
             .get(&(client_id, snap.thread_id.clone()))
@@ -1008,20 +1072,30 @@ impl ModelObserver {
                 ),
             );
         }
+    }
 
+    fn install_delta_stream(
+        &mut self,
+        info: &SnapshotReplyInfo<'_>,
+        req_token: String,
+        instance_key: &str,
+        live_ptr: Option<usize>,
+        delta_proj: SessionProjection,
+    ) {
+        let snap = info.snap;
         self.checkpoints.insert(
-            (client_slot, req_token.clone(), snap.seq),
+            (info.client_slot, req_token.clone(), snap.seq),
             delta_proj.clone(),
         );
         self.update_observed_thread_proj(&snap.thread_id, snap.seq, &delta_proj);
         let should_update = self
             .client_streams
-            .get(&(client_id, snap.thread_id.clone()))
+            .get(&(info.client_id, snap.thread_id.clone()))
             .is_none_or(|cur| !cur.synced || cur.resume_token != req_token || snap.seq > cur.seq);
         if should_update {
             let epoch = delta_proj.epoch;
             self.client_streams.insert(
-                (client_id, snap.thread_id.clone()),
+                (info.client_id, snap.thread_id.clone()),
                 ClientStreamState {
                     resume_token: req_token,
                     instance_key: instance_key.to_owned(),
@@ -1036,17 +1110,43 @@ impl ModelObserver {
         }
     }
 
-    pub(super) fn record_session_event(
+    fn verify_delta_snapshot(
+        &mut self,
+        info: &SnapshotReplyInfo<'_>,
+        req_resume: Option<(String, u64)>,
+        identity: (&str, &str, Option<usize>),
+        server: &Server,
+    ) {
+        let (resume_token, instance_key, live_ptr) = identity;
+        let Some((req_token, since_seq)) =
+            self.validate_delta_header(info, req_resume, resume_token)
+        else {
+            return;
+        };
+        let Some(base_proj) = self
+            .checkpoints
+            .get(&(info.client_slot, req_token.clone(), since_seq))
+            .cloned()
+        else {
+            return;
+        };
+        let mut delta_proj = base_proj;
+        for ev in &info.snap.events {
+            delta_proj.apply(ev);
+        }
+        let delta_folded = delta_proj.snapshot();
+        self.check_delta_against_live_state(info, &req_token, since_seq, &delta_folded, server);
+        self.install_delta_stream(info, req_token, instance_key, live_ptr, delta_proj);
+    }
+
+    fn record_event_busy_and_message_id(
         &mut self,
         step: usize,
         client_slot: usize,
         client_id: u64,
         ev: &SessionEvent,
-        server: &Server,
     ) {
         let tid = &ev.event.thread_id;
-        self.apply_observed_thread_event(tid, ev.seq, &ev.event);
-        self.check_thread_started_message_ids(step, tid, &ev.event);
         if matches!(ev.event.event, EventKind::TurnStarted { .. })
             || matches!(
                 &ev.event.event,
@@ -1084,36 +1184,49 @@ impl ModelObserver {
                 );
             }
         }
+    }
 
-        let key = (client_id, tid.clone());
-        let is_new_instance_start =
-            matches!(ev.event.event, EventKind::ThreadStarted { .. }) && ev.seq == 1;
-        if is_new_instance_start {
-            let active_ptr = lock(&server.sessions)
-                .get(tid)
-                .filter(|live| !live.shutdown.is_cancelled())
-                .map(|live| Arc::as_ptr(live) as usize);
-            if let Some(prev) = self.client_streams.get(&key)
-                && prev.synced
-                && prev.live_ptr.is_some()
-                && prev.live_ptr == active_ptr
-            {
-                self.record(
-                    InvariantId::NoOldInstanceEvents,
-                    step,
-                    "received duplicate ThreadStarted seq=1 while same live instance was active",
-                    format!(
-                        "C{client_slot} thread={} prev_seq={} ev_seq={}",
-                        tid.0, prev.seq, ev.seq
-                    ),
-                );
-                return;
-            }
-            self.client_streams.remove(&key);
+    fn record_new_instance_start(
+        &mut self,
+        step: usize,
+        client_slot: usize,
+        key: (u64, ThreadId),
+        ev: &SessionEvent,
+        server: &Server,
+    ) {
+        let tid = &ev.event.thread_id;
+        let active_ptr = lock(&server.sessions)
+            .get(tid)
+            .filter(|live| !live.shutdown.is_cancelled())
+            .map(|live| Arc::as_ptr(live) as usize);
+        if let Some(prev) = self.client_streams.get(&key)
+            && prev.synced
+            && prev.live_ptr.is_some()
+            && prev.live_ptr == active_ptr
+        {
+            self.record(
+                InvariantId::NoOldInstanceEvents,
+                step,
+                "received duplicate ThreadStarted seq=1 while same live instance was active",
+                format!(
+                    "C{client_slot} thread={} prev_seq={} ev_seq={}",
+                    tid.0, prev.seq, ev.seq
+                ),
+            );
             return;
         }
+        self.client_streams.remove(&key);
+    }
 
-        let Some(stream) = self.client_streams.get_mut(&key) else {
+    fn advance_client_stream(
+        &mut self,
+        step: usize,
+        client_slot: usize,
+        key: &(u64, ThreadId),
+        ev: &SessionEvent,
+    ) {
+        let tid = &ev.event.thread_id;
+        let Some(stream) = self.client_streams.get_mut(key) else {
             return;
         };
         if ev.event.epoch.0 < stream.epoch.0 {
@@ -1152,6 +1265,29 @@ impl ModelObserver {
         stream.seq = ev.seq;
         stream.epoch = ev.event.epoch;
         stream.proj.apply(&ev.event);
+    }
+
+    pub(super) fn record_session_event(
+        &mut self,
+        step: usize,
+        client_slot: usize,
+        client_id: u64,
+        ev: &SessionEvent,
+        server: &Server,
+    ) {
+        let tid = &ev.event.thread_id;
+        self.apply_observed_thread_event(tid, ev.seq, &ev.event);
+        self.check_thread_started_message_ids(step, tid, &ev.event);
+        self.record_event_busy_and_message_id(step, client_slot, client_id, ev);
+
+        let key = (client_id, tid.clone());
+        let is_new_instance_start =
+            matches!(ev.event.event, EventKind::ThreadStarted { .. }) && ev.seq == 1;
+        if is_new_instance_start {
+            self.record_new_instance_start(step, client_slot, key, ev, server);
+            return;
+        }
+        self.advance_client_stream(step, client_slot, &key, ev);
     }
 
     pub(super) fn record_session_closed_notice(
@@ -1348,6 +1484,54 @@ impl ModelObserver {
         }
     }
 
+    fn collect_unrevoked_leases(&self, only_finished: bool) -> Vec<String> {
+        let mut leaked = Vec::new();
+        for obs in self.observed_lives.values() {
+            if only_finished && !obs.pump_finished() {
+                continue;
+            }
+            if let Some(live) = obs.weak.upgrade() {
+                let has_bot = lock(&live.bot_lease).is_some();
+                let has_task = lock(&live.task_lease).is_some();
+                let has_mcp = lock(&live.mcp_lease).is_some();
+                if has_bot || has_task || has_mcp {
+                    leaked.push(format!(
+                        "{}(bot={has_bot},task={has_task},mcp={has_mcp})",
+                        obs.thread_id.0
+                    ));
+                }
+            }
+        }
+        leaked.sort();
+        leaked
+    }
+
+    fn check_leaked_run_credentials(&mut self, step: usize, home: &Path) {
+        let run_dir = home.join("run");
+        if !run_dir.is_dir() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&run_dir) else {
+            return;
+        };
+        let mut leaked_creds = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("bot-session-") || name.starts_with("task-session-") {
+                leaked_creds.push(name);
+            }
+        }
+        if !leaked_creds.is_empty() {
+            leaked_creds.sort();
+            self.record(
+                InvariantId::LeasesAndReservationsZero,
+                step,
+                "session credential files leaked in home/run after shutdown",
+                leaked_creds.join(", "),
+            );
+        }
+    }
+
     pub(super) fn check_post_shutdown(&mut self, step: usize, server: &Server, home: &Path) {
         let open_sessions = lock(&server.sessions).len();
         if open_sessions > 0 {
@@ -1367,22 +1551,8 @@ impl ModelObserver {
                 format!("remaining_opening={opening_count}"),
             );
         }
-        let mut leaked_leases = Vec::new();
-        for obs in self.observed_lives.values() {
-            if let Some(live) = obs.weak.upgrade() {
-                let has_bot = lock(&live.bot_lease).is_some();
-                let has_task = lock(&live.task_lease).is_some();
-                let has_mcp = lock(&live.mcp_lease).is_some();
-                if has_bot || has_task || has_mcp {
-                    leaked_leases.push(format!(
-                        "{}(bot={has_bot},task={has_task},mcp={has_mcp})",
-                        obs.thread_id.0
-                    ));
-                }
-            }
-        }
+        let leaked_leases = self.collect_unrevoked_leases(false);
         if !leaked_leases.is_empty() {
-            leaked_leases.sort();
             self.record(
                 InvariantId::LeasesAndReservationsZero,
                 step,
@@ -1390,27 +1560,7 @@ impl ModelObserver {
                 leaked_leases.join(", "),
             );
         }
-        let run_dir = home.join("run");
-        if run_dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&run_dir)
-        {
-            let mut leaked_creds = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("bot-session-") || name.starts_with("task-session-") {
-                    leaked_creds.push(name);
-                }
-            }
-            if !leaked_creds.is_empty() {
-                leaked_creds.sort();
-                self.record(
-                    InvariantId::LeasesAndReservationsZero,
-                    step,
-                    "session credential files leaked in home/run after shutdown",
-                    leaked_creds.join(", "),
-                );
-            }
-        }
+        self.check_leaked_run_credentials(step, home);
     }
 
     fn update_observed_thread_proj(&mut self, tid: &ThreadId, seq: u64, proj: &SessionProjection) {
@@ -1448,6 +1598,18 @@ impl ModelObserver {
         })
     }
 
+    fn is_closed_session_still_allowed(&self, tid: &ThreadId) -> bool {
+        let has_connected_holder = self
+            .held_sessions
+            .iter()
+            .any(|(cid, held)| held == tid && !self.disconnected_clients.contains(cid));
+        let group_held =
+            self.group_held_threads.contains(tid) && !self.released_threads.contains(tid);
+        let protected_by_keep_running = self.close_keep_running.get(tid).copied().unwrap_or(false)
+            && self.has_observed_active_work(tid);
+        has_connected_holder || group_held || protected_by_keep_running
+    }
+
     fn check_closed_sessions_ended(&mut self, step: usize, server: &Server) {
         let registered: Vec<ThreadId> = {
             let sessions = lock(&server.sessions);
@@ -1459,26 +1621,9 @@ impl ModelObserver {
         };
         let mut leaked = Vec::new();
         for tid in registered {
-            if !self.closed_sessions.contains(&tid) {
-                continue;
+            if self.closed_sessions.contains(&tid) && !self.is_closed_session_still_allowed(&tid) {
+                leaked.push(tid.0);
             }
-            let has_connected_holder = self
-                .held_sessions
-                .iter()
-                .any(|(cid, held)| held == &tid && !self.disconnected_clients.contains(cid));
-            if has_connected_holder {
-                continue;
-            }
-            if self.group_held_threads.contains(&tid) && !self.released_threads.contains(&tid) {
-                continue;
-            }
-            let protected_by_keep_running =
-                self.close_keep_running.get(&tid).copied().unwrap_or(false)
-                    && self.has_observed_active_work(&tid);
-            if protected_by_keep_running {
-                continue;
-            }
-            leaked.push(tid.0);
         }
         leaked.sort();
         for tid in leaked {
@@ -1491,25 +1636,33 @@ impl ModelObserver {
         }
     }
 
-    fn check_open_sessions_stay_registered(&mut self, step: usize, server: &Server) {
+    fn connected_held_threads(&self, server: &Server) -> HashSet<ThreadId> {
         let connected = lock(&server.clients);
-        let mut should_be_registered: HashSet<ThreadId> = HashSet::new();
-        for (cid, tid) in &self.held_sessions {
-            if connected.contains_key(cid) {
-                should_be_registered.insert(tid.clone());
-            }
-        }
-        drop(connected);
+        self.held_sessions
+            .iter()
+            .filter(|(cid, _)| connected.contains_key(cid))
+            .map(|(_, tid)| tid.clone())
+            .collect()
+    }
 
+    fn is_missing_registration_excused(
+        &self,
+        tid: &ThreadId,
+        replacing: &HashSet<ThreadId>,
+    ) -> bool {
+        replacing.contains(tid)
+            || self.in_flight_replaces.get(tid).copied().unwrap_or(0) > 0
+            || self.released_threads.contains(tid)
+            || self.injected_failure_threads.contains(tid)
+    }
+
+    fn check_open_sessions_stay_registered(&mut self, step: usize, server: &Server) {
+        let should_be_registered = self.connected_held_threads(server);
         let replacing = self.threads_with_reserved_path(server);
         let sessions = lock(&server.sessions);
         let mut missing = Vec::new();
         for tid in should_be_registered {
-            if replacing.contains(&tid)
-                || self.in_flight_replaces.get(&tid).copied().unwrap_or(0) > 0
-                || self.released_threads.contains(&tid)
-                || self.injected_failure_threads.contains(&tid)
-            {
+            if self.is_missing_registration_excused(&tid, &replacing) {
                 continue;
             }
             let registered = sessions
@@ -1540,7 +1693,7 @@ impl ModelObserver {
             .collect()
     }
 
-    fn check_step_leases(&mut self, step: usize, server: &Server) {
+    fn check_disconnected_session_holders(&mut self, step: usize, server: &Server) {
         let connected = lock(&server.clients);
         let sessions = lock(&server.sessions);
         let mut stale_holders = Vec::new();
@@ -1571,24 +1724,11 @@ impl ModelObserver {
                 detail,
             );
         }
-        let mut unrevoked = Vec::new();
-        for obs in self.observed_lives.values() {
-            if obs.pump_finished()
-                && let Some(live) = obs.weak.upgrade()
-            {
-                let has_bot = lock(&live.bot_lease).is_some();
-                let has_task = lock(&live.task_lease).is_some();
-                let has_mcp = lock(&live.mcp_lease).is_some();
-                if has_bot || has_task || has_mcp {
-                    unrevoked.push(format!(
-                        "{}(bot={has_bot},task={has_task},mcp={has_mcp})",
-                        obs.thread_id.0
-                    ));
-                }
-            }
-        }
-        unrevoked.sort();
-        for detail in unrevoked {
+    }
+
+    fn check_step_leases(&mut self, step: usize, server: &Server) {
+        self.check_disconnected_session_holders(step, server);
+        for detail in self.collect_unrevoked_leases(true) {
             self.record(
                 InvariantId::LeasesAndReservationsZero,
                 step,
@@ -1668,32 +1808,8 @@ impl ModelObserver {
         let sessions = lock(&server.sessions);
         let mut mismatches = Vec::new();
         for ((client_id, tid), stream) in &mut self.client_streams {
-            if !stream.synced || stream.seq == stream.last_verified_seq {
-                continue;
-            }
-            let Some(live) = sessions.get(tid) else {
-                continue;
-            };
-            if live.shutdown.is_cancelled() {
-                continue;
-            }
-            let proj = lock(&live.projection);
-            if proj.seq == stream.seq
-                && proj.epoch() == stream.epoch
-                && resume_instance_key(&proj.resume_token()) == stream.instance_key
-            {
-                stream.last_verified_seq = stream.seq;
-                let full = proj.snapshot();
-                let client_folded = stream.proj.snapshot();
-                if client_folded != full {
-                    mismatches.push(format!(
-                        "c{client_id} thread={} seq={} client_len={} server_len={}",
-                        tid.0,
-                        stream.seq,
-                        client_folded.len(),
-                        full.len()
-                    ));
-                }
+            if let Some(detail) = verify_live_client_stream(*client_id, tid, stream, &sessions) {
+                mismatches.push(detail);
             }
         }
         drop(sessions);
@@ -1831,6 +1947,64 @@ impl ModelObserver {
         }
     }
 
+    fn check_persisted_message_id(
+        &mut self,
+        step: usize,
+        path: &Path,
+        message: &str,
+        mid: &str,
+        seen: &mut HashSet<String>,
+    ) {
+        if !seen.insert(mid.to_owned()) {
+            self.record(
+                InvariantId::MessageIdAtMostOnce,
+                step,
+                message,
+                format!("path={} mid={mid}", path.display()),
+            );
+        }
+    }
+
+    fn check_user_details_message_ids(
+        &mut self,
+        step: usize,
+        path: &Path,
+        details: &serde_json::Value,
+        seen: &mut HashSet<String>,
+    ) {
+        if let Some(mid) = details
+            .get("message_id")
+            .and_then(serde_json::Value::as_str)
+        {
+            self.check_persisted_message_id(
+                step,
+                path,
+                "duplicate message_id persisted in session file",
+                mid,
+                seen,
+            );
+        }
+        if let Some(followers) = details
+            .get("queue.followers")
+            .and_then(serde_json::Value::as_array)
+        {
+            for follower in followers {
+                if let Some(mid) = follower
+                    .get("message_id")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.check_persisted_message_id(
+                        step,
+                        path,
+                        "duplicate follower message_id persisted in session file",
+                        mid,
+                        seen,
+                    );
+                }
+            }
+        }
+    }
+
     fn check_store_message_ids_unique(&mut self, step: usize, path: &Path, store: &SessionStore) {
         let Some(leaf) = store.current_leaf() else {
             return;
@@ -1840,48 +2014,14 @@ impl ModelObserver {
         };
         let mut seen = HashSet::new();
         for entry in branch {
-            let EntryKind::Message {
-                message, details, ..
+            if let EntryKind::Message {
+                message,
+                details: Some(details),
+                ..
             } = &entry.kind
-            else {
-                continue;
-            };
-            if message.role != Role::User {
-                continue;
-            }
-            let Some(details) = details else {
-                continue;
-            };
-            if let Some(mid) = details
-                .get("message_id")
-                .and_then(serde_json::Value::as_str)
-                && !seen.insert(mid.to_owned())
+                && message.role == Role::User
             {
-                self.record(
-                    InvariantId::MessageIdAtMostOnce,
-                    step,
-                    "duplicate message_id persisted in session file",
-                    format!("path={} mid={mid}", path.display()),
-                );
-            }
-            if let Some(followers) = details
-                .get("queue.followers")
-                .and_then(serde_json::Value::as_array)
-            {
-                for follower in followers {
-                    if let Some(mid) = follower
-                        .get("message_id")
-                        .and_then(serde_json::Value::as_str)
-                        && !seen.insert(mid.to_owned())
-                    {
-                        self.record(
-                            InvariantId::MessageIdAtMostOnce,
-                            step,
-                            "duplicate follower message_id persisted in session file",
-                            format!("path={} mid={mid}", path.display()),
-                        );
-                    }
-                }
+                self.check_user_details_message_ids(step, path, details, &mut seen);
             }
         }
     }
@@ -1896,6 +2036,152 @@ impl ModelObserver {
             });
         }
     }
+}
+
+fn is_legitimate_connection_or_open_error(
+    req: &TrackedRequest,
+    code: i64,
+    msg: &str,
+    server: &Server,
+) -> Option<bool> {
+    if code == -32000 && msg == "client disconnected" {
+        return Some(
+            req.pre.client_disconnected || !lock(&server.clients).contains_key(&req.client_id),
+        );
+    }
+    if msg.contains(INJECTED_OPEN_FAILURE_MARKER) {
+        return Some(req.pre.open_failure_injected);
+    }
+    if code == -32602 && msg.starts_with("unknown fake model ") {
+        return Some(req.pre.invalid_model_override);
+    }
+    None
+}
+
+fn is_legitimate_session_lifecycle_error(req: &TrackedRequest, msg: &str) -> Option<bool> {
+    if msg == "session is not open"
+        || (msg.starts_with("session ") && msg.ends_with(" is not open"))
+    {
+        return Some(req.pre.session_unopened_or_closed);
+    }
+    if msg == "session ended" || msg == "the session ended before it started" {
+        return Some(
+            req.pre.session_unopened_or_closed
+                || req.pre.client_disconnected
+                || req.pre.open_failure_injected,
+        );
+    }
+    None
+}
+
+fn is_legitimate_session_change_error(req: &TrackedRequest, msg: &str) -> Option<bool> {
+    if msg == "session changed while processing request" {
+        return Some(
+            matches!(
+                req.kind,
+                RequestKind::Submit { .. } | RequestKind::Reload { .. }
+            ) && (req.pre.session_reloaded_or_switched || req.pre.session_unopened_or_closed),
+        );
+    }
+    if msg == "session epoch changed while processing request" {
+        return Some(
+            matches!(
+                req.kind,
+                RequestKind::Submit { .. } | RequestKind::Reload { .. }
+            ) && req.pre.session_reloaded_or_switched,
+        );
+    }
+    if msg.ends_with("，无法切换运行时") {
+        return Some(
+            matches!(
+                req.kind,
+                RequestKind::Submit {
+                    op: SubmitOpKind::SwitchRuntime { .. },
+                    ..
+                }
+            ) && req.pre.session_was_busy,
+        );
+    }
+    None
+}
+
+fn is_legitimate_group_open_seat_error(req: &TrackedRequest, msg: &str) -> bool {
+    if msg == "源席位正在运行，无法分叉" {
+        return req.pre.group_source_busy || req.pre.session_was_busy;
+    }
+    if msg == "源席位不在本房间" || msg == "找不到源席位" {
+        return req.pre.seat_released_or_non_derived;
+    }
+    if msg.contains("最多") && msg.contains("个席位") {
+        return req.pre.room_at_capacity;
+    }
+    false
+}
+
+fn is_legitimate_seat_mutation_error(req: &TrackedRequest, msg: &str, expected: &str) -> bool {
+    msg == expected && req.pre.seat_released_or_non_derived
+}
+
+fn is_legitimate_group_send_error(req: &TrackedRequest, code: i64) -> bool {
+    req.pre.seat_released_or_non_derived && matches!(code, -32602 | -32014 | -32015 | -32051)
+}
+
+fn is_legitimate_group_set_model_error(req: &TrackedRequest, code: i64) -> bool {
+    req.pre.seat_released_or_non_derived && code == -32602
+}
+
+fn is_legitimate_group_error(req: &TrackedRequest, code: i64, msg: &str) -> bool {
+    match &req.kind {
+        RequestKind::GroupOpenSeat { .. } => is_legitimate_group_open_seat_error(req, msg),
+        RequestKind::GroupReleaseSeat { .. } => {
+            is_legitimate_seat_mutation_error(req, msg, "只能释放本房间的派生席")
+        }
+        RequestKind::GroupKeepSeat { .. } => {
+            is_legitimate_seat_mutation_error(req, msg, "只能留下本房间的派生席")
+        }
+        RequestKind::GroupSend { .. } => is_legitimate_group_send_error(req, code),
+        RequestKind::GroupSetModel { .. } => is_legitimate_group_set_model_error(req, code),
+        RequestKind::OpenNew
+        | RequestKind::OpenPath { .. }
+        | RequestKind::Close { .. }
+        | RequestKind::Submit { .. }
+        | RequestKind::Reload { .. }
+        | RequestKind::Snapshot { .. } => false,
+    }
+}
+
+fn verify_live_client_stream(
+    client_id: u64,
+    tid: &ThreadId,
+    stream: &mut ClientStreamState,
+    sessions: &HashMap<ThreadId, Arc<Live>>,
+) -> Option<String> {
+    if !stream.synced || stream.seq == stream.last_verified_seq {
+        return None;
+    }
+    let live = sessions.get(tid)?;
+    if live.shutdown.is_cancelled() {
+        return None;
+    }
+    let proj = lock(&live.projection);
+    if proj.seq != stream.seq
+        || proj.epoch() != stream.epoch
+        || resume_instance_key(&proj.resume_token()) != stream.instance_key
+    {
+        return None;
+    }
+    stream.last_verified_seq = stream.seq;
+    let full = proj.snapshot();
+    let client_folded = stream.proj.snapshot();
+    (client_folded != full).then(|| {
+        format!(
+            "c{client_id} thread={} seq={} client_len={} server_len={}",
+            tid.0,
+            stream.seq,
+            client_folded.len(),
+            full.len()
+        )
+    })
 }
 
 fn resume_instance_key(token: &str) -> String {

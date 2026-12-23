@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use tiechui_module_api::async_trait;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::app::{
-    BotGroupEvent, BotGroupEventKind, BotGroupOpenSeatResult, BotGroupRecord, BotGroupTurnStatus,
-    BotRecord,
+    BotGroupEvent, BotGroupEventKind, BotGroupMessage, BotGroupOpenSeatResult, BotGroupRecord,
+    BotGroupTurn, BotGroupTurnStatus, BotRecord,
 };
 use tiechui_protocol::app::{ResumeMode, SessionClosed, SessionEvent, SessionResync, Snapshot};
 use tiechui_protocol::{
@@ -936,6 +936,89 @@ impl World {
         ));
     }
 
+    fn record_open_completed(&mut self) {
+        if self.in_drain {
+            self.stats.opens_completed_during_drain += 1;
+        } else {
+            self.stats.opens_completed_during_actions += 1;
+        }
+    }
+
+    fn summarize_snapshot_reply(
+        &mut self,
+        client_slot: usize,
+        client_id: u64,
+        req_id: i64,
+        method: &str,
+        bind_slot: Option<usize>,
+        snap: Snapshot,
+    ) -> String {
+        let snap_path = PathBuf::from(&snap.path);
+        let label = self.canonical.register(&snap.thread_id, &snap_path);
+        if method == "session/open" {
+            self.record_open_completed();
+        }
+        if snap.mode == Some(ResumeMode::Delta) {
+            self.stats.delta_resumes_seen += 1;
+        }
+        self.observer.record_snapshot_reply(
+            SnapshotReplyInfo {
+                step: self.step,
+                client_slot,
+                client_id,
+                req_id,
+                snap: &snap,
+            },
+            &self.server,
+        );
+        if let Some(token) = snap.resume_token {
+            self.resume_cursors.insert(
+                (client_slot, normalize_path(&snap_path)),
+                ResumeCursor {
+                    token,
+                    seq: snap.seq,
+                },
+            );
+        }
+        if let Some(slot) = bind_slot
+            && slot < self.slot_bindings.len()
+        {
+            self.slot_bindings[slot] = Some(SessionBinding {
+                thread_id: snap.thread_id.clone(),
+                path: snap_path,
+            });
+        }
+        let epoch = snap.events.last().map_or(0, |e| e.epoch.0);
+        let rt = snap.runtime.as_deref().unwrap_or("chui");
+        format!(
+            "{method}:{label}:{rt}:e{epoch}:seq{}:ev{}:{:?}",
+            snap.seq,
+            snap.events.len(),
+            snap.mode
+        )
+    }
+
+    #[cfg(feature = "workspace")]
+    fn summarize_group_open_seat_reply(&mut self, opened: BotGroupOpenSeatResult) -> String {
+        if let Some(group) = &mut self.group {
+            group.sync_from_record(&opened.group, &mut self.canonical, &mut self.observer);
+            for seat_id in &opened.seat_ids {
+                if let Some(entry) = group.seats.iter().find(|s| &s.seat_id == seat_id) {
+                    self.observer.mark_group_seat_opened(&entry.session_id);
+                }
+            }
+        }
+        format!("bots/groups/open_seat:n={}", opened.seat_ids.len())
+    }
+
+    #[cfg(feature = "workspace")]
+    fn summarize_group_record_reply(&mut self, method: &str, record: BotGroupRecord) -> String {
+        if let Some(group) = &mut self.group {
+            group.sync_from_record(&record, &mut self.canonical, &mut self.observer);
+        }
+        format!("{method}:members={}", record.members.len())
+    }
+
     fn summarize_ok_reply(
         &mut self,
         client_slot: usize,
@@ -950,67 +1033,20 @@ impl World {
             "session/open" | "session/reload" | "session/snapshot"
         ) && let Ok(snap) = serde_json::from_value::<Snapshot>(result.clone())
         {
-            let snap_path = PathBuf::from(&snap.path);
-            let label = self.canonical.register(&snap.thread_id, &snap_path);
-            if method == "session/open" {
-                if self.in_drain {
-                    self.stats.opens_completed_during_drain += 1;
-                } else {
-                    self.stats.opens_completed_during_actions += 1;
-                }
-            }
-            if snap.mode == Some(ResumeMode::Delta) {
-                self.stats.delta_resumes_seen += 1;
-            }
-            self.observer.record_snapshot_reply(
-                SnapshotReplyInfo {
-                    step: self.step,
-                    client_slot,
-                    client_id,
-                    req_id,
-                    snap: &snap,
-                },
-                &self.server,
-            );
-            if let Some(token) = snap.resume_token {
-                self.resume_cursors.insert(
-                    (client_slot, normalize_path(&snap_path)),
-                    ResumeCursor {
-                        token,
-                        seq: snap.seq,
-                    },
-                );
-            }
-            if let Some(slot) = bind_slot
-                && slot < self.slot_bindings.len()
-            {
-                self.slot_bindings[slot] = Some(SessionBinding {
-                    thread_id: snap.thread_id.clone(),
-                    path: snap_path,
-                });
-            }
-            let epoch = snap.events.last().map_or(0, |e| e.epoch.0);
-            let rt = snap.runtime.as_deref().unwrap_or("chui");
-            return format!(
-                "{method}:{label}:{rt}:e{epoch}:seq{}:ev{}:{:?}",
-                snap.seq,
-                snap.events.len(),
-                snap.mode
+            return self.summarize_snapshot_reply(
+                client_slot,
+                client_id,
+                req_id,
+                method,
+                bind_slot,
+                snap,
             );
         }
         #[cfg(feature = "workspace")]
         if method == "bots/groups/open_seat"
             && let Ok(opened) = serde_json::from_value::<BotGroupOpenSeatResult>(result.clone())
         {
-            if let Some(group) = &mut self.group {
-                group.sync_from_record(&opened.group, &mut self.canonical, &mut self.observer);
-                for seat_id in &opened.seat_ids {
-                    if let Some(entry) = group.seats.iter().find(|s| &s.seat_id == seat_id) {
-                        self.observer.mark_group_seat_opened(&entry.session_id);
-                    }
-                }
-            }
-            return format!("bots/groups/open_seat:n={}", opened.seat_ids.len());
+            return self.summarize_group_open_seat_reply(opened);
         }
         #[cfg(feature = "workspace")]
         if matches!(
@@ -1018,10 +1054,7 @@ impl World {
             "bots/groups/release_seat" | "bots/groups/keep_seat" | "bots/groups/set_model"
         ) && let Ok(record) = serde_json::from_value::<BotGroupRecord>(result.clone())
         {
-            if let Some(group) = &mut self.group {
-                group.sync_from_record(&record, &mut self.canonical, &mut self.observer);
-            }
-            return format!("{method}:members={}", record.members.len());
+            return self.summarize_group_record_reply(method, record);
         }
         method.to_owned()
     }
@@ -1087,6 +1120,80 @@ impl World {
     }
 
     #[cfg(feature = "workspace")]
+    fn mark_group_turn_active(&mut self, op_key: (String, String), thread_id: &ThreadId) {
+        let Some(gw) = &mut self.group else {
+            return;
+        };
+        gw.active_ops.insert(op_key, thread_id.clone());
+        self.observer.set_group_thread_active(thread_id, true);
+        let will_switch = gw
+            .seats
+            .iter()
+            .find(|s| &s.session_id == thread_id)
+            .is_some_and(|s| {
+                s.override_runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt != &s.current_runtime)
+            });
+        if will_switch && gw.replacing_threads.insert(thread_id.clone()) {
+            self.observer.mark_group_replacing_thread(thread_id, true);
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn mark_group_turn_inactive(
+        &mut self,
+        op_key: &(String, String),
+        thread_id: &ThreadId,
+        runtime: &str,
+    ) {
+        let Some(gw) = &mut self.group else {
+            return;
+        };
+        gw.active_ops.remove(op_key);
+        let still_active = gw.active_ops.values().any(|t| t == thread_id);
+        if !still_active {
+            self.observer.set_group_thread_active(thread_id, false);
+            if gw.replacing_threads.remove(thread_id) {
+                self.observer.mark_group_replacing_thread(thread_id, false);
+            }
+        }
+        if let Some(seat) = gw.seats.iter_mut().find(|s| &s.session_id == thread_id) {
+            seat.current_runtime = runtime.to_owned();
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn record_group_turn(&mut self, message_id: &str, turn: &BotGroupTurn) {
+        if let Some(error) = &turn.error {
+            self.observer
+                .record_group_turn_error(self.step, &turn.session_id, error);
+        }
+        let op_key = (message_id.to_owned(), turn.operation_id.clone());
+        let is_active = matches!(
+            turn.status,
+            BotGroupTurnStatus::Queued | BotGroupTurnStatus::Running
+        );
+        if is_active {
+            self.mark_group_turn_active(op_key, &turn.session_id);
+        } else {
+            self.mark_group_turn_inactive(&op_key, &turn.session_id, &turn.runtime);
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn handle_group_message_upserted(&mut self, group: &BotGroupRecord, message: &BotGroupMessage) {
+        if let Some(gw) = &mut self.group {
+            gw.sync_from_record(group, &mut self.canonical, &mut self.observer);
+        } else {
+            return;
+        }
+        for turn in &message.turns {
+            self.record_group_turn(&message.id, turn);
+        }
+    }
+
+    #[cfg(feature = "workspace")]
     fn handle_group_event_notice(&mut self, params: &Value) -> String {
         let Ok(ev) = serde_json::from_value::<BotGroupEvent>(params.clone()) else {
             return "group_ev:invalid".to_owned();
@@ -1100,60 +1207,7 @@ impl World {
                 format!("group_ev:{glabel}:updated:m{}", group.members.len())
             }
             BotGroupEventKind::MessageUpserted { group, message } => {
-                if let Some(gw) = &mut self.group {
-                    gw.sync_from_record(&group, &mut self.canonical, &mut self.observer);
-                    for turn in &message.turns {
-                        if let Some(error) = &turn.error {
-                            self.observer.record_group_turn_error(
-                                self.step,
-                                &turn.session_id,
-                                error,
-                            );
-                        }
-                        let op_key = (message.id.clone(), turn.operation_id.clone());
-                        let is_active = matches!(
-                            turn.status,
-                            BotGroupTurnStatus::Queued | BotGroupTurnStatus::Running
-                        );
-                        if is_active {
-                            gw.active_ops.insert(op_key, turn.session_id.clone());
-                            self.observer
-                                .set_group_thread_active(&turn.session_id, true);
-                            let will_switch = gw
-                                .seats
-                                .iter()
-                                .find(|s| s.session_id == turn.session_id)
-                                .is_some_and(|s| {
-                                    s.override_runtime
-                                        .as_ref()
-                                        .is_some_and(|rt| rt != &s.current_runtime)
-                                });
-                            if will_switch && gw.replacing_threads.insert(turn.session_id.clone()) {
-                                self.observer
-                                    .mark_group_replacing_thread(&turn.session_id, true);
-                            }
-                        } else {
-                            gw.active_ops.remove(&op_key);
-                            let still_active =
-                                gw.active_ops.values().any(|t| t == &turn.session_id);
-                            if !still_active {
-                                self.observer
-                                    .set_group_thread_active(&turn.session_id, false);
-                                if gw.replacing_threads.remove(&turn.session_id) {
-                                    self.observer
-                                        .mark_group_replacing_thread(&turn.session_id, false);
-                                }
-                            }
-                            if let Some(seat) = gw
-                                .seats
-                                .iter_mut()
-                                .find(|s| s.session_id == turn.session_id)
-                            {
-                                seat.current_runtime = turn.runtime.clone();
-                            }
-                        }
-                    }
-                }
+                self.handle_group_message_upserted(&group, &message);
                 format!("group_ev:{glabel}:msg:t{}", message.turns.len())
             }
             BotGroupEventKind::GroupDeleted { .. } => format!("group_ev:{glabel}:deleted"),
@@ -1441,229 +1495,285 @@ impl World {
     }
 
     #[cfg(feature = "workspace")]
-    fn execute_group_action(&mut self, action: GroupAction) {
+    fn enqueue_group_send(&mut self, group_id: String, client: usize, seat: usize) {
         let Some(gw) = &mut self.group else {
             return;
         };
-        let group_id = gw.group_id.clone();
+        let Some(entry) = gw.seat_at(seat).cloned() else {
+            return;
+        };
+        let will_switch = entry
+            .override_runtime
+            .as_ref()
+            .is_some_and(|rt| rt != &entry.current_runtime);
+        if will_switch {
+            gw.replacing_threads.insert(entry.session_id.clone());
+        }
+        let text = format!("@{} 任务-{}", entry.name, self.step);
+        let params = json!({
+            "group_id": group_id,
+            "content": [{ "kind": "text", "text": text }]
+        });
+        if will_switch {
+            self.observer
+                .mark_group_replacing_thread(&entry.session_id, true);
+        }
+        if self.enqueue_rpc(
+            client,
+            "bots/groups/send",
+            params,
+            RequestKind::GroupSend {
+                seat_id: entry.seat_id,
+                thread_id: Some(entry.session_id),
+            },
+            None,
+            entry.is_derived,
+        ) {
+            self.stats.group_send_sent += 1;
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn enqueue_group_viewer_open(&mut self, client: usize, seat: usize) {
+        let Some(entry) = self.group.as_ref().and_then(|gw| gw.seat_at(seat).cloned()) else {
+            return;
+        };
+        let params = json!({ "path": entry.session_path });
+        if self.enqueue_rpc(
+            client,
+            "session/open",
+            params,
+            RequestKind::OpenPath {
+                path: entry.session_path,
+                thread_id: Some(entry.session_id),
+                resume: None,
+                bad_model: false,
+            },
+            None,
+            entry.is_derived,
+        ) {
+            self.stats.group_viewer_open_sent += 1;
+            self.stats.open_path_sent += 1;
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn enqueue_group_open_seat_fork(
+        &mut self,
+        group_id: String,
+        client: usize,
+        source_seat: usize,
+        batch: bool,
+    ) {
+        let Some(entry) = self
+            .group
+            .as_ref()
+            .and_then(|gw| gw.seat_at(source_seat).cloned())
+        else {
+            return;
+        };
+        let (params, requested_count) = if batch {
+            (
+                json!({
+                    "group_id": group_id,
+                    "kind": "batch",
+                    "from_seat_id": entry.seat_id,
+                    "briefs": [
+                        format!("分叉甲-{}", self.step),
+                        format!("分叉乙-{}", self.step)
+                    ]
+                }),
+                2,
+            )
+        } else {
+            (
+                json!({
+                    "group_id": group_id,
+                    "kind": "fork",
+                    "from_seat_id": entry.seat_id,
+                    "brief": format!("分叉-{}", self.step)
+                }),
+                1,
+            )
+        };
+        if self.enqueue_rpc(
+            client,
+            "bots/groups/open_seat",
+            params,
+            RequestKind::GroupOpenSeat {
+                source_seat_id: Some(entry.seat_id),
+                source_thread_id: Some(entry.session_id),
+                requested_count,
+            },
+            None,
+            entry.is_derived,
+        ) {
+            self.stats.group_seat_open_sent += 1;
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn enqueue_group_open_seat_cold(&mut self, group_id: String, client: usize, alt_runtime: bool) {
+        let Some(gw) = &mut self.group else {
+            return;
+        };
+        let cold_num = gw.next_cold_idx;
+        gw.next_cold_idx += 1;
+        let runtime = if alt_runtime {
+            ALT_FAKE_RUNTIME
+        } else {
+            "fake"
+        };
+        let params = json!({
+            "group_id": group_id,
+            "kind": "cold",
+            "name": format!("冷席-{cold_num}"),
+            "brief": format!("冷启-{}", self.step),
+            "runtime": runtime,
+            "model": "fake-small",
+        });
+        if self.enqueue_rpc(
+            client,
+            "bots/groups/open_seat",
+            params,
+            RequestKind::GroupOpenSeat {
+                source_seat_id: None,
+                source_thread_id: None,
+                requested_count: 1,
+            },
+            None,
+            false,
+        ) {
+            self.stats.group_seat_open_sent += 1;
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn enqueue_group_release_seat(&mut self, group_id: String, client: usize, seat: usize) {
+        let Some(entry) = self
+            .group
+            .as_ref()
+            .and_then(|gw| gw.derived_or_seat_at(seat).cloned())
+        else {
+            return;
+        };
+        let params = json!({ "group_id": group_id, "seat_id": entry.seat_id });
+        if self.enqueue_rpc(
+            client,
+            "bots/groups/release_seat",
+            params,
+            RequestKind::GroupReleaseSeat {
+                seat_id: entry.seat_id,
+                thread_id: Some(entry.session_id),
+            },
+            None,
+            entry.is_derived,
+        ) {
+            self.stats.group_seat_release_sent += 1;
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    fn enqueue_group_keep_seat(&mut self, group_id: String, client: usize, seat: usize) {
+        let Some(entry) = self
+            .group
+            .as_ref()
+            .and_then(|gw| gw.derived_or_seat_at(seat).cloned())
+        else {
+            return;
+        };
+        let params = json!({ "group_id": group_id, "seat_id": entry.seat_id });
+        self.enqueue_rpc(
+            client,
+            "bots/groups/keep_seat",
+            params,
+            RequestKind::GroupKeepSeat {
+                seat_id: entry.seat_id,
+            },
+            None,
+            entry.is_derived,
+        );
+    }
+
+    #[cfg(feature = "workspace")]
+    fn enqueue_group_set_model(
+        &mut self,
+        group_id: String,
+        client: usize,
+        seat: usize,
+        alt_runtime: bool,
+    ) {
+        let Some(gw) = &mut self.group else {
+            return;
+        };
+        let Some(entry) = gw.seat_at(seat).cloned() else {
+            return;
+        };
+        let (runtime, model) = if alt_runtime {
+            (ALT_FAKE_RUNTIME, "fake-small")
+        } else {
+            ("fake", "fake-model")
+        };
+        if let Some(s) = gw.seats.iter_mut().find(|s| s.seat_id == entry.seat_id) {
+            s.override_runtime = Some(runtime.to_owned());
+        }
+        if runtime != entry.current_runtime
+            && gw.active_ops.values().any(|t| t == &entry.session_id)
+            && gw.replacing_threads.insert(entry.session_id.clone())
+        {
+            self.observer
+                .mark_group_replacing_thread(&entry.session_id, true);
+        }
+        let params = json!({
+            "group_id": group_id,
+            "seat_id": entry.seat_id,
+            "runtime": runtime,
+            "model": model,
+        });
+        self.enqueue_rpc(
+            client,
+            "bots/groups/set_model",
+            params,
+            RequestKind::GroupSetModel {
+                seat_id: entry.seat_id,
+            },
+            None,
+            entry.is_derived,
+        );
+    }
+
+    #[cfg(feature = "workspace")]
+    fn execute_group_action(&mut self, action: GroupAction) {
+        let Some(group_id) = self.group.as_ref().map(|gw| gw.group_id.clone()) else {
+            return;
+        };
         match action {
             GroupAction::SendTurn { client, seat } => {
-                let Some(entry) = gw.seat_at(seat).cloned() else {
-                    return;
-                };
-                let will_switch = entry
-                    .override_runtime
-                    .as_ref()
-                    .is_some_and(|rt| rt != &entry.current_runtime);
-                if will_switch {
-                    gw.replacing_threads.insert(entry.session_id.clone());
-                }
-                let text = format!("@{} 任务-{}", entry.name, self.step);
-                let params = json!({
-                    "group_id": group_id,
-                    "content": [{ "kind": "text", "text": text }]
-                });
-                if will_switch {
-                    self.observer
-                        .mark_group_replacing_thread(&entry.session_id, true);
-                }
-                if self.enqueue_rpc(
-                    client,
-                    "bots/groups/send",
-                    params,
-                    RequestKind::GroupSend {
-                        seat_id: entry.seat_id,
-                        thread_id: Some(entry.session_id),
-                    },
-                    None,
-                    entry.is_derived,
-                ) {
-                    self.stats.group_send_sent += 1;
-                }
+                self.enqueue_group_send(group_id, client, seat);
             }
             GroupAction::ViewerOpenMember { client, seat } => {
-                let Some(entry) = gw.seat_at(seat).cloned() else {
-                    return;
-                };
-                let params = json!({ "path": entry.session_path });
-                if self.enqueue_rpc(
-                    client,
-                    "session/open",
-                    params,
-                    RequestKind::OpenPath {
-                        path: entry.session_path,
-                        thread_id: Some(entry.session_id),
-                        resume: None,
-                        bad_model: false,
-                    },
-                    None,
-                    entry.is_derived,
-                ) {
-                    self.stats.group_viewer_open_sent += 1;
-                    self.stats.open_path_sent += 1;
-                }
+                self.enqueue_group_viewer_open(client, seat);
             }
             GroupAction::OpenSeatFork {
                 client,
                 source_seat,
                 batch,
-            } => {
-                let Some(entry) = gw.seat_at(source_seat).cloned() else {
-                    return;
-                };
-                let (params, requested_count) = if batch {
-                    (
-                        json!({
-                            "group_id": group_id,
-                            "kind": "batch",
-                            "from_seat_id": entry.seat_id,
-                            "briefs": [
-                                format!("分叉甲-{}", self.step),
-                                format!("分叉乙-{}", self.step)
-                            ]
-                        }),
-                        2,
-                    )
-                } else {
-                    (
-                        json!({
-                            "group_id": group_id,
-                            "kind": "fork",
-                            "from_seat_id": entry.seat_id,
-                            "brief": format!("分叉-{}", self.step)
-                        }),
-                        1,
-                    )
-                };
-                if self.enqueue_rpc(
-                    client,
-                    "bots/groups/open_seat",
-                    params,
-                    RequestKind::GroupOpenSeat {
-                        source_seat_id: Some(entry.seat_id),
-                        source_thread_id: Some(entry.session_id),
-                        requested_count,
-                    },
-                    None,
-                    entry.is_derived,
-                ) {
-                    self.stats.group_seat_open_sent += 1;
-                }
-            }
+            } => self.enqueue_group_open_seat_fork(group_id, client, source_seat, batch),
             GroupAction::OpenSeatCold {
                 client,
                 alt_runtime,
-            } => {
-                let cold_num = gw.next_cold_idx;
-                gw.next_cold_idx += 1;
-                let runtime = if alt_runtime {
-                    ALT_FAKE_RUNTIME
-                } else {
-                    "fake"
-                };
-                let params = json!({
-                    "group_id": group_id,
-                    "kind": "cold",
-                    "name": format!("冷席-{cold_num}"),
-                    "brief": format!("冷启-{}", self.step),
-                    "runtime": runtime,
-                    "model": "fake-small",
-                });
-                if self.enqueue_rpc(
-                    client,
-                    "bots/groups/open_seat",
-                    params,
-                    RequestKind::GroupOpenSeat {
-                        source_seat_id: None,
-                        source_thread_id: None,
-                        requested_count: 1,
-                    },
-                    None,
-                    false,
-                ) {
-                    self.stats.group_seat_open_sent += 1;
-                }
-            }
+            } => self.enqueue_group_open_seat_cold(group_id, client, alt_runtime),
             GroupAction::ReleaseSeat { client, seat } => {
-                let Some(entry) = gw.derived_or_seat_at(seat).cloned() else {
-                    return;
-                };
-                let params = json!({ "group_id": group_id, "seat_id": entry.seat_id });
-                if self.enqueue_rpc(
-                    client,
-                    "bots/groups/release_seat",
-                    params,
-                    RequestKind::GroupReleaseSeat {
-                        seat_id: entry.seat_id,
-                        thread_id: Some(entry.session_id),
-                    },
-                    None,
-                    entry.is_derived,
-                ) {
-                    self.stats.group_seat_release_sent += 1;
-                }
+                self.enqueue_group_release_seat(group_id, client, seat);
             }
             GroupAction::KeepSeat { client, seat } => {
-                let Some(entry) = gw.derived_or_seat_at(seat).cloned() else {
-                    return;
-                };
-                let params = json!({ "group_id": group_id, "seat_id": entry.seat_id });
-                self.enqueue_rpc(
-                    client,
-                    "bots/groups/keep_seat",
-                    params,
-                    RequestKind::GroupKeepSeat {
-                        seat_id: entry.seat_id,
-                    },
-                    None,
-                    entry.is_derived,
-                );
+                self.enqueue_group_keep_seat(group_id, client, seat);
             }
             GroupAction::SetGroupModel {
                 client,
                 seat,
                 alt_runtime,
-            } => {
-                let Some(entry) = gw.seat_at(seat).cloned() else {
-                    return;
-                };
-                let runtime = if alt_runtime {
-                    ALT_FAKE_RUNTIME
-                } else {
-                    "fake"
-                };
-                let model = if alt_runtime {
-                    "fake-small"
-                } else {
-                    "fake-model"
-                };
-                if let Some(s) = gw.seats.iter_mut().find(|s| s.seat_id == entry.seat_id) {
-                    s.override_runtime = Some(runtime.to_owned());
-                }
-                if runtime != entry.current_runtime
-                    && gw.active_ops.values().any(|t| t == &entry.session_id)
-                    && gw.replacing_threads.insert(entry.session_id.clone())
-                {
-                    self.observer
-                        .mark_group_replacing_thread(&entry.session_id, true);
-                }
-                let params = json!({
-                    "group_id": group_id,
-                    "seat_id": entry.seat_id,
-                    "runtime": runtime,
-                    "model": model,
-                });
-                self.enqueue_rpc(
-                    client,
-                    "bots/groups/set_model",
-                    params,
-                    RequestKind::GroupSetModel {
-                        seat_id: entry.seat_id,
-                    },
-                    None,
-                    entry.is_derived,
-                );
-            }
+            } => self.enqueue_group_set_model(group_id, client, seat, alt_runtime),
         }
     }
 

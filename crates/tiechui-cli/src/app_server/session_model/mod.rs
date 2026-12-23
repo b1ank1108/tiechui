@@ -1504,111 +1504,95 @@ struct WorkerBucket {
     detail: String,
 }
 
-#[test]
-#[ignore = "invoked via `just session-model [count] [first_seed]`"]
-fn run_session_model_suite() {
-    let count: u64 = std::env::var("TC_SESSION_MODEL_COUNT")
+type BucketKey = (InvariantId, bool, String);
+
+fn suite_env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
         .ok()
         .map(|raw| {
             raw.parse::<u64>()
-                .unwrap_or_else(|e| panic!("invalid TC_SESSION_MODEL_COUNT={raw:?}: {e}"))
+                .unwrap_or_else(|e| panic!("invalid {name}={raw:?}: {e}"))
         })
-        .unwrap_or(10_000);
-    let first_seed: u64 = std::env::var("TC_SESSION_MODEL_FIRST_SEED")
-        .ok()
-        .map(|raw| {
-            raw.parse::<u64>()
-                .unwrap_or_else(|e| panic!("invalid TC_SESSION_MODEL_FIRST_SEED={raw:?}: {e}"))
-        })
-        .unwrap_or(1);
-    assert!(count > 0, "session-model seed count must be > 0");
+        .unwrap_or(default)
+}
 
-    let root = match std::env::var_os("TC_SESSION_MODEL_ROOT") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::temp_dir(),
-    };
-    assert!(
-        root.is_dir(),
-        "TC_SESSION_MODEL_ROOT is not an existing directory: {}",
-        root.display()
-    );
-
-    if let Some(out_path) = std::env::var_os("TC_SESSION_MODEL_WORKER_OUT") {
-        let config = SequenceConfig::default();
-        let seeds: Vec<u64> = (first_seed..first_seed.saturating_add(count)).collect();
-        let runs = run_seeds_sequential(&root, &seeds, &config);
-        let mut stats = RunStats::default();
-        let mut violated_seeds = 0usize;
-        let mut first_by_bucket: BTreeMap<(InvariantId, bool, String), (u64, String)> =
-            BTreeMap::new();
-        for (seed, report) in &runs {
-            stats.merge(&report.stats);
-            if !report.violations.is_empty() {
-                violated_seeds += 1;
-                for v in &report.violations {
-                    first_by_bucket
-                        .entry((v.id, report.symlink_home, v.message.clone()))
-                        .or_insert((*seed, v.detail.clone()));
-                }
+fn run_suite_worker(root: &Path, first_seed: u64, count: u64, out_path: &std::ffi::OsStr) {
+    let config = SequenceConfig::default();
+    let seeds: Vec<u64> = (first_seed..first_seed.saturating_add(count)).collect();
+    let runs = run_seeds_sequential(root, &seeds, &config);
+    let mut stats = RunStats::default();
+    let mut violated_seeds = 0usize;
+    let mut first_by_bucket: BTreeMap<BucketKey, (u64, String)> = BTreeMap::new();
+    for (seed, report) in &runs {
+        stats.merge(&report.stats);
+        if !report.violations.is_empty() {
+            violated_seeds += 1;
+            for v in &report.violations {
+                first_by_bucket
+                    .entry((v.id, report.symlink_home, v.message.clone()))
+                    .or_insert((*seed, v.detail.clone()));
             }
         }
-        let buckets = first_by_bucket
-            .into_iter()
-            .map(
-                |((id, symlink_home, message), (seed, detail))| WorkerBucket {
-                    id,
-                    symlink_home,
-                    message,
-                    seed,
-                    detail,
-                },
-            )
-            .collect();
-        let summary = WorkerSummary {
-            seeds_run: runs.len(),
-            violated_seeds,
-            stats,
-            buckets,
-        };
-        std::fs::write(out_path, serde_json::to_vec(&summary).unwrap())
-            .expect("write worker summary");
-        return;
     }
+    let buckets = first_by_bucket
+        .into_iter()
+        .map(
+            |((id, symlink_home, message), (seed, detail))| WorkerBucket {
+                id,
+                symlink_home,
+                message,
+                seed,
+                detail,
+            },
+        )
+        .collect();
+    let summary = WorkerSummary {
+        seeds_run: runs.len(),
+        violated_seeds,
+        stats,
+        buckets,
+    };
+    std::fs::write(
+        out_path,
+        serde_json::to_vec(&summary).expect("serialize worker summary"),
+    )
+    .expect("write worker summary");
+}
 
-    if let Some(shrink_spec) = std::env::var_os("TC_SESSION_MODEL_SHRINK_SPEC") {
-        let bucket: WorkerBucket =
-            serde_json::from_slice(&std::fs::read(&shrink_spec).expect("read shrink spec"))
-                .expect("parse shrink spec");
-        let out_path =
-            std::env::var_os("TC_SESSION_MODEL_SHRINK_OUT").expect("TC_SESSION_MODEL_SHRINK_OUT");
-        let config = SequenceConfig::default();
-        let (_tpl_dir, template) = SessionTemplate::create(&root, config.preseeded_slots);
-        let actions = generate_sequence(bucket.seed, &config);
-        let rendered = match shrink_counterexample(
-            &root,
-            bucket.seed,
-            &config,
-            &actions,
-            bucket.id,
-            Some(bucket.message.as_str()),
-            &template,
-        ) {
-            Some(cx) => format_counterexample(&cx),
-            None => format!(
-                "VIOLATION [{:?}] seed={} symlink_home={} (shrink did not reproduce: {} {})\n",
-                bucket.id, bucket.seed, bucket.symlink_home, bucket.message, bucket.detail
-            ),
-        };
-        std::fs::write(out_path, rendered).expect("write shrink output");
-        return;
-    }
+fn run_suite_shrinker(root: &Path, shrink_spec: &std::ffi::OsStr) {
+    let bucket: WorkerBucket =
+        serde_json::from_slice(&std::fs::read(shrink_spec).expect("read shrink spec"))
+            .expect("parse shrink spec");
+    let out_path =
+        std::env::var_os("TC_SESSION_MODEL_SHRINK_OUT").expect("TC_SESSION_MODEL_SHRINK_OUT");
+    let config = SequenceConfig::default();
+    let (_tpl_dir, template) = SessionTemplate::create(root, config.preseeded_slots);
+    let actions = generate_sequence(bucket.seed, &config);
+    let rendered = match shrink_counterexample(
+        root,
+        bucket.seed,
+        &config,
+        &actions,
+        bucket.id,
+        Some(bucket.message.as_str()),
+        &template,
+    ) {
+        Some(cx) => format_counterexample(&cx),
+        None => format!(
+            "VIOLATION [{:?}] seed={} symlink_home={} (shrink did not reproduce: {} {})\n",
+            bucket.id, bucket.seed, bucket.symlink_home, bucket.message, bucket.detail
+        ),
+    };
+    std::fs::write(out_path, rendered).expect("write shrink output");
+}
 
-    let start = Instant::now();
-    let dir = tempfile::tempdir_in(&root).expect("create suite root tempdir");
-    let script_path = dir.path().join("fake-script.json");
-    std::fs::write(&script_path, default_fake_script().to_string())
-        .expect("write suite fake script");
-
+fn spawn_suite_workers(
+    dir: &Path,
+    exe: &Path,
+    script_path: &Path,
+    first_seed: u64,
+    count: u64,
+) -> Vec<(usize, std::process::Child, PathBuf)> {
     let workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
@@ -1616,8 +1600,6 @@ fn run_session_model_suite() {
         .min(count as usize)
         .max(1);
     let chunk_size = (count as usize).div_ceil(workers);
-    let exe = std::env::current_exe().expect("resolve test executable");
-
     let mut children = Vec::with_capacity(workers);
     let mut offset = 0u64;
     for idx in 0..workers {
@@ -1629,18 +1611,18 @@ fn run_session_model_suite() {
         let this_first = first_seed.saturating_add(offset);
         offset += this_count;
 
-        let worker_dir = dir.path().join(format!("w{idx}"));
+        let worker_dir = dir.join(format!("w{idx}"));
         let worker_home = worker_dir.join("home");
         std::fs::create_dir_all(&worker_home).expect("create worker home");
         let out_path = worker_dir.join("summary.json");
-        let child = std::process::Command::new(&exe)
+        let child = std::process::Command::new(exe)
             .args([
                 "--exact",
                 "app_server::session_model::run_session_model_suite",
                 "--ignored",
                 "--nocapture",
             ])
-            .env(SCRIPT_ENV, &script_path)
+            .env(SCRIPT_ENV, script_path)
             .env("PATH", "")
             .env("TC_SESSION_MODEL_ROOT", &worker_dir)
             .env("TC_SESSION_MODEL_COUNT", this_count.to_string())
@@ -1653,11 +1635,16 @@ fn run_session_model_suite() {
             .expect("spawn session-model worker process");
         children.push((idx, child, out_path));
     }
+    children
+}
 
+fn collect_suite_workers(
+    children: Vec<(usize, std::process::Child, PathBuf)>,
+) -> (usize, usize, RunStats, BTreeMap<BucketKey, WorkerBucket>) {
     let mut totals = RunStats::default();
     let mut seeds_run = 0usize;
     let mut violated_seeds = 0usize;
-    let mut first_by_bucket: BTreeMap<(InvariantId, bool, String), WorkerBucket> = BTreeMap::new();
+    let mut first_by_bucket: BTreeMap<BucketKey, WorkerBucket> = BTreeMap::new();
     for (idx, mut child, out_path) in children {
         let status = child.wait().expect("wait for worker process");
         assert!(
@@ -1682,48 +1669,56 @@ fn run_session_model_suite() {
                 .or_insert(bucket);
         }
     }
-    let run_elapsed = start.elapsed().as_secs_f64();
+    (seeds_run, violated_seeds, totals, first_by_bucket)
+}
 
-    let shrink_start = Instant::now();
-    if !first_by_bucket.is_empty() {
-        let mut shrink_children = Vec::with_capacity(first_by_bucket.len());
-        for (idx, bucket) in first_by_bucket.into_values().enumerate() {
-            let shrink_dir = dir.path().join(format!("s{idx}"));
-            let shrink_home = shrink_dir.join("home");
-            std::fs::create_dir_all(&shrink_home).expect("create shrink home");
-            let spec_path = shrink_dir.join("spec.json");
-            let out_path = shrink_dir.join("out.txt");
-            std::fs::write(&spec_path, serde_json::to_vec(&bucket).unwrap())
-                .expect("write shrink spec");
-            let child = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "app_server::session_model::run_session_model_suite",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env(SCRIPT_ENV, &script_path)
-                .env("PATH", "")
-                .env("TC_SESSION_MODEL_ROOT", &shrink_dir)
-                .env("TC_SESSION_MODEL_SHRINK_SPEC", &spec_path)
-                .env("TC_SESSION_MODEL_SHRINK_OUT", &out_path)
-                .env("HOME", &shrink_dir)
-                .env("TIECHUI_HOME", &shrink_home)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn shrink worker process");
-            shrink_children.push((idx, child, out_path));
-        }
-        for (idx, mut child, out_path) in shrink_children {
-            let status = child.wait().expect("wait for shrink worker");
-            assert!(status.success(), "shrink worker {idx} failed ({status})");
-            let text = std::fs::read_to_string(&out_path).expect("read shrink output");
-            print!("{text}");
-        }
+fn spawn_suite_shrinkers(
+    dir: &Path,
+    exe: &Path,
+    script_path: &Path,
+    buckets: BTreeMap<BucketKey, WorkerBucket>,
+) -> Vec<(usize, std::process::Child, PathBuf)> {
+    let mut shrink_children = Vec::with_capacity(buckets.len());
+    for (idx, bucket) in buckets.into_values().enumerate() {
+        let shrink_dir = dir.join(format!("s{idx}"));
+        let shrink_home = shrink_dir.join("home");
+        std::fs::create_dir_all(&shrink_home).expect("create shrink home");
+        let spec_path = shrink_dir.join("spec.json");
+        let out_path = shrink_dir.join("out.txt");
+        std::fs::write(
+            &spec_path,
+            serde_json::to_vec(&bucket).expect("serialize shrink spec"),
+        )
+        .expect("write shrink spec");
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "app_server::session_model::run_session_model_suite",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(SCRIPT_ENV, script_path)
+            .env("PATH", "")
+            .env("TC_SESSION_MODEL_ROOT", &shrink_dir)
+            .env("TC_SESSION_MODEL_SHRINK_SPEC", &spec_path)
+            .env("TC_SESSION_MODEL_SHRINK_OUT", &out_path)
+            .env("HOME", &shrink_dir)
+            .env("TIECHUI_HOME", &shrink_home)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn shrink worker process");
+        shrink_children.push((idx, child, out_path));
     }
-    let shrink_elapsed = shrink_start.elapsed().as_secs_f64();
+    shrink_children
+}
 
-    let elapsed = start.elapsed().as_secs_f64();
+fn format_suite_summary(
+    violated_seeds: usize,
+    seeds_run: usize,
+    totals: &RunStats,
+    elapsed: (f64, f64, f64),
+) -> String {
+    let (total_elapsed, run_elapsed, shrink_elapsed) = elapsed;
     let total_opens = totals.opens_completed_during_actions + totals.opens_completed_during_drain;
     let open_pct = if total_opens > 0 {
         totals.opens_completed_during_actions as f64 * 100.0 / total_opens as f64
@@ -1735,8 +1730,8 @@ fn run_session_model_suite() {
     } else {
         0.0
     };
-    println!(
-        "violations={violated_seeds} seeds={seeds_run} elapsed={elapsed:.2}s (run={run_elapsed:.2}s shrink={shrink_elapsed:.2}s) opens_during_actions={}/{} ({open_pct:.1}%) actions_on_open={}/{} ({on_open_pct:.1}%) delta_resumes={} switches_ok={} bg_closed={} group_turns={} seat_opens={} seat_releases={} injected_fails={}",
+    format!(
+        "violations={violated_seeds} seeds={seeds_run} elapsed={total_elapsed:.2}s (run={run_elapsed:.2}s shrink={shrink_elapsed:.2}s) opens_during_actions={}/{} ({open_pct:.1}%) actions_on_open={}/{} ({on_open_pct:.1}%) delta_resumes={} switches_ok={} bg_closed={} group_turns={} seat_opens={} seat_releases={} injected_fails={}",
         totals.opens_completed_during_actions,
         total_opens,
         totals.actions_on_open_session,
@@ -1748,7 +1743,62 @@ fn run_session_model_suite() {
         totals.group_seat_open_sent,
         totals.group_seat_release_sent,
         totals.injected_failures_fired,
+    )
+}
+
+#[test]
+#[ignore = "invoked via `just session-model [count] [first_seed]`"]
+fn run_session_model_suite() {
+    let count = suite_env_u64("TC_SESSION_MODEL_COUNT", 10_000);
+    let first_seed = suite_env_u64("TC_SESSION_MODEL_FIRST_SEED", 1);
+    assert!(count > 0, "session-model seed count must be > 0");
+
+    let root =
+        std::env::var_os("TC_SESSION_MODEL_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    assert!(
+        root.is_dir(),
+        "TC_SESSION_MODEL_ROOT is not an existing directory: {}",
+        root.display()
     );
+
+    if let Some(out_path) = std::env::var_os("TC_SESSION_MODEL_WORKER_OUT") {
+        run_suite_worker(&root, first_seed, count, &out_path);
+        return;
+    }
+    if let Some(shrink_spec) = std::env::var_os("TC_SESSION_MODEL_SHRINK_SPEC") {
+        run_suite_shrinker(&root, &shrink_spec);
+        return;
+    }
+
+    let start = Instant::now();
+    let dir = tempfile::tempdir_in(&root).expect("create suite root tempdir");
+    let script_path = dir.path().join("fake-script.json");
+    std::fs::write(&script_path, default_fake_script().to_string())
+        .expect("write suite fake script");
+    let exe = std::env::current_exe().expect("resolve test executable");
+
+    let children = spawn_suite_workers(dir.path(), &exe, &script_path, first_seed, count);
+    let (seeds_run, violated_seeds, totals, first_by_bucket) = collect_suite_workers(children);
+    let run_elapsed = start.elapsed().as_secs_f64();
+
+    let shrink_start = Instant::now();
+    for (idx, mut child, out_path) in
+        spawn_suite_shrinkers(dir.path(), &exe, &script_path, first_by_bucket)
+    {
+        let status = child.wait().expect("wait for shrink worker");
+        assert!(status.success(), "shrink worker {idx} failed ({status})");
+        let text = std::fs::read_to_string(&out_path).expect("read shrink output");
+        print!("{text}");
+    }
+    let shrink_elapsed = shrink_start.elapsed().as_secs_f64();
+
+    let summary = format_suite_summary(
+        violated_seeds,
+        seeds_run,
+        &totals,
+        (start.elapsed().as_secs_f64(), run_elapsed, shrink_elapsed),
+    );
+    println!("{summary}");
     assert!(
         seeds_run > 0,
         "session-model ran 0 seeds (expected {count})"

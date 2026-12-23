@@ -142,58 +142,89 @@ fn simplify_actions(
     changed
 }
 
-fn action_simplifications(action: ModelAction) -> Vec<ModelAction> {
+fn open_path_simplifications(
+    client: usize,
+    slot: usize,
+    with_resume: bool,
+    bad_model: bool,
+) -> Vec<SessionRpcAction> {
     let mut out = Vec::new();
-    match action {
-        ModelAction::SettleInFlight { pick } => {
-            if pick > 0 {
-                out.push(ModelAction::SettleInFlight { pick: 0 });
-            }
-            out.push(ModelAction::AdvanceInFlight { pick: 0 });
-        }
-        ModelAction::AdvanceInFlight { pick } if pick > 0 => {
-            out.push(ModelAction::AdvanceInFlight { pick: 0 });
-        }
-        ModelAction::Rpc(SessionRpcAction::OpenPath {
+    if with_resume {
+        out.push(SessionRpcAction::OpenPath {
+            client,
+            slot,
+            with_resume: false,
+            bad_model,
+        });
+    }
+    if bad_model {
+        out.push(SessionRpcAction::OpenPath {
+            client,
+            slot,
+            with_resume: false,
+            bad_model: false,
+        });
+    }
+    out
+}
+
+fn rpc_action_simplifications(rpc: SessionRpcAction) -> Vec<SessionRpcAction> {
+    match rpc {
+        SessionRpcAction::OpenPath {
             client,
             slot,
             with_resume,
             bad_model,
-        }) => {
-            if with_resume {
-                out.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                    client,
-                    slot,
-                    with_resume: false,
-                    bad_model,
-                }));
-            }
-            if bad_model {
-                out.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                    client,
-                    slot,
-                    with_resume: false,
-                    bad_model: false,
-                }));
-            }
-        }
-        ModelAction::Rpc(SessionRpcAction::Close {
+        } => open_path_simplifications(client, slot, with_resume, bad_model),
+        SessionRpcAction::Close {
             client,
             slot,
             keep_running: true,
-        }) => {
-            out.push(ModelAction::Rpc(SessionRpcAction::Close {
-                client,
-                slot,
-                keep_running: false,
-            }));
+        } => vec![SessionRpcAction::Close {
+            client,
+            slot,
+            keep_running: false,
+        }],
+        SessionRpcAction::Close {
+            keep_running: false,
+            ..
         }
-        ModelAction::InjectOpenFailure { skip } if skip > 0 => {
-            out.push(ModelAction::InjectOpenFailure { skip: 0 });
-        }
-        _ => {}
+        | SessionRpcAction::OpenNew { .. }
+        | SessionRpcAction::Submit { .. }
+        | SessionRpcAction::Reload { .. }
+        | SessionRpcAction::Snapshot { .. }
+        | SessionRpcAction::Group(_) => Vec::new(),
     }
+}
+
+fn settle_simplifications(pick: usize) -> Vec<ModelAction> {
+    let mut out = Vec::new();
+    if pick > 0 {
+        out.push(ModelAction::SettleInFlight { pick: 0 });
+    }
+    out.push(ModelAction::AdvanceInFlight { pick: 0 });
     out
+}
+
+fn action_simplifications(action: ModelAction) -> Vec<ModelAction> {
+    match action {
+        ModelAction::Rpc(rpc) => rpc_action_simplifications(rpc)
+            .into_iter()
+            .map(ModelAction::Rpc)
+            .collect(),
+        ModelAction::SettleInFlight { pick } => settle_simplifications(pick),
+        ModelAction::AdvanceInFlight { pick } => (pick > 0)
+            .then_some(ModelAction::AdvanceInFlight { pick: 0 })
+            .into_iter()
+            .collect(),
+        ModelAction::InjectOpenFailure { skip } => (skip > 0)
+            .then_some(ModelAction::InjectOpenFailure { skip: 0 })
+            .into_iter()
+            .collect(),
+        ModelAction::Disconnect { .. }
+        | ModelAction::Reconnect { .. }
+        | ModelAction::Background(_) => Vec::new(),
+    }
 }
 
 pub(super) fn format_counterexample(cx: &ShrunkCounterexample) -> String {

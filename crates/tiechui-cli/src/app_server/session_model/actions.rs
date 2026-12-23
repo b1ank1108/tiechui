@@ -256,6 +256,183 @@ pub(super) fn generate_sequence(seed: u64, config: &SequenceConfig) -> Vec<Model
     actions
 }
 
+fn append_group_opening_prefix(
+    rng: &mut Rng,
+    c0: usize,
+    c1: usize,
+    actions: &mut Vec<ModelAction>,
+) {
+    if rng.next_bool() {
+        actions.push(ModelAction::Rpc(SessionRpcAction::Group(
+            GroupAction::SetGroupModel {
+                client: c0,
+                seat: 0,
+                alt_runtime: rng.next_bool(),
+            },
+        )));
+        actions.push(ModelAction::SettleInFlight {
+            pick: rng.next_usize(8),
+        });
+    }
+    actions.push(ModelAction::Rpc(SessionRpcAction::Group(
+        GroupAction::ViewerOpenMember {
+            client: c1,
+            seat: 0,
+        },
+    )));
+    actions.push(ModelAction::Rpc(SessionRpcAction::Group(
+        GroupAction::SendTurn {
+            client: c0,
+            seat: 0,
+        },
+    )));
+    actions.push(ModelAction::AdvanceInFlight {
+        pick: rng.next_usize(8),
+    });
+    actions.push(ModelAction::SettleInFlight {
+        pick: rng.next_usize(8),
+    });
+}
+
+fn append_single_open_prefix(rng: &mut Rng, c0: usize, actions: &mut Vec<ModelAction>) {
+    actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
+        client: c0,
+        slot: 0,
+        with_resume: false,
+        bad_model: false,
+    }));
+    actions.push(ModelAction::SettleInFlight {
+        pick: rng.next_usize(8),
+    });
+}
+
+fn append_bad_model_reopen_prefix(c1: usize, c2: usize, actions: &mut Vec<ModelAction>) {
+    actions.extend([
+        ModelAction::Rpc(SessionRpcAction::OpenPath {
+            client: c1,
+            slot: 0,
+            with_resume: false,
+            bad_model: true,
+        }),
+        ModelAction::AdvanceInFlight { pick: 0 },
+        ModelAction::Background(BackgroundStep::Tick),
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::AdvanceInFlight { pick: 0 },
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::Rpc(SessionRpcAction::OpenPath {
+            client: c2,
+            slot: 0,
+            with_resume: false,
+            bad_model: false,
+        }),
+        ModelAction::AdvanceInFlight { pick: 1 },
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::AdvanceInFlight { pick: 1 },
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::AdvanceInFlight { pick: 1 },
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::SettleInFlight { pick: 0 },
+    ]);
+}
+
+fn append_keep_running_prefix(
+    rng: &mut Rng,
+    client_count: usize,
+    c0: usize,
+    c1: usize,
+    actions: &mut Vec<ModelAction>,
+) {
+    let c2 = (c1 + 1) % client_count;
+    actions.extend([
+        ModelAction::Rpc(SessionRpcAction::OpenPath {
+            client: c0,
+            slot: 0,
+            with_resume: false,
+            bad_model: false,
+        }),
+        ModelAction::SettleInFlight {
+            pick: rng.next_usize(8),
+        },
+        ModelAction::Rpc(SessionRpcAction::Submit {
+            client: c0,
+            slot: 0,
+            op: SubmitOpKind::UserInputFollowUp,
+        }),
+        ModelAction::SettleInFlight {
+            pick: rng.next_usize(8),
+        },
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::Background(BackgroundStep::FlushBlocking),
+        ModelAction::Background(BackgroundStep::Yield),
+        ModelAction::Rpc(SessionRpcAction::Close {
+            client: c0,
+            slot: 0,
+            keep_running: true,
+        }),
+        ModelAction::SettleInFlight {
+            pick: rng.next_usize(8),
+        },
+    ]);
+    if rng.next_bool() {
+        append_bad_model_reopen_prefix(c1, c2, actions);
+    } else {
+        actions.extend([
+            ModelAction::Background(BackgroundStep::Tick),
+            ModelAction::Background(BackgroundStep::FlushBlocking),
+            ModelAction::Background(BackgroundStep::Yield),
+            ModelAction::Background(BackgroundStep::FlushBlocking),
+            ModelAction::Background(BackgroundStep::Yield),
+        ]);
+        if rng.next_bool() {
+            actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
+                client: c1,
+                slot: 0,
+                with_resume: false,
+                bad_model: false,
+            }));
+        }
+    }
+}
+
+fn append_concurrent_open_prefix(
+    rng: &mut Rng,
+    c0: usize,
+    c1: usize,
+    actions: &mut Vec<ModelAction>,
+) {
+    actions.extend([
+        ModelAction::Rpc(SessionRpcAction::OpenPath {
+            client: c0,
+            slot: 0,
+            with_resume: false,
+            bad_model: false,
+        }),
+        ModelAction::Rpc(SessionRpcAction::OpenPath {
+            client: c1,
+            slot: 0,
+            with_resume: false,
+            bad_model: false,
+        }),
+        ModelAction::AdvanceInFlight {
+            pick: rng.next_usize(8),
+        },
+        ModelAction::SettleInFlight {
+            pick: rng.next_usize(8),
+        },
+        ModelAction::SettleInFlight {
+            pick: rng.next_usize(8),
+        },
+    ]);
+}
+
 fn append_opening_prefix(
     rng: &mut Rng,
     config: &SequenceConfig,
@@ -269,182 +446,68 @@ fn append_opening_prefix(
     let c0 = rng.next_usize(config.client_count);
     let c1 = (c0 + 1) % config.client_count;
     if with_group && shape < 35 {
-        if rng.next_bool() {
-            actions.push(ModelAction::Rpc(SessionRpcAction::Group(
-                GroupAction::SetGroupModel {
-                    client: c0,
-                    seat: 0,
-                    alt_runtime: rng.next_bool(),
-                },
-            )));
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-        }
-        actions.push(ModelAction::Rpc(SessionRpcAction::Group(
-            GroupAction::ViewerOpenMember {
-                client: c1,
-                seat: 0,
-            },
-        )));
-        actions.push(ModelAction::Rpc(SessionRpcAction::Group(
-            GroupAction::SendTurn {
-                client: c0,
-                seat: 0,
-            },
-        )));
-        actions.push(ModelAction::AdvanceInFlight {
-            pick: rng.next_usize(8),
-        });
-        actions.push(ModelAction::SettleInFlight {
-            pick: rng.next_usize(8),
-        });
+        append_group_opening_prefix(rng, c0, c1, actions);
         return;
     }
     match shape {
-        0..=29 => {
-            actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                client: c0,
-                slot: 0,
-                with_resume: false,
-                bad_model: false,
-            }));
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-        }
-        30..=54 => {
-            let c2 = (c1 + 1) % config.client_count;
-            actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                client: c0,
-                slot: 0,
-                with_resume: false,
-                bad_model: false,
-            }));
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-            actions.push(ModelAction::Rpc(SessionRpcAction::Submit {
-                client: c0,
-                slot: 0,
-                op: SubmitOpKind::UserInputFollowUp,
-            }));
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-            actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-            actions.push(ModelAction::Background(BackgroundStep::Yield));
-            actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-            actions.push(ModelAction::Background(BackgroundStep::Yield));
-            actions.push(ModelAction::Rpc(SessionRpcAction::Close {
-                client: c0,
-                slot: 0,
-                keep_running: true,
-            }));
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-            if rng.next_bool() {
-                actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                    client: c1,
-                    slot: 0,
-                    with_resume: false,
-                    bad_model: true,
-                }));
-                actions.push(ModelAction::AdvanceInFlight { pick: 0 });
-                actions.push(ModelAction::Background(BackgroundStep::Tick));
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::AdvanceInFlight { pick: 0 });
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                    client: c2,
-                    slot: 0,
-                    with_resume: false,
-                    bad_model: false,
-                }));
-                actions.push(ModelAction::AdvanceInFlight { pick: 1 });
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::AdvanceInFlight { pick: 1 });
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::AdvanceInFlight { pick: 1 });
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::SettleInFlight { pick: 0 });
-            } else {
-                actions.push(ModelAction::Background(BackgroundStep::Tick));
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                actions.push(ModelAction::Background(BackgroundStep::FlushBlocking));
-                actions.push(ModelAction::Background(BackgroundStep::Yield));
-                if rng.next_bool() {
-                    actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                        client: c1,
-                        slot: 0,
-                        with_resume: false,
-                        bad_model: false,
-                    }));
-                }
-            }
-        }
-        55..=79 => {
-            actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                client: c0,
-                slot: 0,
-                with_resume: false,
-                bad_model: false,
-            }));
-            actions.push(ModelAction::Rpc(SessionRpcAction::OpenPath {
-                client: c1,
-                slot: 0,
-                with_resume: false,
-                bad_model: false,
-            }));
-            actions.push(ModelAction::AdvanceInFlight {
-                pick: rng.next_usize(8),
-            });
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-            actions.push(ModelAction::SettleInFlight {
-                pick: rng.next_usize(8),
-            });
-        }
+        0..=29 => append_single_open_prefix(rng, c0, actions),
+        30..=54 => append_keep_running_prefix(rng, config.client_count, c0, c1, actions),
+        55..=79 => append_concurrent_open_prefix(rng, c0, c1, actions),
         _ => {}
+    }
+}
+
+fn sample_slot(rng: &mut Rng, session_slots: usize) -> usize {
+    if session_slots > 1 && rng.next_usize(100) < 75 {
+        0
+    } else {
+        rng.next_usize(session_slots)
+    }
+}
+
+fn sample_connection_action(roll: usize, client: usize) -> ModelAction {
+    if roll <= 61 {
+        ModelAction::Disconnect { client }
+    } else {
+        ModelAction::Reconnect { client }
+    }
+}
+
+fn sample_in_flight_action(rng: &mut Rng, roll: usize) -> ModelAction {
+    let pick = rng.next_usize(16);
+    if roll <= 78 {
+        ModelAction::AdvanceInFlight { pick }
+    } else {
+        ModelAction::SettleInFlight { pick }
+    }
+}
+
+fn sample_non_group_action(
+    rng: &mut Rng,
+    roll: usize,
+    client: usize,
+    slot: usize,
+    with_group: bool,
+) -> ModelAction {
+    match roll {
+        0..=55 => ModelAction::Rpc(sample_rpc_action(rng, roll, client, slot)),
+        56..=66 => sample_connection_action(roll, client),
+        67..=89 => sample_in_flight_action(rng, roll),
+        90..=96 => ModelAction::Background(sample_background_step(rng)),
+        _ => ModelAction::InjectOpenFailure {
+            skip: usize::from(with_group && rng.next_bool()),
+        },
     }
 }
 
 fn sample_action(rng: &mut Rng, config: &SequenceConfig, with_group: bool) -> ModelAction {
     let roll = rng.next_usize(100);
     let client = rng.next_usize(config.client_count);
-    let slot = if config.session_slots > 1 && rng.next_usize(100) < 75 {
-        0
-    } else {
-        rng.next_usize(config.session_slots)
-    };
+    let slot = sample_slot(rng, config.session_slots);
     if with_group && roll < 24 {
         return ModelAction::Rpc(SessionRpcAction::Group(sample_group_action(rng, client)));
     }
-    match roll {
-        0..=55 => ModelAction::Rpc(sample_rpc_action(rng, roll, client, slot)),
-        56..=61 => ModelAction::Disconnect { client },
-        62..=66 => ModelAction::Reconnect { client },
-        67..=78 => ModelAction::AdvanceInFlight {
-            pick: rng.next_usize(16),
-        },
-        79..=89 => ModelAction::SettleInFlight {
-            pick: rng.next_usize(16),
-        },
-        90..=96 => ModelAction::Background(sample_background_step(rng)),
-        _ => ModelAction::InjectOpenFailure {
-            skip: usize::from(with_group && rng.next_bool()),
-        },
-    }
+    sample_non_group_action(rng, roll, client, slot, with_group)
 }
 
 fn sample_rpc_action(rng: &mut Rng, roll: usize, client: usize, slot: usize) -> SessionRpcAction {
