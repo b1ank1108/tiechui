@@ -1254,7 +1254,7 @@ async fn verify_failed_reopen_after_peer_close(
 #[cfg(feature = "workspace")]
 mod git_checkout {
     use super::*;
-    use crate::app_server::worktree_tests::init_repo;
+    use crate::app_server::worktree_tests::{git, init_repo};
     use tiechui_protocol::workspace::WorktreeEntry;
     use tiechui_protocol::{SubagentState, SubagentStatus};
 
@@ -1414,21 +1414,12 @@ mod git_checkout {
     async fn cherry_pick_and_revert_refuse_active_sessions_and_gate_turn_start() {
         let (_dir, repo, mut client) = setup();
         // Add a commit on `release/v1` so we have a valid non-merge commit to cherry-pick / revert.
-        let run_git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-            String::from_utf8(out.stdout).unwrap()
-        };
-        run_git(&["switch", "release/v1"]);
+        git(&repo, &["switch", "release/v1"]);
         std::fs::write(repo.join("picked.txt"), "picked\n").unwrap();
-        run_git(&["add", "picked.txt"]);
-        run_git(&["commit", "-q", "-m", "picked commit"]);
-        let pick_hash = run_git(&["rev-parse", "HEAD"]).trim().to_owned();
-        run_git(&["switch", "main"]);
+        git(&repo, &["add", "picked.txt"]);
+        git(&repo, &["commit", "-q", "-m", "picked commit"]);
+        let pick_hash = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(&repo, &["switch", "main"]);
 
         let (thread, live, mut sub_rx) = insert_started_live(&client.server_clone(), &repo, "cp");
         lock(&live.projection).apply(&make_event(

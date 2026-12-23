@@ -239,7 +239,8 @@ impl FakeBackend {
                 .append(true)
                 .open(path)
         {
-            let _ = writeln!(file, "{line}");
+            // One write per line, so backends that share the log cannot split each other's lines.
+            let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     }
 }
@@ -835,24 +836,17 @@ async fn exec_fake_command(
     cwd: &std::path::Path,
     env: &[(String, String)],
 ) -> (String, bool) {
-    let (prog, flag) = if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("/bin/sh", "-c")
+    let shell = match tiechui_exec::resolve_shell() {
+        Ok(shell) => shell,
+        Err(error) => return (error.to_string(), true),
     };
     let run_dir = if cwd.is_dir() {
         cwd
     } else {
         std::path::Path::new(".")
     };
-    let spawned = crate::process::Process::spawn_env(
-        std::path::Path::new(prog),
-        &[flag, command],
-        run_dir,
-        None,
-        |_| false,
-        env,
-    );
+    let spawned =
+        crate::process::Process::spawn_env(&shell, &["-c", command], run_dir, None, |_| false, env);
     let mut proc = match spawned {
         Ok(proc) => proc,
         Err(error) => return (error.to_string(), true),
