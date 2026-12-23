@@ -783,7 +783,13 @@ async fn busy_gate_refuses_external_history_changes_without_writing_the_session(
         submit_op(&mut client, thread, user_input("busy")).await;
         client
             .until(|event| match step["op"].as_str().unwrap() {
-                "hang" => matches!(event, EventKind::TurnStarted { .. }),
+                "hang" => matches!(
+                    event,
+                    EventKind::ItemCompleted {
+                        item: Item::Known(KnownItem::UserMessage { .. }),
+                        ..
+                    }
+                ),
                 "approval" => matches!(event, EventKind::ApprovalRequested { .. }),
                 _ => is_completed(event),
             })

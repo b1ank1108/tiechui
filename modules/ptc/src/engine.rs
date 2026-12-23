@@ -4,7 +4,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use rquickjs::{
-    Coerced, Context, Ctx, Exception, FromJs, Function, Object, Promise, Runtime, Value,
+    Coerced, Context, Ctx, Exception, FromJs, Function, Object, Promise, Runtime, Value, qjs,
 };
 use tiechui_module_api::{CancellationToken, serde_json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -189,6 +189,21 @@ fn deliver_reply(deliver: &Function<'_>, reply: Reply) -> rquickjs::Result<()> {
     ))
 }
 
+/// Runs one queued job and reports whether there was one. `Ctx::drain_jobs` returns only once the
+/// queue is empty, so a job loop would keep `run` from delivering replies.
+fn run_next_job(ctx: &Ctx<'_>) -> bool {
+    let mut job_ctx = std::ptr::null_mut();
+    // SAFETY: a `Ctx` exists only while its runtime is alive and locked by this thread.
+    let status = unsafe {
+        let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        qjs::JS_ExecutePendingJob(runtime, &mut job_ctx)
+    };
+    if status < 0 {
+        ctx.catch();
+    }
+    status != 0
+}
+
 pub(super) fn run(
     code: String,
     store: SessionStore,
@@ -289,7 +304,7 @@ pub(super) fn run(
                     while let Ok(reply) = replies.try_recv() {
                         deliver_reply(&deliver, reply)?;
                     }
-                    if ctx.execute_pending_job() {
+                    if run_next_job(&ctx) {
                         continue;
                     }
                     budget.pause();

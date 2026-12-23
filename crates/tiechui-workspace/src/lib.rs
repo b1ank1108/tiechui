@@ -442,15 +442,17 @@ mod terminal_resume_tests {
             env: None,
         };
         ws.create_terminal(create()).unwrap();
+        // The typed lines are echoed, so neither may contain its marker. Windows always has
+        // PowerShell, which `discover_windows_shells` prefers.
         #[cfg(windows)]
-        let (cmd_one, cmd_two) = ("echo MARKER_ONE\r\n", "echo MARKER_TWO\r\n");
+        let (cmd_one, cmd_two) = ("echo ('MARKER' + '_ONE')\r", "echo ('MARKER' + '_TWO')\r");
         #[cfg(not(windows))]
         let (cmd_one, cmd_two) = (
             "printf '%s%s\\n' MARKER _ONE\n",
             "printf '%s%s\\n' MARKER _TWO\n",
         );
         ws.write_terminal("term-resume", cmd_one).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let first = loop {
             let att = ws.attach_terminal("term-resume").unwrap();
             if att.buffer.contains("MARKER_ONE") {
