@@ -584,6 +584,7 @@ cargo fetch --locked && cargo deny fetch    # once, before offline checks
 just check     # fmt, clippy, complexity, nextest, deny, schema and TypeScript drift, packaging tests
 just pty       # terminal emulator suite against a local mock provider
 just pty resume approval                    # selected PTY cases
+just session-model                          # seeded app-server session lifecycle model checker (default 10000 seeds)
 ```
 
 - Each part of `check` is its own recipe: `fmt`, `lint`, `complexity`, `test`,
@@ -594,8 +595,10 @@ just pty resume approval                    # selected PTY cases
 - On a small disk, set `CARGO_INCREMENTAL=0`.
 - The PTY suite is described in [tests/pty](tests/pty/README.md).
 
-**CI** (`.github/workflows/ci.yml`) runs `just check` and `just pty` on Linux
-and macOS, and builds and runs the unit and doc tests on Windows.
+**CI** (`.github/workflows/ci.yml`) runs `just check` with `NEXTEST_PROFILE=ci`
+and `just pty --retries 1` on Linux and macOS. On Windows, it builds the
+workspace (`--all-features`) and runs the full workspace nextest suite
+(`--profile ci`) plus doc tests.
 
 **Release** (`.github/workflows/release.yml`) runs on a `v*` tag that must match
 the workspace version:

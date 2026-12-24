@@ -503,6 +503,7 @@ cargo fetch --locked && cargo deny fetch    # 离线检查前执行一次
 just check     # fmt、clippy、圈复杂度、nextest、deny、schema 与 TypeScript 漂移、打包测试
 just pty       # 针对本地模拟 provider 的终端模拟器测试
 just pty resume approval                    # 选定的 PTY 用例
+just session-model                          # 种子驱动的 app-server 会话生命周期模型检查（默认 10000 组）
 ```
 
 - `check` 的每一部分都是独立 recipe：`fmt`、`lint`、`complexity`、`test`、`deny`、
@@ -513,8 +514,9 @@ just pty resume approval                    # 选定的 PTY 用例
 - 磁盘较小时设置 `CARGO_INCREMENTAL=0`。
 - PTY 测试见 [tests/pty](tests/pty/README.md)。
 
-**CI**（`.github/workflows/ci.yml`）在 Linux 和 macOS 上运行 `just check` 和 `just pty`，
-在 Windows 上构建并运行单元测试和文档测试。
+**CI**（`.github/workflows/ci.yml`）在 Linux 和 macOS 上以 `NEXTEST_PROFILE=ci` 运行
+`just check`，并运行 `just pty --retries 1`；在 Windows 上以 `--all-features` 构建整个工作区，
+并运行完整工作区 nextest 测试套件（`--profile ci`）与文档测试。
 
 **发布**（`.github/workflows/release.yml`）由与 workspace 版本一致的 `v*` tag 触发：
 

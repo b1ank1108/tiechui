@@ -103,6 +103,11 @@ chui bot group seat --name 验收 --brief "核对清单"
 服务端确认队列操作后，可从 `session/snapshot` 读取更新后的 `queue_updated`。
 收到 `-32012` 时按 `data.kind` 处理冲突，目标或锚点离队时刷新队列。
 
+## 会话计划
+
+内置工具 `set_plan` 以独占并发（`Concurrency::Exclusive`）执行，使同一回合内批量
+发出的计划更新按调用顺序依次写入 `tiechui.plan` 条目，不并行竞态。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with
