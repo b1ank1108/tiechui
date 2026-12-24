@@ -1206,6 +1206,29 @@ async fn poll_once_ready<F: std::future::Future + Unpin>(fut: &mut F) -> Option<
     }
 }
 
+async fn wait_turn_submitted_without_session_turn_id(client: &mut TestClient, group_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let read: BotGroupReadResult = client
+            .call_ok("bots/groups/read", json!({"group_id": group_id}))
+            .await;
+        if let Some(turn) = read.messages.get(1).and_then(|m| m.turns.first())
+            && turn.submission_id.is_some()
+        {
+            assert!(
+                turn.session_turn_id.is_none(),
+                "precondition: paused seat queue must not start a turn before group_mutex is held"
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for turn submission in group {group_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn release_seat_while_turn_waits_without_session_turn_id(
     client: &mut TestClient,
     group: &BotGroupRecord,
@@ -1216,16 +1239,25 @@ async fn release_seat_while_turn_waits_without_session_turn_id(
 
     let server = client.server_clone();
     let group_mutex = server.bot_groups.group_mutex(&group.id);
-    let mut hold_fut = Box::pin(group_mutex.lock_owned());
+    let held_guard = group_mutex.lock_owned().await;
     let mut release_client = TestClient::new(server);
     let mut release_fut = Box::pin(release_client.call("bots/groups/release_seat", params));
 
-    let held_guard = poll_once_ready(&mut hold_fut).await;
     let release_done = poll_once_ready(&mut release_fut).await;
-    let held_guard = match held_guard {
-        Some(g) => g,
-        None => hold_fut.await,
-    };
+    assert!(
+        release_done.is_none(),
+        "release_seat must wait behind held group_mutex"
+    );
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": seat.session_id,
+                "op": { "kind": "set_queue_paused", "paused": false }
+            }),
+        )
+        .await;
 
     while !matches!(
         client.next_event(&seat.session_id).await,
@@ -1241,14 +1273,7 @@ async fn release_seat_while_turn_waits_without_session_turn_id(
     );
 
     drop(held_guard);
-    let release_val = match release_done {
-        Some(r) => {
-            drop(release_fut);
-            r
-        }
-        None => release_fut.await,
-    }
-    .expect("release_seat should succeed");
+    let release_val = release_fut.await.expect("release_seat should succeed");
     release_client.close().await;
     serde_json::from_value(release_val).unwrap()
 }
@@ -1292,6 +1317,20 @@ async fn seat_release_freezes_active_turn_before_session_turn_id_persists() {
     wait_group_settled(&mut client, &group.id, None).await;
     client.drain_notices();
 
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": seat.session_id,
+                "op": { "kind": "set_queue_paused", "paused": true }
+            }),
+        )
+        .await;
+    while !matches!(
+        client.next_event(&seat.session_id).await,
+        EventKind::QueueUpdated { paused: true, .. }
+    ) {}
+
     let sent: BotGroupSendResult = client
         .call_ok(
             "bots/groups/send",
@@ -1300,10 +1339,7 @@ async fn seat_release_freezes_active_turn_before_session_turn_id_persists() {
         .await;
     assert_eq!(sent.message.turns[0].seat_id, seat.seat_id);
 
-    while !matches!(
-        client.next_event(&seat.session_id).await,
-        EventKind::TurnStarted { .. }
-    ) {}
+    wait_turn_submitted_without_session_turn_id(&mut client, &group.id).await;
 
     let released =
         release_seat_while_turn_waits_without_session_turn_id(&mut client, &group, seat, params)
