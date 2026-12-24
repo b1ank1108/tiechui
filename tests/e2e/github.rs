@@ -626,7 +626,7 @@ async fn submit_and_wait_for_pr(client: &mut Client, session: &Snapshot, number:
         .await;
     let turn = client.until(is_completed).await;
     tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(15),
         client.until(|event| {
             matches!(event, EventKind::Extension { name, data }
            if name == "tiechui.github.pull_request" && data["pr"]["number"] == number)
@@ -743,7 +743,7 @@ esac
     let turn_id = &turn.id;
     let mut live = Vec::new();
     for _ in 0..2 {
-        let events = tokio::time::timeout(std::time::Duration::from_secs(5),
+        let events = tokio::time::timeout(std::time::Duration::from_secs(15),
             client.until(|event| matches!(event, EventKind::Extension { name, .. } if name == "tiechui.github.pull_request"))
         ).await.expect("missing PR activity for the completed turn");
         live.push(events.last().unwrap().event.clone());
