@@ -2,10 +2,6 @@
 //! message per line. Each session runs as in the TUI, with approvals sent to the client.
 
 mod agents;
-mod bot_groups;
-#[cfg(test)]
-#[cfg(feature = "workspace")]
-mod bot_groups_tests;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
@@ -507,7 +503,7 @@ enum OpenWaiter {
         open_seq: u64,
         ready: oneshot::Sender<Result<OpenWaitResult<HolderLease>, rpc::Error>>,
     },
-    Group(oneshot::Sender<Result<OpenWaitResult<Arc<Live>>, rpc::Error>>),
+    Headless(oneshot::Sender<Result<OpenWaitResult<Arc<Live>>, rpc::Error>>),
     Released(oneshot::Sender<()>),
 }
 
@@ -614,8 +610,6 @@ enum SwitchPlan<'a> {
 enum ReplaceKeeper {
     Nobody,
     Client(ClientRequest),
-    #[cfg(feature = "workspace")]
-    Group,
 }
 
 impl ReplaceKeeper {
@@ -650,15 +644,6 @@ enum AttachOutcome {
     Disconnected,
     Ended,
     RuntimeDied,
-}
-
-enum ForkTarget {
-    Client {
-        req: ClientRequest,
-        item_id: String,
-    },
-    #[cfg(feature = "workspace")]
-    Seat(Arc<bot_groups::SeatSessions>),
 }
 
 struct RuntimeReload {
@@ -912,8 +897,6 @@ struct Server {
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
     task_sessions: Arc<task_sessions::TaskSessionHub>,
     builtin_mcp: Arc<builtin_mcp::BuiltinMcpHub>,
-    #[cfg(feature = "workspace")]
-    bot_groups: Arc<bot_groups::BotGroupEngine>,
     #[cfg(feature = "workspace")]
     bots_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
@@ -1562,8 +1545,6 @@ impl Server {
             let task_sessions = task_sessions::TaskSessionHub::new(home.clone(), weak.clone());
             let builtin_mcp = builtin_mcp::BuiltinMcpHub::new(home.clone(), weak.clone());
             #[cfg(feature = "workspace")]
-            let bot_groups = bot_groups::BotGroupEngine::new(weak.clone());
-            #[cfg(feature = "workspace")]
             let workspace = {
                 let ws_server = weak.clone();
                 let ws_activity = activity.clone();
@@ -1617,8 +1598,6 @@ impl Server {
                 bot_sessions,
                 task_sessions,
                 builtin_mcp,
-                #[cfg(feature = "workspace")]
-                bot_groups,
                 #[cfg(feature = "workspace")]
                 bots_lock: tokio::sync::Mutex::new(()),
                 #[cfg(feature = "workspace")]
@@ -1886,8 +1865,6 @@ impl Server {
         if let Some(handle) = retention {
             let _ = handle.await;
         }
-        #[cfg(feature = "workspace")]
-        self.bot_groups.shutdown().await;
         #[cfg(feature = "workspace")]
         {
             let cleanup = lock(&self.cleanup_task).take();
@@ -2333,9 +2310,6 @@ impl Server {
         }
         if bots::handles(method) {
             return bots::handle(self, method, params).await;
-        }
-        if bot_groups::handles(method) {
-            return bot_groups::handle(self, method, params).await;
         }
         if bot_worktrees::handles(method) {
             return bot_worktrees::handle(self, method, params).await;
@@ -2794,8 +2768,6 @@ impl Server {
         if let Some(bot) = tiechui_workspace::bot_for_cwd(&self.home, Path::new(&params.cwd)) {
             return bots::list_bot_sessions(self, &bot, params.archived).await;
         }
-        #[cfg(feature = "workspace")]
-        let groups = self.bot_groups.clone();
         let home = self.home.clone();
         let cwd = PathBuf::from(&params.cwd);
         let live_entries: Vec<(ThreadId, PathBuf, PathBuf, LiveState, String)> =
@@ -2845,14 +2817,6 @@ impl Server {
                 &live_entries,
                 &mut out,
             );
-            #[cfg(feature = "workspace")]
-            if cwds
-                .iter()
-                .any(|path| tiechui_workspace::is_path_within(path, &home.join("bot-groups")))
-            {
-                let group_sessions = groups.group_session_ids(&home);
-                out.retain(|s| !group_sessions.contains(&s.thread_id));
-            }
             out.sort_by_key(|s| std::cmp::Reverse(s.modified));
             Ok(out)
         })
@@ -2943,7 +2907,7 @@ impl Server {
             .join_or_reserve_open(
                 &path,
                 || Ok(self.by_path(&path).map(|(_, live)| live)),
-                OpenWaiter::Group,
+                OpenWaiter::Headless,
             )
             .await?
         {
@@ -2964,230 +2928,6 @@ impl Server {
             Err(error) => reservation.finish(PathOutcome::Failed(error)),
         }
         started.map(|(_, live)| live).map_err(StartError::into_rpc)
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn resolve_group_session_config(
-        &self,
-        seat: &bot_groups::SeatProfile,
-        stored_mode: Option<&str>,
-    ) -> SessionConfigParams {
-        let reload_mode = resolve_group_session_mode_override(
-            &self.home,
-            &seat.cwd,
-            seat.permission_mode.as_deref(),
-            stored_mode,
-        )
-        .await;
-        let (default_model, default_thinking) = if seat.runtime == tiechui_protocol::DEFAULT_RUNTIME
-        {
-            resolve_host_default_model_and_thinking(&self.home, &seat.cwd).await
-        } else {
-            (None, None)
-        };
-        SessionConfigParams {
-            model: seat
-                .model
-                .as_deref()
-                .map(|m| normalize_bot_model_for_session(&seat.runtime, m))
-                .or(default_model),
-            thinking: seat.thinking.or(default_thinking),
-            runtime_options: seat.runtime_options.clone(),
-            mode: reload_mode,
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn wait_existing_group_session_idle(
-        &self,
-        path: &Path,
-        shutdown: &CancellationToken,
-    ) -> Result<(), rpc::Error> {
-        if let Some((_, existing)) = self.by_path(path) {
-            wait_live_not_busy(&existing, shutdown).await;
-            if shutdown.is_cancelled() {
-                return Err(internal("server shutting down"));
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "workspace")]
-    pub(super) async fn open_bot_group_session(
-        self: &Arc<Self>,
-        path: PathBuf,
-        seat: &bot_groups::SeatProfile,
-        shutdown: &CancellationToken,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
-        let path = canonical_session_path(&path);
-        self.wait_existing_group_session_idle(&path, shutdown)
-            .await?;
-        let stored = stored_group_session(&path, &seat.runtime).await?;
-        let config = self
-            .resolve_group_session_config(seat, stored.mode.as_deref())
-            .await;
-        let (thread, live, handoff) = match self
-            .join_or_reserve_open(
-                &path,
-                || Ok(self.by_path(&path).map(|(_, live)| live)),
-                OpenWaiter::Group,
-            )
-            .await?
-        {
-            PathSlot::Existing(live) => {
-                self.reopen_group_session(live, &seat.runtime, &config)
-                    .await?
-            }
-            PathSlot::Reserved(reservation) => {
-                let opened = self.start_group_session(&path, seat, stored, &config).await;
-                match &opened {
-                    Ok((_, live, _)) => reservation.finish(PathOutcome::Opened(live)),
-                    Err(error) => reservation.finish(PathOutcome::Failed(error)),
-                }
-                opened.map_err(StartError::into_rpc)?
-            }
-        };
-        self.apply_group_overrides(&live, config).await?;
-        Ok((thread, live, handoff))
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn reopen_group_session(
-        self: &Arc<Self>,
-        live: Arc<Live>,
-        runtime: &str,
-        config: &SessionConfigParams,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), rpc::Error> {
-        let thread = live.thread_id.clone();
-        let (mut live, handoff) = if live.runtime != runtime {
-            let switch = SessionConfigParams {
-                model: config.model.clone(),
-                thinking: config.thinking,
-                runtime_options: config.runtime_options.clone(),
-                mode: None,
-            };
-            let (_, handoff) = self
-                .switch_runtime(
-                    None,
-                    ReplaceKeeper::Group,
-                    &thread,
-                    runtime.to_owned(),
-                    switch,
-                )
-                .await?;
-            (self.live(&thread)?, handoff)
-        } else {
-            (live, None)
-        };
-        if !lock(&live.projection).busy()
-            && let Some(next_mode) = &config.mode
-        {
-            live = self
-                .reload_with_mode(&thread, Some(next_mode.clone()))
-                .await?;
-        }
-        Ok((thread, live, handoff))
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn start_switched_group_session(
-        self: &Arc<Self>,
-        path: &Path,
-        target_runtime: &str,
-        stored: StoredGroupSession,
-        config: &SessionConfigParams,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
-        let _guard = self.reloading.lock().await;
-        self.require_handoff(&stored.runtime)?;
-        let switch = SessionConfigParams {
-            model: config.model.clone(),
-            thinking: config.thinking,
-            runtime_options: config.runtime_options.clone(),
-            mode: config.mode.clone(),
-        };
-        self.validate_switch_target(target_runtime, &switch).await?;
-        self.check_runtime_available(target_runtime).await?;
-        let origin = SessionOrigin::Switch {
-            from_runtime: stored.runtime,
-            from_thread_id: stored.external_id,
-        };
-        let switched = self
-            .start_switched_runtime(path, target_runtime, switch, origin, None)
-            .await?;
-        self.notify("sessions/changed", Value::Null);
-        Ok(switched)
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn start_group_session(
-        self: &Arc<Self>,
-        path: &Path,
-        seat: &bot_groups::SeatProfile,
-        stored: StoredGroupSession,
-        config: &SessionConfigParams,
-    ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
-        if self.shutdown.is_cancelled() {
-            return Err(StartError::SessionEnded);
-        }
-        if stored.runtime != seat.runtime {
-            return self
-                .start_switched_group_session(path, &seat.runtime, stored, config)
-                .await;
-        }
-        if seat.runtime == tiechui_protocol::DEFAULT_RUNTIME {
-            sync_unopened_bot_session_model(path, config.model.as_deref()).await?;
-        }
-        let options = Options {
-            mode: config.mode.clone().or_else(|| seat.permission_mode.clone()),
-            ..Default::default()
-        };
-        let (thread, live) = self
-            .start(
-                options,
-                Open::Path(path.to_path_buf()),
-                SessionEpoch(0),
-                None,
-                AttachHolder::Headless,
-            )
-            .await?;
-        Ok((thread, live, None))
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn apply_group_overrides(
-        &self,
-        live: &Arc<Live>,
-        config: SessionConfigParams,
-    ) -> Result<(), rpc::Error> {
-        if lock(&live.projection).busy() {
-            return Ok(());
-        }
-        let (cur_model, cur_thinking, cur_thinking_levels) = current_session_model_thinking(live);
-        let model_override = config
-            .model
-            .filter(|m| cur_model.as_deref() != Some(m.as_str()));
-        let thinking_override = config.thinking.filter(|&target| {
-            model_override.is_some()
-                || cur_thinking
-                    != Some(tiechui_protocol::ThinkingLevel::clamp(
-                        target,
-                        &cur_thinking_levels,
-                    ))
-        });
-        let runtime_options = config.runtime_options.filter(|options| {
-            model_override.is_some()
-                || lock(&live.projection)
-                    .runtime_options()
-                    .is_none_or(|current| current.with_patch(options) != *current)
-        });
-        self.apply_reopen_overrides(
-            &live.thread_id,
-            live,
-            model_override,
-            thinking_override,
-            runtime_options,
-        )
-        .await
     }
 
     fn reserve_removed_session(
@@ -3345,7 +3085,7 @@ impl Server {
                         ready,
                     );
                 }
-                OpenWaiter::Group(ready) => {
+                OpenWaiter::Headless(ready) => {
                     let reply = self
                         .by_path(&live.path)
                         .map_or(OpenWaitResult::Retry, |(_, cur)| {
@@ -3774,10 +3514,6 @@ impl Server {
             closes.closed_during_replace(thread),
             |cid, seq| closes.is_closed_at_or_after(cid, thread, seq),
         );
-        #[cfg(feature = "workspace")]
-        if matches!(keeper, ReplaceKeeper::Group) && clients.has_no_holders() {
-            clients.close_pending = false;
-        }
         if clients.close_pending && clients.has_no_holders() && !busy {
             AttachOutcome::Ended
         } else {
@@ -4676,7 +4412,7 @@ impl Server {
             keeper,
         };
         let started = self
-            .start_switched_runtime(&path, target, config, origin, Some(reload))
+            .start_switched_runtime(&path, target, config, origin, reload)
             .await;
 
         let (_, reloaded, handoff) = match started {
@@ -4734,7 +4470,7 @@ impl Server {
         target: &str,
         config: SessionConfigParams,
         origin: SessionOrigin,
-        reload: Option<RuntimeReload>,
+        reload: RuntimeReload,
     ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
         if target == tiechui_protocol::DEFAULT_RUNTIME
             && let SessionOrigin::Switch {
@@ -4767,7 +4503,7 @@ impl Server {
         config: SessionConfigParams,
         from_runtime: String,
         from_thread_id: Option<String>,
-        reload: Option<RuntimeReload>,
+        reload: RuntimeReload,
     ) -> Result<(ThreadId, Arc<Live>, Option<RuntimeHandoff>), StartError> {
         if self.shutdown.is_cancelled() {
             return Err(StartError::SessionEnded);
@@ -5234,24 +4970,6 @@ impl Server {
             .await
     }
 
-    #[cfg(feature = "workspace")]
-    async fn reload_with_mode(
-        self: &Arc<Self>,
-        thread: &ThreadId,
-        mode: Option<String>,
-    ) -> Result<Arc<Live>, rpc::Error> {
-        self.reload_inner_raw(
-            thread,
-            ReplaceKeeper::Group,
-            Options {
-                mode,
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|err| err.rpc)
-    }
-
     async fn acquire_reload_lease(
         &self,
         thread: &ThreadId,
@@ -5512,14 +5230,11 @@ impl Server {
     ) -> Result<HolderLease, rpc::Error> {
         let params: TurnParams = parse(params)?;
         let live = self.live(&params.thread_id)?;
-        let target = ForkTarget::Client {
-            req: ClientRequest {
-                client_id,
-                seq: inbound_seq,
-            },
-            item_id: params.item_id,
+        let req = ClientRequest {
+            client_id,
+            seq: inbound_seq,
         };
-        let (thread, live) = self.fork_session(&live, target).await?;
+        let (thread, live) = self.fork_session(&live, req, params.item_id).await?;
         Ok(HolderLease {
             thread,
             live,
@@ -5534,53 +5249,38 @@ impl Server {
     async fn fork_session(
         self: &Arc<Self>,
         live: &Arc<Live>,
-        target: ForkTarget,
+        req: ClientRequest,
+        item_id: String,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
-        let item = match &target {
-            ForkTarget::Client { item_id, .. } => Some(item_id.clone()),
-            #[cfg(feature = "workspace")]
-            ForkTarget::Seat(_) => None,
-        };
-        let (store, end, origin) = self.fork_source(live, item).await?;
+        let (store, end, origin) = self.fork_source(live, item_id).await?;
         let home = self.home.clone();
-        let (forked, inherited, holder) = blocking(move |cancel| {
-            let copy = || store.fork(&end, cancel);
-            let (fork, holder) = match target {
-                ForkTarget::Client { req, .. } => (copy(), AttachHolder::Open(req)),
-                #[cfg(feature = "workspace")]
-                ForkTarget::Seat(sessions) => (sessions.create(copy), AttachHolder::Headless),
-            };
-            let fork = fork.map_err(|e| e.to_string())?;
+        let (forked, inherited) = blocking(move |cancel| {
+            let fork = store.fork(&end, cancel).map_err(|e| e.to_string())?;
             let inherited = turns::inherit_fork_rewind(&home, &fork, cancel);
-            Ok((fork.path().to_owned(), inherited, holder))
+            Ok((fork.path().to_owned(), inherited))
         })
         .await?;
-        self.start_fork(holder, &live.runtime, forked, origin, inherited)
-            .await
+        self.start_fork(
+            AttachHolder::Open(req),
+            &live.runtime,
+            forked,
+            origin,
+            inherited,
+        )
+        .await
     }
 
     async fn fork_source(
         &self,
         live: &Arc<Live>,
-        item: Option<String>,
+        item: String,
     ) -> Result<(SessionStore, String, Option<SessionOrigin>), rpc::Error> {
         live.wait_for_end_snapshots().await;
         let path = live.path.clone();
         let external = live.history.is_some();
         let (store, turn, end) = blocking(move |cancel| {
             let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-            let (turn, end) = if let Some(item) = item {
-                turn_end(&store, &item, external)?
-            } else {
-                let tip = store.current_leaf().unwrap_or(&store.header().id);
-                let turn = store
-                    .path_to_root(tip)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .rfind(|entry| starts_turn(entry))
-                    .map_or(&store.header().id, |entry| &entry.id);
-                (TurnId(turn.clone()), tip.to_owned())
-            };
+            let (turn, end) = turn_end(&store, &item, external)?;
             Ok((store, turn, end))
         })
         .await?;
@@ -6242,199 +5942,6 @@ async fn stored_external_runtime(path: &Path) -> Result<Option<String>, rpc::Err
     Ok(runtime.filter(|runtime| runtime != tiechui_protocol::DEFAULT_RUNTIME))
 }
 
-#[cfg(feature = "workspace")]
-struct StoredGroupSession {
-    runtime: String,
-    external_id: Option<String>,
-    mode: Option<String>,
-}
-
-#[cfg(feature = "workspace")]
-async fn stored_group_session(path: &Path, target: &str) -> Result<StoredGroupSession, rpc::Error> {
-    let path = path.to_owned();
-    let target = target.to_owned();
-    blocking(move |cancel| {
-        let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-        let runtime = tiechui_session::stored_runtime(&store)
-            .unwrap_or_else(|| tiechui_protocol::DEFAULT_RUNTIME.to_owned());
-        let external_id = (runtime != target && runtime != tiechui_protocol::DEFAULT_RUNTIME)
-            .then(|| tiechui_runtime::external_id_for(&store, &runtime))
-            .flatten();
-        Ok(StoredGroupSession {
-            runtime,
-            external_id,
-            mode: tiechui_session::stored_permission_mode(&store).map(str::to_owned),
-        })
-    })
-    .await
-}
-
-#[cfg(feature = "workspace")]
-async fn resolve_host_default_permission_mode(home: &Path, cwd: &Path) -> String {
-    let user_cfg_path = home.join("config.toml");
-    let project_cfg_path = cwd.join(".tiechui/config.toml");
-    blocking(move |_| {
-        let mode = crate::setup::user_config(&project_cfg_path)
-            .ok()
-            .and_then(|c| c.permissions.mode)
-            .or_else(|| {
-                crate::setup::user_config(&user_cfg_path)
-                    .ok()
-                    .and_then(|c| c.permissions.mode)
-            })
-            .unwrap_or_default();
-        let label = serde_json::to_value(mode)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_else(|| "rules".into());
-        Ok(label)
-    })
-    .await
-    .unwrap_or_else(|_| "rules".into())
-}
-
-#[cfg(feature = "workspace")]
-async fn resolve_group_session_mode_override(
-    home: &Path,
-    bot_dir: &Path,
-    bot_permission_mode: Option<&str>,
-    stored_mode: Option<&str>,
-) -> Option<String> {
-    if let Some(explicit) = bot_permission_mode {
-        return (stored_mode != Some(explicit)).then(|| explicit.to_owned());
-    }
-    let stored = stored_mode?;
-    let host_default = resolve_host_default_permission_mode(home, bot_dir).await;
-    (stored != host_default).then_some(host_default)
-}
-
-#[cfg(feature = "workspace")]
-async fn wait_live_not_busy(live: &Live, shutdown: &CancellationToken) {
-    loop {
-        let notified = live.applied.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !lock(&live.projection).busy() || live.shutdown.is_cancelled() {
-            break;
-        }
-        tokio::select! {
-            () = &mut notified => {}
-            () = shutdown.cancelled() => break,
-        }
-    }
-}
-
-#[cfg(feature = "workspace")]
-fn config_thinking_to_protocol(
-    level: tiechui_config::ThinkingLevel,
-) -> tiechui_protocol::ThinkingLevel {
-    match level {
-        tiechui_config::ThinkingLevel::Off => tiechui_protocol::ThinkingLevel::Off,
-        tiechui_config::ThinkingLevel::Minimal => tiechui_protocol::ThinkingLevel::Minimal,
-        tiechui_config::ThinkingLevel::Low => tiechui_protocol::ThinkingLevel::Low,
-        tiechui_config::ThinkingLevel::Medium => tiechui_protocol::ThinkingLevel::Medium,
-        tiechui_config::ThinkingLevel::High => tiechui_protocol::ThinkingLevel::High,
-        tiechui_config::ThinkingLevel::Xhigh => tiechui_protocol::ThinkingLevel::Xhigh,
-        tiechui_config::ThinkingLevel::Max => tiechui_protocol::ThinkingLevel::Max,
-    }
-}
-
-#[cfg(feature = "workspace")]
-async fn resolve_host_default_model_and_thinking(
-    home: &Path,
-    cwd: &Path,
-) -> (Option<String>, Option<tiechui_protocol::ThinkingLevel>) {
-    let user_cfg_path = home.join("config.toml");
-    let project_cfg_path = cwd.join(".tiechui/config.toml");
-    blocking(move |_| {
-        let project = crate::setup::user_config(&project_cfg_path).ok();
-        let user = crate::setup::user_config(&user_cfg_path).ok();
-        let model = project
-            .as_ref()
-            .and_then(|c| c.model.clone())
-            .or_else(|| user.as_ref().and_then(|c| c.model.clone()));
-        let thinking = project
-            .as_ref()
-            .and_then(|c| c.thinking)
-            .or_else(|| user.as_ref().and_then(|c| c.thinking))
-            .map(config_thinking_to_protocol)
-            .unwrap_or(tiechui_protocol::ThinkingLevel::Off);
-        Ok((model, Some(thinking)))
-    })
-    .await
-    .unwrap_or((None, Some(tiechui_protocol::ThinkingLevel::Off)))
-}
-
-#[cfg(feature = "workspace")]
-async fn sync_unopened_bot_session_model(
-    path: &Path,
-    desired_model: Option<&str>,
-) -> Result<(), rpc::Error> {
-    let Some(raw_model) = desired_model else {
-        return Ok(());
-    };
-    let target = crate::exec::parse_model(raw_model).map_err(|(_, msg)| invalid(msg))?;
-    let path = path.to_owned();
-    blocking(move |cancel| {
-        let ro = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-        let stored = ro
-            .path_to_root(ro.current_leaf().unwrap_or(&ro.header().id))
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .rev()
-            .find_map(|entry| match &entry.kind {
-                tiechui_session::EntryKind::ModelChange { model } => Some(model.clone()),
-                _ => None,
-            });
-        if stored.as_ref() == Some(&target) {
-            return Ok(());
-        }
-        drop(ro);
-        let mut store = SessionStore::open(&path, cancel).map_err(|e| e.to_string())?;
-        store
-            .append(
-                tiechui_session::EntryKind::ModelChange { model: target },
-                cancel,
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    })
-    .await
-}
-
-#[cfg(feature = "workspace")]
-pub(super) fn normalize_bot_model_for_session(runtime: &str, raw_model: &str) -> String {
-    if runtime != tiechui_protocol::DEFAULT_RUNTIME && !raw_model.contains('/') {
-        format!("{runtime}/{raw_model}")
-    } else {
-        raw_model.to_owned()
-    }
-}
-
-#[cfg(feature = "workspace")]
-fn current_session_model_thinking(
-    live: &Live,
-) -> (
-    Option<String>,
-    Option<tiechui_protocol::ThinkingLevel>,
-    Vec<tiechui_protocol::ThinkingLevel>,
-) {
-    let events = lock(&live.projection).snapshot();
-    for ev in events.iter().rev() {
-        if let EventKind::SessionUpdated {
-            model, thinking, ..
-        } = &ev.event
-        {
-            return (
-                Some(format!("{}/{}", model.provider, model.id)),
-                *thinking,
-                model.thinking_levels.clone(),
-            );
-        }
-    }
-    (None, None, Vec::new())
-}
-
 fn is_settled_event(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -6695,7 +6202,7 @@ fn wake_closed_or_failed_waiters(waiters: Vec<OpenWaiter>, error: Option<&StartE
             OpenWaiter::Client { ready, .. } => {
                 let _ = ready.send(waiter_failure(peer_error.as_ref()));
             }
-            OpenWaiter::Group(ready) => {
+            OpenWaiter::Headless(ready) => {
                 let _ = ready.send(waiter_failure(peer_error.as_ref()));
             }
             OpenWaiter::Released(ready) => {
@@ -6706,19 +6213,16 @@ fn wake_closed_or_failed_waiters(waiters: Vec<OpenWaiter>, error: Option<&StartE
 }
 
 fn unpack_reload(
-    reload: Option<RuntimeReload>,
+    reload: RuntimeReload,
 ) -> (SessionEpoch, Option<Arc<Mutex<Projection>>>, AttachHolder) {
-    match reload {
-        Some(r) => (
-            r.epoch,
-            Some(r.projection),
-            AttachHolder::Replace {
-                carried: Box::new(r.carried),
-                keeper: r.keeper,
-            },
-        ),
-        None => (SessionEpoch(0), None, AttachHolder::Headless),
-    }
+    (
+        reload.epoch,
+        Some(reload.projection),
+        AttachHolder::Replace {
+            carried: Box::new(reload.carried),
+            keeper: reload.keeper,
+        },
+    )
 }
 
 fn normalize_switch_target(target: &str) -> String {

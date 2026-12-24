@@ -10,12 +10,11 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 #[cfg(feature = "workspace")]
 use tiechui_session::{
     SessionRelocateReport, encode_cwd_bytes, encode_cwd_dir_name, relocate_sessions,
-    rewrite_session_file_path,
 };
 #[cfg(feature = "workspace")]
 use tiechui_workspace::{
-    FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
-    relocate_rewind_manifests, relocate_worktree_registry,
+    FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_rewind_manifests,
+    relocate_worktree_registry,
 };
 
 pub(crate) fn command() -> Command {
@@ -84,7 +83,6 @@ struct HomeRelocateReport {
     target_home: PathBuf,
     session_dir_renames: BTreeMap<String, String>,
     worktrees: FileRewriteStats,
-    bot_groups: FileRewriteStats,
     sessions: SessionRelocateReport,
     rewind: RewindRelocateReport,
 }
@@ -92,10 +90,7 @@ struct HomeRelocateReport {
 #[cfg(feature = "workspace")]
 impl HomeRelocateReport {
     fn total_paths(&self) -> usize {
-        self.worktrees.paths_rewritten
-            + self.bot_groups.paths_rewritten
-            + self.sessions.paths_rewritten
-            + self.rewind.paths_rewritten
+        self.worktrees.paths_rewritten + self.sessions.paths_rewritten + self.rewind.paths_rewritten
     }
 
     fn total_dirs(&self) -> usize {
@@ -129,22 +124,12 @@ fn relocate_home(profile: &Path, from: &Path) -> Result<HomeRelocateReport, Stri
     );
 
     let worktrees = relocate_worktree_registry(&target_home, &relocator).map_err(|e| e.0)?;
-    let bot_groups = relocate_bot_groups(&target_home, &|path| {
-        rewrite_session_file_path(
-            path,
-            &target_home,
-            &|p| relocator.rewrite_path(p),
-            &combined_renames,
-        )
-    })
-    .map_err(|e| e.0)?;
     let rewind = relocate_rewind_manifests(&target_home, &relocator).map_err(|e| e.0)?;
 
     Ok(HomeRelocateReport {
         target_home,
         session_dir_renames: combined_renames,
         worktrees,
-        bot_groups,
         sessions,
         rewind,
     })
@@ -158,10 +143,6 @@ fn write_relocate_json(output: &mut impl Write, report: &HomeRelocateReport) -> 
         "worktrees": {
             "files_rewritten": report.worktrees.files_rewritten,
             "paths_rewritten": report.worktrees.paths_rewritten,
-        },
-        "bot_groups": {
-            "files_rewritten": report.bot_groups.files_rewritten,
-            "paths_rewritten": report.bot_groups.paths_rewritten,
         },
         "sessions": {
             "dirs_renamed": report.sessions.dirs_renamed,
@@ -197,12 +178,6 @@ fn write_relocate_text(
         output,
         "worktrees: {} paths ({} files)",
         report.worktrees.paths_rewritten, report.worktrees.files_rewritten
-    )
-    .map_err(|e| e.to_string())?;
-    writeln!(
-        output,
-        "bot-groups: {} paths ({} files)",
-        report.bot_groups.paths_rewritten, report.bot_groups.files_rewritten
     )
     .map_err(|e| e.to_string())?;
     writeln!(

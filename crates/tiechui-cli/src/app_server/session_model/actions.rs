@@ -58,69 +58,6 @@ pub(super) enum BackgroundStep {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GroupAction {
-    SendTurn {
-        client: usize,
-        seat: usize,
-    },
-    ViewerOpenMember {
-        client: usize,
-        seat: usize,
-    },
-    OpenSeatFork {
-        client: usize,
-        source_seat: usize,
-        batch: bool,
-    },
-    OpenSeatCold {
-        client: usize,
-        alt_runtime: bool,
-    },
-    ReleaseSeat {
-        client: usize,
-        seat: usize,
-    },
-    KeepSeat {
-        client: usize,
-        seat: usize,
-    },
-    SetGroupModel {
-        client: usize,
-        seat: usize,
-        alt_runtime: bool,
-    },
-}
-
-impl GroupAction {
-    pub(super) fn format(self) -> String {
-        match self {
-            Self::SendTurn { client, seat } => format!("group_send(C{client},seat={seat})"),
-            Self::ViewerOpenMember { client, seat } => {
-                format!("group_viewer_open(C{client},seat={seat})")
-            }
-            Self::OpenSeatFork {
-                client,
-                source_seat,
-                batch,
-            } => format!("group_open_fork(C{client},src={source_seat},batch={batch})"),
-            Self::OpenSeatCold {
-                client,
-                alt_runtime,
-            } => format!("group_open_cold(C{client},alt={alt_runtime})"),
-            Self::ReleaseSeat { client, seat } => {
-                format!("group_release_seat(C{client},seat={seat})")
-            }
-            Self::KeepSeat { client, seat } => format!("group_keep_seat(C{client},seat={seat})"),
-            Self::SetGroupModel {
-                client,
-                seat,
-                alt_runtime,
-            } => format!("group_set_model(C{client},seat={seat},alt={alt_runtime})"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionRpcAction {
     OpenNew {
         client: usize,
@@ -150,7 +87,6 @@ pub(super) enum SessionRpcAction {
         client: usize,
         slot: usize,
     },
-    Group(GroupAction),
 }
 
 impl SessionRpcAction {
@@ -177,7 +113,6 @@ impl SessionRpcAction {
             Self::Submit { client, slot, op } => format!("submit(C{client},S{slot},{op:?})"),
             Self::Reload { client, slot } => format!("reload(C{client},S{slot})"),
             Self::Snapshot { client, slot } => format!("snapshot(C{client},S{slot})"),
-            Self::Group(group) => group.format(),
         }
     }
 }
@@ -215,7 +150,6 @@ pub(super) struct SequenceConfig {
     pub(super) min_steps: usize,
     pub(super) max_steps: usize,
     pub(super) symlink_home_every: u64,
-    pub(super) group_every: u64,
 }
 
 impl Default for SequenceConfig {
@@ -227,7 +161,6 @@ impl Default for SequenceConfig {
             min_steps: 8,
             max_steps: 16,
             symlink_home_every: 16,
-            group_every: 8,
         }
     }
 }
@@ -236,62 +169,19 @@ impl SequenceConfig {
     pub(super) fn use_symlink_home(&self, seed: u64) -> bool {
         self.symlink_home_every > 0 && seed.is_multiple_of(self.symlink_home_every)
     }
-
-    pub(super) fn use_group(&self, seed: u64) -> bool {
-        self.group_every > 0 && seed.is_multiple_of(self.group_every)
-    }
 }
 
 pub(super) fn generate_sequence(seed: u64, config: &SequenceConfig) -> Vec<ModelAction> {
     let mut rng = Rng::new(seed);
     let span = config.max_steps.saturating_sub(config.min_steps) + 1;
     let body_len = config.min_steps + rng.next_usize(span);
-    let with_group = config.use_group(seed);
     let mut actions = Vec::with_capacity(body_len + 8);
 
-    append_opening_prefix(&mut rng, config, with_group, &mut actions);
+    append_opening_prefix(&mut rng, config, &mut actions);
     for _ in 0..body_len {
-        actions.push(sample_action(&mut rng, config, with_group));
+        actions.push(sample_action(&mut rng, config));
     }
     actions
-}
-
-fn append_group_opening_prefix(
-    rng: &mut Rng,
-    c0: usize,
-    c1: usize,
-    actions: &mut Vec<ModelAction>,
-) {
-    if rng.next_bool() {
-        actions.push(ModelAction::Rpc(SessionRpcAction::Group(
-            GroupAction::SetGroupModel {
-                client: c0,
-                seat: 0,
-                alt_runtime: rng.next_bool(),
-            },
-        )));
-        actions.push(ModelAction::SettleInFlight {
-            pick: rng.next_usize(8),
-        });
-    }
-    actions.push(ModelAction::Rpc(SessionRpcAction::Group(
-        GroupAction::ViewerOpenMember {
-            client: c1,
-            seat: 0,
-        },
-    )));
-    actions.push(ModelAction::Rpc(SessionRpcAction::Group(
-        GroupAction::SendTurn {
-            client: c0,
-            seat: 0,
-        },
-    )));
-    actions.push(ModelAction::AdvanceInFlight {
-        pick: rng.next_usize(8),
-    });
-    actions.push(ModelAction::SettleInFlight {
-        pick: rng.next_usize(8),
-    });
 }
 
 fn append_single_open_prefix(rng: &mut Rng, c0: usize, actions: &mut Vec<ModelAction>) {
@@ -433,22 +323,13 @@ fn append_concurrent_open_prefix(
     ]);
 }
 
-fn append_opening_prefix(
-    rng: &mut Rng,
-    config: &SequenceConfig,
-    with_group: bool,
-    actions: &mut Vec<ModelAction>,
-) {
+fn append_opening_prefix(rng: &mut Rng, config: &SequenceConfig, actions: &mut Vec<ModelAction>) {
     if config.preseeded_slots == 0 {
         return;
     }
     let shape = rng.next_usize(100);
     let c0 = rng.next_usize(config.client_count);
     let c1 = (c0 + 1) % config.client_count;
-    if with_group && shape < 35 {
-        append_group_opening_prefix(rng, c0, c1, actions);
-        return;
-    }
     match shape {
         0..=29 => append_single_open_prefix(rng, c0, actions),
         30..=54 => append_keep_running_prefix(rng, config.client_count, c0, c1, actions),
@@ -482,32 +363,17 @@ fn sample_in_flight_action(rng: &mut Rng, roll: usize) -> ModelAction {
     }
 }
 
-fn sample_non_group_action(
-    rng: &mut Rng,
-    roll: usize,
-    client: usize,
-    slot: usize,
-    with_group: bool,
-) -> ModelAction {
+fn sample_action(rng: &mut Rng, config: &SequenceConfig) -> ModelAction {
+    let roll = rng.next_usize(100);
+    let client = rng.next_usize(config.client_count);
+    let slot = sample_slot(rng, config.session_slots);
     match roll {
         0..=55 => ModelAction::Rpc(sample_rpc_action(rng, roll, client, slot)),
         56..=66 => sample_connection_action(roll, client),
         67..=89 => sample_in_flight_action(rng, roll),
         90..=96 => ModelAction::Background(sample_background_step(rng)),
-        _ => ModelAction::InjectOpenFailure {
-            skip: usize::from(with_group && rng.next_bool()),
-        },
+        _ => ModelAction::InjectOpenFailure { skip: 0 },
     }
-}
-
-fn sample_action(rng: &mut Rng, config: &SequenceConfig, with_group: bool) -> ModelAction {
-    let roll = rng.next_usize(100);
-    let client = rng.next_usize(config.client_count);
-    let slot = sample_slot(rng, config.session_slots);
-    if with_group && roll < 24 {
-        return ModelAction::Rpc(SessionRpcAction::Group(sample_group_action(rng, client)));
-    }
-    sample_non_group_action(rng, roll, client, slot, with_group)
 }
 
 fn sample_rpc_action(rng: &mut Rng, roll: usize, client: usize, slot: usize) -> SessionRpcAction {
@@ -531,30 +397,6 @@ fn sample_rpc_action(rng: &mut Rng, roll: usize, client: usize, slot: usize) -> 
         },
         46..=50 => SessionRpcAction::Reload { client, slot },
         _ => SessionRpcAction::Snapshot { client, slot },
-    }
-}
-
-fn sample_group_action(rng: &mut Rng, client: usize) -> GroupAction {
-    let seat = rng.next_usize(4);
-    match rng.next_usize(100) {
-        0..=21 => GroupAction::SendTurn { client, seat },
-        22..=39 => GroupAction::ViewerOpenMember { client, seat },
-        40..=57 => GroupAction::OpenSeatFork {
-            client,
-            source_seat: rng.next_usize(2),
-            batch: rng.next_bool(),
-        },
-        58..=69 => GroupAction::OpenSeatCold {
-            client,
-            alt_runtime: rng.next_bool(),
-        },
-        70..=83 => GroupAction::ReleaseSeat { client, seat },
-        84..=90 => GroupAction::KeepSeat { client, seat },
-        _ => GroupAction::SetGroupModel {
-            client,
-            seat: rng.next_usize(2),
-            alt_runtime: rng.next_bool(),
-        },
     }
 }
 

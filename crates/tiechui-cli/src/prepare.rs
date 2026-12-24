@@ -857,14 +857,8 @@ fn bind_bot_session(
         return Ok(None);
     };
     guard.set_bot_lease(binding.lease);
-    crate::bot::register_native_bot_tools(
-        registry,
-        host_ref.0.clone(),
-        &binding.file_path,
-        binding.is_bot,
-        binding.allow_worktree,
-    )
-    .map_err(runtime_error)?;
+    crate::bot::register_native_bot_tools(registry, host_ref.0.clone(), &binding.file_path)
+        .map_err(runtime_error)?;
     Ok(Some(binding.file_path))
 }
 

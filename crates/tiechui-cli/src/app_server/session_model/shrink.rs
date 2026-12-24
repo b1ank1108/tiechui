@@ -192,8 +192,7 @@ fn rpc_action_simplifications(rpc: SessionRpcAction) -> Vec<SessionRpcAction> {
         | SessionRpcAction::OpenNew { .. }
         | SessionRpcAction::Submit { .. }
         | SessionRpcAction::Reload { .. }
-        | SessionRpcAction::Snapshot { .. }
-        | SessionRpcAction::Group(_) => Vec::new(),
+        | SessionRpcAction::Snapshot { .. } => Vec::new(),
     }
 }
 

@@ -5,7 +5,7 @@ mod invariants;
 mod runner;
 mod shrink;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -169,7 +169,6 @@ fn two_clients_opening_same_path_is_seed_deterministic() {
         min_steps: 4,
         max_steps: 4,
         symlink_home_every: 0,
-        group_every: 0,
     };
     let actions_c0_first = vec![
         open_path_action(0, 0),
@@ -262,22 +261,6 @@ fn assert_subset_exercised(totals: &RunStats) {
         totals.client_queue_overflows, 0,
         "unexpected client queue overflow would depend on HashMap order in enqueue_broadcast"
     );
-    #[cfg(feature = "workspace")]
-    {
-        assert!(totals.group_send_sent > 0, "group_send: {totals:?}");
-        assert!(
-            totals.group_viewer_open_sent > 0,
-            "group_viewer_open: {totals:?}"
-        );
-        assert!(
-            totals.group_seat_open_sent > 0,
-            "group_seat_open: {totals:?}"
-        );
-        assert!(
-            totals.group_seat_release_sent > 0,
-            "group_seat_release: {totals:?}"
-        );
-    }
     let total_opens = totals.opens_completed_during_actions + totals.opens_completed_during_drain;
     assert!(total_opens > 0, "no opens completed: {totals:?}");
     let open_action_share = totals.opens_completed_during_actions as f64 / total_opens as f64;
@@ -347,7 +330,6 @@ fn disconnect_holding_two_close_pending_sessions_replays_deterministically() {
         min_steps: 20,
         max_steps: 20,
         symlink_home_every: 0,
-        group_every: 0,
     };
     let mut actions = vec![
         open_path_action(0, 0),
@@ -405,7 +387,6 @@ fn background_work_keep_running_close_replays_deterministically() {
         min_steps: 20,
         max_steps: 20,
         symlink_home_every: 0,
-        group_every: 0,
     };
     let actions = vec![
         open_path_action(0, 0),
@@ -465,7 +446,6 @@ fn known_counterexample_symlink_home_second_open_fails_writer_lock() {
         min_steps: 4,
         max_steps: 4,
         symlink_home_every: 1,
-        group_every: 0,
     };
     let actions = vec![
         open_path_action(0, 0),
@@ -497,7 +477,6 @@ fn known_counterexample_reload_concurrent_open_fails_writer_lock() {
         min_steps: 6,
         max_steps: 6,
         symlink_home_every: 0,
-        group_every: 0,
     };
     let actions = vec![
         open_path_action(2, 0),
@@ -510,44 +489,6 @@ fn known_counterexample_reload_concurrent_open_fails_writer_lock() {
     assert!(
         report.violations.is_empty(),
         "reload + concurrent open should pass with zero violations, got {:?}",
-        report.violations
-    );
-}
-
-#[cfg(feature = "workspace")]
-#[test]
-fn known_counterexample_group_fork_races_viewer_open() {
-    let Some(home) = model_test_home(
-        "TC_SESSION_MODEL_FORK_VIEWER_CX",
-        "app_server::session_model::known_counterexample_group_fork_races_viewer_open",
-    ) else {
-        return;
-    };
-    let config = SequenceConfig {
-        client_count: 2,
-        session_slots: 1,
-        preseeded_slots: 1,
-        min_steps: 2,
-        max_steps: 2,
-        symlink_home_every: 0,
-        group_every: 1,
-    };
-    let actions = vec![
-        ModelAction::Rpc(SessionRpcAction::Group(
-            actions::GroupAction::OpenSeatFork {
-                client: 1,
-                source_seat: 1,
-                batch: true,
-            },
-        )),
-        ModelAction::Rpc(SessionRpcAction::Group(
-            actions::GroupAction::ViewerOpenMember { client: 0, seat: 1 },
-        )),
-    ];
-    let report = run_actions(&home, 231, &config, &actions);
-    assert!(
-        report.violations.is_empty(),
-        "group fork + viewer open should pass with zero violations, got {:?}",
         report.violations
     );
 }
@@ -659,8 +600,6 @@ fn forged_trace_triggers_exactly_one_reply() {
             req_id: 1,
             method: "session/open",
             kind: RequestKind::OpenNew,
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -697,14 +636,12 @@ fn forged_trace_triggers_exactly_one_reply() {
                 thread_id: ThreadId("t-1".into()),
                 keep_running: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
     );
     obs.record_request_future_done(1, 2);
-    obs.check_final(2, &server, &home, 0, &[], &HashSet::new());
+    obs.check_final(2, &server, 0);
     let msgs: Vec<&str> = obs
         .violations
         .iter()
@@ -732,7 +669,7 @@ fn forged_trace_triggers_session_file_integrity() {
 
     let mut obs = ModelObserver::new();
     obs.register_known_path(&corrupt_path);
-    obs.check_final(1, &server, &home, 0, &[], &HashSet::new());
+    obs.check_final(1, &server, 0);
     assert!(
         obs.violations
             .iter()
@@ -767,8 +704,6 @@ fn forged_trace_triggers_unexpected_error_reply() {
                 resume: None,
                 bad_model: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -791,8 +726,6 @@ fn forged_trace_triggers_unexpected_error_reply() {
             req_id: 2,
             method: "session/open",
             kind: RequestKind::OpenNew,
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -819,25 +752,6 @@ fn forged_trace_triggers_unexpected_error_reply() {
 }
 
 #[test]
-fn forged_trace_triggers_group_turn_opens_session() {
-    let thread = ThreadId("t-1".into());
-    for error in ["cannot acquire writer lock: would block", "session ended"] {
-        let mut obs = ModelObserver::new();
-        obs.record_group_turn_error(1, &thread, "interrupted by user");
-        assert!(obs.violations.is_empty(), "{:?}", obs.violations);
-        obs.record_group_turn_error(2, &thread, error);
-        assert_eq!(
-            obs.violations
-                .iter()
-                .map(|v| (v.id, v.step))
-                .collect::<Vec<_>>(),
-            [(InvariantId::GroupTurnOpensSession, 2)],
-            "{error}"
-        );
-    }
-}
-
-#[test]
 fn forged_trace_triggers_open_session_stays_registered() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::new(dir.path().join("home"));
@@ -859,8 +773,6 @@ fn forged_trace_triggers_open_session_stays_registered() {
                 resume: None,
                 bad_model: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -943,8 +855,6 @@ fn forged_trace_triggers_closed_session_ends() {
                 resume: None,
                 bad_model: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -982,8 +892,6 @@ fn forged_trace_triggers_closed_session_ends() {
                 resume: None,
                 bad_model: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -998,8 +906,6 @@ fn forged_trace_triggers_closed_session_ends() {
                 thread_id: tid.clone(),
                 keep_running: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -1036,7 +942,7 @@ fn forged_trace_triggers_closed_session_ends() {
         },
         &server,
     );
-    obs.check_final(4, &server, &home, 0, &[], &HashSet::new());
+    obs.check_final(4, &server, 0);
     assert!(
         obs.violations
             .iter()
@@ -1058,8 +964,6 @@ fn forged_trace_triggers_closed_session_ends() {
                 resume: None,
                 bad_model: false,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -1121,8 +1025,6 @@ fn forged_trace_triggers_closed_session_ends() {
                 thread_id: tid.clone(),
                 keep_running: true,
             },
-            group_active_seats: 0,
-            seat_is_derived: false,
             open_failure_armed: false,
         },
         &server,
@@ -1138,7 +1040,7 @@ fn forged_trace_triggers_closed_session_ends() {
         },
         &server,
     );
-    obs_keep.check_final(4, &server, &home, 0, &[], &HashSet::new());
+    obs_keep.check_final(4, &server, 0);
     assert!(
         !obs_keep
             .violations
@@ -1168,7 +1070,7 @@ fn forged_trace_triggers_closed_session_ends() {
         },
         &server,
     );
-    obs_keep.check_final(6, &server, &home, 0, &[], &HashSet::new());
+    obs_keep.check_final(6, &server, 0);
     assert!(
         obs_keep
             .violations
@@ -1219,7 +1121,7 @@ fn forged_trace_triggers_leases_and_reservations_zero() {
     std::fs::write(home.join("run/task-session-leaked.json"), "{}").unwrap();
 
     let mut obs = ModelObserver::new();
-    obs.check_final(1, &server, &home, 0, &[], &HashSet::new());
+    obs.check_final(1, &server, 0);
     obs.check_post_shutdown(2, &server, &home);
     let msgs: Vec<&str> = obs
         .violations
@@ -1476,7 +1378,7 @@ fn forged_trace_triggers_message_id_at_most_once() {
 
     let mut obs_disk = ModelObserver::new();
     obs_disk.register_known_path(&path);
-    obs_disk.check_final(1, &server, &home, 0, &[], &HashSet::new());
+    obs_disk.check_final(1, &server, 0);
     assert!(
         obs_disk
             .violations
@@ -1731,7 +1633,7 @@ fn format_suite_summary(
         0.0
     };
     format!(
-        "violations={violated_seeds} seeds={seeds_run} elapsed={total_elapsed:.2}s (run={run_elapsed:.2}s shrink={shrink_elapsed:.2}s) opens_during_actions={}/{} ({open_pct:.1}%) actions_on_open={}/{} ({on_open_pct:.1}%) delta_resumes={} switches_ok={} bg_closed={} group_turns={} seat_opens={} seat_releases={} injected_fails={}",
+        "violations={violated_seeds} seeds={seeds_run} elapsed={total_elapsed:.2}s (run={run_elapsed:.2}s shrink={shrink_elapsed:.2}s) opens_during_actions={}/{} ({open_pct:.1}%) actions_on_open={}/{} ({on_open_pct:.1}%) delta_resumes={} switches_ok={} bg_closed={} injected_fails={}",
         totals.opens_completed_during_actions,
         total_opens,
         totals.actions_on_open_session,
@@ -1739,9 +1641,6 @@ fn format_suite_summary(
         totals.delta_resumes_seen,
         totals.switch_runtime_ok,
         totals.background_closed_seen,
-        totals.group_send_sent,
-        totals.group_seat_open_sent,
-        totals.group_seat_release_sent,
         totals.injected_failures_fired,
     )
 }

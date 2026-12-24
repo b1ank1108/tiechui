@@ -3,9 +3,6 @@
 #[allow(dead_code)]
 mod agy_support;
 
-#[path = "bot_sessions/group.rs"]
-mod group;
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

@@ -2,7 +2,7 @@
 //!
 //! Each open external session gets a per-session `BuiltinMcpLease` with a random Bearer token
 //! bound to `(thread_id, cwd, runtime, is_bot)`. Core tools (`subagent*`, `set_plan`, `task_*`,
-//! `tool_search`) are always listed; `bot_*` and `room_*` tools follow deferred loading unless
+//! `tool_search`) are always listed; `bot_*` tools follow deferred loading unless
 //! the session belongs to a bot or unlocks them via `tool_search`.
 
 use std::collections::{HashMap, HashSet};
@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{Server, lock};
-use crate::bot::{BotSessionAction, BotSessionHost as _, group_cli};
+use crate::bot::{BotSessionAction, BotSessionHost as _};
 use crate::loopback::{constant_time_eq, generate_secret_token};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
@@ -64,7 +64,6 @@ struct ActiveMcpLease {
     cwd: PathBuf,
     runtime: String,
     is_bot: bool,
-    allow_worktree: bool,
     unlocked_tools: HashSet<String>,
     write_visual: Option<Arc<WriteVisual>>,
     plans: mpsc::Sender<McpPlanRequest>,
@@ -443,28 +442,9 @@ impl BuiltinMcpHub {
         let token = generate_secret_token(lease_id)?;
         let tid = ThreadId(thread_id.to_owned());
         #[cfg(feature = "workspace")]
-        let (is_bot, allow_worktree, unlocked_tools) = {
-            let is_bot = tiechui_workspace::bot_for_cwd(&self.home, cwd).is_some();
-            let is_derived = self
-                .server
-                .upgrade()
-                .map(|server| server.bot_groups.is_derived_seat_session(&self.home, &tid))
-                .unwrap_or_else(|| {
-                    tiechui_workspace::is_derived_seat_session(&self.home, &tid).unwrap_or(false)
-                });
-            let allow_worktree = is_bot && !is_derived;
-            let unlocked = if super::bot_sessions::is_seat_directory(&self.home, cwd)? {
-                group_cli::specs()
-                    .into_iter()
-                    .map(|(_, name, ..)| name.to_owned())
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-            (is_bot, allow_worktree, unlocked)
-        };
+        let is_bot = tiechui_workspace::bot_for_cwd(&self.home, cwd).is_some();
         #[cfg(not(feature = "workspace"))]
-        let (is_bot, allow_worktree, unlocked_tools) = (false, false, HashSet::new());
+        let is_bot = false;
         lock(&self.leases).insert(
             tid.clone(),
             ActiveMcpLease {
@@ -474,8 +454,7 @@ impl BuiltinMcpHub {
                 cwd: cwd.to_path_buf(),
                 runtime: runtime.to_owned(),
                 is_bot,
-                allow_worktree,
-                unlocked_tools,
+                unlocked_tools: HashSet::new(),
                 write_visual: visuals
                     .filter(|_| runtime == "codex")
                     .map(|v| Arc::new(WriteVisual::new(v.clone()))),
@@ -958,9 +937,7 @@ impl BuiltinMcpHub {
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
             "tool_search" => self.tool_search(lease, &arguments),
-            other if other.starts_with("bot_") || other.starts_with("room_") => {
-                self.tool_bot(lease, other, &arguments).await
-            }
+            other if other.starts_with("bot_") => self.tool_bot(lease, other, &arguments).await,
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
     }
@@ -1145,20 +1122,10 @@ impl BuiltinMcpHub {
             .upgrade()
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
         let action = parse_bot_tool_action(name, arguments)?;
-        let read_history = matches!(
-            action,
-            BotSessionAction::Group(crate::bot::GroupAction::Read(_))
-        );
         let result = server
             .bot_sessions
             .execute(&lease.thread_id.0, action)
             .await?;
-        if read_history {
-            return Ok(ToolReply::ok(
-                result["history"].as_str().unwrap_or_default().to_owned(),
-                Some(result),
-            ));
-        }
         Ok(ToolReply::json(result))
     }
 
@@ -2887,14 +2854,6 @@ fn parse_bot_worktree_action(
     }))
 }
 
-fn parse_bot_group_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
-    let (kind, ..) = group_cli::specs()
-        .into_iter()
-        .find(|(_, spec_name, ..)| *spec_name == name)
-        .ok_or_else(|| format!("Unknown bot tool '{name}'"))?;
-    group_cli::tool_action(kind, arguments).map_err(|e| e.to_string())
-}
-
 fn parse_bot_tool_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
     if let Some(action) = parse_bot_session_action(name, arguments)? {
         return Ok(action);
@@ -2902,7 +2861,7 @@ fn parse_bot_tool_action(name: &str, arguments: &Value) -> Result<BotSessionActi
     if let Some(action) = parse_bot_worktree_action(name, arguments)? {
         return Ok(action);
     }
-    parse_bot_group_action(name, arguments)
+    Err(format!("Unknown bot tool '{name}'"))
 }
 
 fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
@@ -3034,11 +2993,11 @@ fn core_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "task_list",
-            "description": "List tasks in the current workspace, bot, or group scope.",
+            "description": "List tasks in the current workspace or bot scope.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "scope": { "type": "string", "enum": ["project", "bot", "group"] },
+                    "scope": { "type": "string", "enum": ["project", "bot"] },
                     "project_path": { "type": "string" },
                     "status": { "type": "string" }
                 }
@@ -3052,7 +3011,7 @@ fn core_tool_defs() -> Vec<Value> {
                 "required": ["task"],
                 "properties": {
                     "task": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["project", "bot", "group"] },
+                    "scope": { "type": "string", "enum": ["project", "bot"] },
                     "project_path": { "type": "string" }
                 }
             }
@@ -3069,7 +3028,7 @@ fn core_tool_defs() -> Vec<Value> {
                     "status": { "type": "string" },
                     "priority": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
-                    "scope": { "type": "string", "enum": ["project", "bot", "group"] },
+                    "scope": { "type": "string", "enum": ["project", "bot"] },
                     "project_path": { "type": "string" }
                 }
             }
@@ -3087,7 +3046,7 @@ fn core_tool_defs() -> Vec<Value> {
                     "status": { "type": "string" },
                     "priority": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
-                    "scope": { "type": "string", "enum": ["project", "bot", "group"] },
+                    "scope": { "type": "string", "enum": ["project", "bot"] },
                     "project_path": { "type": "string" }
                 }
             }
@@ -3106,7 +3065,7 @@ fn core_tool_defs() -> Vec<Value> {
 }
 
 fn deferred_tool_defs() -> Vec<Value> {
-    let mut tools = vec![
+    vec![
         json!({
             "name": "bot_session_list",
             "description": "List active and recent sessions across Tiechui bots.",
@@ -3165,11 +3124,7 @@ fn deferred_tool_defs() -> Vec<Value> {
             "description": "Stop a running bot worktree session.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
-    ];
-    tools.extend(group_cli::specs().into_iter().map(|(_, name, description, schema)| {
-        json!({ "name": name, "description": description, "inputSchema": schema })
-    }));
-    tools
+    ]
 }
 
 fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
@@ -3184,7 +3139,7 @@ fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
     }
     for def in deferred_tool_defs() {
         let name = def["name"].as_str().unwrap_or("");
-        if !lease.allow_worktree && name.starts_with("bot_worktree_") {
+        if !lease.is_bot && name.starts_with("bot_worktree_") {
             continue;
         }
         if lease.is_bot || lease.unlocked_tools.contains(name) {
@@ -3445,6 +3400,23 @@ pub(super) mod tests {
         assert!(!names_before.contains(&"task_delete"));
         assert!(names_before.contains(&"tool_search"));
         assert!(!names_before.contains(&"bot_session_list"));
+        assert!(!names_before.iter().any(|name| name.starts_with("room_")));
+
+        let (_, room_search) = mcp_post(
+            &cfg.url,
+            Some(&cfg.bearer_token),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": { "name": "tool_search", "arguments": { "query": "room" } }
+            }),
+        )
+        .await;
+        assert_eq!(
+            room_search["result"]["structuredContent"]["unlocked"],
+            json!([])
+        );
 
         // tool_search unlocks deferred bot_* tools for this lease.
         let (_, search_resp) = mcp_post(
