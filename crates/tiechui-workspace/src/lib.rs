@@ -1,7 +1,6 @@
 //! Files, Git and terminals under project roots for `chui app-server` clients. Independent
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
-mod bot_groups;
 mod bot_projects;
 mod bots;
 mod fs;
@@ -30,18 +29,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub use bot_groups::{
-    BotGroupNamedMember, BotGroupRegistry, BotGroupRequestContext, BotSessionOrigin,
-    MemberTurnPromptInput, ReplyHandoffTarget, append_group_message_snapshot,
-    assign_group_turn_seq, bot_group_message_body, bot_session_origin, build_member_turn_prompt,
-    compute_group_ref_spans, compute_group_request_views, compute_message_mention_spans,
-    compute_turn_mention_spans, ensure_unique_group_name, freeze_member_turns_in_room,
-    is_derived_seat_session, is_silent_reply, is_silent_reply as is_silent_bot_reply,
-    list_bot_groups, mask_non_mention_bytes, next_group_seq, read_group_history,
-    read_group_room_messages, read_group_room_page, resolve_group_refs, resolve_reply_handoffs,
-    resolve_updated_reply_mode, resolve_user_audience, room_log_filename, scan_mention_spans,
-    validate_cold_seat_name,
-};
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
     resolve_registered_bot_project, sync_bot_projects,
@@ -65,8 +52,8 @@ pub use project_tasks::{
     ScopeReadError, validate_tasks_disk_file,
 };
 pub use relocate::{
-    FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_bot_groups,
-    relocate_rewind_manifests, relocate_worktree_registry,
+    FileRewriteStats, PathRelocator, RewindRelocateReport, relocate_rewind_manifests,
+    relocate_worktree_registry,
 };
 pub use search::{search, search_with_home, search_with_home_cancellable};
 use tiechui_protocol::workspace::{
@@ -82,7 +69,7 @@ pub use worktree::{
     ensure_worktree_checkout, list_worktrees_with_env, managed_worktree_with_env,
     project_worktree_paths, prune_orphan_worktree_records, release_all_bot_worktrees,
     release_worktree_bot_owner, remove_worktree_with_env, session_worktree,
-    session_worktree_with_origin, update_worktree_coordinator, worktree_project_root,
+    update_worktree_coordinator, worktree_project_root,
 };
 pub use worktree_cleanup::{
     LiveWorktreeSession, WorktreeCleanupPolicy, cleanup_worktrees, cleanup_worktrees_with_env,
@@ -147,7 +134,6 @@ pub struct Workspace {
     boot_id: String,
     next_terminal_instance: AtomicU64,
     bots: Option<bots::BotRegistry>,
-    bot_groups: Option<bot_groups::BotGroupRegistry>,
     project_tasks: Option<project_tasks::ProjectTaskStore>,
     sink: Sink,
     watches: Mutex<HashMap<PathBuf, watch::Watch>>,
@@ -167,7 +153,6 @@ impl Workspace {
 
     fn new_inner(home: Option<PathBuf>, sink: Sink) -> Self {
         let bots = home.clone().map(bots::BotRegistry::new);
-        let bot_groups = home.clone().map(bot_groups::BotGroupRegistry::new);
         let project_tasks = home.clone().map(project_tasks::ProjectTaskStore::new);
         let ports = ports::PortMonitor::new(home.clone(), sink.clone());
         let transfers = Arc::new(transfer::TransferManager::new(home.clone()));
@@ -176,7 +161,6 @@ impl Workspace {
             boot_id: random_boot_id(),
             next_terminal_instance: AtomicU64::new(1),
             bots,
-            bot_groups,
             project_tasks,
             sink,
             watches: Mutex::default(),
@@ -188,12 +172,6 @@ impl Workspace {
 
     pub fn bots(&self) -> BotResult<&bots::BotRegistry> {
         self.bots
-            .as_ref()
-            .ok_or_else(|| BotError::internal("workspace has no home directory"))
-    }
-
-    pub fn bot_groups(&self) -> BotResult<&bot_groups::BotGroupRegistry> {
-        self.bot_groups
             .as_ref()
             .ok_or_else(|| BotError::internal("workspace has no home directory"))
     }

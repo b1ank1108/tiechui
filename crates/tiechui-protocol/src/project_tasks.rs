@@ -20,37 +20,26 @@ pub const TASK_SCOPE_ID_MAX_CHARS: usize = 200;
 pub enum TaskScope {
     Project { project_path: String },
     Bot { bot_id: String },
-    BotGroup { group_id: String },
 }
 
 impl TaskScope {
     pub fn project_path(&self) -> Option<&str> {
         match self {
             Self::Project { project_path } => Some(project_path.as_str()),
-            Self::Bot { .. } | Self::BotGroup { .. } => None,
+            Self::Bot { .. } => None,
         }
     }
 
     pub fn is_bot_related(&self) -> bool {
-        matches!(self, Self::Bot { .. } | Self::BotGroup { .. })
+        matches!(self, Self::Bot { .. })
     }
 
     pub fn sort_key(&self) -> (u8, &str) {
         match self {
             Self::Project { project_path } => (0, project_path.as_str()),
             Self::Bot { bot_id } => (1, bot_id.as_str()),
-            Self::BotGroup { group_id } => (2, group_id.as_str()),
         }
     }
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub struct TaskGroupOrigin {
-    pub group_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub thread_id: Option<String>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -210,9 +199,6 @@ pub struct ProjectTask {
     pub steps: Vec<ProjectTaskStep>,
     #[serde(default)]
     pub linked_sessions: Vec<ProjectTaskLinkedSession>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub group_origin: Option<TaskGroupOrigin>,
     #[serde(default)]
     pub created_by: ProjectTaskCreator,
     #[serde(default)]
@@ -289,9 +275,6 @@ pub struct ProjectTaskCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub linked_sessions: Option<Vec<ProjectTaskLinkedSession>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub group_origin: Option<TaskGroupOrigin>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -545,22 +528,7 @@ pub fn validate_task_scope(raw: &TaskScope) -> Result<TaskScope, String> {
         TaskScope::Bot { bot_id } => Ok(TaskScope::Bot {
             bot_id: validate_scope_id(bot_id, "bot_id")?,
         }),
-        TaskScope::BotGroup { group_id } => Ok(TaskScope::BotGroup {
-            group_id: validate_scope_id(group_id, "group_id")?,
-        }),
     }
-}
-
-pub fn validate_task_group_origin(raw: &TaskGroupOrigin) -> Result<TaskGroupOrigin, String> {
-    let group_id = validate_scope_id(&raw.group_id, "群来源 group_id")?;
-    let thread_id = match &raw.thread_id {
-        Some(tid) => Some(validate_scope_id(tid, "群来源 thread_id")?),
-        None => None,
-    };
-    Ok(TaskGroupOrigin {
-        group_id,
-        thread_id,
-    })
 }
 
 pub fn validate_project_task_creator(
@@ -713,29 +681,6 @@ mod tests {
             .unwrap(),
             json!({ "kind": "bot", "bot_id": "bot-1" })
         );
-        assert_eq!(
-            serde_json::to_value(TaskScope::BotGroup {
-                group_id: "bg-1".into(),
-            })
-            .unwrap(),
-            json!({ "kind": "bot_group", "group_id": "bg-1" })
-        );
-        assert_eq!(
-            serde_json::to_value(TaskGroupOrigin {
-                group_id: "bg-1".into(),
-                thread_id: None,
-            })
-            .unwrap(),
-            json!({ "group_id": "bg-1" })
-        );
-        assert_eq!(
-            serde_json::to_value(TaskGroupOrigin {
-                group_id: "bg-1".into(),
-                thread_id: Some("gt-1".into()),
-            })
-            .unwrap(),
-            json!({ "group_id": "bg-1", "thread_id": "gt-1" })
-        );
     }
 
     #[test]
@@ -841,41 +786,10 @@ mod tests {
         );
         assert!(validate_task_scope(&TaskScope::Bot { bot_id: " ".into() }).is_err());
         assert!(
-            validate_task_scope(&TaskScope::BotGroup {
-                group_id: "".into(),
-            })
-            .is_err()
-        );
-        assert!(
             validate_task_scope(&TaskScope::Bot {
                 bot_id: "b".repeat(TASK_SCOPE_ID_MAX_CHARS + 1),
             })
             .is_err()
-        );
-        assert!(
-            validate_task_group_origin(&TaskGroupOrigin {
-                group_id: " ".into(),
-                thread_id: None,
-            })
-            .is_err()
-        );
-        assert!(
-            validate_task_group_origin(&TaskGroupOrigin {
-                group_id: "bg-1".into(),
-                thread_id: Some(" ".into()),
-            })
-            .is_err()
-        );
-        assert_eq!(
-            validate_task_group_origin(&TaskGroupOrigin {
-                group_id: " bg-1 ".into(),
-                thread_id: Some(" gt-1 ".into()),
-            })
-            .unwrap(),
-            TaskGroupOrigin {
-                group_id: "bg-1".into(),
-                thread_id: Some("gt-1".into()),
-            }
         );
 
         let sessions = validate_project_task_linked_sessions(&[
