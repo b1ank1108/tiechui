@@ -92,6 +92,78 @@ fn checking_conflicts_short_windows_and_repeated_confirmation_keys() {
         }
     }
 }
+
+#[test]
+fn rewind_shrinking_preview_actions_does_not_panic_on_render() {
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let mut panel = Rewind::new(fixture(RewindPage::Actions));
+    let _ = panel.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let mut shrunk = fixture(RewindPage::Actions);
+    shrunk.preview = Some(CheckpointStats {
+        error: Some("External modification: src/login.rs".into()),
+        ..Default::default()
+    });
+    panel.update(shrunk);
+    let rendered = support::dump(&panel.render(80, 32, &theme));
+    assert!(rendered.contains("Never mind"));
+    assert!(!rendered.contains("Restore code"));
+}
+
+#[test]
+fn rewind_shrinking_preview_actions_does_not_panic_on_enter_and_answers_valid_action() {
+    for (nav_keys, preview, expected_action) in [
+        (
+            vec![KeyCode::End],
+            CheckpointStats {
+                error: Some("External modification: src/login.rs".into()),
+                ..Default::default()
+            },
+            "back",
+        ),
+        (
+            vec![KeyCode::Down, KeyCode::Down],
+            CheckpointStats::default(),
+            "conversation",
+        ),
+    ] {
+        let mut app = ready_with_turn();
+        let approval_id = ApprovalId("rewind-shrink".into());
+        app.event(event(EventKind::ApprovalRequested {
+            turn_id: None,
+            approval_id: approval_id.clone(),
+            request: ApprovalRequest::Rewind {
+                panel: fixture(RewindPage::Actions),
+            },
+        }));
+        for code in nav_keys {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let mut updated = fixture(RewindPage::Actions);
+        updated.preview = Some(preview);
+        app.event(event(EventKind::ApprovalRequested {
+            turn_id: None,
+            approval_id,
+            request: ApprovalRequest::Rewind { panel: updated },
+        }));
+        let _ = app.live();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let submissions = app.take_submissions();
+        assert_eq!(submissions.len(), 1, "{submissions:?}");
+        let Op::ApprovalResponse {
+            decision: ApprovalDecision::Accept {
+                content: Some(body),
+            },
+            ..
+        } = &submissions[0].op
+        else {
+            panic!(
+                "expected accepted rewind decision, got {:?}",
+                submissions[0]
+            );
+        };
+        assert_eq!(body["action"], expected_action);
+    }
+}
 fn event(event: EventKind) -> Event {
     Event {
         submission_id: None,

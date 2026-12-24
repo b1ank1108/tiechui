@@ -18,10 +18,15 @@ impl Rewind {
         Self { panel, action: 0 }
     }
     pub fn update(&mut self, panel: RewindPanel) {
-        if self.panel.page != panel.page || self.panel.selected != panel.selected {
-            self.action = 0;
-        }
+        let same_item = self.panel.page == panel.page && self.panel.selected == panel.selected;
+        let selected_action = same_item
+            .then(|| self.actions().get(self.action).map(|action| action.0))
+            .flatten();
         self.panel = panel;
+        let actions = self.actions();
+        self.action = selected_action
+            .and_then(|key| actions.iter().position(|action| action.0 == key))
+            .unwrap_or(0);
     }
     fn actions(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         if self.panel.page == RewindPage::Recovery {
