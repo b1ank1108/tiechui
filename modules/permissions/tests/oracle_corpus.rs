@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
-use support::{Decision, Harness, permissive_rules};
+use support::{Decision, Harness, canonical, permissive_rules};
 use tiechui_module_api::serde_json::{self, Map, Value, json};
 
 const DEFAULT_SEED: u64 = 20_261_222;
@@ -3503,11 +3503,16 @@ fn decision_str(decision: Decision) -> &'static str {
     }
 }
 
+fn bash_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn substitute_placeholders(command: &str, work: &Path, home: &Path, tmp: &Path) -> String {
     command
-        .replace(WORK_PLACEHOLDER, &work.to_string_lossy())
-        .replace(HOME_PLACEHOLDER, &home.to_string_lossy())
-        .replace(TMP_PLACEHOLDER, &tmp.to_string_lossy())
+        .replace(WORK_PLACEHOLDER, &bash_path(work))
+        .replace(HOME_PLACEHOLDER, &bash_path(home))
+        .replace(TMP_PLACEHOLDER, &bash_path(tmp))
 }
 
 struct ProfileEnv {
@@ -3536,9 +3541,9 @@ impl ProfileEnv {
 
         spec.materialize(&work);
 
-        let work = work.canonicalize().expect("canonicalize work");
-        let home = home.canonicalize().expect("canonicalize home");
-        let tmp = tmp.canonicalize().expect("canonicalize tmp");
+        let work = canonical(&work);
+        let home = canonical(&home);
+        let tmp = canonical(&tmp);
 
         let default = Harness::in_roots(work.clone(), home.clone(), None);
         let permissive = Harness::in_roots(work.clone(), home.clone(), Some(permissive_rules()));

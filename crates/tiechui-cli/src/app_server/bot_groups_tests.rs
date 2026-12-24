@@ -344,6 +344,9 @@ async fn audience_group(client: &mut TestClient) -> (BotGroupRecord, BotRecord, 
 }
 
 #[cfg(feature = "fake-runtime")]
+const SEAT_NAMES: [&str; 6] = ["甲", "乙", "丙", "丁", "戊", "己"];
+
+#[cfg(feature = "fake-runtime")]
 struct SeatGroup {
     client: TestClient,
     group: BotGroupRecord,
@@ -367,7 +370,7 @@ impl SeatGroup {
         let log = home.parent().unwrap().join("runtime.log");
         let mut client = TestClient::new(super::Server::new(home));
         let mut ids = Vec::new();
-        for name in ["甲", "乙", "丙", "丁", "戊", "己"] {
+        for name in SEAT_NAMES {
             let bot: BotRecord = client
                 .call_ok(
                     "bots/create",
@@ -501,7 +504,23 @@ impl SeatGroup {
                 .map(|t| json!(t.seat_id))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(self.starts(), ["甲", "乙", "丙", "丁", "戊", "己"]);
+        self.check_start_order(limit);
+    }
+
+    /// Admitted seats start concurrently, so a seat can overtake only the `limit - 1` others that
+    /// run with it.
+    fn check_start_order(&self, limit: usize) {
+        let started: Vec<usize> = self
+            .starts()
+            .iter()
+            .map(|name| SEAT_NAMES.iter().position(|seat| seat == name).unwrap())
+            .collect();
+        for (position, member) in started.iter().enumerate() {
+            assert!(*member < position + limit, "{started:?}");
+        }
+        let mut members = started;
+        members.sort_unstable();
+        assert_eq!(members, [0, 1, 2, 3, 4, 5]);
     }
 }
 
@@ -1656,6 +1675,7 @@ async fn seat_residents_only_for_bot_deletion_and_new_threads() {
     client.close().await;
 }
 
+#[cfg(feature = "fake-runtime")]
 #[tokio::test]
 async fn seat_cold_runtime_switch_clears_inherited_model() {
     let Some(home) = super::tests::isolated_home_child_with(

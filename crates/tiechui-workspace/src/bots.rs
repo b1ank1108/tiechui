@@ -1077,7 +1077,8 @@ fn read_memory_file_optional(path: &Path) -> BotResult<Option<String>> {
     }
 }
 
-fn collect_missing_memory_facts(
+/// The baseline facts that `current_text` lacks and nobody forgot.
+pub fn collect_missing_memory_facts(
     current_text: &str,
     baseline_facts: &[String],
     forgotten_facts: &[String],
@@ -1143,55 +1144,58 @@ pub fn restore_missing_memory_facts(
     })
 }
 
-fn filter_forgotten_memory_lines<'a>(
-    current_text: &'a str,
-    query_key: &str,
-    query_lower: &str,
-) -> (Vec<&'a str>, Vec<String>, usize) {
-    let facts = extract_memory_fact_lines(current_text);
-    let exact_matches: HashSet<String> = facts
-        .iter()
-        .filter(|line| normalize_memory_fact_key(line) == query_key)
-        .map(|line| normalize_memory_fact_key(line))
-        .collect();
+/// Matches the facts a forget request names: those equal to `query` when any known fact is,
+/// otherwise those containing it.
+fn forgotten_memory_fact_matcher<'a>(
+    mut known_facts: impl Iterator<Item = &'a String>,
+    query: &str,
+) -> impl Fn(&str) -> bool {
+    let query_key = normalize_memory_fact_key(query);
+    let query_lower = query.to_lowercase();
+    let exact = known_facts.any(|fact| normalize_memory_fact_key(fact) == query_key);
+    move |fact| {
+        if exact {
+            normalize_memory_fact_key(fact) == query_key
+        } else {
+            fact.to_lowercase().contains(&query_lower)
+        }
+    }
+}
+
+fn filter_forgotten_memory_lines(
+    current_text: &str,
+    is_forgotten: impl Fn(&str) -> bool,
+) -> (Vec<&str>, Vec<String>) {
     let mut kept_lines = Vec::new();
     let mut removed = Vec::new();
     let mut in_html_comment = false;
     for raw in current_text.lines() {
-        if is_memory_fact_line(raw, &mut in_html_comment) {
-            let key = normalize_memory_fact_key(raw);
-            let matched = if !exact_matches.is_empty() {
-                exact_matches.contains(&key)
-            } else {
-                raw.to_lowercase().contains(query_lower)
-            };
-            if matched {
-                removed.push(raw.trim_end().to_owned());
-                continue;
-            }
+        if is_memory_fact_line(raw, &mut in_html_comment) && is_forgotten(raw) {
+            removed.push(raw.trim_end().to_owned());
+        } else {
+            kept_lines.push(raw);
         }
-        kept_lines.push(raw);
     }
-    (kept_lines, removed, facts.len())
+    (kept_lines, removed)
 }
 
-pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMemoryForgetResult> {
+/// Forgets a fact from `MEMORY.md` and from `baseline_facts`, the facts running turns would
+/// otherwise restore. `removed` lists both.
+pub fn forget_bot_memory_fact(
+    bot_dir: &Path,
+    baseline_facts: &[String],
+    raw_fact: &str,
+) -> BotResult<BotMemoryForgetResult> {
     let query = raw_fact.trim();
     if query.is_empty() {
         return Err(BotError::invalid("遗忘的事实文本不能为空"));
     }
-    let query_key = normalize_memory_fact_key(query);
-    let query_lower = query.to_lowercase();
     let memory_path = bot_dir.join("MEMORY.md");
     with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
-        let Some(current_text) = read_memory_file_optional(&memory_path)? else {
-            return Ok(BotMemoryForgetResult {
-                removed: Vec::new(),
-                remaining_facts: 0,
-            });
-        };
-        let (kept_lines, removed, total_facts) =
-            filter_forgotten_memory_lines(&current_text, &query_key, &query_lower);
+        let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
+        let facts = extract_memory_fact_lines(&current_text);
+        let is_forgotten = forgotten_memory_fact_matcher(facts.iter().chain(baseline_facts), query);
+        let (kept_lines, mut removed) = filter_forgotten_memory_lines(&current_text, &is_forgotten);
         if !removed.is_empty() {
             let mut next = kept_lines.join("\n");
             if !next.is_empty() && !next.ends_with('\n') {
@@ -1199,7 +1203,17 @@ pub fn forget_bot_memory_fact(bot_dir: &Path, raw_fact: &str) -> BotResult<BotMe
             }
             write_atomic_file(&memory_path, next.as_bytes(), false)?;
         }
-        let remaining_facts = total_facts.saturating_sub(removed.len());
+        let remaining_facts = facts.len() - removed.len();
+        let mut seen: HashSet<String> = removed
+            .iter()
+            .map(|fact| normalize_memory_fact_key(fact))
+            .collect();
+        removed.extend(
+            baseline_facts
+                .iter()
+                .filter(|fact| is_forgotten(fact) && seen.insert(normalize_memory_fact_key(fact)))
+                .cloned(),
+        );
         Ok(BotMemoryForgetResult {
             removed,
             remaining_facts,

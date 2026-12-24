@@ -10,7 +10,7 @@ publish = false
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-rquickjs = { version = "0.14.0", features = ["allocator"] }
+rquickjs = { version = "0.15.0", features = ["allocator"] }
 tiechui-module-ptc = { version = "0.7.0", path = "modules/ptc" }
 tiechui-module-tool-search = { version = "0.7.0", path = "modules/tool-search" }
 tiechui-module-subagents = { version = "0.7.0", path = "modules/subagents" }

@@ -48,8 +48,8 @@ pub use bot_projects::{
 };
 pub use bots::{
     BotError, BotErrorKind, BotMemoryForgetResult, BotPromptContext, BotRegistry, BotResult,
-    MEMORY_PROMPT_MAX_LINES, bot_for_cwd, extract_memory_fact_lines, forget_bot_memory_fact,
-    is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
+    MEMORY_PROMPT_MAX_LINES, bot_for_cwd, collect_missing_memory_facts, extract_memory_fact_lines,
+    forget_bot_memory_fact, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
     render_bot_memory_guidelines, render_first_run_fragment, render_hot_sync_fragment,
     restore_missing_memory_facts, slice_memory_lines, snapshot_bot_memory_facts,
 };
@@ -442,15 +442,17 @@ mod terminal_resume_tests {
             env: None,
         };
         ws.create_terminal(create()).unwrap();
+        // The typed lines are echoed, so neither may contain its marker. Windows always has
+        // PowerShell, which `discover_windows_shells` prefers.
         #[cfg(windows)]
-        let (cmd_one, cmd_two) = ("echo MARKER_ONE\r\n", "echo MARKER_TWO\r\n");
+        let (cmd_one, cmd_two) = ("echo ('MARKER' + '_ONE')\r", "echo ('MARKER' + '_TWO')\r");
         #[cfg(not(windows))]
         let (cmd_one, cmd_two) = (
             "printf '%s%s\\n' MARKER _ONE\n",
             "printf '%s%s\\n' MARKER _TWO\n",
         );
         ws.write_terminal("term-resume", cmd_one).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let first = loop {
             let att = ws.attach_terminal("term-resume").unwrap();
             if att.buffer.contains("MARKER_ONE") {

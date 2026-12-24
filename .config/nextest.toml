@@ -11,7 +11,7 @@ filter = '''
 '''
 test-group = "macos-pasteboard"
 
-# Only the Windows CI job selects this profile; local runs and the Unix jobs use [profile.default].
+# The CI jobs select this profile; local runs use [profile.default].
 [profile.ci]
 # A retried pass is still reported as flaky, so one runner stall does not hide or fail the run.
 retries = 1
