@@ -1421,16 +1421,15 @@ async fn models_fallback_set_model_and_config_update_preserve_native_config() {
     let model_events = client
         .until(|e| matches!(e, EventKind::ModelsUpdated { models } if models.len() >= 3))
         .await;
-    let listed_ids: Vec<String> = model_events
+    let listed_models = model_events
         .iter()
         .filter_map(|e| match &e.event.event {
-            EventKind::ModelsUpdated { models } if models.len() >= 3 => {
-                Some(models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
-            }
+            EventKind::ModelsUpdated { models } if models.len() >= 3 => Some(models.clone()),
             _ => None,
         })
         .next_back()
         .unwrap();
+    let listed_ids: Vec<&str> = listed_models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
         listed_ids,
         vec![
@@ -1438,6 +1437,12 @@ async fn models_fallback_set_model_and_config_update_preserve_native_config() {
             "gemini-3.8-flash-low",
             "claude-opus-5-5-high"
         ]
+    );
+    assert!(
+        listed_models
+            .iter()
+            .all(|m| m.provider == "agy" && m.thinking_levels.is_empty()),
+        "expected provider=\"agy\" and empty thinking_levels for agy models: {listed_models:?}"
     );
 
     client
@@ -1533,11 +1538,31 @@ async fn models_fallback_set_model_and_config_update_preserve_native_config() {
         .events
         .iter()
         .find_map(|ev| match &ev.event {
-            EventKind::SessionUpdated { model, .. } => Some(model.id.clone()),
+            EventKind::SessionUpdated { model, .. } => Some(model.clone()),
             _ => None,
         })
         .unwrap();
-    assert_eq!(reopened_model, "gemini-3.8-flash-low");
+    assert_eq!(reopened_model.id, "gemini-3.8-flash-low");
+    assert_eq!(reopened_model.provider, "agy");
+    assert!(
+        reopened_model.thinking_levels.is_empty(),
+        "expected empty thinking_levels on reopened agy model: {reopened_model:?}"
+    );
+    let reopened_models = reopened
+        .events
+        .iter()
+        .filter_map(|ev| match &ev.event {
+            EventKind::ModelsUpdated { models } if models.len() == 2 => Some(models),
+            _ => None,
+        })
+        .next_back()
+        .expect("reopened agy session should list availableModels");
+    assert!(
+        reopened_models
+            .iter()
+            .all(|m| m.provider == "agy" && m.thinking_levels.is_empty()),
+        "expected provider=\"agy\" and empty thinking_levels for reopened agy models: {reopened_models:?}"
+    );
 
     let set_model_calls: Vec<_> = fixture
         .logs()

@@ -494,6 +494,56 @@ esac
 
 #[cfg(all(unix, feature = "workspace"))]
 #[tokio::test]
+async fn git_run_create_pr_invokes_gh_and_propagates_errors() {
+    let fixture = Fixture::new().await;
+    let path = support::github_path(
+        fixture.root.path(),
+        r#"
+if [ -f "$HOME/fail" ]; then
+  echo 'a pull request already exists' >&2
+  exit 1
+fi
+case "$*" in
+  'pr create --fill')
+    echo 'https://github.com/acme/toys/pull/99'
+    echo 'Creating pull request...' >&2 ;;
+  *) echo "unexpected args: $*" >&2; exit 2 ;;
+esac
+"#,
+    );
+    let mut client = fixture.client_with_env(&[("PATH", &path)]).await;
+    client
+        .ok("initialize", json!({"protocol_version": 1}))
+        .await;
+    let created = client
+        .ok(
+            "git/run",
+            json!({"root": fixture.cwd, "op": {"kind": "create_pr"}}),
+        )
+        .await;
+    assert_eq!(
+        created["output"],
+        "https://github.com/acme/toys/pull/99\nCreating pull request..."
+    );
+    let queries = std::fs::read_to_string(fixture.root.path().join("gh-queries")).unwrap();
+    assert_eq!(
+        queries.lines().collect::<Vec<_>>(),
+        vec!["pr create --fill"]
+    );
+
+    std::fs::write(fixture.root.path().join("fail"), "").unwrap();
+    let err = client
+        .call(
+            "git/run",
+            json!({"root": fixture.cwd, "op": {"kind": "create_pr"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["message"], "a pull request already exists");
+}
+
+#[cfg(all(unix, feature = "workspace"))]
+#[tokio::test]
 async fn github_details_distinguishes_unavailable_data_without_exposing_gh_errors() {
     let fixture = Fixture::new().await;
     let path = support::github_path(

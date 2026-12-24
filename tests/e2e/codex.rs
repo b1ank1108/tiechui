@@ -5896,3 +5896,45 @@ async fn codex_open_snapshot_and_session_list_carry_codex_runtime_and_capabiliti
     assert_eq!(row.capabilities, Some(expected));
     assert_script_followed(&fixture);
 }
+
+#[tokio::test]
+async fn codex_session_does_not_emit_resources_updated() {
+    let fixture = Fixture::new();
+    let mut steps = handshake(("untrusted", "read-only"));
+    steps.extend(turn_start("hello", TURN));
+    steps.extend(agent_text("msg-1", TURN, &["world"]));
+    steps.push(turn_done(TURN, "completed"));
+    fixture.script(steps);
+
+    let mut client = fixture.client();
+    let opened = open(&mut client, &fixture, None).await;
+    assert!(
+        !opened
+            .events
+            .iter()
+            .any(|e| matches!(e.event, EventKind::ResourcesUpdated { .. })),
+        "codex session/open must not include ResourcesUpdated: {:?}",
+        opened.events
+    );
+
+    submit(&mut client, &opened.thread_id.0, "hello", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event.event, EventKind::ResourcesUpdated { .. })),
+        "codex turn must not emit ResourcesUpdated: {events:?}"
+    );
+
+    let snap = current_snapshot(&mut client, &opened.thread_id.0).await;
+    assert!(
+        !snap
+            .events
+            .iter()
+            .any(|e| matches!(e.event, EventKind::ResourcesUpdated { .. })),
+        "codex snapshot must not include ResourcesUpdated: {:?}",
+        snap.events
+    );
+    assert_script_followed(&fixture);
+}
