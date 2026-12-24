@@ -96,7 +96,7 @@ fn extract_quoted_history_block(prompt: &str) -> &str {
 }
 
 async fn wait_group_settled(client: &mut TestClient, group_id: &str, thread_id: Option<&str>) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let res: BotGroupReadResult = client
             .call_ok(

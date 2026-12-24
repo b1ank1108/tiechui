@@ -449,6 +449,7 @@ class Fixture:
 
     def cli(self, *args):
         return subprocess.run([str(BIN), *args], cwd=self.cwd, env=self.env, check=True,
+                              stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
 
     def close(self, failed):

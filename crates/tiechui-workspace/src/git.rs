@@ -1209,4 +1209,107 @@ mod tests {
         std::fs::write(&gh_exe, "").unwrap();
         assert_eq!(resolve_program_for_platform("gh", &win_env, true), gh_exe);
     }
+
+    #[cfg(unix)]
+    fn write_fake_gh(bin: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "printf '%s\\n' \"$@\" > \"$FAKE_GH_ARGS\"\n",
+                "printf '%s' \"${GH_PROMPT_DISABLED:-}\" > \"$FAKE_GH_PROMPT_ENV\"\n",
+                "if [ -n \"${FAKE_GH_STDOUT:-}\" ]; then printf '%s\\n' \"$FAKE_GH_STDOUT\"; fi\n",
+                "if [ -n \"${FAKE_GH_STDERR:-}\" ]; then printf '%s\\n' \"$FAKE_GH_STDERR\" >&2; fi\n",
+                "exit \"${FAKE_GH_EXIT:-0}\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn write_fake_gh(bin: &Path) {
+        let gh = bin.join("gh.cmd");
+        std::fs::write(
+            &gh,
+            concat!(
+                "@echo off\r\n",
+                ">\"%FAKE_GH_ARGS%\" echo %*\r\n",
+                ">\"%FAKE_GH_PROMPT_ENV%\" echo %GH_PROMPT_DISABLED%\r\n",
+                "if defined FAKE_GH_STDOUT echo %FAKE_GH_STDOUT%\r\n",
+                "if defined FAKE_GH_STDERR echo %FAKE_GH_STDERR% 1>&2\r\n",
+                "exit /b %FAKE_GH_EXIT%\r\n",
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn create_pr_runs_gh_pr_create_fill_and_propagates_output_and_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_fake_gh(&bin);
+
+        let args_file = temp.path().join("gh-args.txt");
+        let prompt_env_file = temp.path().join("gh-prompt.txt");
+        let path_env = if cfg!(windows) {
+            bin.display().to_string()
+        } else {
+            format!("{}:/usr/bin:/bin", bin.display())
+        };
+        let mut env = BTreeMap::from([
+            ("PATH".into(), path_env),
+            ("FAKE_GH_ARGS".into(), args_file.display().to_string()),
+            (
+                "FAKE_GH_PROMPT_ENV".into(),
+                prompt_env_file.display().to_string(),
+            ),
+            (
+                "FAKE_GH_STDOUT".into(),
+                "https://github.com/acme/demo/pull/42".into(),
+            ),
+            ("FAKE_GH_STDERR".into(), "Creating pull request...".into()),
+            ("FAKE_GH_EXIT".into(), "0".into()),
+        ]);
+
+        let out = run_with_env(temp.path(), &GitOp::CreatePr, &env).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "https://github.com/acme/demo/pull/42",
+                "Creating pull request...",
+            ]
+        );
+        let recorded_args = std::fs::read_to_string(&args_file).unwrap();
+        let parsed_args: Vec<&str> = recorded_args.split_whitespace().collect();
+        assert_eq!(parsed_args, vec!["pr", "create", "--fill"]);
+        assert_eq!(
+            std::fs::read_to_string(&prompt_env_file).unwrap().trim(),
+            "1"
+        );
+
+        let unchecked = run_with_checkout_check(temp.path(), &GitOp::CreatePr, &env, |_| {
+            fail("CreatePr must not invoke checkout session checks")
+        })
+        .unwrap();
+        assert!(unchecked.contains("https://github.com/acme/demo/pull/42"));
+
+        env.insert("FAKE_GH_EXIT".into(), "1".into());
+        env.insert(
+            "FAKE_GH_STDERR".into(),
+            "a pull request already exists".into(),
+        );
+        let stderr_err = run_with_env(temp.path(), &GitOp::CreatePr, &env).unwrap_err();
+        assert_eq!(stderr_err.0, "a pull request already exists");
+
+        env.remove("FAKE_GH_STDERR");
+        env.insert("FAKE_GH_STDOUT".into(), "gh auth login required".into());
+        let stdout_err = run_with_env(temp.path(), &GitOp::CreatePr, &env).unwrap_err();
+        assert_eq!(stdout_err.0, "gh auth login required");
+    }
 }
