@@ -2194,7 +2194,7 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
         vec![cached_answer("a1", 5500, 500)],
         default_cfg,
         None,
-        Duration::from_secs(300),
+        Duration::from_secs(30),
         10_000,
         |_| {},
     )
@@ -2203,7 +2203,7 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
     let _ = run_main_step(&mut actor_off, &mut rx_off).await;
     actor_off.touch_cache(
         actor_off.model.clone(),
-        Instant::now() - Duration::from_secs(600),
+        Instant::now() - Duration::from_secs(60),
     );
     append_user_turn(&mut actor_off, "next").await;
     actor_off.auto_compact(false).await.unwrap();
@@ -2223,7 +2223,7 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
         ],
         cold_cfg.clone(),
         None,
-        Duration::from_secs(300),
+        Duration::from_secs(30),
         10_000,
         |_| {},
     )
@@ -2236,7 +2236,7 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
 
     actor_on.touch_cache(
         actor_on.model.clone(),
-        Instant::now() - Duration::from_secs(600),
+        Instant::now() - Duration::from_secs(60),
     );
     actor_on.auto_compact(false).await.unwrap();
     let cold_req = rx_on.try_recv().expect("expected cold compaction request");
@@ -2316,7 +2316,7 @@ async fn cold_threshold_ratio_defaults_off_and_triggers_early_when_idle_or_reope
     let provider = Arc::new(WarmCacheProvider {
         scripts: Mutex::new(vec![answer("## Goal\nReopened cold checkpoint")].into()),
         requests: tx,
-        ttl: Duration::from_secs(300),
+        ttl: Duration::from_secs(30),
         window: 10_000,
     });
     let (mut actor_reopen, _sub_r, _ev_r, _st_r) = SessionActor::new(
