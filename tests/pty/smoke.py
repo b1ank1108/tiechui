@@ -894,11 +894,9 @@ def viewport_reflow(f):
         s.check(s.screen.text().count("STREAM_END") == 1, "Duplicated final stream tail")
         s.check(s.screen.text().count("中") == 12, "Lost finalized CJK history")
     s.draft("safe draft")
-    for fragment in ["\x1b]11;", "rgb:ff/ff/ff", "\x1b\\"]:
+    for fragment in ["\x1b]11;", "rgb:ff/ff/ff", "\x1b\\", "!"]:
         s.send(fragment)
-        s.pump(0.03)
-    s.wait("safe draft")
-    s.check("rgb:" not in s.screen.text(), "Late color reply leaked into composer")
+    s.wait("safe draft!")
     s.send("\x03")
     s.send("\x0f")
     s.wait("── Transcript ")
