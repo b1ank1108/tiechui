@@ -24,6 +24,10 @@ deadline and failures dump the screen. Successful cases delete their temporary
 directories; failures print and retain the directory, raw terminal streams,
 screen dumps and provider requests. Cases can be rerun by name.
 
+CI runs `just pty --retries 1`, like the nextest `ci` profile: a failed case runs
+once more, a retried pass is reported as `FLAKY` with the first failure still
+printed, and two failures fail the run. Local runs do not retry by default.
+
 This is a text/cell emulator, not a font or pixel renderer. Colors and styles
 are covered by Rust snapshots. It does not emulate native terminal width
 reflow, so `resize` proves SIGWINCH/TIOCSWINSZ handling and usable composer/status

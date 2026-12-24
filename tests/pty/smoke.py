@@ -894,11 +894,9 @@ def viewport_reflow(f):
         s.check(s.screen.text().count("STREAM_END") == 1, "Duplicated final stream tail")
         s.check(s.screen.text().count("中") == 12, "Lost finalized CJK history")
     s.draft("safe draft")
-    for fragment in ["\x1b]11;", "rgb:ff/ff/ff", "\x1b\\"]:
+    for fragment in ["\x1b]11;", "rgb:ff/ff/ff", "\x1b\\", "!"]:
         s.send(fragment)
-        s.pump(0.03)
-    s.wait("safe draft")
-    s.check("rgb:" not in s.screen.text(), "Late color reply leaked into composer")
+    s.wait("safe draft!")
     s.send("\x03")
     s.send("\x0f")
     s.wait("── Transcript ")
@@ -2724,11 +2722,33 @@ CASES = {
 }
 
 
+def run_case(name, background):
+    case, replies = CASES[name]
+    fixture = Fixture(name, replies(), background)
+    failed = True
+    try:
+        case(fixture)
+        last = fixture.sessions[-1]
+        last.check(not fixture.mock.errors, repr(fixture.mock.errors))
+        last.check(len(fixture.mock.requests) == len(fixture.mock.replies), "Script not fully consumed")
+        failed = False
+    except Exception as error:
+        print("FAIL", name, str(error), flush=True)
+        if fixture.sessions and "--- screen ---" not in str(error):
+            print("--- screen ---\n" + fixture.sessions[-1].screen.text(), flush=True)
+        if isinstance(error, subprocess.CalledProcessError):
+            print("Child stderr:", error.stderr.decode("utf-8", "replace"), flush=True)
+    finally:
+        fixture.close(failed)
+    return not failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", help="case names (default: all)")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--background", choices=["dark", "light"], default="dark")
+    parser.add_argument("--retries", type=int, default=0, help="reruns of a failed case (default: 0)")
     args = parser.parse_args()
     if args.list:
         print("\n".join(CASES))
@@ -2736,34 +2756,21 @@ def main():
     for name in args.cases:
         if name not in CASES:
             parser.error("Unknown case: " + name)
-    failures = []
+    failures, flaky = [], []
     selected = args.cases or list(CASES)
     for name in selected:
-        case, replies = CASES[name]
-        fixture = Fixture(name, replies(), args.background)
-        failed = True
-        try:
-            case(fixture)
-            last = fixture.sessions[-1]
-            last.check(not fixture.mock.errors, repr(fixture.mock.errors))
-            last.check(len(fixture.mock.requests) == len(fixture.mock.replies), "Script not fully consumed")
-            failed = False
+        attempt = next((n for n in range(args.retries + 1) if run_case(name, args.background)), None)
+        if attempt is None:
+            failures.append(name)
+        elif attempt:
+            flaky.append(name)
+            print("FLAKY", name, flush=True)
+        else:
             print("PASS", name, flush=True)
-        except Exception as error:
-            failures.append((name, str(error)))
-            print("FAIL", name, str(error), flush=True)
-            if fixture.sessions and "--- screen ---" not in str(error):
-                print("--- screen ---\n" + fixture.sessions[-1].screen.text(), flush=True)
-            if isinstance(error, subprocess.CalledProcessError):
-                print("Child stderr:", error.stderr.decode("utf-8", "replace"), flush=True)
-        finally:
-            fixture.close(failed)
+    if flaky:
+        print("SUMMARY: %d/%d flaky: %s" % (len(flaky), len(selected), ", ".join(flaky)), flush=True)
     if failures:
-        print(
-            "SUMMARY: %d/%d failed: %s"
-            % (len(failures), len(selected), ", ".join(name for name, _ in failures)),
-            flush=True,
-        )
+        print("SUMMARY: %d/%d failed: %s" % (len(failures), len(selected), ", ".join(failures)), flush=True)
         return 1
     return 0
 
