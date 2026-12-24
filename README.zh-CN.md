@@ -355,7 +355,7 @@ chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到�
   [crates/tiechui-runtime](crates/tiechui-runtime/README.md)
 - **内置 MCP 网关。**
   - `chui app-server` 启动本地 Streamable HTTP MCP 服务端（`127.0.0.1:0/mcp`），为每个打开的外部会话签发独立 Bearer Token，按驱动原生方式注入（Codex 经 `TIECHUI_MCP_TOKEN` 环境变量、Claude Code 经 `0600` 临时 `--mcp-config` 文件、agy 经 ACP `mcpServers`），不在命令行参数中携带令牌。
-  - 核心工具（`subagent*`、`set_plan`、`task_list`、`task_get`、`task_add`、`task_update`、`tool_search`）默认直接暴露；较重的 `bot_*` 与 `room_*` 工具在 Bot 会话中直接开放，其余会话通过 `tool_search` 按需发现。
+  - 核心工具（`subagent*`、`set_plan`、`task_list`、`task_get`、`task_add`、`task_update`、`tool_search`）默认直接暴露；较重的 `bot_*` 工具在 Bot 会话中直接开放，其余会话通过 `tool_search` 按需发现。
 
   [crates/tiechui-cli](crates/tiechui-cli/README.md)
 - **会话计划清单、内嵌可视化与消息队列。**

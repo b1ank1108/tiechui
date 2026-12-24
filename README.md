@@ -403,7 +403,7 @@ Disabling a module removes its commands. [Prompt templates](#skills-prompts-cont
   [crates/tiechui-runtime](crates/tiechui-runtime/README.md)
 - **Built-in MCP gateway.**
   - `chui app-server` starts a local Streamable HTTP MCP server (`127.0.0.1:0/mcp`) with per-session Bearer tokens injected natively into Codex (`TIECHUI_MCP_TOKEN` env var), Claude Code (`0600` temp `--mcp-config` file) and agy (ACP `mcpServers`), never passed on the command line.
-  - It exposes core tools (`subagent*`, `set_plan`, `task_list`, `task_get`, `task_add`, `task_update` and `tool_search`) directly, and exposes `bot_*` and `room_*` tools in Bot sessions or on demand through `tool_search`.
+  - It exposes core tools (`subagent*`, `set_plan`, `task_list`, `task_get`, `task_add`, `task_update` and `tool_search`) directly, and exposes `bot_*` tools in Bot sessions or on demand through `tool_search`.
 
   [crates/tiechui-cli](crates/tiechui-cli/README.md)
 - **Session plans, inline visuals and message queue.**
