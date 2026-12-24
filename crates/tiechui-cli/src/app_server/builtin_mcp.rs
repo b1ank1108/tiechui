@@ -1,9 +1,4 @@
 //! Built-in local Streamable HTTP MCP server (`127.0.0.1:0/mcp`) for external runtimes.
-//!
-//! Each open external session gets a per-session `BuiltinMcpLease` with a random Bearer token
-//! bound to `(thread_id, cwd, runtime, is_bot)`. Core tools (`subagent*`, `set_plan`, `task_*`,
-//! `tool_search`) are always listed; `bot_*` tools follow deferred loading unless
-//! the session belongs to a bot or unlocks them via `tool_search`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

@@ -496,6 +496,15 @@ fn build_linked_session(home: &Path, caller: &TaskCaller) -> ProjectTaskLinkedSe
 type ActionSyncResult = (Value, Option<(TaskScope, Vec<ProjectTask>)>);
 
 #[cfg(feature = "workspace")]
+fn finish_task_mutation(
+    mutation: tiechui_workspace::ProjectTaskMutation,
+) -> Result<ActionSyncResult, String> {
+    let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
+    let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
+    Ok((val, broadcast))
+}
+
+#[cfg(feature = "workspace")]
 fn execute_action_sync(
     home: &Path,
     store: &tiechui_workspace::ProjectTaskStore,
@@ -575,9 +584,7 @@ fn execute_action_sync(
                     linked_sessions,
                 })
                 .map_err(|e| e.message)?;
-            let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
-            Ok((val, broadcast))
+            finish_task_mutation(mutation)
         }
         TaskAgentAction::Update {
             scope,
@@ -608,9 +615,7 @@ fn execute_action_sync(
                     steps,
                 })
                 .map_err(|e| e.message)?;
-            let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
-            Ok((val, broadcast))
+            finish_task_mutation(mutation)
         }
     }
 }

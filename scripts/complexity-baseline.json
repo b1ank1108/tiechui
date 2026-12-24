@@ -122,7 +122,7 @@
   },
   "crates/tiechui-cli/src/app_server/task_sessions.rs": {
     "execute_action_sync": [
-      23
+      21
     ],
     "parse_loopback_action": [
       32

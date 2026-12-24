@@ -2006,6 +2006,18 @@ mod tests {
         }
     }
 
+    fn make_store_with_project() -> (tempfile::TempDir, PathBuf, ProjectTaskStore, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = ProjectTaskStore::new(home.clone());
+        let proj = store
+            .normalize_project_path(&project.display().to_string())
+            .unwrap();
+        (tmp, home, store, proj)
+    }
+
     #[test]
     fn project_task_store_crud_monotonic_numbers_and_permissions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2143,14 +2155,7 @@ mod tests {
 
     #[test]
     fn project_task_store_supports_bot_scope_and_legacy_disk_compat() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        let store = ProjectTaskStore::new(home.clone());
-        let proj = store
-            .normalize_project_path(&project.display().to_string())
-            .unwrap();
+        let (_tmp, _home, store, proj) = make_store_with_project();
 
         let legacy_file = store.project_file_path(&proj).unwrap();
         tiechui_config::private::create_dir_all(legacy_file.parent().unwrap()).unwrap();
@@ -2279,14 +2284,7 @@ mod tests {
     #[test]
     fn project_task_store_skips_legacy_bot_group_files_and_ignores_group_origin_without_modifying_disk()
      {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        let store = ProjectTaskStore::new(home.clone());
-        let proj = store
-            .normalize_project_path(&project.display().to_string())
-            .unwrap();
+        let (_tmp, home, store, proj) = make_store_with_project();
 
         let tasks_dir = tasks_root(&home).unwrap();
         tiechui_config::private::create_dir_all(&tasks_dir).unwrap();
