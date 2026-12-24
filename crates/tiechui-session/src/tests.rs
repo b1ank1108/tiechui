@@ -619,6 +619,29 @@ fn writer_lock_lasts_until_drop_and_read_only_open_can_coexist() {
     let _writer = SessionStore::open(&path, &fixture.cancel).unwrap();
 }
 
+#[test]
+fn drop_releases_writer_lock_even_when_fd_is_duplicated() {
+    let fixture = Fixture::new();
+    let store = fixture.create();
+    let path = store.path().to_owned();
+    let _duplicated = store.file.try_clone().unwrap();
+    drop(store);
+
+    let mut reopened = SessionStore::open(&path, &fixture.cancel)
+        .expect("dropping a writable store must explicitly unlock before closing its fd");
+    reopened.reload(&fixture.cancel).unwrap();
+    assert!(
+        SessionStore::open(&path, &fixture.cancel).is_err(),
+        "reopened store must still hold the exclusive writer lock after reload"
+    );
+    let reader = SessionStore::open_read_only(&path, &fixture.cancel).unwrap();
+    drop(reader);
+    assert!(
+        SessionStore::open(&path, &fixture.cancel).is_err(),
+        "dropping a read-only store must not release the active writer lock"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_cannot_bypass_writer_lock() {

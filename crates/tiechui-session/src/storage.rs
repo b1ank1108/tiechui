@@ -24,16 +24,17 @@ fn lock_writer(file: &File) -> Result<(), std::fs::TryLockError> {
     file.try_lock()
 }
 
+#[cfg(not(windows))]
+fn unlock_writer(file: &File) -> std::io::Result<()> {
+    file.unlock()
+}
+
 #[cfg(windows)]
-fn lock_writer(file: &File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
+fn writer_lock_overlapped() -> windows_sys::Win32::System::IO::OVERLAPPED {
     use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 
     // Windows locks deny reads too; reserve a byte beyond any session data instead.
-    let mut overlapped = OVERLAPPED {
+    OVERLAPPED {
         Anonymous: OVERLAPPED_0 {
             Anonymous: OVERLAPPED_0_0 {
                 Offset: u32::MAX - 1,
@@ -41,7 +42,17 @@ fn lock_writer(file: &File) -> std::io::Result<()> {
             },
         },
         ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+fn lock_writer(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     };
+
+    let mut overlapped = writer_lock_overlapped();
     // SAFETY: the file handle is valid and the synchronous call borrows `overlapped`.
     if unsafe {
         LockFileEx(
@@ -57,6 +68,29 @@ fn lock_writer(file: &File) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn unlock_writer(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+
+    let mut overlapped = writer_lock_overlapped();
+    // SAFETY: the file handle is valid and the synchronous call borrows `overlapped`.
+    if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        if self.writable {
+            // Release explicitly: close() alone leaves flock held while a concurrent spawn
+            // briefly duplicates the process fd table.
+            let _ = unlock_writer(&self.file);
+        }
+    }
 }
 
 /// Percent-encode the canonical cwd, shortening long names with a stable hash.
@@ -297,6 +331,19 @@ fn write_initial_header(
 ) -> Result<u64, SessionError> {
     lock_writer(file)
         .map_err(|error| SessionError::new(path, format!("cannot acquire writer lock: {error}")))?;
+    let result = write_header_bytes(directory, path, file, header);
+    if result.is_err() {
+        let _ = unlock_writer(file);
+    }
+    result
+}
+
+fn write_header_bytes(
+    directory: &Path,
+    path: &Path,
+    file: &mut File,
+    header: &Header,
+) -> Result<u64, SessionError> {
     let mut line = serde_json::to_vec(header).map_err(|error| SessionError::new(path, error))?;
     line.push(b'\n');
     file.write_all(&line)
@@ -444,12 +491,16 @@ impl SessionStore {
                 SessionError::new(&path, format!("cannot acquire writer lock: {error}"))
             })?;
         }
-        Self::load_file(path, file, writable, cancel)
+        let result = Self::load_file(path, &file, writable, cancel);
+        if result.is_err() && writable {
+            let _ = unlock_writer(&file);
+        }
+        result
     }
 
     pub(crate) fn load_file(
         path: PathBuf,
-        file: File,
+        file: &File,
         writable: bool,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
@@ -457,7 +508,7 @@ impl SessionStore {
             .metadata()
             .map_err(|error| SessionError::new(&path, error))?
             .len();
-        let mut reader = BufReader::new(&file);
+        let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         reader
             .read_until(b'\n', &mut line)
@@ -470,7 +521,7 @@ impl SessionStore {
             file: file
                 .try_clone()
                 .map_err(|error| SessionError::new(&path, error))?,
-            writable,
+            writable: false,
             header,
             entries: Vec::new(),
             lines: Vec::new(),
@@ -483,6 +534,7 @@ impl SessionStore {
             write_failed: false,
         };
         store.read_entries(&mut reader, cancel)?;
+        store.writable = writable;
         Ok(store)
     }
 

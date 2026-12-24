@@ -90,7 +90,7 @@ impl Tool for SetPlanTool {
     }
 
     fn concurrency(&self, _: &Value) -> Concurrency {
-        Concurrency::Shared
+        Concurrency::Exclusive
     }
 
     async fn run(&self, call: ToolCall, ctx: ToolContext) -> Result<ToolOutput, ToolError> {
@@ -149,5 +149,15 @@ mod tests {
         ]}))
         .unwrap_err();
         assert_eq!(error, "plan step 2 is missing non-empty `title`");
+    }
+
+    #[test]
+    fn set_plan_tool_runs_exclusively() {
+        let registry = Registry::from_modules(&[&PlanModule], &ModuleConfig::default()).unwrap();
+        let tool = registry
+            .tools()
+            .get("set_plan")
+            .expect("set_plan registered");
+        assert_eq!(tool.concurrency(&json!({})), Concurrency::Exclusive);
     }
 }
