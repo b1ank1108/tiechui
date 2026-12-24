@@ -34,7 +34,7 @@
 - **A permission gate.** Rules for tools, shell commands, paths and MCP calls, in three modes: `rules`, `auto` (a model reviews what the rules would ask about) and `yolo`.
 - **Background shells and subagents.** Long-running commands and subagents run in the background (with default background dispatch, prompt-cache-sharing fork subagents and cross-runtime delegation) and notify the parent when they finish.
 - **Modules behind `tiechui-module-api`.** Questions, side chats, goals, scheduled prompts, subagents, skills, prompt templates, hooks, MCP, deferred `tool_search` and programmatic tool calls (`run_code`).
-- **Desktop `app-server` and external runtimes.** Multi-client JSON-RPC over stdio or Unix sockets, driving Codex, Claude Code and Antigravity (`agy`) alongside native `chui` with mid-session runtime switching, a built-in local MCP gateway, session plans, inline visuals, message queues, unified tasks and Bot group rooms.
+- **Desktop `app-server` and external runtimes.** Multi-client JSON-RPC over stdio or Unix sockets, driving Codex, Claude Code and Antigravity (`agy`) alongside native `chui` with mid-session runtime switching, a built-in local MCP gateway, session plans, inline visuals, message queues, unified tasks and Bots.
 
 The interactive UI, `exec` and native `app-server` sessions run on the same
 session actor, providers, tools, permissions and modules.
@@ -137,7 +137,7 @@ The profile directory is `$TIECHUI_HOME`, default `~/.tiechui`:
 | `agents/`, `themes/` | User subagent definitions, extra `.tmTheme` files |
 | `state/` | Rewind, compaction, subagent and programmatic tool store state |
 | `worktrees/` | Managed Git session worktrees and registry |
-| `bots/`, `bot-groups/` | Bot definitions, `MEMORY.md` and group room logs |
+| `bots/` | Bot definitions and `MEMORY.md` |
 | `run/` | Daemon Unix socket (`app-server.sock`), PID and transient `0600` runtime configs |
 
 Configuration layers are applied in this order:
@@ -262,19 +262,18 @@ Other subcommands (each with `--help`):
   health checks, project trust, skills, hooks and MCP OAuth/status.
 - `home relocate --from OLD_DIR [--profile DIR] [--json]` rewrites absolute
   paths across session headers, encoded session directories, worktree
-  registries, Bot group logs and rewind manifests after moving `$TIECHUI_HOME`.
+  registries and rewind manifests after moving `$TIECHUI_HOME`.
 - `bot` runs Bot autonomy commands from an active Bot session:
-  `bot session list|read|send|stop`, `bot memory forget`,
-  `bot worktree start|list|send|stop|approve`, and
-  `bot group post|read|seat`.
+  `bot session list|read|send|stop`, `bot memory forget`, and
+  `bot worktree start|list|send|stop|approve`.
 - `task` queries, creates and updates unified tasks (`list`, `show`, `add`,
-  `update`) across project, Bot and Bot group scopes from an active session.
+  `update`) across project and Bot scopes from an active session.
 - `app-server` serves sessions to desktop clients over JSON-RPC on stdio or a
   Unix domain socket (`--socket` / `--connect`), covering workspace files, Git
   (status, diffs, commit graph, commit actions and paused
   merge/rebase/cherry-pick/revert continuation), GitHub PR/CI tracking,
-  terminals, managed worktrees, usage analytics, external runtimes, Bots, Bot
-  groups, unified tasks and user settings; its TypeScript contract is generated
+  terminals, managed worktrees, usage analytics, external runtimes, Bots,
+  unified tasks and user settings; its TypeScript contract is generated
   in [schema/app-server.ts](schema/app-server.ts). See
   [crates/tiechui-cli](crates/tiechui-cli/README.md).
 
@@ -282,7 +281,7 @@ The built-in tools are `read`, `write`, `edit`, `grep`, `find` and `bash`, plus
 `shell_list`, `shell_output` and `shell_stop` for background commands,
 `set_plan` for session checklists and `write_visual` when a session enables
 inline visuals. Modules and MCP servers add more (such as `subagent*`,
-`tool_search`, `call_tool`, `run_code`, `task_*` and `room_*`).
+`tool_search`, `call_tool`, `run_code` and `task_*`).
 
 ### Keys
 
@@ -404,7 +403,7 @@ Disabling a module removes its commands. [Prompt templates](#skills-prompts-cont
   [crates/tiechui-runtime](crates/tiechui-runtime/README.md)
 - **Built-in MCP gateway.**
   - `chui app-server` starts a local Streamable HTTP MCP server (`127.0.0.1:0/mcp`) with per-session Bearer tokens injected natively into Codex (`TIECHUI_MCP_TOKEN` env var), Claude Code (`0600` temp `--mcp-config` file) and agy (ACP `mcpServers`), never passed on the command line.
-  - It exposes core tools (`subagent*`, `set_plan`, `task_list`, `task_get`, `task_add`, `task_update` and `tool_search`) directly, and exposes `bot_*` and `room_*` tools in Bot sessions or on demand through `tool_search`.
+  - It exposes core tools (`subagent*`, `set_plan`, `task_list`, `task_get`, `task_add`, `task_update` and `tool_search`) directly, and exposes `bot_*` tools in Bot sessions or on demand through `tool_search`.
 
   [crates/tiechui-cli](crates/tiechui-cli/README.md)
 - **Session plans, inline visuals and message queue.**
@@ -418,10 +417,9 @@ Disabling a module removes its commands. [Prompt templates](#skills-prompts-cont
   - Optional user-only `[claude] idle_compaction = true` (off by default) schedules one idle `/compact` at minute 54 for idle 1-hour-cached sessions at or above 200,000 tokens.
 
   [examples/config.toml](examples/config.toml)
-- **Unified tasks, Bots and Bot group message graph.**
-  - **Unified tasks** track persistent work across project, Bot and Bot group scopes (`todo | in_progress | in_review | done | canceled`, priorities, labels, checklist steps) through `chui task`, native/MCP `task_*` tools and `app-server` RPCs. Only clients can permanently delete tasks.
+- **Unified tasks and Bots.**
+  - **Unified tasks** track persistent work across project and Bot scopes (`todo | in_progress | in_review | done | canceled`, priorities, labels, checklist steps) through `chui task`, native/MCP `task_*` tools and `app-server` RPCs. Only clients can permanently delete tasks.
   - **Bots** store default runtime, model and options (`thinking` or `runtime_options`) in `bot.json`, keep durable notes in `MEMORY.md` and dispatch cross-project worktree workers (`chui bot worktree`).
-  - **Bot group rooms** maintain a numbered message graph (`seq`, `#N` references and ancestor-chain traversal within a 24,000-character budget) with structured intents (`ask`, `handoff`, `done`, `blocked`), accessible through `room_post`, `room_read`, `room_seat` and `chui bot group`. Members can fork or cold-start derived seats that auto-release when completed, apply per-seat model overrides and share a configurable room turn concurrency limit (`max_running_seats`, 1–16, default 4).
 
   [crates/tiechui-workspace](crates/tiechui-workspace/README.md) · [crates/tiechui-cli](crates/tiechui-cli/README.md)
 
@@ -566,7 +564,7 @@ bound to each session; there is no public `chui mcp serve` command. See
 - **`chui home relocate`.** After moving `$TIECHUI_HOME` to a new path, run
   `chui home relocate --from OLD_DIR [--profile NEW_DIR] [--json]` to atomically
   rewrite absolute paths in session headers, encoded session directories,
-  worktree registries, Bot group logs and rewind manifests while keeping file
+  worktree registries and rewind manifests while keeping file
   permissions intact.
 
 ## Develop
@@ -617,7 +615,7 @@ the workspace version:
 | `crates/tiechui-providers` | Anthropic, OpenAI-compatible and Google Gemini wires ([README](crates/tiechui-providers/README.md)) |
 | `crates/tiechui-config`, `tiechui-session` | Typed config, JSONL session store ([README](crates/tiechui-session/README.md)) |
 | `crates/tiechui-runtime` | External agent runtime drivers (`codex`, `claude`, `agy` ACP), handoff, fork and rewind ([README](crates/tiechui-runtime/README.md)) |
-| `crates/tiechui-workspace` | Workspace files, Git operations and commit graph, terminals, managed worktrees, Bots, Bot groups and unified tasks ([README](crates/tiechui-workspace/README.md)) |
+| `crates/tiechui-workspace` | Workspace files, Git operations and commit graph, terminals, managed worktrees, Bots and unified tasks ([README](crates/tiechui-workspace/README.md)) |
 | `crates/tiechui-exec`, `tiechui-tools` | Process execution, built-in tools |
 | `crates/tiechui-tui`, `tiechui-cli` | Terminal UI (protocol only) ([README](crates/tiechui-tui/README.md)), CLI and `app-server` ([README](crates/tiechui-cli/README.md)) |
 | `crates/tiechui-module-api` | Module API |

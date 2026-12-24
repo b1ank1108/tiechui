@@ -49,7 +49,6 @@ pub(crate) struct TaskCaller {
 pub(crate) enum TaskAgentScopeHint {
     Project,
     Bot,
-    Group,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,22 +224,15 @@ fn attach_scope_args(cmd: Command) -> Command {
             .long("project")
             .alias("project-path")
             .value_name("PATH")
-            .conflicts_with_all(["bot", "group"])
+            .conflicts_with("bot")
             .help("Target opened project root path (optional in project sessions)"),
     )
     .arg(
         Arg::new("bot")
             .long("bot")
             .action(ArgAction::SetTrue)
-            .conflicts_with_all(["project", "group"])
-            .help("Target current Bot's own tasks (Bot and Bot Group sessions)"),
-    )
-    .arg(
-        Arg::new("group")
-            .long("group")
-            .action(ArgAction::SetTrue)
-            .conflicts_with_all(["project", "bot"])
-            .help("Target current Bot Group's tasks (Bot Group sessions)"),
+            .conflicts_with("project")
+            .help("Target current Bot's own tasks (Bot sessions)"),
     )
 }
 
@@ -344,10 +336,7 @@ pub(crate) fn parse_scope_hint_str(raw: &str) -> Result<TaskAgentScopeHint, Stri
     match raw.trim().to_ascii_lowercase().as_str() {
         "project" => Ok(TaskAgentScopeHint::Project),
         "bot" => Ok(TaskAgentScopeHint::Bot),
-        "group" | "bot_group" | "bot-group" => Ok(TaskAgentScopeHint::Group),
-        other => Err(format!(
-            "invalid scope '{other}' (expected project|bot|group)"
-        )),
+        other => Err(format!("invalid scope '{other}' (expected project|bot)")),
     }
 }
 
@@ -379,13 +368,7 @@ pub(crate) fn parse_priority_str(raw: &str) -> Result<ProjectTaskPriority, Strin
 
 fn parse_cli_scope(args: &ArgMatches) -> (Option<TaskAgentScopeHint>, Option<String>) {
     let project_path = opt_str(args, "project");
-    let scope = if args.get_flag("bot") {
-        Some(TaskAgentScopeHint::Bot)
-    } else if args.get_flag("group") {
-        Some(TaskAgentScopeHint::Group)
-    } else {
-        None
-    };
+    let scope = args.get_flag("bot").then_some(TaskAgentScopeHint::Bot);
     (scope, project_path)
 }
 
@@ -567,7 +550,6 @@ fn format_scope_tag(scope: &TaskScope) -> String {
     match scope {
         TaskScope::Project { project_path } => format!("project={project_path}"),
         TaskScope::Bot { bot_id } => format!("bot={bot_id}"),
-        TaskScope::BotGroup { group_id } => format!("group={group_id}"),
     }
 }
 
@@ -634,12 +616,6 @@ fn format_task_detail(value: &Value) -> String {
         ),
         format!("scope: {}", format_scope_tag(&task.scope)),
     ];
-    if let Some(origin) = &task.group_origin {
-        match &origin.thread_id {
-            Some(tid) => lines.push(format!("group_origin: {} (thread={tid})", origin.group_id)),
-            None => lines.push(format!("group_origin: {}", origin.group_id)),
-        }
-    }
     if !task.labels.is_empty() {
         lines.push(format!("labels: {}", task.labels.join(", ")));
     }
@@ -847,15 +823,15 @@ fn task_ref_schema() -> Value {
 fn scope_schema() -> Value {
     json!({
         "type": "string",
-        "enum": ["project", "bot", "group"],
-        "description": "Optional target scope. Omit in project sessions (locked to current project). In single Bot sessions defaults to 'bot' (or 'project' when project_path is set). In Bot Group sessions defaults to 'group' (or 'project' when project_path is set; pass 'bot' for personal Bot tasks)."
+        "enum": ["project", "bot"],
+        "description": "Optional target scope. Omit in project sessions (locked to current project). In Bot sessions defaults to 'bot' (or 'project' when project_path is set)."
     })
 }
 
 fn project_path_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Absolute project root path. Omit in project sessions (locked to current project). In Bot or Bot Group sessions, pass an opened same-host project root to operate on that project's tasks."
+        "description": "Absolute project root path. Omit in project sessions (locked to current project). In Bot sessions, pass an opened same-host project root to operate on that project's tasks."
     })
 }
 
@@ -894,7 +870,7 @@ fn task_tool_specs() -> [(TaskToolKind, &'static str, &'static str, Value); 4] {
         (
             TaskToolKind::List,
             "task_list",
-            "List persistent tasks for the current project, Bot, Bot Group, or an opened same-host project.",
+            "List persistent tasks for the current project, Bot, or an opened same-host project.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -908,7 +884,7 @@ fn task_tool_specs() -> [(TaskToolKind, &'static str, &'static str, Value); 4] {
         (
             TaskToolKind::Show,
             "task_show",
-            "Show full details, description, steps, group origin, and linked sessions of a task by number or id.",
+            "Show full details, description, steps, and linked sessions of a task by number or id.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -923,7 +899,7 @@ fn task_tool_specs() -> [(TaskToolKind, &'static str, &'static str, Value); 4] {
         (
             TaskToolKind::Add,
             "task_add",
-            "Create a persistent task. Locks to current project in project sessions, defaults to current Bot in single Bot sessions, or current group in Bot Group sessions; pass project_path in Bot/Group sessions to create a project task.",
+            "Create a persistent task. Locks to current project in project sessions, or defaults to current Bot in Bot sessions; pass project_path in Bot sessions to create a project task.",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1002,7 +978,7 @@ struct TasksContextProvider {
 impl TasksContextProvider {
     fn render_project_guidelines() -> String {
         "<tasks_guidelines>\n\
-当前项目支持统一任务面板（状态：`todo | in_progress | in_review | done | canceled`，优先级：`none | low | medium | high | urgent`）。可通过免审批内置工具 `task_list`、`task_show`、`task_add`、`task_update` 查询、创建或更新当前项目任务（省略 `project_path` 即默认当前项目根，Worktree 会话会自动归一到所属原项目根并关联当前会话）。不可操作其他项目或 Bot/群聊任务，也不提供永久删除接口。\n\
+当前项目支持统一任务面板（状态：`todo | in_progress | in_review | done | canceled`，优先级：`none | low | medium | high | urgent`）。可通过免审批内置工具 `task_list`、`task_show`、`task_add`、`task_update` 查询、创建或更新当前项目任务（省略 `project_path` 即默认当前项目根，Worktree 会话会自动归一到所属原项目根并关联当前会话）。不可操作其他项目或 Bot 任务，也不提供永久删除接口。\n\
 </tasks_guidelines>"
             .into()
     }
@@ -1011,8 +987,7 @@ impl TasksContextProvider {
         let mut out = String::from(
             "<tasks_guidelines>\n\
 可通过免审批内置工具 `task_list`、`task_show`、`task_add`、`task_update` 管理统一任务（状态：`todo | in_progress | in_review | done | canceled`，优先级：`none | low | medium | high | urgent`；不提供永久删除接口）：\n\
-- 单 Bot 会话：省略 `project_path`（或传 `scope: \"bot\"`）默认操作当前 Bot 归属任务（新建自动关联当前会话）；传入同机已打开项目的绝对路径 `project_path` 时操作对应项目任务（不自动关联当前会话）；传 `scope: \"project\"` 调用 `task_list` 可列举同机全部已打开项目任务。\n\
-- Bot 群聊成员会话：省略 `project_path`（或传 `scope: \"group\"`）默认操作当前群聊归属任务并自动记录群来源；传入 `project_path` 操作对应同机已打开项目任务并自动记录群来源；显式传 `scope: \"bot\"` 操作当前 Bot 个人任务。\n",
+- Bot 会话：省略 `project_path`（或传 `scope: \"bot\"`）默认操作当前 Bot 归属任务（新建自动关联当前会话）；传入同机已打开项目的绝对路径 `project_path` 时操作对应项目任务（不自动关联当前会话）；传 `scope: \"project\"` 调用 `task_list` 可列举同机全部已打开项目任务。\n",
         );
         if !open_projects.is_empty() {
             out.push_str("当前同机已打开项目：\n");
@@ -1126,7 +1101,7 @@ mod tests {
         );
         assert!(
             command()
-                .try_get_matches_from(["task", "list", "--bot", "--group"])
+                .try_get_matches_from(["task", "list", "--group"])
                 .is_err()
         );
         assert!(
@@ -1159,16 +1134,6 @@ mod tests {
             list_bot,
             TaskAgentAction::List {
                 scope: Some(TaskAgentScopeHint::Bot),
-                project_path: None,
-                status: None,
-            }
-        );
-
-        let (list_group, _) = parse_cmd(&["task", "list", "--group"]);
-        assert_eq!(
-            list_group,
-            TaskAgentAction::List {
-                scope: Some(TaskAgentScopeHint::Group),
                 project_path: None,
                 status: None,
             }
@@ -1234,7 +1199,7 @@ mod tests {
             "task",
             "update",
             "1",
-            "--group",
+            "--bot",
             "--status",
             "done",
             "--steps-json",
@@ -1248,7 +1213,7 @@ mod tests {
                 steps,
                 ..
             } => {
-                assert_eq!(scope, Some(TaskAgentScopeHint::Group));
+                assert_eq!(scope, Some(TaskAgentScopeHint::Bot));
                 assert_eq!(task, "1");
                 assert_eq!(status, Some(ProjectTaskStatus::Done));
                 assert_eq!(steps.unwrap()[0].id.as_deref(), Some("step-1"));

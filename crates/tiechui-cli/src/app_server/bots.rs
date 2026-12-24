@@ -170,16 +170,12 @@ pub(super) async fn maybe_complete_first_run(
     let cwd = cwd.to_path_buf();
     let thread_id = thread.clone();
     let ws = server.workspace.clone();
-    let groups = server.bot_groups.clone();
     let exe = resolve_chui_exe();
     let flipped = tokio::task::spawn_blocking(move || {
         let Some(bot) = tiechui_workspace::bot_for_cwd(&home, &cwd) else {
             return false;
         };
         if !bot.first_run {
-            return false;
-        }
-        if groups.group_session_ids(&home).contains(&thread_id) {
             return false;
         }
         let is_main =
@@ -287,19 +283,7 @@ async fn persist_bot_update(
     params: BotUpdateParams,
 ) -> Result<BotRecord, rpc::Error> {
     let exe = resolve_chui_exe();
-    let groups = server.bot_groups.clone();
-    let home = server.home.clone();
-    run_bot_op(server, move |bots| {
-        if let Some(Some(id)) = &params.chat_session_id
-            && groups.group_session_ids(&home).contains(id)
-        {
-            return Err(tiechui_workspace::BotError::invalid(
-                "群聊席位会话不能设为 Bot 主对话",
-            ));
-        }
-        bots.update(&params, &exe)
-    })
-    .await
+    run_bot_op(server, move |bots| bots.update(&params, &exe)).await
 }
 
 #[cfg(feature = "workspace")]
@@ -581,46 +565,6 @@ async fn create_main_chat_session(
 }
 
 #[cfg(feature = "workspace")]
-pub(super) fn create_bot_member_session(
-    home: &Path,
-    seat: &super::bot_groups::SeatProfile,
-    title: &str,
-    opening: Option<&super::bot_groups::SeatSessions>,
-    cancel: &CancellationToken,
-) -> Result<(ThreadId, String), String> {
-    let create = || {
-        SessionStore::create_for_runtime(
-            home,
-            &seat.cwd,
-            super::requested_runtime(Some(&seat.runtime)),
-            false,
-            cancel,
-        )
-    };
-    let mut store = match opening {
-        Some(sessions) => sessions.create(create),
-        None => create(),
-    }
-    .map_err(|e| e.to_string())?;
-    seed_session_defaults(
-        &mut store,
-        &seat.runtime,
-        seat.model.as_deref(),
-        seat.thinking,
-        seat.runtime_options.as_ref(),
-        seat.permission_mode.as_deref(),
-        cancel,
-    )?;
-    tiechui_session::update_meta(store.path(), |meta| {
-        meta.title = Some(title.to_owned());
-    })
-    .map_err(|e| e.to_string())?;
-    let id = ThreadId(store.header().id.clone());
-    let path = store.path().display().to_string();
-    Ok((id, path))
-}
-
-#[cfg(feature = "workspace")]
 fn seed_session_defaults(
     store: &mut SessionStore,
     runtime: &str,
@@ -765,7 +709,6 @@ async fn is_main_session_present(server: &Server, bot_dir: &Path, id: &ThreadId)
 #[cfg(feature = "workspace")]
 async fn delete(server: &Arc<Server>, params: Value) -> Reply {
     let params: BotDeleteParams = parse(params)?;
-    super::bot_groups::on_bot_deleting(server, &params.bot_id).await?;
     let _guard = server.bots_lock.lock().await;
     let check_id = params.bot_id.clone();
     let bot_dir = run_bot_op(server, move |bots| bots.verify_delete_target(&check_id)).await?;
@@ -856,11 +799,9 @@ pub(super) async fn list_bot_sessions(
     let bot_dir = bot.path.clone();
     let chat_id = bot.chat_session_id.clone();
     let live_sessions = snapshot_live_bot_sessions(server, &bot_dir);
-    let groups = server.bot_groups.clone();
     let listed = blocking(move |cancel| {
         collect_bot_summaries(
             &home,
-            &groups,
             &bot_dir,
             chat_id.as_ref(),
             &live_sessions,
@@ -875,7 +816,6 @@ pub(super) async fn list_bot_sessions(
 #[cfg(feature = "workspace")]
 fn collect_bot_summaries(
     home: &Path,
-    groups: &super::bot_groups::BotGroupEngine,
     bot_dir: &Path,
     chat_id: Option<&ThreadId>,
     live_sessions: &[LiveBotSession],
@@ -894,7 +834,7 @@ fn collect_bot_summaries(
         .iter()
         .map(|s| (s.thread_id.clone(), s.state))
         .collect();
-    let mut seen = groups.group_session_ids(home);
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for summary in persisted {
         let item = summary_from_persisted(summary, &live_map);

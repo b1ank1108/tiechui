@@ -1,6 +1,6 @@
 //! Deterministic seed-driven runner for the app-server session lifecycle model checker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -13,11 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tiechui_module_api::async_trait;
-#[cfg(feature = "workspace")]
-use tiechui_protocol::app::{
-    BotGroupEvent, BotGroupEventKind, BotGroupMessage, BotGroupOpenSeatResult, BotGroupRecord,
-    BotGroupTurn, BotGroupTurnStatus, BotRecord,
-};
 use tiechui_protocol::app::{ResumeMode, SessionClosed, SessionEvent, SessionResync, Snapshot};
 use tiechui_protocol::{
     EventKind, InputContent, InputDelivery, Item, KnownItem, Op, RuntimeCapabilities, ThreadId,
@@ -27,7 +22,7 @@ use tiechui_session::SessionStore;
 use tokio_util::sync::CancellationToken;
 
 use super::actions::{
-    BackgroundStep, GroupAction, ModelAction, Rng, SequenceConfig, SessionRpcAction, SubmitOpKind,
+    BackgroundStep, ModelAction, Rng, SequenceConfig, SessionRpcAction, SubmitOpKind,
     generate_sequence,
 };
 use super::invariants::{
@@ -54,10 +49,6 @@ pub(super) struct RunStats {
     pub(super) switch_runtime_ok: usize,
     pub(super) keep_running_on_busy: usize,
     pub(super) background_closed_seen: usize,
-    pub(super) group_send_sent: usize,
-    pub(super) group_viewer_open_sent: usize,
-    pub(super) group_seat_open_sent: usize,
-    pub(super) group_seat_release_sent: usize,
     pub(super) injected_failures_fired: usize,
     pub(super) delta_resumes_seen: usize,
     pub(super) message_ids_delivered: usize,
@@ -86,10 +77,6 @@ impl RunStats {
         self.switch_runtime_ok += other.switch_runtime_ok;
         self.keep_running_on_busy += other.keep_running_on_busy;
         self.background_closed_seen += other.background_closed_seen;
-        self.group_send_sent += other.group_send_sent;
-        self.group_viewer_open_sent += other.group_viewer_open_sent;
-        self.group_seat_open_sent += other.group_seat_open_sent;
-        self.group_seat_release_sent += other.group_seat_release_sent;
         self.injected_failures_fired += other.injected_failures_fired;
         self.delta_resumes_seen += other.delta_resumes_seen;
         self.message_ids_delivered += other.message_ids_delivered;
@@ -319,108 +306,11 @@ struct ResumeCursor {
     seq: u64,
 }
 
-#[cfg(feature = "workspace")]
-#[derive(Clone)]
-struct GroupSeatEntry {
-    seat_id: String,
-    name: String,
-    session_id: ThreadId,
-    session_path: PathBuf,
-    is_derived: bool,
-    released: bool,
-    override_runtime: Option<String>,
-    current_runtime: String,
-}
-
-#[cfg(feature = "workspace")]
-struct GroupWorld {
-    group_id: String,
-    seats: Vec<GroupSeatEntry>,
-    next_cold_idx: usize,
-    active_ops: HashMap<(String, String), ThreadId>,
-    replacing_threads: HashSet<ThreadId>,
-    expected_group_files: HashSet<PathBuf>,
-}
-
-#[cfg(feature = "workspace")]
-impl GroupWorld {
-    fn active_seat_count(&self) -> usize {
-        self.seats.iter().filter(|s| !s.released).count()
-    }
-
-    fn seat_at(&self, index: usize) -> Option<&GroupSeatEntry> {
-        if self.seats.is_empty() {
-            return None;
-        }
-        Some(&self.seats[index % self.seats.len()])
-    }
-
-    fn derived_or_seat_at(&self, index: usize) -> Option<&GroupSeatEntry> {
-        let derived: Vec<&GroupSeatEntry> = self
-            .seats
-            .iter()
-            .filter(|s| s.is_derived && !s.released)
-            .collect();
-        if !derived.is_empty() {
-            return Some(derived[index % derived.len()]);
-        }
-        self.seat_at(index)
-    }
-
-    fn sync_from_record(
-        &mut self,
-        record: &BotGroupRecord,
-        canonical: &mut CanonicalIds,
-        observer: &mut ModelObserver,
-    ) {
-        for member in &record.members {
-            let path = PathBuf::from(&member.session_path);
-            let norm = normalize_path(&path);
-            self.expected_group_files.insert(norm);
-            observer.register_known_path(&path);
-            canonical.register(&member.session_id, &path);
-            canonical.register_entity("SEAT", &member.seat_id);
-            if !self.seats.iter().any(|s| s.seat_id == member.seat_id) {
-                let name = member
-                    .derived
-                    .as_ref()
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| member.seat_id.clone());
-                let runtime = member
-                    .derived
-                    .as_ref()
-                    .map(|d| d.runtime.clone())
-                    .unwrap_or_else(|| "fake".to_owned());
-                self.seats.push(GroupSeatEntry {
-                    seat_id: member.seat_id.clone(),
-                    name,
-                    session_id: member.session_id.clone(),
-                    session_path: path,
-                    is_derived: member.derived.is_some(),
-                    released: false,
-                    override_runtime: None,
-                    current_runtime: runtime,
-                });
-            }
-        }
-        for rel in &record.released_seats {
-            if let Some(seat) = self.seats.iter_mut().find(|s| s.seat_id == rel.seat_id)
-                && !seat.released
-            {
-                seat.released = true;
-                observer.mark_seat_released(&seat.seat_id, Some(&seat.session_id));
-            }
-        }
-    }
-}
-
 struct CanonicalIds {
     thread_labels: HashMap<String, String>,
     path_labels: HashMap<PathBuf, String>,
-    entity_labels: HashMap<String, String>,
     static_replacements: Vec<(String, String)>,
     next_session: usize,
-    next_entity: usize,
 }
 
 impl CanonicalIds {
@@ -437,21 +327,9 @@ impl CanonicalIds {
         Self {
             thread_labels: HashMap::new(),
             path_labels: HashMap::new(),
-            entity_labels: HashMap::new(),
             static_replacements,
             next_session: 0,
-            next_entity: 0,
         }
-    }
-
-    fn register_entity(&mut self, prefix: &str, raw: &str) -> String {
-        if let Some(existing) = self.entity_labels.get(raw) {
-            return existing.clone();
-        }
-        let label = format!("{prefix}{}", self.next_entity);
-        self.next_entity += 1;
-        self.entity_labels.insert(raw.to_owned(), label.clone());
-        label
     }
 
     fn register(&mut self, thread_id: &ThreadId, path: &Path) -> String {
@@ -511,11 +389,6 @@ impl CanonicalIds {
         for (raw, label) in thread_pairs {
             out = out.replace(raw.as_str(), label);
         }
-        let mut entity_pairs: Vec<(&String, &String)> = self.entity_labels.iter().collect();
-        entity_pairs.sort_by_key(|(raw, _)| std::cmp::Reverse(raw.len()));
-        for (raw, label) in entity_pairs {
-            out = out.replace(raw.as_str(), label);
-        }
         for (raw, replacement) in &self.static_replacements {
             if !raw.is_empty() {
                 out = out.replace(raw, replacement);
@@ -535,8 +408,6 @@ struct World {
     clients: Vec<ClientHandle>,
     slot_bindings: Vec<Option<SessionBinding>>,
     resume_cursors: HashMap<(usize, PathBuf), ResumeCursor>,
-    #[cfg(feature = "workspace")]
-    group: Option<GroupWorld>,
     canonical: CanonicalIds,
     in_flight: Vec<InFlightRequest>,
     request_meta: HashMap<(u64, i64), PendingRequestMeta>,
@@ -569,8 +440,6 @@ impl World {
             clients: Vec::new(),
             slot_bindings: vec![None; config.session_slots.max(preseeded.len())],
             resume_cursors: HashMap::new(),
-            #[cfg(feature = "workspace")]
-            group: None,
             canonical,
             in_flight: Vec::new(),
             request_meta: HashMap::new(),
@@ -590,79 +459,6 @@ impl World {
             world.connect_client(slot);
         }
         world
-    }
-
-    #[cfg(feature = "workspace")]
-    async fn setup_group(&mut self, gate: &mut BlockingGate) {
-        let (setup_cid, setup_out, mut setup_rx) = self.server.add_client();
-        let mut setup = SetupClient {
-            server: &self.server,
-            client_id: setup_cid,
-            out: &setup_out,
-            rx: &mut setup_rx,
-            next_id: 0,
-        };
-        let dev: BotRecord = setup
-            .call(
-                "bots/create",
-                json!({ "name": "开发", "runtime": "fake", "model": "fake-model" }),
-                gate,
-            )
-            .await;
-        let qa: BotRecord = setup
-            .call(
-                "bots/create",
-                json!({ "name": "测试", "runtime": "fake", "model": "fake-model" }),
-                gate,
-            )
-            .await;
-        let group: BotGroupRecord = setup
-            .call(
-                "bots/groups/create",
-                json!({ "name": "评审", "resident_seat_ids": [dev.id, qa.id] }),
-                gate,
-            )
-            .await;
-        self.server.remove_client(setup_cid);
-        for client in &mut self.clients {
-            while client.rx.try_recv().is_some() {}
-        }
-
-        self.canonical.register_entity("G", &group.id);
-        self.canonical.register_entity("SEAT", &dev.id);
-        self.canonical.register_entity("SEAT", &qa.id);
-
-        let mut expected_group_files = HashSet::new();
-        let mut seats = Vec::new();
-        for member in &group.members {
-            let name = if member.seat_id == dev.id {
-                dev.name.clone()
-            } else {
-                qa.name.clone()
-            };
-            let path = PathBuf::from(&member.session_path);
-            expected_group_files.insert(normalize_path(&path));
-            self.observer.register_known_path(&path);
-            self.canonical.register(&member.session_id, &path);
-            seats.push(GroupSeatEntry {
-                seat_id: member.seat_id.clone(),
-                name,
-                session_id: member.session_id.clone(),
-                session_path: path,
-                is_derived: false,
-                released: false,
-                override_runtime: None,
-                current_runtime: "fake".to_owned(),
-            });
-        }
-        self.group = Some(GroupWorld {
-            group_id: group.id,
-            seats,
-            next_cold_idx: 1,
-            active_ops: HashMap::new(),
-            replacing_threads: HashSet::new(),
-            expected_group_files,
-        });
     }
 
     fn connect_client(&mut self, slot: usize) -> Option<u64> {
@@ -707,7 +503,6 @@ impl World {
         params: Value,
         kind: RequestKind,
         bind_slot: Option<usize>,
-        seat_is_derived: bool,
     ) -> bool {
         let Some(client_idx) = self.active_clients[client_slot] else {
             return false;
@@ -765,10 +560,6 @@ impl World {
                 ..
             }
         );
-        #[cfg(feature = "workspace")]
-        let group_active_seats = self.group.as_ref().map_or(0, GroupWorld::active_seat_count);
-        #[cfg(not(feature = "workspace"))]
-        let group_active_seats = 0;
         let open_failure_armed = lock(&self.fail).is_armed();
         self.observer.record_request_sent(
             SentRequest {
@@ -777,8 +568,6 @@ impl World {
                 req_id,
                 method,
                 kind,
-                group_active_seats,
-                seat_is_derived,
                 open_failure_armed,
             },
             &self.server,
@@ -998,27 +787,6 @@ impl World {
         )
     }
 
-    #[cfg(feature = "workspace")]
-    fn summarize_group_open_seat_reply(&mut self, opened: BotGroupOpenSeatResult) -> String {
-        if let Some(group) = &mut self.group {
-            group.sync_from_record(&opened.group, &mut self.canonical, &mut self.observer);
-            for seat_id in &opened.seat_ids {
-                if let Some(entry) = group.seats.iter().find(|s| &s.seat_id == seat_id) {
-                    self.observer.mark_group_seat_opened(&entry.session_id);
-                }
-            }
-        }
-        format!("bots/groups/open_seat:n={}", opened.seat_ids.len())
-    }
-
-    #[cfg(feature = "workspace")]
-    fn summarize_group_record_reply(&mut self, method: &str, record: BotGroupRecord) -> String {
-        if let Some(group) = &mut self.group {
-            group.sync_from_record(&record, &mut self.canonical, &mut self.observer);
-        }
-        format!("{method}:members={}", record.members.len())
-    }
-
     fn summarize_ok_reply(
         &mut self,
         client_slot: usize,
@@ -1041,20 +809,6 @@ impl World {
                 bind_slot,
                 snap,
             );
-        }
-        #[cfg(feature = "workspace")]
-        if method == "bots/groups/open_seat"
-            && let Ok(opened) = serde_json::from_value::<BotGroupOpenSeatResult>(result.clone())
-        {
-            return self.summarize_group_open_seat_reply(opened);
-        }
-        #[cfg(feature = "workspace")]
-        if matches!(
-            method,
-            "bots/groups/release_seat" | "bots/groups/keep_seat" | "bots/groups/set_model"
-        ) && let Ok(record) = serde_json::from_value::<BotGroupRecord>(result.clone())
-        {
-            return self.summarize_group_record_reply(method, record);
         }
         method.to_owned()
     }
@@ -1113,104 +867,7 @@ impl World {
                 }
                 Err(_) => "resync:invalid".to_owned(),
             },
-            #[cfg(feature = "workspace")]
-            "bots/group_event" => self.handle_group_event_notice(params),
             other => other.to_owned(),
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn mark_group_turn_active(&mut self, op_key: (String, String), thread_id: &ThreadId) {
-        let Some(gw) = &mut self.group else {
-            return;
-        };
-        gw.active_ops.insert(op_key, thread_id.clone());
-        self.observer.set_group_thread_active(thread_id, true);
-        let will_switch = gw
-            .seats
-            .iter()
-            .find(|s| &s.session_id == thread_id)
-            .is_some_and(|s| {
-                s.override_runtime
-                    .as_ref()
-                    .is_some_and(|rt| rt != &s.current_runtime)
-            });
-        if will_switch && gw.replacing_threads.insert(thread_id.clone()) {
-            self.observer.mark_group_replacing_thread(thread_id, true);
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn mark_group_turn_inactive(
-        &mut self,
-        op_key: &(String, String),
-        thread_id: &ThreadId,
-        runtime: &str,
-    ) {
-        let Some(gw) = &mut self.group else {
-            return;
-        };
-        gw.active_ops.remove(op_key);
-        let still_active = gw.active_ops.values().any(|t| t == thread_id);
-        if !still_active {
-            self.observer.set_group_thread_active(thread_id, false);
-            if gw.replacing_threads.remove(thread_id) {
-                self.observer.mark_group_replacing_thread(thread_id, false);
-            }
-        }
-        if let Some(seat) = gw.seats.iter_mut().find(|s| &s.session_id == thread_id) {
-            seat.current_runtime = runtime.to_owned();
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn record_group_turn(&mut self, message_id: &str, turn: &BotGroupTurn) {
-        if let Some(error) = &turn.error {
-            self.observer
-                .record_group_turn_error(self.step, &turn.session_id, error);
-        }
-        let op_key = (message_id.to_owned(), turn.operation_id.clone());
-        let is_active = matches!(
-            turn.status,
-            BotGroupTurnStatus::Queued | BotGroupTurnStatus::Running
-        );
-        if is_active {
-            self.mark_group_turn_active(op_key, &turn.session_id);
-        } else {
-            self.mark_group_turn_inactive(&op_key, &turn.session_id, &turn.runtime);
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn handle_group_message_upserted(&mut self, group: &BotGroupRecord, message: &BotGroupMessage) {
-        if let Some(gw) = &mut self.group {
-            gw.sync_from_record(group, &mut self.canonical, &mut self.observer);
-        } else {
-            return;
-        }
-        for turn in &message.turns {
-            self.record_group_turn(&message.id, turn);
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn handle_group_event_notice(&mut self, params: &Value) -> String {
-        let Ok(ev) = serde_json::from_value::<BotGroupEvent>(params.clone()) else {
-            return "group_ev:invalid".to_owned();
-        };
-        let glabel = self.canonical.register_entity("G", &ev.group_id);
-        match ev.event {
-            BotGroupEventKind::GroupUpdated { group } => {
-                if let Some(gw) = &mut self.group {
-                    gw.sync_from_record(&group, &mut self.canonical, &mut self.observer);
-                }
-                format!("group_ev:{glabel}:updated:m{}", group.members.len())
-            }
-            BotGroupEventKind::MessageUpserted { group, message } => {
-                self.handle_group_message_upserted(&group, &message);
-                format!("group_ev:{glabel}:msg:t{}", message.turns.len())
-            }
-            BotGroupEventKind::GroupDeleted { .. } => format!("group_ev:{glabel}:deleted"),
         }
     }
 
@@ -1303,7 +960,6 @@ impl World {
                     params,
                     RequestKind::OpenNew,
                     Some(slot),
-                    false,
                 ) {
                     self.stats.open_new_sent += 1;
                 }
@@ -1348,12 +1004,6 @@ impl World {
                 },
                 |stats| stats.snapshot_sent += 1,
             ),
-            SessionRpcAction::Group(group_action) => {
-                #[cfg(feature = "workspace")]
-                self.execute_group_action(group_action);
-                #[cfg(not(feature = "workspace"))]
-                let _ = group_action;
-            }
         }
     }
 
@@ -1380,7 +1030,6 @@ impl World {
                 keep_running,
             },
             None,
-            false,
         ) {
             self.stats.close_sent += 1;
             if keep_running && is_busy_open {
@@ -1412,7 +1061,6 @@ impl World {
             params,
             RequestKind::Submit { thread_id, op },
             None,
-            false,
         ) {
             self.stats.submit_sent += 1;
             if is_switch {
@@ -1439,7 +1087,7 @@ impl World {
         };
         self.record_session_target_openness(&thread_id);
         let (params, kind) = build(&thread_id);
-        if self.enqueue_rpc(client, method, params, kind, None, false) {
+        if self.enqueue_rpc(client, method, params, kind, None) {
             count(&mut self.stats);
         }
     }
@@ -1488,292 +1136,8 @@ impl World {
                 bad_model,
             },
             None,
-            false,
         ) {
             self.stats.open_path_sent += 1;
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_send(&mut self, group_id: String, client: usize, seat: usize) {
-        let Some(gw) = &mut self.group else {
-            return;
-        };
-        let Some(entry) = gw.seat_at(seat).cloned() else {
-            return;
-        };
-        let will_switch = entry
-            .override_runtime
-            .as_ref()
-            .is_some_and(|rt| rt != &entry.current_runtime);
-        if will_switch {
-            gw.replacing_threads.insert(entry.session_id.clone());
-        }
-        let text = format!("@{} 任务-{}", entry.name, self.step);
-        let params = json!({
-            "group_id": group_id,
-            "content": [{ "kind": "text", "text": text }]
-        });
-        if will_switch {
-            self.observer
-                .mark_group_replacing_thread(&entry.session_id, true);
-        }
-        if self.enqueue_rpc(
-            client,
-            "bots/groups/send",
-            params,
-            RequestKind::GroupSend {
-                seat_id: entry.seat_id,
-                thread_id: Some(entry.session_id),
-            },
-            None,
-            entry.is_derived,
-        ) {
-            self.stats.group_send_sent += 1;
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_viewer_open(&mut self, client: usize, seat: usize) {
-        let Some(entry) = self.group.as_ref().and_then(|gw| gw.seat_at(seat).cloned()) else {
-            return;
-        };
-        let params = json!({ "path": entry.session_path });
-        if self.enqueue_rpc(
-            client,
-            "session/open",
-            params,
-            RequestKind::OpenPath {
-                path: entry.session_path,
-                thread_id: Some(entry.session_id),
-                resume: None,
-                bad_model: false,
-            },
-            None,
-            entry.is_derived,
-        ) {
-            self.stats.group_viewer_open_sent += 1;
-            self.stats.open_path_sent += 1;
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_open_seat_fork(
-        &mut self,
-        group_id: String,
-        client: usize,
-        source_seat: usize,
-        batch: bool,
-    ) {
-        let Some(entry) = self
-            .group
-            .as_ref()
-            .and_then(|gw| gw.seat_at(source_seat).cloned())
-        else {
-            return;
-        };
-        let (params, requested_count) = if batch {
-            (
-                json!({
-                    "group_id": group_id,
-                    "kind": "batch",
-                    "from_seat_id": entry.seat_id,
-                    "briefs": [
-                        format!("分叉甲-{}", self.step),
-                        format!("分叉乙-{}", self.step)
-                    ]
-                }),
-                2,
-            )
-        } else {
-            (
-                json!({
-                    "group_id": group_id,
-                    "kind": "fork",
-                    "from_seat_id": entry.seat_id,
-                    "brief": format!("分叉-{}", self.step)
-                }),
-                1,
-            )
-        };
-        if self.enqueue_rpc(
-            client,
-            "bots/groups/open_seat",
-            params,
-            RequestKind::GroupOpenSeat {
-                source_seat_id: Some(entry.seat_id),
-                source_thread_id: Some(entry.session_id),
-                requested_count,
-            },
-            None,
-            entry.is_derived,
-        ) {
-            self.stats.group_seat_open_sent += 1;
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_open_seat_cold(&mut self, group_id: String, client: usize, alt_runtime: bool) {
-        let Some(gw) = &mut self.group else {
-            return;
-        };
-        let cold_num = gw.next_cold_idx;
-        gw.next_cold_idx += 1;
-        let runtime = if alt_runtime {
-            ALT_FAKE_RUNTIME
-        } else {
-            "fake"
-        };
-        let params = json!({
-            "group_id": group_id,
-            "kind": "cold",
-            "name": format!("冷席-{cold_num}"),
-            "brief": format!("冷启-{}", self.step),
-            "runtime": runtime,
-            "model": "fake-small",
-        });
-        if self.enqueue_rpc(
-            client,
-            "bots/groups/open_seat",
-            params,
-            RequestKind::GroupOpenSeat {
-                source_seat_id: None,
-                source_thread_id: None,
-                requested_count: 1,
-            },
-            None,
-            false,
-        ) {
-            self.stats.group_seat_open_sent += 1;
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_release_seat(&mut self, group_id: String, client: usize, seat: usize) {
-        let Some(entry) = self
-            .group
-            .as_ref()
-            .and_then(|gw| gw.derived_or_seat_at(seat).cloned())
-        else {
-            return;
-        };
-        let params = json!({ "group_id": group_id, "seat_id": entry.seat_id });
-        if self.enqueue_rpc(
-            client,
-            "bots/groups/release_seat",
-            params,
-            RequestKind::GroupReleaseSeat {
-                seat_id: entry.seat_id,
-                thread_id: Some(entry.session_id),
-            },
-            None,
-            entry.is_derived,
-        ) {
-            self.stats.group_seat_release_sent += 1;
-        }
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_keep_seat(&mut self, group_id: String, client: usize, seat: usize) {
-        let Some(entry) = self
-            .group
-            .as_ref()
-            .and_then(|gw| gw.derived_or_seat_at(seat).cloned())
-        else {
-            return;
-        };
-        let params = json!({ "group_id": group_id, "seat_id": entry.seat_id });
-        self.enqueue_rpc(
-            client,
-            "bots/groups/keep_seat",
-            params,
-            RequestKind::GroupKeepSeat {
-                seat_id: entry.seat_id,
-            },
-            None,
-            entry.is_derived,
-        );
-    }
-
-    #[cfg(feature = "workspace")]
-    fn enqueue_group_set_model(
-        &mut self,
-        group_id: String,
-        client: usize,
-        seat: usize,
-        alt_runtime: bool,
-    ) {
-        let Some(gw) = &mut self.group else {
-            return;
-        };
-        let Some(entry) = gw.seat_at(seat).cloned() else {
-            return;
-        };
-        let (runtime, model) = if alt_runtime {
-            (ALT_FAKE_RUNTIME, "fake-small")
-        } else {
-            ("fake", "fake-model")
-        };
-        if let Some(s) = gw.seats.iter_mut().find(|s| s.seat_id == entry.seat_id) {
-            s.override_runtime = Some(runtime.to_owned());
-        }
-        if runtime != entry.current_runtime
-            && gw.active_ops.values().any(|t| t == &entry.session_id)
-            && gw.replacing_threads.insert(entry.session_id.clone())
-        {
-            self.observer
-                .mark_group_replacing_thread(&entry.session_id, true);
-        }
-        let params = json!({
-            "group_id": group_id,
-            "seat_id": entry.seat_id,
-            "runtime": runtime,
-            "model": model,
-        });
-        self.enqueue_rpc(
-            client,
-            "bots/groups/set_model",
-            params,
-            RequestKind::GroupSetModel {
-                seat_id: entry.seat_id,
-            },
-            None,
-            entry.is_derived,
-        );
-    }
-
-    #[cfg(feature = "workspace")]
-    fn execute_group_action(&mut self, action: GroupAction) {
-        let Some(group_id) = self.group.as_ref().map(|gw| gw.group_id.clone()) else {
-            return;
-        };
-        match action {
-            GroupAction::SendTurn { client, seat } => {
-                self.enqueue_group_send(group_id, client, seat);
-            }
-            GroupAction::ViewerOpenMember { client, seat } => {
-                self.enqueue_group_viewer_open(client, seat);
-            }
-            GroupAction::OpenSeatFork {
-                client,
-                source_seat,
-                batch,
-            } => self.enqueue_group_open_seat_fork(group_id, client, source_seat, batch),
-            GroupAction::OpenSeatCold {
-                client,
-                alt_runtime,
-            } => self.enqueue_group_open_seat_cold(group_id, client, alt_runtime),
-            GroupAction::ReleaseSeat { client, seat } => {
-                self.enqueue_group_release_seat(group_id, client, seat);
-            }
-            GroupAction::KeepSeat { client, seat } => {
-                self.enqueue_group_keep_seat(group_id, client, seat);
-            }
-            GroupAction::SetGroupModel {
-                client,
-                seat,
-                alt_runtime,
-            } => self.enqueue_group_set_model(group_id, client, seat, alt_runtime),
         }
     }
 
@@ -1871,37 +1235,8 @@ impl World {
             }
         }
         self.settle_background_tasks(gate).await;
-        let (group_seat_dirs, expected_group_files) = self.group_file_expectations();
-        self.observer.check_final(
-            self.step,
-            &self.server,
-            &self.home_dir,
-            self.in_flight.len(),
-            &group_seat_dirs,
-            &expected_group_files,
-        );
-    }
-
-    fn group_file_expectations(&self) -> (Vec<PathBuf>, HashSet<PathBuf>) {
-        #[cfg(feature = "workspace")]
-        if let Some(gw) = &self.group {
-            let work_session_dir = tiechui_session::session_dir(&self.home_dir, &self.work_dir)
-                .ok()
-                .map(|p| normalize_path(&p));
-            let sessions_root = self.home_dir.join("sessions");
-            let mut dirs = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&sessions_root) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && Some(normalize_path(&path)) != work_session_dir {
-                        dirs.push(path);
-                    }
-                }
-            }
-            dirs.sort();
-            return (dirs, gw.expected_group_files.clone());
-        }
-        (Vec::new(), HashSet::new())
+        self.observer
+            .check_final(self.step, &self.server, self.in_flight.len());
     }
 
     async fn settle_background_tasks(&mut self, gate: &mut BlockingGate) {
@@ -1917,14 +1252,7 @@ impl World {
                         || live.has_in_flight_end_snapshots()
                         || is_session_busy_or_waiting(live)
                 });
-            #[cfg(feature = "workspace")]
-            let has_group_work = self
-                .group
-                .as_ref()
-                .is_some_and(|gw| !gw.active_ops.is_empty());
-            #[cfg(not(feature = "workspace"))]
-            let has_group_work = false;
-            if has_busy_or_closing || has_group_work {
+            if has_busy_or_closing {
                 self.advance_virtual_time(VIRTUAL_TICK_MS).await;
                 quiet_rounds = 0;
             } else if self.trace.len() == before + 3 {
@@ -1960,74 +1288,6 @@ fn is_closed_followed_by_reopen(messages: &[(usize, u64, Value)], idx: usize) ->
                 .and_then(Value::as_str)
                 == Some("thread_started")
     })
-}
-
-#[cfg(feature = "workspace")]
-struct SetupClient<'a> {
-    server: &'a Arc<Server>,
-    client_id: u64,
-    out: &'a ClientOut,
-    rx: &'a mut ClientRx,
-    next_id: i64,
-}
-
-#[cfg(feature = "workspace")]
-impl SetupClient<'_> {
-    async fn call<T: serde::de::DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: Value,
-        gate: &mut BlockingGate,
-    ) -> T {
-        self.next_id += 1;
-        let req_id = self.next_id;
-        let server = self.server.clone();
-        let out_clone = self.out.clone();
-        let method_owned = method.to_owned();
-        let client_id = self.client_id;
-        let mut fut = Box::pin(async move {
-            server
-                .dispatch(
-                    client_id,
-                    out_clone.next_inbound_seq(),
-                    &out_clone,
-                    tiechui_protocol::rpc::Id::Number(req_id),
-                    &method_owned,
-                    params,
-                )
-                .await;
-        });
-        let flag = WakeFlag::new();
-        loop {
-            flag.take_ready();
-            let waker = Waker::from(flag.clone());
-            if matches!(
-                tokio::task::unconstrained(PollOnce {
-                    future: fut.as_mut(),
-                    waker,
-                })
-                .await,
-                Poll::Ready(())
-            ) {
-                break;
-            }
-            tokio::task::yield_now().await;
-            gate.flush();
-            tokio::task::yield_now().await;
-        }
-        while let Some(raw) = self.rx.try_recv() {
-            let msg: Value = serde_json::from_str(&raw).expect("valid setup reply json");
-            if msg.get("id").and_then(Value::as_i64) == Some(req_id) {
-                assert!(
-                    msg.get("error").is_none(),
-                    "setup RPC {method} failed: {msg}"
-                );
-                return serde_json::from_value(msg["result"].clone())
-                    .expect("deserialize setup RPC result");
-            }
-        }
-        panic!("setup RPC {method} produced no reply");
-    }
 }
 
 struct PollOnce<'a> {
@@ -2221,12 +1481,6 @@ pub(super) fn run_actions_with_template(
         .build()
         .expect("build deterministic tokio runtime");
 
-    #[cfg(feature = "workspace")]
-    let needs_group = config.use_group(seed)
-        || actions
-            .iter()
-            .any(|a| matches!(a, ModelAction::Rpc(SessionRpcAction::Group(_))));
-
     let (trace, violations, stats) = rt.block_on(async {
         let mut gate = BlockingGate::acquire();
         let mut world = World::new(
@@ -2238,10 +1492,6 @@ pub(super) fn run_actions_with_template(
             config,
             preseeded,
         );
-        #[cfg(feature = "workspace")]
-        if needs_group {
-            world.setup_group(&mut gate).await;
-        }
         for (i, &action) in actions.iter().enumerate() {
             world.step = i;
             world.execute_action(action, &mut gate).await;

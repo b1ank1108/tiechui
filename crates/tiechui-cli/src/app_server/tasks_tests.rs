@@ -9,7 +9,7 @@ use tiechui_protocol::project_tasks::{
     PROJECT_TASK_LABELS_MAX_COUNT, PROJECT_TASK_STEP_TITLE_MAX_CHARS, PROJECT_TASK_STEPS_MAX_COUNT,
     PROJECT_TASK_TITLE_MAX_CHARS, ProjectTask, ProjectTaskCreator, ProjectTaskDeleteResult,
     ProjectTaskLinkedSession, ProjectTaskPriority, ProjectTaskSource, ProjectTaskStatus,
-    ProjectTasksChanged, TaskGroupOrigin, TaskScope,
+    ProjectTasksChanged, TaskScope,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
 
@@ -1145,23 +1145,47 @@ async fn tasks_resolve_paths_normalizes_symlinks_tmp_and_managed_worktrees() {
 }
 
 #[tokio::test]
-async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
+async fn tasks_rpc_unified_scopes_migration_skips_legacy_bot_group_tasks_and_bots_items_removed() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let bot_dir = home.join("bots/migrator");
-    let group_dir = home.join("bot-groups/ops");
+    let tasks_dir = home.join("tasks");
     fs::create_dir_all(&bot_dir).unwrap();
-    fs::create_dir_all(&group_dir).unwrap();
+    fs::create_dir_all(&tasks_dir).unwrap();
     fs::write(
         bot_dir.join("bot.json"),
         json!({ "id": "bot-mig", "name": "Migrator", "slug": "migrator" }).to_string(),
     )
     .unwrap();
-    fs::write(
-        group_dir.join("group.json"),
-        json!({ "id": "bg-ops", "name": "Ops", "slug": "ops" }).to_string(),
-    )
-    .unwrap();
+    let legacy_group_task_file = tasks_dir.join("legacy-group.json");
+    let legacy_group_raw = json!({
+        "format_version": 1,
+        "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+        "next_number": 2,
+        "tasks": [
+            {
+                "id": "legacy-group-task-1",
+                "number": 1,
+                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "order": 0,
+                "title": "旧群聊任务文件",
+                "description": "",
+                "status": "in_review",
+                "priority": "none",
+                "labels": [],
+                "steps": [],
+                "linked_sessions": [],
+                "group_origin": { "group_id": "bg-ops", "thread_id": "gt-1" },
+                "created_by": { "kind": "user" },
+                "source": "local",
+                "external_ref": null,
+                "created_at": 100,
+                "updated_at": 100
+            }
+        ]
+    })
+    .to_string();
+    fs::write(&legacy_group_task_file, &legacy_group_raw).unwrap();
     fs::write(
         bot_dir.join("items.json"),
         json!({
@@ -1182,7 +1206,7 @@ async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
                     "id": "old-2",
                     "bot_id": "bot-mig",
                     "number": 2,
-                    "title": "旧群事项",
+                    "title": "旧带来源事项",
                     "status": "needs_you",
                     "group_origin": { "group_id": "bg-ops", "thread_id": "gt-1" },
                     "created_at": 300,
@@ -1198,103 +1222,51 @@ async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
     let server = Server::new(home.clone());
     let mut client = TestClient::new(server);
 
-    // bots/items/* is completely removed -> -32601
-    let removed_err = client
-        .call("bots/items/list", json!({ "bot_id": "bot-mig" }))
-        .await
-        .unwrap_err();
-    assert_eq!(removed_err["code"], -32601);
+    for removed in ["bots/items/list", "bots/groups/list"] {
+        let removed_err = client.call(removed, json!({})).await.unwrap_err();
+        assert_eq!(removed_err["code"], -32601, "{removed}");
+    }
 
-    // tasks/list triggers one-time migration and returns both Bot & BotGroup tasks
     let migrated: Vec<ProjectTask> = client.call_ok("tasks/list", json!({})).await;
     assert_eq!(migrated.len(), 2);
     assert!(!bot_dir.join("items.json").exists());
     assert!(bot_dir.join("items.json.migrated.bak").is_file());
-
-    let bot_task = migrated
-        .iter()
-        .find(|t| matches!(&t.scope, TaskScope::Bot { bot_id } if bot_id == "bot-mig"))
-        .unwrap();
-    assert_eq!(bot_task.title, "旧 Bot 事项");
-    assert_eq!(bot_task.status, ProjectTaskStatus::InProgress);
-    assert_eq!(bot_task.project_path, None);
-
-    let grp_task = migrated
-        .iter()
-        .find(|t| matches!(&t.scope, TaskScope::BotGroup { group_id } if group_id == "bg-ops"))
-        .unwrap();
-    assert_eq!(grp_task.title, "旧群事项");
-    assert_eq!(grp_task.status, ProjectTaskStatus::InReview);
     assert_eq!(
-        grp_task.group_origin,
-        Some(TaskGroupOrigin {
-            group_id: "bg-ops".into(),
-            thread_id: Some("gt-1".into()),
-        })
+        fs::read_to_string(&legacy_group_task_file).unwrap(),
+        legacy_group_raw
+    );
+    assert!(
+        migrated
+            .iter()
+            .all(|t| matches!(&t.scope, TaskScope::Bot { bot_id } if bot_id == "bot-mig"))
     );
 
-    // Create, update, reorder, link_session, and delete on BotGroup scope via RPC
-    let created: ProjectTask = client
-        .call_ok(
+    let first_task = migrated.iter().find(|t| t.title == "旧 Bot 事项").unwrap();
+    assert_eq!(first_task.status, ProjectTaskStatus::InProgress);
+    assert_eq!(first_task.project_path, None);
+
+    let second_task = migrated.iter().find(|t| t.title == "旧带来源事项").unwrap();
+    assert_eq!(second_task.status, ProjectTaskStatus::InReview);
+
+    let err = client
+        .call(
             "tasks/create",
             json!({
                 "scope": { "kind": "bot_group", "group_id": "bg-ops" },
-                "title": "新群协作任务",
-                "group_origin": { "group_id": "bg-ops" }
+                "title": "已下线群聊作用域"
             }),
         )
-        .await;
-    assert_eq!(created.number, 2);
-    let note = wait_tasks_changed(&mut client).await;
-    assert_eq!(
-        note.scope,
-        TaskScope::BotGroup {
-            group_id: "bg-ops".into()
-        }
-    );
-    assert_eq!(note.project_path, None);
-    assert_eq!(note.tasks.len(), 2);
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], -32602);
 
-    let reordered: Vec<ProjectTask> = client
-        .call_ok(
-            "tasks/reorder",
-            json!({
-                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
-                "status": "in_review",
-                "task_ids": [created.id, grp_task.id]
-            }),
-        )
-        .await;
-    let _ = wait_tasks_changed(&mut client).await;
-    assert_eq!(reordered[0].id, created.id);
-    assert_eq!(reordered[0].order, 0);
-
-    let deleted: ProjectTaskDeleteResult = client
-        .call_ok(
-            "tasks/delete",
-            json!({
-                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
-                "task_id": created.id
-            }),
-        )
-        .await;
-    let _ = wait_tasks_changed(&mut client).await;
-    assert_eq!(
-        deleted.scope,
-        TaskScope::BotGroup {
-            group_id: "bg-ops".into()
-        }
-    );
-    assert_eq!(deleted.project_path, None);
-
-    // No-op update, reorder, and unlink must not broadcast tasks/changed.
     let _: ProjectTask = client
         .call_ok(
             "tasks/update",
             json!({
-                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
-                "task_id": grp_task.id,
-                "title": grp_task.title
+                "scope": { "kind": "bot", "bot_id": "bot-mig" },
+                "task_id": second_task.id,
+                "title": second_task.title
             }),
         )
         .await;
@@ -1302,9 +1274,9 @@ async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
         .call_ok(
             "tasks/reorder",
             json!({
-                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
+                "scope": { "kind": "bot", "bot_id": "bot-mig" },
                 "status": "in_review",
-                "task_ids": [grp_task.id]
+                "task_ids": [second_task.id]
             }),
         )
         .await;
@@ -1312,8 +1284,8 @@ async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
         .call_ok(
             "tasks/unlink_session",
             json!({
-                "scope": { "kind": "bot_group", "group_id": "bg-ops" },
-                "task_id": grp_task.id,
+                "scope": { "kind": "bot", "bot_id": "bot-mig" },
+                "task_id": second_task.id,
                 "session_id": "sess-never-linked"
             }),
         )
@@ -1332,7 +1304,7 @@ async fn tasks_rpc_unified_scopes_migration_and_bots_items_removed() {
 }
 
 #[tokio::test]
-async fn tasks_rpc_bot_and_bot_group_scopes_crud_list_links_and_monotonic_numbers() {
+async fn tasks_rpc_bot_scope_crud_list_links_and_monotonic_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let proj = dir.path().join("proj");
@@ -1343,9 +1315,6 @@ async fn tasks_rpc_bot_and_bot_group_scopes_crud_list_links_and_monotonic_number
 
     let bot_scope = TaskScope::Bot {
         bot_id: "bot-alpha".into(),
-    };
-    let group_scope = TaskScope::BotGroup {
-        group_id: "grp-1".into(),
     };
 
     let _: ProjectTask = client
@@ -1370,46 +1339,21 @@ async fn tasks_rpc_bot_and_bot_group_scopes_crud_list_links_and_monotonic_number
         )
         .await;
     let _ = wait_tasks_changed(&mut client).await;
-    let g1: ProjectTask = client
-        .call_ok(
-            "tasks/create",
-            json!({
-                "scope": group_scope,
-                "title": "群任务一",
-                "group_origin": { "group_id": "grp-1" }
-            }),
-        )
-        .await;
-    let _ = wait_tasks_changed(&mut client).await;
 
     assert_eq!(b1.number, 1);
     assert_eq!(b2.number, 2);
     assert_eq!(b1.scope, bot_scope);
     assert_eq!(b1.project_path, None);
-    assert_eq!(g1.number, 1);
-    assert_eq!(g1.scope, group_scope);
-    assert_eq!(g1.project_path, None);
 
     let bot_only: Vec<ProjectTask> = client
         .call_ok("tasks/list", json!({ "scope": bot_scope }))
         .await;
     assert_eq!(bot_only, vec![b1.clone(), b2.clone()]);
-    let group_only: Vec<ProjectTask> = client
-        .call_ok("tasks/list", json!({ "scope": group_scope }))
-        .await;
-    assert_eq!(group_only, vec![g1.clone()]);
 
     let got_bot: ProjectTask = client
         .call_ok("tasks/get", json!({ "scope": bot_scope, "number": 2 }))
         .await;
     assert_eq!(got_bot, b2);
-    let got_group: ProjectTask = client
-        .call_ok(
-            "tasks/get",
-            json!({ "scope": group_scope, "task_id": g1.id }),
-        )
-        .await;
-    assert_eq!(got_group, g1);
 
     let updated_bot: ProjectTask = client
         .call_ok(
@@ -1419,15 +1363,6 @@ async fn tasks_rpc_bot_and_bot_group_scopes_crud_list_links_and_monotonic_number
         .await;
     let _ = wait_tasks_changed(&mut client).await;
     assert_eq!(updated_bot.status, ProjectTaskStatus::InReview);
-
-    let updated_group: ProjectTask = client
-        .call_ok(
-            "tasks/update",
-            json!({ "scope": group_scope, "task_id": g1.id, "status": "in_review" }),
-        )
-        .await;
-    let _ = wait_tasks_changed(&mut client).await;
-    assert_eq!(updated_group.status, ProjectTaskStatus::InReview);
 
     let reordered_bot: Vec<ProjectTask> = client
         .call_ok(
@@ -1475,55 +1410,31 @@ async fn tasks_rpc_bot_and_bot_group_scopes_crud_list_links_and_monotonic_number
     let _ = wait_tasks_changed(&mut client).await;
     assert_eq!(unlinked_bot.linked_sessions, vec![]);
 
-    let linked_group: ProjectTask = client
-        .call_ok(
-            "tasks/link_session",
-            json!({ "scope": group_scope, "task_id": g1.id, "session_id": "gs-1" }),
-        )
-        .await;
-    let _ = wait_tasks_changed(&mut client).await;
-    assert_eq!(
-        linked_group.linked_sessions,
-        vec![ProjectTaskLinkedSession {
-            session_id: ThreadId("gs-1".into()),
-            worktree_path: None,
-            branch: None,
-        }]
-    );
-    let unlinked_group: ProjectTask = client
-        .call_ok(
-            "tasks/unlink_session",
-            json!({ "scope": group_scope, "task_id": g1.id, "session_id": "gs-1" }),
-        )
-        .await;
-    let _ = wait_tasks_changed(&mut client).await;
-    assert_eq!(unlinked_group.linked_sessions, vec![]);
-
-    let deleted_group: ProjectTaskDeleteResult = client
+    let deleted_bot: ProjectTaskDeleteResult = client
         .call_ok(
             "tasks/delete",
-            json!({ "scope": group_scope, "task_id": g1.id }),
+            json!({ "scope": bot_scope, "task_id": b2.id }),
         )
         .await;
     let _ = wait_tasks_changed(&mut client).await;
     assert_eq!(
-        deleted_group,
+        deleted_bot,
         ProjectTaskDeleteResult {
-            scope: group_scope.clone(),
+            scope: bot_scope.clone(),
             project_path: None,
-            task_id: g1.id,
-            number: 1,
+            task_id: b2.id,
+            number: 2,
         }
     );
 
-    let g2: ProjectTask = client
+    let b3: ProjectTask = client
         .call_ok(
             "tasks/create",
-            json!({ "scope": group_scope, "title": "删除后编号递增" }),
+            json!({ "scope": bot_scope, "title": "删除后编号递增" }),
         )
         .await;
     let _ = wait_tasks_changed(&mut client).await;
-    assert_eq!(g2.number, 2);
+    assert_eq!(b3.number, 3);
 
     client.close().await;
 }

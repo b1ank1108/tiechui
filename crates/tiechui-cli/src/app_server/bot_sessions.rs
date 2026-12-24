@@ -329,54 +329,9 @@ impl BotSessionHub {
     }
 }
 
-#[cfg(feature = "workspace")]
-pub(super) fn is_seat_directory(home: &Path, cwd: &Path) -> Result<bool, String> {
-    if !tiechui_workspace::is_path_within(cwd, &home.join("bot-groups")) {
-        return Ok(false);
-    }
-    let groups = tiechui_workspace::list_bot_groups(home).map_err(|e| e.message)?;
-    Ok(groups.iter().any(|group| {
-        group
-            .members
-            .iter()
-            .chain(group.threads.iter().flat_map(|t| &t.members))
-            .filter_map(|m| m.derived.as_ref())
-            .any(|seat| tiechui_workspace::is_path_within(cwd, &seat.cwd))
-    }))
-}
-
 impl Drop for BotSessionHub {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-impl BotSessionHub {
-    fn allow_worktree_for_session(&self, is_bot: bool, thread_id: &ThreadId) -> bool {
-        if !is_bot {
-            return false;
-        }
-        #[cfg(feature = "workspace")]
-        {
-            let derived = self
-                .server
-                .upgrade()
-                .map(|server| {
-                    server
-                        .bot_groups
-                        .is_derived_seat_session(&self.home, thread_id)
-                })
-                .unwrap_or_else(|| {
-                    tiechui_workspace::is_derived_seat_session(&self.home, thread_id)
-                        .unwrap_or(false)
-                });
-            !derived
-        }
-        #[cfg(not(feature = "workspace"))]
-        {
-            let _ = thread_id;
-            true
-        }
     }
 }
 
@@ -387,11 +342,8 @@ impl BotSessionHost for BotSessionHub {
         session_id: &str,
         cwd: &Path,
     ) -> Result<Option<BotSessionBinding>, String> {
-        let bot_id = match resolve_bot(&self.home, cwd) {
-            Some(bot) => Some(bot.id),
-            #[cfg(feature = "workspace")]
-            None if is_seat_directory(&self.home, cwd)? => None,
-            None => return Ok(None),
+        let Some(bot) = resolve_bot(&self.home, cwd) else {
+            return Ok(None);
         };
         let endpoint = self.ensure_endpoint()?;
         let lease_id = self.next_lease.fetch_add(1, Ordering::Relaxed);
@@ -401,15 +353,12 @@ impl BotSessionHost for BotSessionHub {
             endpoint: endpoint.to_string(),
             token: token.clone(),
             session_id: session_id.to_owned(),
-            bot_id,
+            bot_id: bot.id.clone(),
         };
         let run_dir = self.home.join("run");
         let file_path = write_credential_atomic(&run_dir, "bot-session", session_id, &cred)?;
         let thread_id = ThreadId(session_id.to_owned());
-        let allow_worktree = self.allow_worktree_for_session(cred.bot_id.is_some(), &thread_id);
-        if let Some(bot_id) = &cred.bot_id {
-            self.register_session_context_for_bot(&thread_id, bot_id);
-        }
+        self.register_session_context_for_bot(&thread_id, &bot.id);
         lock(&self.active).insert(
             thread_id.clone(),
             ActiveCredential {
@@ -426,12 +375,7 @@ impl BotSessionHost for BotSessionHub {
             lease_id,
             file_path.clone(),
         ));
-        Ok(Some(BotSessionBinding {
-            file_path,
-            is_bot: cred.bot_id.is_some(),
-            allow_worktree,
-            lease,
-        }))
+        Ok(Some(BotSessionBinding { file_path, lease }))
     }
 
     async fn execute(
@@ -454,10 +398,6 @@ impl BotSessionHost for BotSessionHub {
             return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
         }
         server.touch();
-        #[cfg(feature = "workspace")]
-        if let BotSessionAction::Group(action) = action {
-            return super::bot_groups::group_action(&server, caller_session_id, action).await;
-        }
         let caller_bot = resolve_bot(&server.home, &cwd).ok_or_else(|| {
             format!("session {caller_session_id} does not belong to a registered Bot")
         })?;
@@ -683,10 +623,6 @@ fn snapshot_one_live(thread_id: &ThreadId, live: &Live) -> LiveSessionSnap {
 pub(super) fn active_turn_id(live: &Live) -> Option<TurnId> {
     let events = lock(&live.projection).snapshot();
     active_turn_id_in_events(&events)
-}
-
-pub(super) fn fold_snapshot_turns(events: &[Event]) -> Vec<Turn> {
-    fold_snapshot_events(events).turns
 }
 
 pub(super) fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
@@ -993,17 +929,6 @@ pub(super) fn first_user_in_turns(turns: &[Turn]) -> Option<String> {
         })
 }
 
-#[cfg(feature = "workspace")]
-fn is_silent_bot_reply(text: &str) -> bool {
-    tiechui_workspace::is_silent_bot_reply(text)
-}
-
-#[cfg(not(feature = "workspace"))]
-fn is_silent_bot_reply(text: &str) -> bool {
-    let trimmed = text.trim();
-    trimmed == "NO_REPLY" || trimmed == "[[SILENT]]"
-}
-
 fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
     let mut latest_user = None;
     let mut latest_assistant = None;
@@ -1015,7 +940,6 @@ fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
         }
         if latest_assistant.is_none()
             && let Item::Known(KnownItem::AssistantMessage { text, .. }) = item
-            && !is_silent_bot_reply(text)
         {
             latest_assistant = compact_preview(text);
         }
@@ -1034,9 +958,9 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
             continue;
         };
         if latest_user.is_none() && message.role == Role::User {
-            latest_user = message_text_preview(&message.content, false);
+            latest_user = message_text_preview(&message.content);
         } else if latest_assistant.is_none() && message.role == Role::Assistant {
-            latest_assistant = message_text_preview(&message.content, true);
+            latest_assistant = message_text_preview(&message.content);
         }
         if latest_user.is_some() && latest_assistant.is_some() {
             break;
@@ -1045,7 +969,7 @@ fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) 
     (latest_user, latest_assistant)
 }
 
-fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> {
+fn message_text_preview(parts: &[Content]) -> Option<String> {
     let joined = parts
         .iter()
         .filter_map(|part| match part {
@@ -1054,9 +978,6 @@ fn message_text_preview(parts: &[Content], skip_silent: bool) -> Option<String> 
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if skip_silent && is_silent_bot_reply(&joined) {
-        return None;
-    }
     compact_preview(&joined)
 }
 

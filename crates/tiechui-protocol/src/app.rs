@@ -9,7 +9,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::bot_groups::*;
 use crate::{
     ApprovalDecision, ApprovalId, Event, InputContent, ItemId, ModelInfo, Op, RuntimeCapabilities,
     RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
@@ -28,8 +27,6 @@ pub const VISUAL_MAX_BYTES: u64 = 512 * 1024;
 pub const VISUAL_MAX_PER_REPLY: usize = 8;
 /// JSON-RPC error code returned when bots are disabled on the execution host.
 pub const BOTS_DISABLED_CODE: i64 = -32048;
-pub const BOT_GROUP_MENTION_INVALID_CODE: i64 = -32051;
-pub const BOT_GROUP_AUDIENCE_CHANGED_CODE: i64 = -32052;
 
 fn default_min_compatible_version() -> u32 {
     1

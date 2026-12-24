@@ -23,7 +23,6 @@ pub(super) enum InvariantId {
     ExactlyOneReply,
     SessionFileIntegrity,
     UnexpectedErrorReply,
-    GroupTurnOpensSession,
     OpenSessionStaysRegistered,
     ClosedSessionEnds,
     NoStaleSessionClosed,
@@ -64,52 +63,17 @@ pub(super) enum RequestKind {
     Snapshot {
         thread_id: ThreadId,
     },
-    GroupSend {
-        seat_id: String,
-        thread_id: Option<ThreadId>,
-    },
-    GroupOpenSeat {
-        source_seat_id: Option<String>,
-        source_thread_id: Option<ThreadId>,
-        requested_count: usize,
-    },
-    GroupReleaseSeat {
-        seat_id: String,
-        thread_id: Option<ThreadId>,
-    },
-    GroupKeepSeat {
-        seat_id: String,
-    },
-    GroupSetModel {
-        seat_id: String,
-    },
 }
 
 impl RequestKind {
     fn target_thread(&self) -> Option<&ThreadId> {
         match self {
-            Self::OpenPath { thread_id, .. }
-            | Self::GroupSend { thread_id, .. }
-            | Self::GroupReleaseSeat { thread_id, .. } => thread_id.as_ref(),
+            Self::OpenPath { thread_id, .. } => thread_id.as_ref(),
             Self::Close { thread_id, .. }
             | Self::Submit { thread_id, .. }
             | Self::Reload { thread_id }
             | Self::Snapshot { thread_id } => Some(thread_id),
-            Self::GroupOpenSeat {
-                source_thread_id, ..
-            } => source_thread_id.as_ref(),
-            Self::OpenNew | Self::GroupKeepSeat { .. } | Self::GroupSetModel { .. } => None,
-        }
-    }
-
-    fn target_seat(&self) -> Option<&str> {
-        match self {
-            Self::GroupSend { seat_id, .. }
-            | Self::GroupReleaseSeat { seat_id, .. }
-            | Self::GroupKeepSeat { seat_id }
-            | Self::GroupSetModel { seat_id } => Some(seat_id.as_str()),
-            Self::GroupOpenSeat { source_seat_id, .. } => source_seat_id.as_deref(),
-            _ => None,
+            Self::OpenNew => None,
         }
     }
 
@@ -134,8 +98,6 @@ impl RequestKind {
                     op: SubmitOpKind::SwitchRuntime { .. },
                     ..
                 }
-                | Self::GroupOpenSeat { .. }
-                | Self::GroupSend { .. }
         )
     }
 }
@@ -148,9 +110,6 @@ pub(super) struct RequestPreconditions {
     pub(super) session_was_busy: bool,
     pub(super) open_failure_injected: bool,
     pub(super) invalid_model_override: bool,
-    pub(super) seat_released_or_non_derived: bool,
-    pub(super) room_at_capacity: bool,
-    pub(super) group_source_busy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -221,13 +180,9 @@ pub(super) struct ModelObserver {
     closed_sessions: HashSet<ThreadId>,
     close_keep_running: HashMap<ThreadId, bool>,
     observed_thread_proj: HashMap<ThreadId, (u64, SessionProjection)>,
-    group_held_threads: HashSet<ThreadId>,
     in_flight_closes: HashMap<ThreadId, usize>,
     in_flight_client_closes: HashMap<(u64, ThreadId), usize>,
     in_flight_replaces: HashMap<ThreadId, usize>,
-    released_threads: HashSet<ThreadId>,
-    released_seats: HashSet<String>,
-    group_active_threads: HashSet<ThreadId>,
     injected_failure_threads: HashSet<ThreadId>,
     client_streams: HashMap<(u64, ThreadId), ClientStreamState>,
     checkpoints: HashMap<(usize, String, u64), SessionProjection>,
@@ -242,8 +197,6 @@ pub(super) struct SentRequest<'a> {
     pub(super) req_id: i64,
     pub(super) method: &'a str,
     pub(super) kind: RequestKind,
-    pub(super) group_active_seats: usize,
-    pub(super) seat_is_derived: bool,
     pub(super) open_failure_armed: bool,
 }
 
@@ -279,13 +232,9 @@ impl ModelObserver {
             closed_sessions: HashSet::new(),
             close_keep_running: HashMap::new(),
             observed_thread_proj: HashMap::new(),
-            group_held_threads: HashSet::new(),
             in_flight_closes: HashMap::new(),
             in_flight_client_closes: HashMap::new(),
             in_flight_replaces: HashMap::new(),
-            released_threads: HashSet::new(),
-            released_seats: HashSet::new(),
-            group_active_threads: HashSet::new(),
             injected_failure_threads: HashSet::new(),
             client_streams: HashMap::new(),
             checkpoints: HashMap::new(),
@@ -334,17 +283,11 @@ impl ModelObserver {
         pre: &mut RequestPreconditions,
     ) {
         self.populate_live_thread_preconditions(tid, kind, server, pre);
-        if self.group_active_threads.contains(tid) {
-            pre.session_was_busy = true;
-            pre.group_source_busy = true;
-        }
         if self.in_flight_replaces.get(tid).copied().unwrap_or(0) > 0 {
             pre.session_reloaded_or_switched = true;
             pre.session_unopened_or_closed = true;
         }
-        if self.in_flight_closes.get(tid).copied().unwrap_or(0) > 0
-            || self.released_threads.contains(tid)
-        {
+        if self.in_flight_closes.get(tid).copied().unwrap_or(0) > 0 {
             pre.session_unopened_or_closed = true;
         }
     }
@@ -387,54 +330,7 @@ impl ModelObserver {
         }
     }
 
-    fn record_group_open_seat_sent(
-        &mut self,
-        source_thread_id: Option<&ThreadId>,
-        group_active_seats: usize,
-        requested_count: usize,
-        pre: &mut RequestPreconditions,
-    ) {
-        pre.room_at_capacity = exceeds_room_capacity(group_active_seats, requested_count);
-        if let Some(tid) = source_thread_id
-            && !self.released_threads.contains(tid)
-        {
-            self.group_held_threads.insert(tid.clone());
-        }
-    }
-
-    fn record_group_release_seat_sent(
-        &mut self,
-        seat_id: &str,
-        thread_id: Option<&ThreadId>,
-        seat_is_derived: bool,
-        pre: &mut RequestPreconditions,
-    ) {
-        if !seat_is_derived {
-            pre.seat_released_or_non_derived = true;
-        } else if let Some(tid) = thread_id {
-            self.mark_seat_released(seat_id, Some(tid));
-        }
-    }
-
-    fn record_group_send_sent(&mut self, thread_id: Option<&ThreadId>) {
-        if let Some(tid) = thread_id {
-            self.group_active_threads.insert(tid.clone());
-            if !self.released_threads.contains(tid) {
-                self.group_held_threads.insert(tid.clone());
-            }
-            self.mark_thread_busy(tid);
-        }
-    }
-
-    fn apply_sent_request_kind(
-        &mut self,
-        client_id: u64,
-        req_id: i64,
-        kind: &RequestKind,
-        group_active_seats: usize,
-        seat_is_derived: bool,
-        pre: &mut RequestPreconditions,
-    ) {
+    fn apply_sent_request_kind(&mut self, client_id: u64, req_id: i64, kind: &RequestKind) {
         match kind {
             RequestKind::OpenPath { path, .. } => {
                 self.known_paths.insert(normalize_path(path));
@@ -446,33 +342,7 @@ impl ModelObserver {
             RequestKind::Submit { thread_id, op } => {
                 self.record_submit_request_sent(thread_id, *op);
             }
-            RequestKind::GroupSend { thread_id, .. } => {
-                self.record_group_send_sent(thread_id.as_ref());
-            }
-            RequestKind::GroupOpenSeat {
-                source_thread_id,
-                requested_count,
-                ..
-            } => self.record_group_open_seat_sent(
-                source_thread_id.as_ref(),
-                group_active_seats,
-                *requested_count,
-                pre,
-            ),
-            RequestKind::GroupReleaseSeat { seat_id, thread_id } => {
-                self.record_group_release_seat_sent(
-                    seat_id,
-                    thread_id.as_ref(),
-                    seat_is_derived,
-                    pre,
-                );
-            }
-            RequestKind::GroupKeepSeat { .. } => {
-                pre.seat_released_or_non_derived |= !seat_is_derived;
-            }
-            RequestKind::OpenNew
-            | RequestKind::Snapshot { .. }
-            | RequestKind::GroupSetModel { .. } => {}
+            RequestKind::OpenNew | RequestKind::Snapshot { .. } => {}
         }
     }
 
@@ -483,8 +353,6 @@ impl ModelObserver {
             req_id,
             method,
             kind,
-            group_active_seats,
-            seat_is_derived,
             open_failure_armed,
         } = sent;
         let mut pre = RequestPreconditions {
@@ -502,19 +370,7 @@ impl ModelObserver {
         if let Some(tid) = kind.target_thread() {
             self.populate_thread_preconditions(tid, &kind, server, &mut pre);
         }
-        if let Some(seat_id) = kind.target_seat()
-            && self.released_seats.contains(seat_id)
-        {
-            pre.seat_released_or_non_derived = true;
-        }
-        self.apply_sent_request_kind(
-            client_id,
-            req_id,
-            &kind,
-            group_active_seats,
-            seat_is_derived,
-            &mut pre,
-        );
+        self.apply_sent_request_kind(client_id, req_id, &kind);
         self.requests.insert(
             (client_id, req_id),
             TrackedRequest {
@@ -578,76 +434,6 @@ impl ModelObserver {
         }
     }
 
-    pub(super) fn mark_seat_released(&mut self, seat_id: &str, thread_id: Option<&ThreadId>) {
-        self.released_seats.insert(seat_id.to_owned());
-        if let Some(tid) = thread_id {
-            self.released_threads.insert(tid.clone());
-            self.held_sessions.retain(|(_, t)| t != tid);
-            self.group_active_threads.remove(tid);
-            self.group_held_threads.remove(tid);
-            for req in self.requests.values_mut() {
-                if req.replies == 0 && req.kind.target_thread() == Some(tid) {
-                    req.pre.session_unopened_or_closed = true;
-                }
-            }
-        }
-        for req in self.requests.values_mut() {
-            if req.replies == 0 && req.kind.target_seat() == Some(seat_id) {
-                req.pre.seat_released_or_non_derived = true;
-            }
-        }
-    }
-
-    pub(super) fn set_group_thread_active(&mut self, thread_id: &ThreadId, active: bool) {
-        if active {
-            self.group_active_threads.insert(thread_id.clone());
-            if !self.released_threads.contains(thread_id) {
-                self.group_held_threads.insert(thread_id.clone());
-            }
-            self.mark_thread_busy(thread_id);
-        } else {
-            self.group_active_threads.remove(thread_id);
-        }
-    }
-
-    pub(super) fn mark_group_seat_opened(&mut self, thread_id: &ThreadId) {
-        if !self.released_threads.contains(thread_id) {
-            self.group_held_threads.insert(thread_id.clone());
-        }
-    }
-
-    pub(super) fn record_group_turn_error(
-        &mut self,
-        step: usize,
-        thread_id: &ThreadId,
-        error: &str,
-    ) {
-        if error.contains(INJECTED_OPEN_FAILURE_MARKER) {
-            self.injected_failure_threads.insert(thread_id.clone());
-        }
-        if error.contains("cannot acquire writer lock") || error.contains("session ended") {
-            self.record(
-                InvariantId::GroupTurnOpensSession,
-                step,
-                "group turn could not use its own session",
-                format!("thread={} error={error:?}", thread_id.0),
-            );
-        }
-    }
-
-    pub(super) fn mark_group_replacing_thread(&mut self, thread_id: &ThreadId, active: bool) {
-        let entry = self
-            .in_flight_replaces
-            .entry(thread_id.clone())
-            .or_insert(0);
-        if active {
-            *entry += 1;
-            self.mark_thread_reloading(thread_id);
-        } else {
-            *entry = entry.saturating_sub(1);
-        }
-    }
-
     fn mark_thread_closing(&mut self, closing_client_id: u64, thread_id: &ThreadId) {
         for req in self.requests.values_mut() {
             if req.replies == 0 && req.kind.target_thread() == Some(thread_id) {
@@ -679,9 +465,6 @@ impl ModelObserver {
         for req in self.requests.values_mut() {
             if req.replies == 0 && req.kind.target_thread() == Some(thread_id) {
                 req.pre.session_was_busy = true;
-                if matches!(req.kind, RequestKind::GroupOpenSeat { .. }) {
-                    req.pre.group_source_busy = true;
-                }
             }
         }
     }
@@ -831,7 +614,7 @@ impl ModelObserver {
         if let Some(ok) = is_legitimate_session_change_error(req, msg) {
             return ok;
         }
-        is_legitimate_group_error(req, code, msg)
+        false
     }
 
     fn record_open_reply_holder(
@@ -861,8 +644,7 @@ impl ModelObserver {
             .or_insert(req_id);
         self.closed_sessions.remove(thread_id);
         self.close_keep_running.remove(thread_id);
-        if !self.released_threads.contains(thread_id)
-            && !self.disconnected_clients.contains(&client_id)
+        if !self.disconnected_clients.contains(&client_id)
             && lock(&server.clients).contains_key(&client_id)
         {
             self.held_sessions.insert((client_id, thread_id.clone()));
@@ -962,12 +744,7 @@ impl ModelObserver {
                     | RequestKind::Close { .. }
                     | RequestKind::Submit { .. }
                     | RequestKind::Reload { .. }
-                    | RequestKind::Snapshot { .. }
-                    | RequestKind::GroupSend { .. }
-                    | RequestKind::GroupOpenSeat { .. }
-                    | RequestKind::GroupReleaseSeat { .. }
-                    | RequestKind::GroupKeepSeat { .. }
-                    | RequestKind::GroupSetModel { .. } => None,
+                    | RequestKind::Snapshot { .. } => None,
                 });
                 self.verify_delta_snapshot(
                     &info,
@@ -1321,7 +1098,6 @@ impl ModelObserver {
             .held_sessions
             .contains(&(client_id, closed.thread_id.clone()))
             && closed.error.is_none()
-            && !self.released_threads.contains(&closed.thread_id)
             && !self.injected_failure_threads.contains(&closed.thread_id)
         {
             self.record(
@@ -1339,7 +1115,6 @@ impl ModelObserver {
                 .remove(&(client_id, closed.thread_id.clone()));
             self.held_sessions
                 .remove(&(client_id, closed.thread_id.clone()));
-            self.group_held_threads.remove(&closed.thread_id);
             self.observed_thread_proj.remove(&closed.thread_id);
         }
     }
@@ -1430,25 +1205,11 @@ impl ModelObserver {
         }
     }
 
-    pub(super) fn check_final(
-        &mut self,
-        step: usize,
-        server: &Server,
-        home: &Path,
-        in_flight_remaining: usize,
-        group_seat_dirs: &[PathBuf],
-        expected_group_files: &HashSet<PathBuf>,
-    ) {
+    pub(super) fn check_final(&mut self, step: usize, server: &Server, in_flight_remaining: usize) {
         self.check_step(step, server);
         self.check_closed_sessions_ended(step, server);
         self.check_session_files(step);
-        self.check_quiescent_reservations(
-            step,
-            server,
-            home,
-            group_seat_dirs,
-            expected_group_files,
-        );
+        self.check_quiescent_reservations(step, server);
         if in_flight_remaining > 0 {
             self.record(
                 InvariantId::ExactlyOneReply,
@@ -1603,11 +1364,9 @@ impl ModelObserver {
             .held_sessions
             .iter()
             .any(|(cid, held)| held == tid && !self.disconnected_clients.contains(cid));
-        let group_held =
-            self.group_held_threads.contains(tid) && !self.released_threads.contains(tid);
         let protected_by_keep_running = self.close_keep_running.get(tid).copied().unwrap_or(false)
             && self.has_observed_active_work(tid);
-        has_connected_holder || group_held || protected_by_keep_running
+        has_connected_holder || protected_by_keep_running
     }
 
     fn check_closed_sessions_ended(&mut self, step: usize, server: &Server) {
@@ -1652,7 +1411,6 @@ impl ModelObserver {
     ) -> bool {
         replacing.contains(tid)
             || self.in_flight_replaces.get(tid).copied().unwrap_or(0) > 0
-            || self.released_threads.contains(tid)
             || self.injected_failure_threads.contains(tid)
     }
 
@@ -1738,14 +1496,7 @@ impl ModelObserver {
         }
     }
 
-    fn check_quiescent_reservations(
-        &mut self,
-        step: usize,
-        server: &Server,
-        home: &Path,
-        group_seat_dirs: &[PathBuf],
-        expected_group_files: &HashSet<PathBuf>,
-    ) {
+    fn check_quiescent_reservations(&mut self, step: usize, server: &Server) {
         let opening_keys: Vec<String> = lock(&server.opening)
             .keys()
             .map(|p| p.display().to_string())
@@ -1757,50 +1508,6 @@ impl ModelObserver {
                 "server.opening retained leaked open reservations at quiescence",
                 opening_keys.join(", "),
             );
-        }
-
-        #[cfg(feature = "workspace")]
-        {
-            let all_group_ids = server.bot_groups.group_session_ids(home);
-            let persisted_ids = tiechui_workspace::BotGroupRegistry::new(home.to_path_buf())
-                .all_group_session_ids()
-                .unwrap_or_default();
-            let mut leaked_ids: Vec<String> = all_group_ids
-                .difference(&persisted_ids)
-                .map(|id| id.0.clone())
-                .collect();
-            leaked_ids.sort();
-            if !leaked_ids.is_empty() {
-                self.record(
-                    InvariantId::LeasesAndReservationsZero,
-                    step,
-                    "bot_groups retained leaked seat reservations at quiescence",
-                    leaked_ids.join(", "),
-                );
-            }
-        }
-
-        if !group_seat_dirs.is_empty() {
-            let mut leaked_files = Vec::new();
-            for dir in group_seat_dirs {
-                if dir.is_dir() {
-                    collect_jsonl_files(dir, &mut |file| {
-                        let norm = normalize_path(file);
-                        if !expected_group_files.contains(&norm) {
-                            leaked_files.push(norm.display().to_string());
-                        }
-                    });
-                }
-            }
-            leaked_files.sort();
-            if !leaked_files.is_empty() {
-                self.record(
-                    InvariantId::LeasesAndReservationsZero,
-                    step,
-                    "uncommitted or orphan group seat session files left on disk at quiescence",
-                    leaked_files.join(", "),
-                );
-            }
         }
     }
 
@@ -2105,51 +1812,6 @@ fn is_legitimate_session_change_error(req: &TrackedRequest, msg: &str) -> Option
     None
 }
 
-fn is_legitimate_group_open_seat_error(req: &TrackedRequest, msg: &str) -> bool {
-    if msg == "源席位正在运行，无法分叉" {
-        return req.pre.group_source_busy || req.pre.session_was_busy;
-    }
-    if msg == "源席位不在本房间" || msg == "找不到源席位" {
-        return req.pre.seat_released_or_non_derived;
-    }
-    if msg.contains("最多") && msg.contains("个席位") {
-        return req.pre.room_at_capacity;
-    }
-    false
-}
-
-fn is_legitimate_seat_mutation_error(req: &TrackedRequest, msg: &str, expected: &str) -> bool {
-    msg == expected && req.pre.seat_released_or_non_derived
-}
-
-fn is_legitimate_group_send_error(req: &TrackedRequest, code: i64) -> bool {
-    req.pre.seat_released_or_non_derived && matches!(code, -32602 | -32014 | -32015 | -32051)
-}
-
-fn is_legitimate_group_set_model_error(req: &TrackedRequest, code: i64) -> bool {
-    req.pre.seat_released_or_non_derived && code == -32602
-}
-
-fn is_legitimate_group_error(req: &TrackedRequest, code: i64, msg: &str) -> bool {
-    match &req.kind {
-        RequestKind::GroupOpenSeat { .. } => is_legitimate_group_open_seat_error(req, msg),
-        RequestKind::GroupReleaseSeat { .. } => {
-            is_legitimate_seat_mutation_error(req, msg, "只能释放本房间的派生席")
-        }
-        RequestKind::GroupKeepSeat { .. } => {
-            is_legitimate_seat_mutation_error(req, msg, "只能留下本房间的派生席")
-        }
-        RequestKind::GroupSend { .. } => is_legitimate_group_send_error(req, code),
-        RequestKind::GroupSetModel { .. } => is_legitimate_group_set_model_error(req, code),
-        RequestKind::OpenNew
-        | RequestKind::OpenPath { .. }
-        | RequestKind::Close { .. }
-        | RequestKind::Submit { .. }
-        | RequestKind::Reload { .. }
-        | RequestKind::Snapshot { .. } => false,
-    }
-}
-
 fn verify_live_client_stream(
     client_id: u64,
     tid: &ThreadId,
@@ -2191,20 +1853,6 @@ fn resume_instance_key(token: &str) -> String {
     }
 }
 
-fn collect_jsonl_files(dir: &Path, visit: &mut impl FnMut(&Path)) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_jsonl_files(&path, visit);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            visit(&path);
-        }
-    }
-}
-
 fn classify_unexpected_error(req: &TrackedRequest, msg: &str) -> String {
     if msg.contains("cannot acquire writer lock") {
         if req.pre.session_reloaded_or_switched {
@@ -2218,18 +1866,6 @@ fn classify_unexpected_error(req: &TrackedRequest, msg: &str) -> String {
         tail.to_owned()
     } else {
         msg.to_owned()
-    }
-}
-
-fn exceeds_room_capacity(group_active_seats: usize, requested_count: usize) -> bool {
-    #[cfg(feature = "workspace")]
-    {
-        group_active_seats + requested_count > tiechui_protocol::app::BOT_GROUP_MAX_SEATS
-    }
-    #[cfg(not(feature = "workspace"))]
-    {
-        let _ = (group_active_seats, requested_count);
-        false
     }
 }
 

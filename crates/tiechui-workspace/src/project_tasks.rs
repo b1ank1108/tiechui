@@ -15,11 +15,10 @@ use tiechui_protocol::project_tasks::{
     ProjectTaskLinkedSession, ProjectTaskListParams, ProjectTaskPriority, ProjectTaskReorderParams,
     ProjectTaskResolvePathsParams, ProjectTaskResolvePathsResult, ProjectTaskSource,
     ProjectTaskStatus, ProjectTaskStep, ProjectTaskStepInput, ProjectTaskUnlinkSessionParams,
-    ProjectTaskUpdateParams, TaskGroupOrigin, TaskScope, validate_project_task_creator,
+    ProjectTaskUpdateParams, TaskScope, validate_project_task_creator,
     validate_project_task_description, validate_project_task_labels,
     validate_project_task_linked_session, validate_project_task_linked_sessions,
-    validate_project_task_step_inputs, validate_project_task_title, validate_task_group_origin,
-    validate_task_scope,
+    validate_project_task_step_inputs, validate_project_task_title, validate_task_scope,
 };
 
 use crate::bots::write_atomic_file;
@@ -166,8 +165,6 @@ struct RawProjectTask {
     #[serde(default)]
     linked_sessions: Vec<ProjectTaskLinkedSession>,
     #[serde(default)]
-    group_origin: Option<TaskGroupOrigin>,
-    #[serde(default)]
     created_by: ProjectTaskCreator,
     #[serde(default)]
     source: ProjectTaskSource,
@@ -178,15 +175,41 @@ struct RawProjectTask {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RawDiskScope {
+    Project {
+        project_path: String,
+    },
+    Bot {
+        bot_id: String,
+    },
+    #[serde(rename = "bot_group")]
+    RetiredGroup {
+        group_id: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
 struct RawProjectTasksDiskFile {
     format_version: u32,
     #[serde(default)]
-    scope: Option<TaskScope>,
+    scope: Option<RawDiskScope>,
     #[serde(default)]
     project_path: Option<String>,
     next_number: u64,
     #[serde(default)]
-    tasks: Vec<RawProjectTask>,
+    tasks: Vec<serde_json::Value>,
+}
+
+enum DecodedDiskFile {
+    Active(ProjectTasksDiskFile),
+    RetiredGroup { next_number: u64 },
+}
+
+enum DiskFileRead {
+    Missing,
+    RetiredGroup,
+    Active(ProjectTasksDiskFile),
 }
 
 fn validate_disk_scope(scope: &TaskScope) -> Result<TaskScope, String> {
@@ -199,30 +222,60 @@ fn validate_disk_scope(scope: &TaskScope) -> Result<TaskScope, String> {
     Ok(cleaned)
 }
 
-fn decode_disk_file(bytes: &[u8]) -> Result<ProjectTasksDiskFile, String> {
+fn decode_raw_disk_scope(
+    scope: Option<RawDiskScope>,
+    project_path: Option<String>,
+) -> Result<Option<TaskScope>, String> {
+    match (scope, project_path) {
+        (Some(RawDiskScope::RetiredGroup { group_id }), _) => {
+            if group_id.trim().is_empty() {
+                return Err("任务文件缺少有效的 group_id".into());
+            }
+            Ok(None)
+        }
+        (Some(RawDiskScope::Project { project_path }), _) | (None, Some(project_path)) => {
+            validate_disk_scope(&TaskScope::Project { project_path }).map(Some)
+        }
+        (Some(RawDiskScope::Bot { bot_id }), _) => {
+            validate_disk_scope(&TaskScope::Bot { bot_id }).map(Some)
+        }
+        (None, None) => Err("任务文件缺少有效的 scope 或 project_path".into()),
+    }
+}
+
+fn decode_raw_disk_task(
+    entry: serde_json::Value,
+    default_scope: &TaskScope,
+) -> Result<ProjectTask, String> {
+    let raw_task: RawProjectTask =
+        serde_json::from_value(entry).map_err(|err| format!("解析任务条目失败：{err}"))?;
+    decode_disk_task(raw_task, default_scope)
+}
+
+fn decode_disk_file(bytes: &[u8]) -> Result<DecodedDiskFile, String> {
     let raw: RawProjectTasksDiskFile =
         serde_json::from_slice(bytes).map_err(|err| format!("解析任务文件失败：{err}"))?;
     if raw.format_version != TASKS_FORMAT_VERSION {
         return Err(format!("不支持的任务文件版本：{}", raw.format_version));
     }
-    let scope = match (raw.scope, raw.project_path) {
-        (Some(scope), _) => validate_disk_scope(&scope)?,
-        (None, Some(project_path)) => validate_disk_scope(&TaskScope::Project { project_path })?,
-        (None, None) => return Err("任务文件缺少有效的 scope 或 project_path".into()),
+    let Some(scope) = decode_raw_disk_scope(raw.scope, raw.project_path)? else {
+        return Ok(DecodedDiskFile::RetiredGroup {
+            next_number: raw.next_number,
+        });
     };
     let project_path = scope.project_path().map(str::to_owned);
     let tasks = raw
         .tasks
         .into_iter()
-        .map(|raw_task| decode_disk_task(raw_task, &scope))
+        .map(|entry| decode_raw_disk_task(entry, &scope))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ProjectTasksDiskFile {
+    Ok(DecodedDiskFile::Active(ProjectTasksDiskFile {
         format_version: raw.format_version,
         scope,
         project_path,
         next_number: raw.next_number,
         tasks,
-    })
+    }))
 }
 
 fn decode_disk_task(
@@ -250,7 +303,6 @@ fn decode_disk_task(
         labels: raw_task.labels,
         steps: raw_task.steps,
         linked_sessions: raw_task.linked_sessions,
-        group_origin: raw_task.group_origin,
         created_by: raw_task.created_by,
         source: raw_task.source,
         external_ref: raw_task.external_ref,
@@ -388,9 +440,9 @@ impl ProjectTaskStore {
                         }
                         Ok(normalized_scope)
                     }
-                    TaskScope::Bot { .. } | TaskScope::BotGroup { .. } => Err(
-                        ProjectTaskError::invalid("非项目归属 scope 不能同时传入 project_path"),
-                    ),
+                    TaskScope::Bot { .. } => Err(ProjectTaskError::invalid(
+                        "非项目归属 scope 不能同时传入 project_path",
+                    )),
                 }
             }
             (None, None) => Err(ProjectTaskError::invalid("必须提供 scope 或 project_path")),
@@ -429,11 +481,10 @@ impl ProjectTaskStore {
             self.migration_done.store(true, Ordering::Release);
             return Ok(0);
         }
-        let valid_group_ids = load_valid_group_ids(&self.home);
         let mut total_migrated = 0_usize;
         let mut errors = Vec::new();
         for bot_dir in candidates {
-            match self.migrate_single_bot_dir(&bot_dir, &valid_group_ids) {
+            match self.migrate_single_bot_dir(&bot_dir) {
                 Ok(count) => total_migrated += count,
                 Err(err) => {
                     errors.push(format!("{}: {}", bot_dir.display(), err.message));
@@ -450,11 +501,7 @@ impl ProjectTaskStore {
         Ok(total_migrated)
     }
 
-    fn migrate_single_bot_dir(
-        &self,
-        bot_dir: &Path,
-        valid_group_ids: &HashSet<String>,
-    ) -> ProjectTaskResult<usize> {
+    fn migrate_single_bot_dir(&self, bot_dir: &Path) -> ProjectTaskResult<usize> {
         let lock_path = bot_dir.join(LEGACY_ITEMS_LOCK_FILENAME);
         with_task_file_lock(&lock_path, || {
             let items_path = bot_dir.join(LEGACY_ITEMS_FILENAME);
@@ -469,8 +516,7 @@ impl ProjectTaskStore {
             let legacy = serde_json::from_slice::<LegacyBotItemsFile>(&bytes).map_err(|err| {
                 ProjectTaskError::internal(format!("解析 {} 失败：{err}", items_path.display()))
             })?;
-            let migrated_count =
-                self.migrate_legacy_batches(&bot_id, &legacy.items, valid_group_ids)?;
+            let migrated_count = self.migrate_legacy_batches(&bot_id, &legacy.items)?;
             let backup_path = next_migrated_backup_path(bot_dir);
             #[expect(
                 clippy::disallowed_methods,
@@ -485,27 +531,20 @@ impl ProjectTaskStore {
         &self,
         bot_id: &str,
         items: &[LegacyBotItem],
-        valid_group_ids: &HashSet<String>,
     ) -> ProjectTaskResult<usize> {
         if items.is_empty() {
             return Ok(0);
         }
-        let mut batches: Vec<(TaskScope, Vec<MigratedTaskSeed>)> = Vec::new();
+        let scope = TaskScope::Bot {
+            bot_id: bot_id.to_owned(),
+        };
         let mut id_counts: HashMap<String, usize> = HashMap::new();
-        for (index, item) in items.iter().enumerate() {
-            let seed =
-                convert_legacy_bot_item(bot_id, item, index, &mut id_counts, valid_group_ids);
-            if let Some((_, list)) = batches.iter_mut().find(|(s, _)| s == &seed.scope) {
-                list.push(seed);
-            } else {
-                batches.push((seed.scope.clone(), vec![seed]));
-            }
-        }
-        let mut inserted = 0_usize;
-        for (target_scope, seeds) in batches {
-            inserted += self.append_migrated_tasks(&target_scope, seeds)?;
-        }
-        Ok(inserted)
+        let seeds: Vec<MigratedTaskSeed> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| convert_legacy_bot_item(bot_id, item, index, &mut id_counts))
+            .collect();
+        self.append_migrated_tasks(&scope, seeds)
     }
 
     fn append_migrated_tasks(
@@ -546,7 +585,6 @@ impl ProjectTaskStore {
                     labels: Vec::new(),
                     steps: Vec::new(),
                     linked_sessions: seed.linked_sessions,
-                    group_origin: seed.group_origin,
                     created_by: seed.created_by,
                     source: ProjectTaskSource::Local,
                     external_ref: None,
@@ -686,7 +724,6 @@ impl ProjectTaskStore {
                 labels: validated.labels,
                 steps,
                 linked_sessions: validated.linked_sessions,
-                group_origin: validated.group_origin,
                 created_by: validated.created_by,
                 source: ProjectTaskSource::Local,
                 external_ref: None,
@@ -885,12 +922,12 @@ impl ProjectTaskStore {
         let mut loaded_scopes = 0_usize;
         for (key, path) in scope_files {
             let lock_path = lock_path_for_key(&root, &key);
-            match with_task_file_lock(&lock_path, || read_tasks_file(&path)) {
-                Ok(Some(disk)) => {
+            match with_task_file_lock(&lock_path, || read_tasks_file_outcome(&path)) {
+                Ok(DiskFileRead::Active(disk)) => {
                     loaded_scopes += 1;
                     all.extend(disk.tasks);
                 }
-                Ok(None) => {}
+                Ok(DiskFileRead::Missing | DiskFileRead::RetiredGroup) => {}
                 Err(err) => {
                     eprintln!(
                         "chui: failed to read task scope file {}: {}",
@@ -1233,8 +1270,6 @@ struct LegacyBotItem {
     created_at: u64,
     #[serde(default)]
     updated_at: u64,
-    #[serde(default)]
-    group_origin: Option<LegacyBotItemGroupOrigin>,
 }
 
 #[derive(Deserialize)]
@@ -1245,21 +1280,12 @@ struct LegacyBotItemLink {
     target: String,
 }
 
-#[derive(Deserialize)]
-struct LegacyBotItemGroupOrigin {
-    group_id: String,
-    #[serde(default)]
-    thread_id: Option<String>,
-}
-
 struct MigratedTaskSeed {
     id: String,
-    scope: TaskScope,
     title: String,
     description: String,
     status: ProjectTaskStatus,
     linked_sessions: Vec<ProjectTaskLinkedSession>,
-    group_origin: Option<TaskGroupOrigin>,
     created_by: ProjectTaskCreator,
     created_at: u64,
     updated_at: u64,
@@ -1318,30 +1344,6 @@ fn read_legacy_entity_id(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn load_valid_group_ids(home: &Path) -> HashSet<String> {
-    let groups_dir = home.join("bot-groups");
-    let Ok(entries) = fs::read_dir(&groups_dir) else {
-        return HashSet::new();
-    };
-    let mut ids = HashSet::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let group_json = dir.join("group.json");
-        if is_regular_non_symlink(&group_json)
-            && let Some(id) = read_legacy_entity_id(&group_json)
-        {
-            ids.insert(id);
-        }
-    }
-    ids
-}
-
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     if raw.chars().count() <= max_chars {
         return raw.to_owned();
@@ -1397,43 +1399,7 @@ fn merge_legacy_description(item: &LegacyBotItem) -> String {
     truncate_chars(&parts.join("\n\n"), PROJECT_TASK_DESCRIPTION_MAX_CHARS)
 }
 
-fn legacy_item_scope(
-    bot_id: &str,
-    item: &LegacyBotItem,
-    valid_group_ids: &HashSet<String>,
-) -> (TaskScope, Option<TaskGroupOrigin>) {
-    match &item.group_origin {
-        Some(origin) if valid_group_ids.contains(origin.group_id.trim()) => {
-            let group_id = origin.group_id.trim().to_owned();
-            let thread_id = origin
-                .thread_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            (
-                TaskScope::BotGroup {
-                    group_id: group_id.clone(),
-                },
-                Some(TaskGroupOrigin {
-                    group_id,
-                    thread_id,
-                }),
-            )
-        }
-        _ => (
-            TaskScope::Bot {
-                bot_id: bot_id.to_owned(),
-            },
-            None,
-        ),
-    }
-}
-
-fn legacy_item_linked_sessions(
-    scope: &TaskScope,
-    item: &LegacyBotItem,
-) -> Vec<ProjectTaskLinkedSession> {
+fn legacy_item_linked_sessions(item: &LegacyBotItem) -> Vec<ProjectTaskLinkedSession> {
     let mut linked_sessions: Vec<ProjectTaskLinkedSession> = Vec::new();
     let mut push_session = |raw_sid: &str| {
         let trimmed = raw_sid.trim();
@@ -1449,9 +1415,7 @@ fn legacy_item_linked_sessions(
             });
         }
     };
-    if matches!(scope, TaskScope::Bot { .. })
-        && let Some(sid) = item.chat_session_id.as_deref()
-    {
+    if let Some(sid) = item.chat_session_id.as_deref() {
         push_session(sid);
     }
     for link in &item.links {
@@ -1467,10 +1431,8 @@ fn convert_legacy_bot_item(
     item: &LegacyBotItem,
     index: usize,
     id_counts: &mut HashMap<String, usize>,
-    valid_group_ids: &HashSet<String>,
 ) -> MigratedTaskSeed {
     let id = migrated_task_id(bot_id, item, index, id_counts);
-    let (scope, group_origin) = legacy_item_scope(bot_id, item, valid_group_ids);
     let trimmed_title = item.title.trim();
     let title = if trimmed_title.is_empty() {
         "未命名事项".to_owned()
@@ -1479,7 +1441,7 @@ fn convert_legacy_bot_item(
     };
     let description = merge_legacy_description(item);
     let status = map_legacy_status(&item.status);
-    let linked_sessions = legacy_item_linked_sessions(&scope, item);
+    let linked_sessions = legacy_item_linked_sessions(item);
     let created_by = match item
         .chat_session_id
         .as_deref()
@@ -1502,12 +1464,10 @@ fn convert_legacy_bot_item(
     let updated_at = item.updated_at.max(created_at);
     MigratedTaskSeed {
         id,
-        scope,
         title,
         description,
         status,
         linked_sessions,
-        group_origin,
         created_by,
         created_at,
         updated_at,
@@ -1543,7 +1503,6 @@ struct ValidatedCreate {
     steps: Vec<ProjectTaskStepInput>,
     created_by: ProjectTaskCreator,
     linked_sessions: Vec<ProjectTaskLinkedSession>,
-    group_origin: Option<TaskGroupOrigin>,
 }
 
 struct ValidatedUpdate {
@@ -1588,12 +1547,6 @@ fn validate_create_fields(params: &ProjectTaskCreateParams) -> ProjectTaskResult
         .transpose()
         .map_err(ProjectTaskError::invalid)?
         .unwrap_or_default();
-    let group_origin = params
-        .group_origin
-        .as_ref()
-        .map(validate_task_group_origin)
-        .transpose()
-        .map_err(ProjectTaskError::invalid)?;
     Ok(ValidatedCreate {
         title,
         description,
@@ -1603,7 +1556,6 @@ fn validate_create_fields(params: &ProjectTaskCreateParams) -> ProjectTaskResult
         steps,
         created_by,
         linked_sessions,
-        group_origin,
     })
 }
 
@@ -1883,7 +1835,6 @@ fn scope_display(scope: &TaskScope) -> String {
     match scope {
         TaskScope::Project { project_path } => format!("项目 {project_path}"),
         TaskScope::Bot { bot_id } => format!("Bot {bot_id}"),
-        TaskScope::BotGroup { group_id } => format!("群聊 {group_id}"),
     }
 }
 
@@ -1913,9 +1864,6 @@ fn scope_storage_key(scope: &TaskScope) -> String {
             )
         }
         TaskScope::Bot { bot_id } => format!("bot-{:x}", Sha256::digest(bot_id.as_bytes())),
-        TaskScope::BotGroup { group_id } => {
-            format!("group-{:x}", Sha256::digest(group_id.as_bytes()))
-        }
     }
 }
 
@@ -1954,19 +1902,36 @@ fn regular_file_exists(path: &Path) -> ProjectTaskResult<bool> {
     }
 }
 
-fn read_tasks_file(path: &Path) -> ProjectTaskResult<Option<ProjectTasksDiskFile>> {
+fn read_tasks_file_outcome(path: &Path) -> ProjectTaskResult<DiskFileRead> {
     if !regular_file_exists(path)? {
-        return Ok(None);
+        return Ok(DiskFileRead::Missing);
     }
     let bytes = fs::read(path)?;
-    let disk = decode_disk_file(&bytes).map_err(ProjectTaskError::internal)?;
-    Ok(Some(disk))
+    match decode_disk_file(&bytes).map_err(ProjectTaskError::internal)? {
+        DecodedDiskFile::Active(disk) => Ok(DiskFileRead::Active(disk)),
+        DecodedDiskFile::RetiredGroup { .. } => Ok(DiskFileRead::RetiredGroup),
+    }
+}
+
+fn read_tasks_file(path: &Path) -> ProjectTaskResult<Option<ProjectTasksDiskFile>> {
+    match read_tasks_file_outcome(path)? {
+        DiskFileRead::Active(disk) => Ok(Some(disk)),
+        DiskFileRead::Missing => Ok(None),
+        DiskFileRead::RetiredGroup => Err(ProjectTaskError::internal(format!(
+            "{} 是已下线的群聊任务文件",
+            path.display()
+        ))),
+    }
 }
 
 pub fn validate_tasks_disk_file(path: &Path) -> std::result::Result<(), String> {
     let bytes = fs::read(path).map_err(|err| err.to_string())?;
-    let disk = decode_disk_file(&bytes).map_err(|_| "invalid project tasks schema".to_owned())?;
-    if disk.format_version != TASKS_FORMAT_VERSION || disk.next_number == 0 {
+    let next_number = match decode_disk_file(&bytes) {
+        Ok(DecodedDiskFile::Active(disk)) => disk.next_number,
+        Ok(DecodedDiskFile::RetiredGroup { next_number }) => next_number,
+        Err(_) => return Err("invalid project tasks schema".into()),
+    };
+    if next_number == 0 {
         return Err("invalid project tasks schema".into());
     }
     Ok(())
@@ -2038,8 +2003,19 @@ mod tests {
             steps: None,
             created_by: None,
             linked_sessions: None,
-            group_origin: None,
         }
+    }
+
+    fn make_store_with_project() -> (tempfile::TempDir, PathBuf, ProjectTaskStore, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = ProjectTaskStore::new(home.clone());
+        let proj = store
+            .normalize_project_path(&project.display().to_string())
+            .unwrap();
+        (tmp, home, store, proj)
     }
 
     #[test]
@@ -2083,7 +2059,6 @@ mod tests {
                     ]),
                     created_by: None,
                     linked_sessions: None,
-                    group_origin: None,
                 },
                 1000,
             )
@@ -2179,15 +2154,8 @@ mod tests {
     }
 
     #[test]
-    fn project_task_store_supports_bot_and_group_scopes_group_origin_and_legacy_disk_compat() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let project = tmp.path().join("repo");
-        fs::create_dir_all(&project).unwrap();
-        let store = ProjectTaskStore::new(home.clone());
-        let proj = store
-            .normalize_project_path(&project.display().to_string())
-            .unwrap();
+    fn project_task_store_supports_bot_scope_and_legacy_disk_compat() {
+        let (_tmp, _home, store, proj) = make_store_with_project();
 
         let legacy_file = store.project_file_path(&proj).unwrap();
         tiechui_config::private::create_dir_all(legacy_file.parent().unwrap()).unwrap();
@@ -2244,9 +2212,6 @@ mod tests {
         let bot_scope = TaskScope::Bot {
             bot_id: "bot-alpha".into(),
         };
-        let group_scope = TaskScope::BotGroup {
-            group_id: "bg-release".into(),
-        };
         let bot_mut = store
             .create_at(
                 &ProjectTaskCreateParams {
@@ -2268,7 +2233,6 @@ mod tests {
                         worktree_path: None,
                         branch: None,
                     }]),
-                    group_origin: None,
                 },
                 500,
             )
@@ -2290,52 +2254,15 @@ mod tests {
         );
         validate_tasks_disk_file(&bot_file).unwrap();
 
-        let group_origin = TaskGroupOrigin {
-            group_id: "bg-release".into(),
-            thread_id: Some("gt-1".into()),
-        };
-        let group_mut = store
-            .create_at(
-                &ProjectTaskCreateParams {
-                    scope: Some(group_scope.clone()),
-                    project_path: None,
-                    title: "群聊发布评审".into(),
-                    description: None,
-                    status: Some(ProjectTaskStatus::InProgress),
-                    priority: None,
-                    labels: None,
-                    steps: None,
-                    created_by: None,
-                    linked_sessions: None,
-                    group_origin: Some(group_origin.clone()),
-                },
-                600,
-            )
-            .unwrap();
-        assert_eq!(group_mut.task.scope, group_scope);
-        assert_eq!(group_mut.task.project_path, None);
-        assert_eq!(group_mut.task.group_origin, Some(group_origin));
-
-        let group_file = store.scope_file_path(&group_scope).unwrap();
-        assert!(
-            group_file
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("group-")
-        );
-        validate_tasks_disk_file(&group_file).unwrap();
-
         let all = store.list(&ProjectTaskListParams::default()).unwrap();
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
         let scoped = store
             .list(&ProjectTaskListParams {
-                scopes: Some(vec![bot_scope.clone(), group_scope.clone()]),
+                scopes: Some(vec![bot_scope.clone()]),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped.len(), 1);
 
         let conflicting = store
             .create(&ProjectTaskCreateParams {
@@ -2349,10 +2276,141 @@ mod tests {
                 steps: None,
                 created_by: None,
                 linked_sessions: None,
-                group_origin: None,
             })
             .unwrap_err();
         assert_eq!(conflicting.kind, ProjectTaskErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn project_task_store_skips_legacy_bot_group_files_and_ignores_group_origin_without_modifying_disk()
+     {
+        let (_tmp, home, store, proj) = make_store_with_project();
+
+        let tasks_dir = tasks_root(&home).unwrap();
+        tiechui_config::private::create_dir_all(&tasks_dir).unwrap();
+
+        let legacy_group_file = tasks_dir.join("group-legacy-release.json");
+        let legacy_group_raw = json!({
+            "format_version": 1,
+            "scope": { "kind": "bot_group", "group_id": "bg-release" },
+            "next_number": 2,
+            "tasks": [
+                {
+                    "id": "task-group-1",
+                    "number": 1,
+                    "scope": { "kind": "bot_group", "group_id": "bg-release" },
+                    "order": 0,
+                    "title": "已下线群聊任务",
+                    "description": "",
+                    "status": "in_progress",
+                    "priority": "high",
+                    "labels": [],
+                    "steps": [],
+                    "linked_sessions": [],
+                    "group_origin": { "group_id": "bg-release", "thread_id": "gt-1" },
+                    "created_by": { "kind": "user" },
+                    "source": "local",
+                    "external_ref": null,
+                    "created_at": 100,
+                    "updated_at": 100
+                }
+            ]
+        })
+        .to_string();
+        fs::write(&legacy_group_file, &legacy_group_raw).unwrap();
+
+        let only_group_listing = store.list_all_scopes_with_errors().unwrap();
+        assert!(only_group_listing.tasks.is_empty());
+        assert!(only_group_listing.errors.is_empty());
+        assert!(
+            store
+                .list(&ProjectTaskListParams::default())
+                .unwrap()
+                .is_empty()
+        );
+        validate_tasks_disk_file(&legacy_group_file).unwrap();
+
+        let proj_file = store.project_file_path(&proj).unwrap();
+        let proj_raw = json!({
+            "format_version": 1,
+            "scope": { "kind": "project", "project_path": proj },
+            "project_path": proj,
+            "next_number": 2,
+            "tasks": [
+                {
+                    "id": "task-proj-origin-1",
+                    "number": 1,
+                    "scope": { "kind": "project", "project_path": proj },
+                    "project_path": proj,
+                    "order": 0,
+                    "title": "带历史群来源的项目任务",
+                    "description": "",
+                    "status": "todo",
+                    "priority": "medium",
+                    "labels": [],
+                    "steps": [],
+                    "linked_sessions": [],
+                    "group_origin": { "group_id": "bg-release", "thread_id": "gt-1" },
+                    "created_by": { "kind": "user" },
+                    "source": "local",
+                    "external_ref": null,
+                    "created_at": 200,
+                    "updated_at": 200
+                }
+            ]
+        })
+        .to_string();
+        fs::write(&proj_file, &proj_raw).unwrap();
+        validate_tasks_disk_file(&proj_file).unwrap();
+
+        let bot_scope = TaskScope::Bot {
+            bot_id: "bot-alpha".into(),
+        };
+        let bot_file = store.scope_file_path(&bot_scope).unwrap();
+        let bot_raw = json!({
+            "format_version": 1,
+            "scope": { "kind": "bot", "bot_id": "bot-alpha" },
+            "next_number": 2,
+            "tasks": [
+                {
+                    "id": "task-bot-origin-1",
+                    "number": 1,
+                    "scope": { "kind": "bot", "bot_id": "bot-alpha" },
+                    "order": 0,
+                    "title": "带历史群来源的 Bot 任务",
+                    "description": "",
+                    "status": "todo",
+                    "priority": "low",
+                    "labels": [],
+                    "steps": [],
+                    "linked_sessions": [],
+                    "group_origin": { "group_id": "bg-release" },
+                    "created_by": { "kind": "user" },
+                    "source": "local",
+                    "external_ref": null,
+                    "created_at": 300,
+                    "updated_at": 300
+                }
+            ]
+        })
+        .to_string();
+        fs::write(&bot_file, &bot_raw).unwrap();
+        validate_tasks_disk_file(&bot_file).unwrap();
+
+        let listed = store.list_all_scopes_with_errors().unwrap();
+        assert!(listed.errors.is_empty());
+        assert_eq!(listed.tasks.len(), 2);
+        assert_eq!(listed.tasks[0].id, "task-proj-origin-1");
+        assert_eq!(listed.tasks[0].title, "带历史群来源的项目任务");
+        assert_eq!(listed.tasks[1].id, "task-bot-origin-1");
+        assert_eq!(listed.tasks[1].title, "带历史群来源的 Bot 任务");
+
+        assert_eq!(
+            fs::read_to_string(&legacy_group_file).unwrap(),
+            legacy_group_raw
+        );
+        assert_eq!(fs::read_to_string(&proj_file).unwrap(), proj_raw);
+        assert_eq!(fs::read_to_string(&bot_file).unwrap(), bot_raw);
     }
 
     #[test]
@@ -2361,10 +2419,8 @@ mod tests {
         let home = tmp.path().join("home");
         let bot_dir = home.join("bots/helper");
         let empty_bot_dir = home.join("bots/empty-bot");
-        let group_dir = home.join("bot-groups/release");
         fs::create_dir_all(&bot_dir).unwrap();
         fs::create_dir_all(&empty_bot_dir).unwrap();
-        fs::create_dir_all(&group_dir).unwrap();
 
         fs::write(
             bot_dir.join("bot.json"),
@@ -2374,11 +2430,6 @@ mod tests {
         fs::write(
             empty_bot_dir.join("bot.json"),
             json!({ "id": "bot-empty", "name": "Empty", "slug": "empty-bot" }).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            group_dir.join("group.json"),
-            json!({ "id": "bg-valid", "name": "发布群", "slug": "release" }).to_string(),
         )
         .unwrap();
 
@@ -2440,28 +2491,15 @@ mod tests {
                         "id": "i4",
                         "bot_id": "bot-helper",
                         "number": 4,
-                        "title": "群聊决策项",
-                        "description": "确认灰度比例",
-                        "status": "needs_you",
-                        "chat_session_id": "sess-group-member",
-                        "links": [{ "kind": "session", "target": "sess-worker-1" }],
-                        "group_origin": { "group_id": "bg-valid", "thread_id": "gt-1" },
-                        "created_at": 4000,
-                        "updated_at": 4200
-                    },
-                    {
-                        "id": "i5",
-                        "bot_id": "bot-helper",
-                        "number": 5,
                         "title": "已完成事项",
                         "status": "done",
                         "created_at": 5000,
                         "updated_at": 5500
                     },
                     {
-                        "id": "i6",
+                        "id": "i5",
                         "bot_id": "bot-helper",
-                        "number": 6,
+                        "number": 5,
                         "title": "已取消事项",
                         "status": "canceled",
                         "close_note": "需求变更",
@@ -2477,7 +2515,7 @@ mod tests {
 
         let store = ProjectTaskStore::new(home.clone());
         let all = store.list(&ProjectTaskListParams::default()).unwrap();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 5);
         assert!(!bot_dir.join("items.json").exists());
         assert!(bot_dir.join("items.json.migrated.bak").is_file());
         assert!(!empty_bot_dir.join("items.json").exists());
@@ -2529,12 +2567,11 @@ mod tests {
         );
         assert_eq!(t_working.created_by, ProjectTaskCreator::User);
 
-        let t_orphan_group = bot_tasks
+        let t_waiting = bot_tasks
             .iter()
             .find(|t| t.status == ProjectTaskStatus::InReview)
             .unwrap();
-        assert_eq!(t_orphan_group.title, "等待外部");
-        assert_eq!(t_orphan_group.group_origin, None);
+        assert_eq!(t_waiting.title, "等待外部");
 
         assert!(
             bot_tasks
@@ -2547,37 +2584,10 @@ mod tests {
                 .any(|t| t.status == ProjectTaskStatus::Canceled)
         );
 
-        let group_tasks = store
-            .list(&ProjectTaskListParams {
-                scope: Some(TaskScope::BotGroup {
-                    group_id: "bg-valid".into(),
-                }),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(group_tasks.len(), 1);
-        let g = &group_tasks[0];
-        assert_eq!(g.title, "群聊决策项");
-        assert_eq!(g.status, ProjectTaskStatus::InReview);
-        assert_eq!(
-            g.group_origin,
-            Some(TaskGroupOrigin {
-                group_id: "bg-valid".into(),
-                thread_id: Some("gt-1".into()),
-            })
-        );
-        assert_eq!(
-            g.linked_sessions
-                .iter()
-                .map(|s| s.session_id.0.as_str())
-                .collect::<Vec<_>>(),
-            vec!["sess-worker-1"]
-        );
-
         // Second migration call is strictly idempotent.
         assert_eq!(store.migrate_legacy_bot_items().unwrap(), 0);
         let all_again = store.list(&ProjectTaskListParams::default()).unwrap();
-        assert_eq!(all_again.len(), 6);
+        assert_eq!(all_again.len(), 5);
     }
 
     #[test]
@@ -3172,75 +3182,73 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let bot_dir = home.join("bots/partial");
-        let group_dir = home.join("bot-groups/ops");
         fs::create_dir_all(&bot_dir).unwrap();
-        fs::create_dir_all(&group_dir).unwrap();
         fs::write(
             bot_dir.join("bot.json"),
             json!({ "id": "bot-partial", "name": "Partial", "slug": "partial" }).to_string(),
         )
         .unwrap();
-        fs::write(
-            group_dir.join("group.json"),
-            json!({ "id": "bg-partial", "name": "Ops", "slug": "ops" }).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            bot_dir.join("items.json"),
-            json!({
-                "format_version": 1,
-                "items": [
-                    {
-                        "id": "legacy-1",
-                        "title": "Bot 事项一",
-                        "status": "planned",
-                        "created_at": 100,
-                        "updated_at": 110
-                    },
-                    {
-                        "id": "legacy-2",
-                        "title": "群聊事项二",
-                        "status": "working",
-                        "group_origin": { "group_id": "bg-partial", "thread_id": "gt-1" },
-                        "created_at": 200,
-                        "updated_at": 210
-                    }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let items_json = json!({
+            "format_version": 1,
+            "items": [
+                {
+                    "id": "legacy-1",
+                    "title": "Bot 事项一",
+                    "status": "planned",
+                    "created_at": 100,
+                    "updated_at": 110
+                },
+                {
+                    "id": "legacy-2",
+                    "title": "Bot 事项二",
+                    "status": "working",
+                    "created_at": 200,
+                    "updated_at": 210
+                }
+            ]
+        })
+        .to_string();
+        fs::write(bot_dir.join("items.json"), &items_json).unwrap();
 
         let store = ProjectTaskStore::new(home.clone());
-        let group_scope = TaskScope::BotGroup {
-            group_id: "bg-partial".into(),
+        let bot_scope = TaskScope::Bot {
+            bot_id: "bot-partial".into(),
         };
-        let blocked_group_file = store.scope_file_path(&group_scope).unwrap();
-        fs::create_dir_all(&blocked_group_file).unwrap();
+        let blocked_bot_file = store.scope_file_path(&bot_scope).unwrap();
+        fs::create_dir_all(&blocked_bot_file).unwrap();
 
         let first_err = store.migrate_legacy_bot_items().unwrap_err();
         assert_eq!(first_err.kind, ProjectTaskErrorKind::Internal);
         assert!(bot_dir.join("items.json").is_file());
 
-        let bot_scope = TaskScope::Bot {
-            bot_id: "bot-partial".into(),
-        };
-        let bot_tasks_mid = store.list_scope(&bot_scope).unwrap().1;
-        assert_eq!(bot_tasks_mid.len(), 1);
-        let first_id = bot_tasks_mid[0].id.clone();
+        fs::remove_dir(&blocked_bot_file).unwrap();
+        let partial_items = json!({
+            "format_version": 1,
+            "items": [
+                {
+                    "id": "legacy-1",
+                    "title": "Bot 事项一",
+                    "status": "planned",
+                    "created_at": 100,
+                    "updated_at": 110
+                }
+            ]
+        })
+        .to_string();
+        fs::write(bot_dir.join("items.json"), &partial_items).unwrap();
+        assert_eq!(store.migrate_legacy_bot_items().unwrap(), 1);
+        let first_id = store.list_scope(&bot_scope).unwrap().1[0].id.clone();
 
-        fs::remove_dir(&blocked_group_file).unwrap();
+        fs::write(bot_dir.join("items.json"), &items_json).unwrap();
         let retried = store.migrate_legacy_bot_items().unwrap();
         assert_eq!(retried, 1);
         assert!(!bot_dir.join("items.json").exists());
         assert!(bot_dir.join("items.json.migrated.bak").is_file());
 
         let bot_tasks_after = store.list_scope(&bot_scope).unwrap().1;
-        assert_eq!(bot_tasks_after.len(), 1);
+        assert_eq!(bot_tasks_after.len(), 2);
         assert_eq!(bot_tasks_after[0].id, first_id);
-        let group_tasks_after = store.list_scope(&group_scope).unwrap().1;
-        assert_eq!(group_tasks_after.len(), 1);
-        assert_eq!(group_tasks_after[0].title, "群聊事项二");
+        assert_eq!(bot_tasks_after[1].title, "Bot 事项二");
     }
 
     #[test]

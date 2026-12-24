@@ -7,11 +7,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use tiechui_module_rewind::store::Store as RewindStore;
-use tiechui_protocol::ThreadId;
-use tiechui_protocol::app::{
-    BotDiskRecord, BotGroupAuthor, BotGroupDiskRecord, BotGroupDiskThread, BotGroupMember,
-    BotGroupMessage, BotGroupReplyMode, BotGroupTurn, BotGroupTurnStatus,
-};
+use tiechui_protocol::app::BotDiskRecord;
 use tiechui_session::{EntryKind, SessionStore};
 use tokio_util::sync::CancellationToken;
 
@@ -226,8 +222,6 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
 
     let mut bot_b_sess = SessionStore::create(&old_home, &bot_b_dir, &cancel).unwrap();
     append_user_message(&mut bot_b_sess, "hello from beta", &cancel);
-    let bot_b_sess_path = bot_b_sess.path().to_path_buf();
-    let bot_b_sess_id = bot_b_sess.header().id.clone();
     drop(bot_b_sess);
 
     let mut ext_parent = SessionStore::create(&old_home, &ext_project, &cancel).unwrap();
@@ -305,133 +299,6 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
         &serde_json::to_vec_pretty(&registry_json).unwrap(),
     );
 
-    let group_dir = old_home.join("bot-groups").join("ops-room");
-    mkdir_private(&old_home.join("bot-groups"));
-    mkdir_private(&group_dir);
-    let group_disk = BotGroupDiskRecord {
-        id: "bg-1".into(),
-        name: "Ops Room".into(),
-        slug: "ops-room".into(),
-        model_overrides: Default::default(),
-        members: vec![
-            BotGroupMember {
-                derived: None,
-                seat_id: "bot-a".into(),
-                session_id: ThreadId(bot_a_parent_id.clone()),
-                session_path: bot_a_parent_path.display().to_string(),
-                stopped_through_seq: 0,
-                cursor_event_seq: 1,
-            },
-            BotGroupMember {
-                derived: None,
-                seat_id: "bot-b".into(),
-                session_id: ThreadId(bot_b_sess_id.clone()),
-                session_path: bot_b_sess_path.display().to_string(),
-                stopped_through_seq: 0,
-                cursor_event_seq: 1,
-            },
-        ],
-        released_seats: Vec::new(),
-        former_session_ids: Vec::new(),
-        threads: vec![BotGroupDiskThread {
-            id: "th1".into(),
-            title: Some("Incident".into()),
-            members: vec![
-                BotGroupMember {
-                    derived: None,
-                    seat_id: "bot-a".into(),
-                    session_id: ThreadId(bot_a_parent_id.clone()),
-                    session_path: bot_a_fork_path.display().to_string(),
-                    stopped_through_seq: 0,
-                    cursor_event_seq: 0,
-                },
-                BotGroupMember {
-                    derived: None,
-                    seat_id: "bot-b".into(),
-                    session_id: ThreadId(bot_b_sess_id.clone()),
-                    session_path: bot_b_sess_path.display().to_string(),
-                    stopped_through_seq: 0,
-                    cursor_event_seq: 0,
-                },
-            ],
-            released_seats: Vec::new(),
-            former_session_ids: Vec::new(),
-            latest: None,
-            created_at: 1000,
-            updated_at: 1000,
-        }],
-        max_running_seats: 4,
-        reply_mode: BotGroupReplyMode::All,
-        sidebar_order: 0,
-        revision: 1,
-        event_seq: 2,
-        latest: None,
-        created_at: 1000,
-        updated_at: 1000,
-    };
-    let mut group_bytes = serde_json::to_vec_pretty(&group_disk).unwrap();
-    group_bytes.push(b'\n');
-    write_private(&group_dir.join("group.json"), &group_bytes);
-
-    let make_group_msg = |id: &str, thread_id: Option<&str>, spath: &Path| BotGroupMessage {
-        id: id.into(),
-        group_id: "bg-1".into(),
-        thread_id: thread_id.map(str::to_owned),
-        seq: 1,
-        event_seq: 1,
-        author: BotGroupAuthor::User,
-        content: Vec::new(),
-        text: "@Alpha check".into(),
-        refs: vec![],
-        intent: None,
-        to: None,
-        ref_spans: vec![],
-        request_view: None,
-        created_at: 1000,
-        root_message_id: None,
-        root_seq: None,
-        handoff_from: None,
-        request_stop: None,
-        worktree_session_ids: vec![],
-        notice: None,
-        turns: vec![BotGroupTurn {
-            operation_id: format!("op-{id}"),
-            seat_id: "bot-a".into(),
-            seat_name: "Alpha".into(),
-            avatar: None,
-            runtime: "tiechui".into(),
-            model: None,
-            session_id: ThreadId(bot_a_parent_id.clone()),
-            session_path: spath.display().to_string(),
-            session_turn_id: None,
-            submission_id: None,
-            status: BotGroupTurnStatus::Completed,
-            queue_reason: None,
-            seq: Some(2),
-            refs: vec![1],
-            ref_spans: vec![],
-            reply: Some("Done".into()),
-            error: None,
-            handed_off: Vec::new(),
-            revoked: false,
-            snapshot_event_seq: 1,
-            completed_event_seq: Some(2),
-            completed_at: None,
-            frozen_turn: None,
-            mention_spans: Vec::new(),
-            handoff: None,
-        }],
-        mention_spans: Vec::new(),
-    };
-    let mut main_log = serde_json::to_vec(&make_group_msg("m1", None, &bot_a_parent_path)).unwrap();
-    main_log.push(b'\n');
-    write_private(&group_dir.join("messages.jsonl"), &main_log);
-
-    let mut thread_log =
-        serde_json::to_vec(&make_group_msg("t1", Some("th1"), &bot_a_fork_path)).unwrap();
-    thread_log.push(b'\n');
-    write_private(&group_dir.join("thread-th1.jsonl"), &thread_log);
-
     fs::write(bot_a_dir.join("note.txt"), "v1\n").unwrap();
     let bot_rewind =
         RewindStore::new(&old_home.join("state/rewind"), &bot_a_dir, &bot_a_parent_id).unwrap();
@@ -492,7 +359,7 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("worktrees:"), "{stdout}");
-    assert!(stdout.contains("bot-groups:"), "{stdout}");
+    assert!(!stdout.contains("bot-groups:"), "{stdout}");
     assert!(stdout.contains("sessions:"), "{stdout}");
     assert!(stdout.contains("rewind:"), "{stdout}");
     assert!(stdout.contains("total:"), "{stdout}");
@@ -571,7 +438,6 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
         .iter()
         .find(|s| s.header.id != bot_a_parent_id)
         .unwrap();
-    let new_a_fork_path = fs::canonicalize(&new_a_fork_info.path).unwrap();
     assert_eq!(
         new_a_fork_info.header.parent_session.as_deref(),
         Some(new_a_parent_path.as_path())
@@ -622,49 +488,8 @@ fn relocate_rewrites_all_four_categories_and_passes_doctor() {
         ext_fork_body_before.as_slice()
     );
 
-    let new_group_dir = new_home.join("bot-groups/ops-room");
-    let group_json_path = new_group_dir.join("group.json");
-    #[cfg(unix)]
-    assert_eq!(get_mode(&group_json_path), 0o600);
-    let parsed_group: BotGroupDiskRecord =
-        serde_json::from_slice(&fs::read(&group_json_path).unwrap()).unwrap();
     let listed_b = tiechui_session::list(&new_home, &new_bot_b_dir, &cancel).unwrap();
-    let new_b_path = fs::canonicalize(&listed_b.sessions[0].path).unwrap();
-
-    assert_eq!(
-        PathBuf::from(&parsed_group.members[0].session_path),
-        new_a_parent_path
-    );
-    assert_eq!(
-        PathBuf::from(&parsed_group.members[1].session_path),
-        new_b_path
-    );
-    assert_eq!(
-        PathBuf::from(&parsed_group.threads[0].members[0].session_path),
-        new_a_fork_path
-    );
-    assert_eq!(
-        PathBuf::from(&parsed_group.threads[0].members[1].session_path),
-        new_b_path
-    );
-    assert!(Path::new(&parsed_group.members[0].session_path).is_file());
-    assert!(Path::new(&parsed_group.threads[0].members[0].session_path).is_file());
-
-    for (log_name, expected_path) in [
-        ("messages.jsonl", &new_a_parent_path),
-        ("thread-th1.jsonl", &new_a_fork_path),
-    ] {
-        let log_path = new_group_dir.join(log_name);
-        #[cfg(unix)]
-        assert_eq!(get_mode(&log_path), 0o600);
-        let raw = fs::read_to_string(&log_path).unwrap();
-        assert!(
-            !raw.contains(&old_canon_str),
-            "{log_name} still contains old home"
-        );
-        let msg: BotGroupMessage = serde_json::from_str(raw.trim()).unwrap();
-        assert_eq!(PathBuf::from(&msg.turns[0].session_path), *expected_path);
-    }
+    assert_eq!(listed_b.sessions.len(), 1);
 
     let new_bot_rewind = RewindStore::new(
         &new_home.join("state/rewind"),
@@ -740,7 +565,6 @@ fn relocate_handles_long_path_hashed_session_dirs_and_profile_flag() {
 
     let long_slug = "bot-with-a-very-long-workspace-slug-0123456789abcdef";
     let old_bot_dir = write_bot_fixture(&old_home, "bot-long", long_slug, "LongBot");
-    let old_bot_b_dir = write_bot_fixture(&old_home, "bot-short", "short", "ShortBot");
 
     let mut store = SessionStore::create(&old_home, &old_bot_dir, &cancel).unwrap();
     let e1 = append_user_message(&mut store, "hashed dir test", &cancel);
@@ -762,54 +586,6 @@ fn relocate_handles_long_path_hashed_session_dirs_and_profile_flag() {
     );
     drop(store);
     drop(fork);
-
-    let store_b = SessionStore::create(&old_home, &old_bot_b_dir, &cancel).unwrap();
-    let b_id = store_b.header().id.clone();
-    let b_path = store_b.path().to_path_buf();
-    drop(store_b);
-
-    let group_dir = old_home.join("bot-groups/long-group");
-    mkdir_private(&old_home.join("bot-groups"));
-    mkdir_private(&group_dir);
-    let group = BotGroupDiskRecord {
-        id: "bg-long".into(),
-        name: "Long Group".into(),
-        slug: "long-group".into(),
-        model_overrides: Default::default(),
-        members: vec![
-            BotGroupMember {
-                derived: None,
-                seat_id: "bot-long".into(),
-                session_id: ThreadId(parent_id.clone()),
-                session_path: parent_path.display().to_string(),
-                stopped_through_seq: 0,
-                cursor_event_seq: 0,
-            },
-            BotGroupMember {
-                derived: None,
-                seat_id: "bot-short".into(),
-                session_id: ThreadId(b_id),
-                session_path: b_path.display().to_string(),
-                stopped_through_seq: 0,
-                cursor_event_seq: 0,
-            },
-        ],
-        released_seats: Vec::new(),
-        former_session_ids: Vec::new(),
-        threads: Vec::new(),
-        max_running_seats: 4,
-        reply_mode: BotGroupReplyMode::Mentions,
-        sidebar_order: 0,
-        revision: 1,
-        event_seq: 0,
-        latest: None,
-        created_at: 1000,
-        updated_at: 1000,
-    };
-    let mut gbytes = serde_json::to_vec_pretty(&group).unwrap();
-    gbytes.push(b'\n');
-    write_private(&group_dir.join("group.json"), &gbytes);
-    write_private(&group_dir.join("messages.jsonl"), b"");
 
     copy_tree_preserving_modes(&old_home, &new_home);
     fs::remove_dir_all(&old_home).unwrap();
@@ -851,16 +627,6 @@ fn relocate_handles_long_path_hashed_session_dirs_and_profile_flag() {
         Some(relocated_parent_path.as_path())
     );
     assert_eq!(relocated_fork.path.file_name(), fork_path.file_name());
-
-    let group_after: BotGroupDiskRecord = serde_json::from_slice(
-        &fs::read(new_home.join("bot-groups/long-group/group.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        PathBuf::from(&group_after.members[0].session_path),
-        relocated_parent_path
-    );
-    assert!(Path::new(&group_after.members[0].session_path).is_file());
 
     let doc = run_chui_doctor(&new_home);
     assert_eq!(
@@ -1187,8 +953,7 @@ fn relocate_json_emits_session_dir_renames_and_is_idempotent() {
     );
     assert_eq!(parsed["worktrees"]["files_rewritten"].as_u64(), Some(1));
     assert_eq!(parsed["worktrees"]["paths_rewritten"].as_u64(), Some(1));
-    assert_eq!(parsed["bot_groups"]["files_rewritten"].as_u64(), Some(0));
-    assert_eq!(parsed["bot_groups"]["paths_rewritten"].as_u64(), Some(0));
+    assert!(parsed.get("bot_groups").is_none());
     assert_eq!(parsed["sessions"]["dirs_renamed"].as_u64(), Some(2));
     assert_eq!(parsed["sessions"]["files_rewritten"].as_u64(), Some(2));
     assert_eq!(parsed["sessions"]["paths_rewritten"].as_u64(), Some(2));

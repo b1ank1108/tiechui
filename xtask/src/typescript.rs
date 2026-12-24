@@ -55,46 +55,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotDeleteParams>();
         d.visit::<app::BotDeleteResult>();
         d.visit::<app::BotsChanged>();
-        d.visit::<app::BotGroupReplyMode>();
-        d.visit::<app::BotGroupMember>();
-        d.visit::<app::BotGroupLatest>();
-        d.visit::<app::BotGroupWaitingMember>();
-        d.visit::<app::BotGroupThread>();
-        d.visit::<app::BotGroupRecord>();
-        d.visit::<app::BotGroupAuthor>();
-        d.visit::<app::BotGroupTurnStatus>();
-        d.visit::<app::BotGroupMentionSpan>();
-        d.visit::<app::BotGroupTurn>();
-        d.visit::<app::BotGroupHandoffSource>();
-        d.visit::<app::BotGroupMessage>();
-        d.visit::<app::BotGroupListParams>();
-        d.visit::<app::BotGroupCreateParams>();
-        d.visit::<app::BotGroupReadParams>();
-        d.visit::<app::BotGroupReadResult>();
-        d.visit::<app::BotGroupUpdateParams>();
-        d.visit::<app::BotGroupSetModelParams>();
-        d.visit::<app::BotGroupCreateThreadParams>();
-        d.visit::<app::BotGroupCreateThreadResult>();
-        d.visit::<app::BotGroupDeleteThreadParams>();
-        d.visit::<app::BotGroupRenameThreadParams>();
-        d.visit::<app::BotGroupPreviewAudienceParams>();
-        d.visit::<app::BotGroupAudiencePreview>();
-        d.visit::<app::BotGroupSendParams>();
-        d.visit::<app::BotGroupSendResult>();
-        d.visit::<app::BotGroupOpenSeatKind>();
-        d.visit::<app::BotGroupOpenSeatParams>();
-        d.visit::<app::BotGroupOpenSeatResult>();
-        d.visit::<app::BotGroupSeatParams>();
-        d.visit::<app::BotGroupStopParams>();
-        d.visit::<app::BotGroupContinueParams>();
-        d.visit::<app::BotGroupContinueResult>();
-        d.visit::<app::BotGroupRetryTurnParams>();
-        d.visit::<app::BotGroupRetryTurnResult>();
-        d.visit::<app::BotGroupDeleteParams>();
-        d.visit::<app::BotGroupDeleteResult>();
-        d.visit::<app::BotGroupsChanged>();
-        d.visit::<app::BotGroupEventKind>();
-        d.visit::<app::BotGroupEvent>();
         d.visit::<tiechui_protocol::BotProjectEntry>();
         d.visit::<tiechui_protocol::BotSyncProjectsParams>();
         d.visit::<tiechui_protocol::BotSyncProjectsResult>();
@@ -114,7 +74,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotWorktreeAdoptParams>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptResult>();
         d.visit::<tiechui_protocol::TaskScope>();
-        d.visit::<tiechui_protocol::TaskGroupOrigin>();
         d.visit::<tiechui_protocol::ProjectTaskStatus>();
         d.visit::<tiechui_protocol::ProjectTaskPriority>();
         d.visit::<tiechui_protocol::ProjectTaskSource>();
@@ -331,15 +290,11 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         "{generated}\nexport const QUEUE_ERROR_CODE = {};\n\
          export const VISUAL_READ_ERROR_CODE = {};\n\
          export const VISUAL_MAX_BYTES = {};\n\
-         export const VISUAL_MAX_PER_REPLY = {};\n\
-         export const BOT_GROUP_MENTION_INVALID_CODE = {};\n\
-         export const BOT_GROUP_AUDIENCE_CHANGED_CODE = {};\n",
+         export const VISUAL_MAX_PER_REPLY = {};\n",
         app::QUEUE_ERROR_CODE,
         app::VISUAL_READ_ERROR_CODE,
         app::VISUAL_MAX_BYTES,
         app::VISUAL_MAX_PER_REPLY,
-        app::BOT_GROUP_MENTION_INVALID_CODE,
-        app::BOT_GROUP_AUDIENCE_CHANGED_CODE,
     );
     let relative = "schema/app-server.ts";
     let path = root.join(relative);

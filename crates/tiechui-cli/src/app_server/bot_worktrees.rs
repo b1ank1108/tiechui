@@ -4,11 +4,7 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(feature = "workspace")]
-use super::bot_groups::WorktreeWake;
 use serde_json::Value;
-#[cfg(feature = "workspace")]
-use tiechui_protocol::TaskGroupOrigin;
 use tiechui_protocol::app::BotRecord;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::app::SessionWorktree;
@@ -292,16 +288,6 @@ pub(super) async fn dispatch_action(
 }
 
 #[cfg(feature = "workspace")]
-fn ensure_worktree_caller_allowed(server: &Server, caller_id: &str) -> Result<(), String> {
-    if tiechui_workspace::is_derived_seat_session(&server.home, &ThreadId(caller_id.to_owned()))
-        .map_err(|e| e.message)?
-    {
-        return Err("派生席不能派发会话 Worktree".into());
-    }
-    Ok(())
-}
-
-#[cfg(feature = "workspace")]
 async fn exec_worktree_start(
     server: &Arc<Server>,
     caller_id: &str,
@@ -312,7 +298,6 @@ async fn exec_worktree_start(
     if prompt.is_empty() {
         return Err("prompt must not be empty".into());
     }
-    ensure_worktree_caller_allowed(server, caller_id)?;
     let (runtime, config) = resolve_dispatch_defaults(server, caller_bot, &params)?;
     let home = server.home.clone();
     let bot_id = caller_bot.id.clone();
@@ -343,7 +328,6 @@ async fn exec_worktree_start(
 
     let worker_thread = match launch_worker_session(
         server,
-        caller_id,
         &runtime,
         PathBuf::from(&worktree.path),
         config,
@@ -370,7 +354,6 @@ async fn exec_worktree_start(
 #[cfg(feature = "workspace")]
 async fn launch_worker_session(
     server: &Arc<Server>,
-    caller_id: &str,
     runtime: &str,
     cwd: PathBuf,
     config: super::SessionConfigParams,
@@ -387,10 +370,6 @@ async fn launch_worker_session(
         )
         .await
         .map_err(|e| e.message)?;
-    if let Err(err) = super::bot_groups::link_worktree(server, caller_id, &worker_thread).await {
-        server.close_if_unheld_idle(&worker_thread).await;
-        return Err(err);
-    }
     if let Err(err) = server
         .submit(
             &worker_thread,
@@ -897,9 +876,7 @@ pub(super) fn on_session_event(
     ) {
         return;
     }
-    let Some((wt, origin)) =
-        tiechui_workspace::session_worktree_with_origin(&server.home, &live.cwd)
-    else {
+    let Some(wt) = tiechui_workspace::session_worktree(&server.home, &live.cwd) else {
         return;
     };
     let Some(owner_bot_id) = wt.owner_bot_id.clone() else {
@@ -920,17 +897,8 @@ pub(super) fn on_session_event(
             let aid = approval_id.clone();
             let req = request.clone();
             tokio::spawn(async move {
-                let text = format_waiting_wakeup(&srv.home, &wt, &worker_id, &aid, &req);
-                let wake = WorktreeWake {
-                    worker: worker_id.clone(),
-                    branch: wt.branch.clone(),
-                    status: "waiting",
-                    summary: None,
-                    text,
-                };
-                if let Err(err) =
-                    deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, origin, wake).await
-                {
+                let message = format_waiting_wakeup(&srv.home, &wt, &worker_id, &aid, &req);
+                if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, message).await {
                     eprintln!(
                         "chui: failed to deliver waiting wakeup from {}: {err}",
                         worker_id.0
@@ -943,10 +911,8 @@ pub(super) fn on_session_event(
             let srv = server.clone();
             let worker_id = thread.clone();
             tokio::spawn(async move {
-                let wake = format_completed_wakeup(&srv.home, &wt, &worker_id, &full_turn);
-                if let Err(err) =
-                    deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, origin, wake).await
-                {
+                let message = format_completed_wakeup(&srv.home, &wt, &worker_id, &full_turn);
+                if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, message).await {
                     eprintln!(
                         "chui: failed to deliver completion wakeup from {}: {err}",
                         worker_id.0
@@ -1000,7 +966,7 @@ fn format_completed_wakeup(
     wt: &SessionWorktree,
     worker_id: &ThreadId,
     turn: &Turn,
-) -> WorktreeWake {
+) -> String {
     let (status_key, status_zh) = match turn.status {
         TurnStatus::Completed => ("completed", "已完成"),
         TurnStatus::Failed => ("failed", "执行失败"),
@@ -1009,17 +975,10 @@ fn format_completed_wakeup(
     };
     let project_label = resolve_worktree_project_label(home, wt);
     let summary = summarize_completed_turn(turn);
-    let text = format!(
+    format!(
         "<bot_worktree_notification event=\"turn_completed\" status=\"{status_key}\" session_id=\"{}\" branch=\"{}\" worktree_path=\"{}\">\n后台 Worktree 工作会话回合{status_zh}，请汇总处理结果并向用户汇报：\n- 工作会话 ID：{}\n- 所属项目：{project_label}\n- Worktree 分支：{}（基准：{}，路径：{}）\n- 回合状态：{status_zh}\n- 结果摘要：{summary}\n</bot_worktree_notification>",
         worker_id.0, wt.branch, wt.path, worker_id.0, wt.branch, wt.base_branch, wt.path
-    );
-    WorktreeWake {
-        worker: worker_id.clone(),
-        branch: wt.branch.clone(),
-        status: status_key,
-        summary: Some(summary),
-        text,
-    }
+    )
 }
 
 #[cfg(feature = "workspace")]
@@ -1093,40 +1052,19 @@ async fn deliver_wakeup_to_bot(
     server: &Arc<Server>,
     wt: &SessionWorktree,
     owner_bot_id: &str,
-    origin: Option<TaskGroupOrigin>,
-    wake: WorktreeWake,
+    message: String,
 ) -> Result<(), String> {
     let ws = server.workspace.clone();
-    let home = server.home.clone();
     let bot_id = owner_bot_id.to_owned();
-    let coord = wt.coordinator_session_id.clone();
-    let (bot, current) = tokio::task::spawn_blocking(move || {
-        let bot = ws.bots()?.get(&bot_id)?;
-        let current = tiechui_workspace::bot_session_origin(&home, &bot_id, coord.as_ref())?;
-        Ok::<_, tiechui_workspace::BotError>((bot, current))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.message)?;
-    let message = wake.text.clone();
-    let group_fallback = match current {
-        tiechui_workspace::BotSessionOrigin::Group(room) => {
-            if super::bot_groups::worktree_wake(server, room, bot.id.clone(), wake).await? {
-                return Ok(());
-            }
-            true
-        }
-        tiechui_workspace::BotSessionOrigin::Unavailable => wt.coordinator_session_id.is_some(),
-        tiechui_workspace::BotSessionOrigin::Chat(_) => origin.is_some(),
-    };
+    let bot = tokio::task::spawn_blocking(move || ws.bots()?.get(&bot_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.message)?;
     if bot.paused || !super::bots::bots_enabled_for_home(&server.home) {
         return Ok(());
     }
-    let (target_thread, fell_back) =
-        resolve_wakeup_target(server, &bot, wt, group_fallback).await?;
-    let final_text = if group_fallback {
-        format!("[原群聊话题已删除或成员已移出，通知已回退至主对话]\n{message}")
-    } else if fell_back {
+    let (target_thread, fell_back) = resolve_wakeup_target(server, &bot, wt).await?;
+    let final_text = if fell_back {
         format!("[原发起附加会话已关闭或删除，通知已自动回退至主对话]\n{message}")
     } else {
         message
@@ -1152,10 +1090,8 @@ async fn resolve_wakeup_target(
     server: &Arc<Server>,
     bot: &BotRecord,
     wt: &SessionWorktree,
-    group_fallback: bool,
 ) -> Result<(ThreadId, bool), String> {
-    if !group_fallback
-        && let Some(coord_id) = &wt.coordinator_session_id
+    if let Some(coord_id) = &wt.coordinator_session_id
         && is_coordinator_usable(server, bot, coord_id).await
     {
         return Ok((coord_id.clone(), false));

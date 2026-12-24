@@ -287,7 +287,7 @@ fn tiechui_native_request_id_dedup_and_meta_title() {
 }
 
 #[test]
-fn tiechui_bots_bot_groups_worktrees_and_subagents_merge_accurately() {
+fn tiechui_bots_worktrees_and_subagents_merge_accurately() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let project = tmp.path().join("tiechui-desktop");
@@ -423,10 +423,10 @@ fn tiechui_bots_bot_groups_worktrees_and_subagents_merge_accurately() {
             },
         )],
     );
-    let group_session = write_raw_tiechui_session(
+    let extra_bot_session = write_raw_tiechui_session(
         &home,
         &owl_dir,
-        "sess-bot-group-member",
+        "sess-bot-extra",
         Some("agy"),
         t + 300,
         &[usage_entry_raw(
@@ -445,8 +445,8 @@ fn tiechui_bots_bot_groups_worktrees_and_subagents_merge_accurately() {
             },
         )],
     );
-    tiechui_session::update_meta(&group_session, |m| {
-        m.title = Some("值班群聊".into());
+    tiechui_session::update_meta(&extra_bot_session, |m| {
+        m.title = Some("值班附加会话".into());
     })
     .unwrap();
     write_raw_tiechui_session(

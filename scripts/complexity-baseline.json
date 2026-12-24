@@ -4,45 +4,6 @@
       10
     ]
   },
-  "crates/tiechui-cli/src/app_server/bot_groups.rs": {
-    "collect_removed_thread_sessions": [
-      10
-    ],
-    "create": [
-      10
-    ],
-    "delete_thread": [
-      12
-    ],
-    "preflight_turn_job": [
-      10
-    ],
-    "prepare_send_in_group": [
-      15
-    ],
-    "remove_session_visuals_dir": [
-      11
-    ],
-    "trash_removed_thread_sessions": [
-      12
-    ]
-  },
-  "crates/tiechui-cli/src/app_server/bot_groups/room.rs": {
-    "end_job": [
-      10
-    ],
-    "resume": [
-      11
-    ],
-    "stop": [
-      13
-    ]
-  },
-  "crates/tiechui-cli/src/app_server/bot_groups_tests.rs": {
-    "bot_groups_interrupted_peer_request_without_stop_still_delivers_sibling_result": [
-      13
-    ]
-  },
   "crates/tiechui-cli/src/app_server/bot_sessions.rs": {
     "dispatch_action": [
       10
@@ -53,7 +14,7 @@
       17
     ],
     "deliver_wakeup_to_bot": [
-      17
+      10
     ]
   },
   "crates/tiechui-cli/src/app_server/bots.rs": {
@@ -63,7 +24,7 @@
   },
   "crates/tiechui-cli/src/app_server/builtin_mcp.rs": {
     "call_tool": [
-      18
+      17
     ],
     "format_children_summary": [
       10
@@ -104,7 +65,7 @@
       14
     ],
     "dispatch_module": [
-      11
+      10
     ],
     "dispatch_providers": [
       15
@@ -161,13 +122,13 @@
   },
   "crates/tiechui-cli/src/app_server/task_sessions.rs": {
     "execute_action_sync": [
-      23
+      21
     ],
     "parse_loopback_action": [
       32
     ],
     "resolve_single_target": [
-      19
+      11
     ]
   },
   "crates/tiechui-cli/src/app_server/tasks.rs": {
@@ -190,13 +151,13 @@
   },
   "crates/tiechui-cli/src/bot.rs": {
     "format_action_value": [
-      12
+      11
     ],
     "parse_tool_action": [
-      13
+      12
     ],
     "run": [
-      15
+      13
     ]
   },
   "crates/tiechui-cli/src/doctor.rs": {
@@ -275,7 +236,7 @@
   },
   "crates/tiechui-cli/src/task_cli.rs": {
     "format_task_detail": [
-      14
+      12
     ],
     "parse_cli_action": [
       17

@@ -138,117 +138,6 @@ fn is_bot_workspace_dir(relative: &Path) -> bool {
     relative.starts_with("bots") && relative.components().count() == 2
 }
 
-fn is_bot_group_dir(relative: &Path) -> bool {
-    relative.starts_with("bot-groups") && relative.components().count() == 2
-}
-
-fn is_bot_group_log_filename(name: &str) -> bool {
-    name == "messages.jsonl" || (name.starts_with("thread-") && name.ends_with(".jsonl"))
-}
-
-fn check_bot_group_log(path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    let reader = BufReader::new(File::open(path)?);
-    for line_res in reader.lines() {
-        let line = line_res?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if serde_json::from_str::<tiechui_protocol::app::BotGroupMessage>(&line).is_err() {
-            findings.push(format!(
-                "{}: invalid bot group message line",
-                path.display()
-            ));
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn validate_bot_group_json(path: &Path, findings: &mut Vec<String>) {
-    let group_json = path.join("group.json");
-    let slug = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let valid_group = fs::read(&group_json)
-        .ok()
-        .and_then(|bytes| {
-            serde_json::from_slice::<tiechui_protocol::app::BotGroupDiskRecord>(&bytes).ok()
-        })
-        .is_some_and(|disk| disk.validate(slug).is_ok());
-    if !valid_group {
-        findings.push(format!(
-            "{}: invalid group.json schema",
-            group_json.display()
-        ));
-    }
-}
-
-fn check_seat_directories(path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    mode(path, 0o700, findings)?;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            mode(&entry.path(), 0o700, findings)?;
-        } else {
-            findings.push(format!(
-                "{}: expected a seat directory",
-                entry.path().display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn check_bot_group_file(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    mode(entry_path, 0o600, findings)?;
-    let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(());
-    };
-    if matches!(name, "group.json" | "group.json.pre-seats.bak")
-        || name
-            .strip_suffix(".pre-seats.bak")
-            .or_else(|| name.strip_suffix(".pre-graph.bak"))
-            .is_some_and(is_bot_group_log_filename)
-    {
-        return Ok(());
-    }
-    if is_bot_group_log_filename(name) {
-        check_bot_group_log(entry_path, findings)?;
-    } else {
-        findings.push(format!(
-            "{}: unexpected file in bot group directory",
-            entry_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn check_bot_group_entry(entry_path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    let meta = fs::symlink_metadata(entry_path)?;
-    if meta.is_dir() && entry_path.file_name().is_some_and(|name| name == "seats") {
-        return check_seat_directories(entry_path, findings);
-    }
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        findings.push(format!(
-            "{}: expected a regular profile file",
-            entry_path.display()
-        ));
-        return Ok(());
-    }
-    check_bot_group_file(entry_path, findings)
-}
-
-fn check_bot_group_dir(
-    path: &Path,
-    findings: &mut Vec<String>,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    validate_bot_group_json(path, findings);
-    for entry in fs::read_dir(path)? {
-        check(cancel)?;
-        check_bot_group_entry(&entry?.path(), findings)?;
-    }
-    Ok(())
-}
-
 fn check_bot_dir(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     let bot_json = path.join("bot.json");
     let meta = match fs::symlink_metadata(&bot_json) {
@@ -468,7 +357,6 @@ fn is_claude_mcp_config(relative: &Path) -> bool {
 fn is_private_metadata_only(relative: &Path) -> bool {
     relative == Path::new("secrets.env")
         || relative == Path::new("bots/.lock")
-        || relative == Path::new("bot-groups/.lock")
         || relative.starts_with("mcp-oauth")
         || relative.starts_with("tokens")
         || is_bot_session_credential(relative)
@@ -621,15 +509,15 @@ fn walk_dir(
     findings: &mut Vec<String>,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    if relative == Path::new("bot-groups") {
+        return Ok(());
+    }
     mode(path, 0o700, findings)?;
     if is_managed_worktree_dir(relative) {
         return Ok(());
     }
     if is_bot_workspace_dir(relative) {
         return check_bot_dir(path, findings);
-    }
-    if is_bot_group_dir(relative) {
-        return check_bot_group_dir(path, findings, cancel);
     }
     if relative == Path::new("state/ptc") {
         return check_ptc_state_dir(path, findings, cancel);
@@ -827,45 +715,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn doctor_accepts_private_bot_group_migration_backups() {
+    fn doctor_silently_skips_legacy_bot_groups_dir_and_accepts_legacy_bot_group_tasks_untouched() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("profile");
         let groups = profile.join("bot-groups");
         let room = groups.join("review");
-        for dir in [&profile, &groups, &room] {
+        let seats = room.join("seats").join("seat-1");
+        let tasks = profile.join("tasks");
+        for dir in [&profile, &groups, &room, &seats, &tasks] {
             make_dir_0700(dir);
         }
-        write_file_0600(
-            &room.join("group.json"),
-            r#"{"id":"review","slug":"review","name":"Review","revision":1,
-                "created_at":1,"updated_at":1,"reply_mode":{"kind":"all"},"members":[
-                {"seat_id":"a","session_id":"a","session_path":"/a"},
-                {"seat_id":"b","session_id":"b","session_path":"/b"}]}"#,
-        );
-        for name in [
-            "group.json.pre-seats.bak",
-            "messages.jsonl.pre-seats.bak",
-            "thread-a.jsonl.pre-graph.bak",
-        ] {
-            write_file_0600(&room.join(name), "legacy contents");
-        }
-        let check = || {
-            inspect(root.path(), false, &profile, &CancellationToken::new())
-                .unwrap()
-                .0
-        };
-        let findings = check();
+        let group_json_path = room.join("group.json");
+        let group_json_raw = r#"{"id":"review","slug":"review","name":"Review","revision":1}"#;
+        let messages_path = room.join("messages.jsonl");
+        let messages_raw = "{\"id\":\"m1\",\"text\":\"legacy\"}\n";
+        let lock_path = groups.join(".lock");
+        write_file_0600(&group_json_path, group_json_raw);
+        write_file_0600(&messages_path, messages_raw);
+        write_file_0600(&lock_path, "");
+        fs::set_permissions(&messages_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&groups, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let group_task_path = tasks.join("legacy-group-task.json");
+        let group_task_raw = r#"{"format_version":1,"scope":{"kind":"bot_group","group_id":"bg-review"},"next_number":2,"tasks":[{"id":"t1","number":1,"scope":{"kind":"bot_group","group_id":"bg-review"},"order":0,"title":"Legacy group task","description":"","status":"todo","priority":"none","labels":[],"steps":[],"linked_sessions":[],"group_origin":{"group_id":"bg-review","thread_id":"th-1"},"created_by":{"kind":"user"},"source":"local","external_ref":null,"created_at":1,"updated_at":1}]}"#;
+        write_file_0600(&group_task_path, group_task_raw);
+
+        let project_task_path = tasks.join("project-with-group-origin.json");
+        let project_task_raw = r#"{"format_version":1,"scope":{"kind":"project","project_path":"/tmp/demo"},"project_path":"/tmp/demo","next_number":2,"tasks":[{"id":"t2","number":1,"scope":{"kind":"project","project_path":"/tmp/demo"},"project_path":"/tmp/demo","order":0,"title":"Legacy project task","description":"","status":"todo","priority":"none","labels":[],"steps":[],"linked_sessions":[],"group_origin":{"group_id":"bg-review"},"created_by":{"kind":"user"},"source":"local","external_ref":null,"created_at":2,"updated_at":2}]}"#;
+        write_file_0600(&project_task_path, project_task_raw);
+
+        let findings = inspect(root.path(), false, &profile, &CancellationToken::new())
+            .unwrap()
+            .0;
         assert!(findings.is_empty(), "{findings:?}");
-        fs::set_permissions(
-            room.join("messages.jsonl.pre-seats.bak"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert!(
-            check()
-                .iter()
-                .any(|f| f.contains("expected permissions 0600"))
+
+        assert_eq!(
+            fs::read_to_string(&group_json_path).unwrap(),
+            group_json_raw
+        );
+        assert_eq!(fs::read_to_string(&messages_path).unwrap(), messages_raw);
+        assert!(lock_path.is_file());
+        assert!(seats.is_dir());
+        assert_eq!(
+            fs::read_to_string(&group_task_path).unwrap(),
+            group_task_raw
+        );
+        assert_eq!(
+            fs::read_to_string(&project_task_path).unwrap(),
+            project_task_raw
         );
     }
 

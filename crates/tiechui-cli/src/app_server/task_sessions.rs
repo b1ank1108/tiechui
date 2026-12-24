@@ -9,7 +9,7 @@ use tiechui_protocol::ThreadId;
 #[cfg(feature = "workspace")]
 use tiechui_protocol::project_tasks::{
     ProjectTask, ProjectTaskCreateParams, ProjectTaskCreator, ProjectTaskLinkedSession,
-    ProjectTaskListParams, ProjectTaskUpdateParams, TaskGroupOrigin, TaskScope,
+    ProjectTaskListParams, ProjectTaskUpdateParams, TaskScope,
 };
 use tiechui_protocol::project_tasks::{
     ProjectTaskPriority, ProjectTaskStatus, ProjectTaskStepInput,
@@ -332,18 +332,12 @@ enum CallerScope {
         bot_id: String,
         open_roots: Vec<String>,
     },
-    BotGroupMember {
-        bot_id: String,
-        origin: TaskGroupOrigin,
-        open_roots: Vec<String>,
-    },
 }
 
 #[cfg(feature = "workspace")]
 struct ResolvedTarget {
     scope: TaskScope,
     auto_link: bool,
-    group_origin: Option<TaskGroupOrigin>,
     creator_bot_id: Option<String>,
 }
 
@@ -393,21 +387,10 @@ impl CallerScope {
     ) -> Result<Self, String> {
         if let Some(bot) = super::bot_sessions::resolve_bot(home, &caller.cwd) {
             let open_roots = load_normalized_open_roots(home, store)?;
-            let sid = ThreadId(caller.session_id.clone());
-            let origin = tiechui_workspace::bot_session_origin(home, &bot.id, Some(&sid))
-                .map_err(|e| e.message)?;
-            return match origin {
-                tiechui_workspace::BotSessionOrigin::Group(origin) => Ok(Self::BotGroupMember {
-                    bot_id: bot.id,
-                    origin,
-                    open_roots,
-                }),
-                tiechui_workspace::BotSessionOrigin::Chat(_)
-                | tiechui_workspace::BotSessionOrigin::Unavailable => Ok(Self::Bot {
-                    bot_id: bot.id,
-                    open_roots,
-                }),
-            };
+            return Ok(Self::Bot {
+                bot_id: bot.id,
+                open_roots,
+            });
         }
         let cwd_str = caller
             .cwd
@@ -427,13 +410,8 @@ impl CallerScope {
     ) -> Result<ResolvedTarget, String> {
         match self {
             Self::Project { root } => {
-                if matches!(
-                    scope_hint,
-                    Some(TaskAgentScopeHint::Bot | TaskAgentScopeHint::Group)
-                ) {
-                    return Err(
-                        "scope violation: project session cannot access bot or group tasks".into(),
-                    );
+                if scope_hint == Some(TaskAgentScopeHint::Bot) {
+                    return Err("scope violation: project session cannot access bot tasks".into());
                 }
                 if let Some(raw) = requested_project {
                     let normalized = store.normalize_project_path(raw).map_err(|e| e.message)?;
@@ -448,17 +426,10 @@ impl CallerScope {
                         project_path: root.clone(),
                     },
                     auto_link: true,
-                    group_origin: None,
                     creator_bot_id: None,
                 })
             }
             Self::Bot { bot_id, open_roots } => {
-                if scope_hint == Some(TaskAgentScopeHint::Group) {
-                    return Err(
-                        "scope violation: single Bot session is not a Bot Group member session"
-                            .into(),
-                    );
-                }
                 if scope_hint == Some(TaskAgentScopeHint::Bot) && requested_project.is_some() {
                     return Err("cannot combine scope 'bot' with project_path".into());
                 }
@@ -469,7 +440,6 @@ impl CallerScope {
                             project_path: normalized,
                         },
                         auto_link: false,
-                        group_origin: None,
                         creator_bot_id: Some(bot_id.clone()),
                     });
                 }
@@ -483,55 +453,6 @@ impl CallerScope {
                         bot_id: bot_id.clone(),
                     },
                     auto_link: true,
-                    group_origin: None,
-                    creator_bot_id: Some(bot_id.clone()),
-                })
-            }
-            Self::BotGroupMember {
-                bot_id,
-                origin,
-                open_roots,
-            } => {
-                if matches!(
-                    scope_hint,
-                    Some(TaskAgentScopeHint::Bot | TaskAgentScopeHint::Group)
-                ) && requested_project.is_some()
-                {
-                    return Err("cannot combine scope 'bot' or 'group' with project_path".into());
-                }
-                if let Some(raw) = requested_project {
-                    let normalized = validate_open_project_path(store, open_roots, raw)?;
-                    return Ok(ResolvedTarget {
-                        scope: TaskScope::Project {
-                            project_path: normalized,
-                        },
-                        auto_link: false,
-                        group_origin: Some(origin.clone()),
-                        creator_bot_id: Some(bot_id.clone()),
-                    });
-                }
-                if scope_hint == Some(TaskAgentScopeHint::Project) {
-                    return Err(
-                        "Bot Group session must specify project_path when scope is 'project'"
-                            .into(),
-                    );
-                }
-                if scope_hint == Some(TaskAgentScopeHint::Bot) {
-                    return Ok(ResolvedTarget {
-                        scope: TaskScope::Bot {
-                            bot_id: bot_id.clone(),
-                        },
-                        auto_link: false,
-                        group_origin: None,
-                        creator_bot_id: Some(bot_id.clone()),
-                    });
-                }
-                Ok(ResolvedTarget {
-                    scope: TaskScope::BotGroup {
-                        group_id: origin.group_id.clone(),
-                    },
-                    auto_link: false,
-                    group_origin: Some(origin.clone()),
                     creator_bot_id: Some(bot_id.clone()),
                 })
             }
@@ -544,17 +465,15 @@ impl CallerScope {
         scope_hint: Option<TaskAgentScopeHint>,
         requested_project: Option<&str>,
     ) -> Result<Vec<TaskScope>, String> {
-        if scope_hint == Some(TaskAgentScopeHint::Project) && requested_project.is_none() {
-            match self {
-                Self::Bot { open_roots, .. } | Self::BotGroupMember { open_roots, .. } => {
-                    return Ok(open_roots
-                        .iter()
-                        .cloned()
-                        .map(|project_path| TaskScope::Project { project_path })
-                        .collect());
-                }
-                Self::Project { .. } => {}
-            }
+        if scope_hint == Some(TaskAgentScopeHint::Project)
+            && requested_project.is_none()
+            && let Self::Bot { open_roots, .. } = self
+        {
+            return Ok(open_roots
+                .iter()
+                .cloned()
+                .map(|project_path| TaskScope::Project { project_path })
+                .collect());
         }
         Ok(vec![
             self.resolve_single_target(store, scope_hint, requested_project)?
@@ -575,6 +494,15 @@ fn build_linked_session(home: &Path, caller: &TaskCaller) -> ProjectTaskLinkedSe
 
 #[cfg(feature = "workspace")]
 type ActionSyncResult = (Value, Option<(TaskScope, Vec<ProjectTask>)>);
+
+#[cfg(feature = "workspace")]
+fn finish_task_mutation(
+    mutation: tiechui_workspace::ProjectTaskMutation,
+) -> Result<ActionSyncResult, String> {
+    let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
+    let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
+    Ok((val, broadcast))
+}
 
 #[cfg(feature = "workspace")]
 fn execute_action_sync(
@@ -654,12 +582,9 @@ fn execute_action_sync(
                         bot_id: target.creator_bot_id,
                     }),
                     linked_sessions,
-                    group_origin: target.group_origin,
                 })
                 .map_err(|e| e.message)?;
-            let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
-            Ok((val, broadcast))
+            finish_task_mutation(mutation)
         }
         TaskAgentAction::Update {
             scope,
@@ -690,9 +615,7 @@ fn execute_action_sync(
                     steps,
                 })
                 .map_err(|e| e.message)?;
-            let val = serde_json::to_value(mutation.task).map_err(|e| e.to_string())?;
-            let broadcast = mutation.changed.then_some((mutation.scope, mutation.tasks));
-            Ok((val, broadcast))
+            finish_task_mutation(mutation)
         }
     }
 }

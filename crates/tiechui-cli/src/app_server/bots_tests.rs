@@ -2,9 +2,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
-    BOTS_DISABLED_CODE, BotDeleteResult, BotGroupRecord, BotGroupSendResult, BotRecord,
-    BotResetHomeResult, BotsChanged, ConfigValues, DaemonStatus, LiveState, SessionSummary,
-    Snapshot, TrashResult,
+    BOTS_DISABLED_CODE, BotDeleteResult, BotRecord, BotResetHomeResult, BotsChanged, ConfigValues,
+    DaemonStatus, LiveState, SessionSummary, Snapshot, TrashResult,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{BotWorktreeAdoptResult, InputContent, InputDelivery, Op};
@@ -741,15 +740,6 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
     let opened: Snapshot = client
         .call_ok("session/open", json!({ "cwd": alpha.path, "mode": "yolo" }))
         .await;
-    let group: BotGroupRecord = client
-        .call_ok(
-            "bots/groups/create",
-            json!({
-                "name": "P0 测试群",
-                "resident_seat_ids": [alpha.id, beta.id]
-            }),
-        )
-        .await;
 
     // Disable bots on this host
     client.drain_notices();
@@ -766,12 +756,14 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
     let toml_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert!(toml_text.contains("enabled = false"), "{toml_text}");
 
-    // Legacy bots/items/* methods are removed (-32601 unknown method)
-    let legacy_err = client
-        .call("bots/items/list", json!({ "bot_id": alpha.id }))
-        .await
-        .unwrap_err();
-    assert_eq!(legacy_err["code"], json!(-32601));
+    for removed_method in ["bots/items/list", "bots/groups/list", "bots/groups/create"] {
+        let legacy_err = client.call(removed_method, json!({})).await.unwrap_err();
+        assert_eq!(
+            legacy_err["code"],
+            json!(-32601),
+            "expected -32601 for removed method {removed_method}, got {legacy_err}"
+        );
+    }
 
     // Mutations and sends return BOTS_DISABLED_CODE (-32048)
     for (method, params) in [
@@ -780,21 +772,6 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
         (
             "tasks/create",
             json!({ "scope": { "kind": "bot", "bot_id": alpha.id }, "title": "不应创建" }),
-        ),
-        (
-            "tasks/create",
-            json!({ "scope": { "kind": "bot_group", "group_id": group.id }, "title": "不应创建" }),
-        ),
-        (
-            "bots/groups/create",
-            json!({ "name": "新群", "resident_seat_ids": [alpha.id, beta.id] }),
-        ),
-        (
-            "bots/groups/send",
-            json!({
-                "group_id": group.id,
-                "content": [{ "kind": "text", "text": "hello" }]
-            }),
         ),
         (
             "session/submit",
@@ -832,23 +809,10 @@ async fn bots_p0_host_enabled_switch_and_paused_guard() {
     let enabled_notice = wait_bots_changed(&mut client).await;
     assert!(enabled_notice.bots_enabled);
 
-    // Pause Beta -> group send skips Beta, item answer skips wakeup
     let paused_beta: BotRecord = client
         .call_ok("bots/update", json!({ "bot_id": beta.id, "paused": true }))
         .await;
     assert!(paused_beta.paused);
-
-    let sent: BotGroupSendResult = client
-        .call_ok(
-            "bots/groups/send",
-            json!({
-                "group_id": group.id,
-                "content": [{ "kind": "text", "text": "@Alpha @Beta 同步状态" }]
-            }),
-        )
-        .await;
-    assert_eq!(sent.message.turns.len(), 1);
-    assert_eq!(sent.message.turns[0].seat_id, alpha.id);
 
     client.close().await;
 }

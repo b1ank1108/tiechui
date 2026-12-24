@@ -3579,7 +3579,6 @@ dependencies = [
  "notify",
  "portable-pty",
  "proptest",
- "pulldown-cmark",
  "regex",
  "serde",
  "serde_json",
