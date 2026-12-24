@@ -298,7 +298,9 @@ impl SessionStore {
             .map_err(|error| SessionError::new(&self.path, error))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| SessionError::new(&self.path, error))?;
-        let snapshot = Self::load_file(self.path.clone(), file, self.writable, cancel)?;
+        let mut snapshot = Self::load_file(self.path.clone(), &file, false, cancel)?;
+        snapshot.writable = self.writable;
+        self.writable = false;
         *self = snapshot;
         Ok(())
     }

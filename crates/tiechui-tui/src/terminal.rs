@@ -75,7 +75,7 @@ impl MouseCapture {
 
 const REPLY_QUERY_WINDOW: Duration = Duration::from_secs(2);
 const REPLY_ESC_TIMEOUT: Duration = Duration::from_millis(30);
-const REPLY_BODY_TIMEOUT: Duration = Duration::from_millis(120);
+const REPLY_BODY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Crossterm exposes OSC as Alt+] (or a split Esc then ]) followed by keys. Keep those replies
 /// out of editors, including replies fragmented across event-loop iterations or arriving late.
@@ -723,5 +723,55 @@ mod tests {
         let k = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         let (out, _) = filter.key_at(k, now + Duration::from_millis(75));
         assert_eq!(out, vec![esc, k]);
+    }
+
+    #[test]
+    fn reply_filter_tolerates_slow_fragmented_osc_body_without_leaking() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let now = Instant::now();
+        let mut filter = ReplyFilter::default();
+
+        let alt_bracket = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT);
+        assert_eq!(filter.key_at(alt_bracket, now).0, vec![]);
+        for ch in "11;rgb:1e1e/".chars() {
+            let (out, colors) = filter.key_at(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                now + Duration::from_millis(5),
+            );
+            assert!(out.is_empty());
+            assert_eq!(colors, None);
+        }
+        assert!(
+            filter
+                .flush_expired(now + Duration::from_millis(255))
+                .is_empty(),
+            "slow mid-OSC pause leaked buffered reply bytes"
+        );
+        for ch in "2f2f/3a3a".chars() {
+            let (out, colors) = filter.key_at(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                now + Duration::from_millis(260),
+            );
+            assert!(out.is_empty());
+            assert_eq!(colors, None);
+        }
+        let (out, colors) = filter.key_at(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            now + Duration::from_millis(265),
+        );
+        assert!(out.is_empty());
+        assert_eq!(colors, Some((None, Some(Rgb(0x1e, 0x2f, 0x3a)))));
+
+        let plain = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(
+            filter.key_at(plain, now + Duration::from_millis(270)),
+            (vec![plain], None)
+        );
+        let start = now + Duration::from_millis(300);
+        assert_eq!(filter.key_at(alt_bracket, start).0, vec![]);
+        assert_eq!(
+            filter.flush_expired(start + REPLY_BODY_TIMEOUT),
+            vec![alt_bracket]
+        );
     }
 }
