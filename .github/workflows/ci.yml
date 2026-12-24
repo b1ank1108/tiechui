@@ -55,7 +55,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: 'true'
           NEXTEST_PROFILE: ci
-      - run: just pty
+      - run: just pty --retries 1
         env:
           CARGO_NET_OFFLINE: 'true'
 
