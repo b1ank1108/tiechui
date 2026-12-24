@@ -34,7 +34,7 @@
 - **权限闸门。** 对工具、shell 命令、路径和 MCP 调用的规则，分三种模式：`rules`、`auto`（由模型审查规则本会询问的调用）和 `yolo`。
 - **后台 shell 与子代理。** 长耗时命令和子代理在后台运行（子代理默认后台执行，支持共享提示缓存的分叉子代理与跨 Runtime 派发），结束时唤醒父会话。
 - **基于 `tiechui-module-api` 的模块。** 提问、旁聊、目标、定时提示、子代理、技能、提示模板、hooks、MCP、延迟发现 `tool_search` 和可编程工具调用（`run_code`）。
-- **桌面端 `app-server` 与外部 Runtime。** 通过 stdio 或 Unix 套接字提供多客户端 JSON-RPC 服务，在同一套会话协议下运行原生 `chui` 与 Codex、Claude Code、Antigravity（`agy`），支持中途切换 Runtime、内置本地 MCP 网关、会话计划清单、内嵌可视化、消息队列、统一任务与 Bot 群聊房间。
+- **桌面端 `app-server` 与外部 Runtime。** 通过 stdio 或 Unix 套接字提供多客户端 JSON-RPC 服务，在同一套会话协议下运行原生 `chui` 与 Codex、Claude Code、Antigravity（`agy`），支持中途切换 Runtime、内置本地 MCP 网关、会话计划清单、内嵌可视化、消息队列、统一任务与 Bot。
 
 交互界面、`exec` 和原生 `app-server` 会话共用同一个会话 actor、provider、工具、权限和模块。
 
@@ -127,7 +127,7 @@ profile 目录是 `$TIECHUI_HOME`，默认 `~/.tiechui`：
 | `agents/`、`themes/` | 用户子代理定义、额外的 `.tmTheme` 文件 |
 | `state/` | 回退、压缩、子代理与可编程工具存储状态 |
 | `worktrees/` | 受管 Git 会话 Worktree 与登记表 |
-| `bots/`、`bot-groups/` | Bot 定义、`MEMORY.md` 与群聊房间日志 |
+| `bots/` | Bot 定义与 `MEMORY.md` |
 | `run/` | 守护进程 Unix 套接字（`app-server.sock`）、PID 与临时 `0600` 运行配置 |
 
 配置层按以下顺序应用：
@@ -232,14 +232,14 @@ chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到�
 其他子命令（均支持 `--help`）：
 
 - `setup`、`doctor`、`trust`、`skills`、`hooks` 和 `mcp` 管理供应商、健康检查、项目信任、技能、hooks 以及 MCP 状态与 OAuth 登录。
-- `home relocate --from 旧目录 [--profile 目标目录] [--json]` 在迁移 `$TIECHUI_HOME` 后原子改写会话头、编码会话目录、Worktree 登记表、Bot 群聊日志与回退清单中的绝对路径。
-- `bot` 在活跃 Bot 会话中执行自主协作命令：`bot session list|read|send|stop`、`bot memory forget`、`bot worktree start|list|send|stop|approve` 以及 `bot group post|read|seat`。
-- `task` 在活跃会话中按项目、Bot 或群聊范围查询、创建与更新统一任务（`list`、`show`、`add`、`update`）。
-- `app-server` 通过 stdio 或 Unix 域套接字（`--socket` / `--connect`）向桌面客户端提供 JSON-RPC 服务，涵盖工作区文件、Git（状态、diff、提交图、提交操作与暂停中的合并/变基/cherry-pick/revert 继续与中止）、GitHub PR/CI 追踪、终端、受管 Worktree、用量统计、外部 Runtime、Bot、Bot 群聊、统一任务与用户设置，TypeScript 契约生成在 [schema/app-server.ts](schema/app-server.ts)。见 [crates/tiechui-cli](crates/tiechui-cli/README.md)。
+- `home relocate --from 旧目录 [--profile 目标目录] [--json]` 在迁移 `$TIECHUI_HOME` 后原子改写会话头、编码会话目录、Worktree 登记表与回退清单中的绝对路径。
+- `bot` 在活跃 Bot 会话中执行自主协作命令：`bot session list|read|send|stop`、`bot memory forget` 与 `bot worktree start|list|send|stop|approve`。
+- `task` 在活跃会话中按项目或 Bot 范围查询、创建与更新统一任务（`list`、`show`、`add`、`update`）。
+- `app-server` 通过 stdio 或 Unix 域套接字（`--socket` / `--connect`）向桌面客户端提供 JSON-RPC 服务，涵盖工作区文件、Git（状态、diff、提交图、提交操作与暂停中的合并/变基/cherry-pick/revert 继续与中止）、GitHub PR/CI 追踪、终端、受管 Worktree、用量统计、外部 Runtime、Bot、统一任务与用户设置，TypeScript 契约生成在 [schema/app-server.ts](schema/app-server.ts)。见 [crates/tiechui-cli](crates/tiechui-cli/README.md)。
 
 内置工具包括 `read`、`write`、`edit`、`grep`、`find` 和 `bash`，管理后台命令的
 `shell_list`、`shell_output` 和 `shell_stop`，维护会话清单的 `set_plan`，以及开启内嵌可视化时的
-`write_visual`。模块和 MCP 服务器会添加更多工具（如 `subagent*`、`tool_search`、`call_tool`、`run_code`、`task_*`、`room_*`）。
+`write_visual`。模块和 MCP 服务器会添加更多工具（如 `subagent*`、`tool_search`、`call_tool`、`run_code`、`task_*`）。
 
 ### 按键
 
@@ -369,10 +369,9 @@ chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到�
   - 用户级可选配置 `[claude] idle_compaction = true`（默认关闭）会在空闲的 1 小时缓存会话达到 200,000 token 时，于第 54 分钟尝试一次空闲 `/compact`。
 
   [examples/config.toml](examples/config.toml)
-- **统一任务、Bot 与 Bot 群聊消息图谱。**
-  - **统一任务**覆盖项目、Bot 和群聊三种范围（状态 `todo | in_progress | in_review | done | canceled`，支持优先级、标签与步骤清单），通过 `chui task`、原生/MCP `task_*` 工具和 `app-server` RPC 读写，永久删除仅限客户端操作。
+- **统一任务与 Bot。**
+  - **统一任务**覆盖项目与 Bot 两种范围（状态 `todo | in_progress | in_review | done | canceled`，支持优先级、标签与步骤清单），通过 `chui task`、原生/MCP `task_*` 工具和 `app-server` RPC 读写，永久删除仅限客户端操作。
   - **Bot** 在 `bot.json` 保存默认 Runtime、模型和选项（`thinking` 或 `runtime_options`），以 `MEMORY.md` 持久化记忆，并可通过 `chui bot worktree` 跨项目派发受管 Worktree 工作会话。
-  - **Bot 群聊房间**维护带序号的消息图谱（`seq`、`#N` 引用以及 24,000 字符预算内的祖先因果链回溯）和结构化意图（`ask`、`handoff`、`done`、`blocked`），通过 `room_post`、`room_read`、`room_seat` 和 `chui bot group` 操作。成员可分叉或冷启动派生席位（完成后自动释放）、按席位覆盖模型，并受全群并发回合上限（`max_running_seats`，1–16，默认 4）控制。
 
   [crates/tiechui-workspace](crates/tiechui-workspace/README.md) · [crates/tiechui-cli](crates/tiechui-cli/README.md)
 
@@ -486,7 +485,7 @@ OAuth 令牌自动刷新，以 0600 权限保存。登出会删除本地令牌�
   它从不打开密钥或令牌文件，也从不打印凭据。用 `--prefix` 和 `--profile` 指向别处。
   从源码构建的二进制会跳过安装检查。
 - **`chui home relocate`。** 移动 `$TIECHUI_HOME` 目录后，运行
-  `chui home relocate --from 旧目录 [--profile 新目录] [--json]` 原子改写会话头、编码会话目录、Worktree 登记表、Bot 群聊日志与回退清单中的绝对路径，同时保持原有文件权限。
+  `chui home relocate --from 旧目录 [--profile 新目录] [--json]` 原子改写会话头、编码会话目录、Worktree 登记表与回退清单中的绝对路径，同时保持原有文件权限。
 
 ## 开发
 
@@ -534,7 +533,7 @@ just session-model                          # 种子驱动的 app-server 会话�
 | `crates/tiechui-providers` | Anthropic、OpenAI 兼容与 Google Gemini 协议（[说明](crates/tiechui-providers/README.md)） |
 | `crates/tiechui-config`、`tiechui-session` | 类型化配置、JSONL 会话存储（[说明](crates/tiechui-session/README.md)） |
 | `crates/tiechui-runtime` | 外部 Agent Runtime 驱动（`codex`、`claude`、`agy` ACP）、交接、分叉与回退（[说明](crates/tiechui-runtime/README.md)） |
-| `crates/tiechui-workspace` | 工作区文件、Git 操作与提交图、终端、受管 Worktree、Bot、Bot 群聊与统一任务（[说明](crates/tiechui-workspace/README.md)） |
+| `crates/tiechui-workspace` | 工作区文件、Git 操作与提交图、终端、受管 Worktree、Bot 与统一任务（[说明](crates/tiechui-workspace/README.md)） |
 | `crates/tiechui-exec`、`tiechui-tools` | 进程执行、内置工具 |
 | `crates/tiechui-tui`、`tiechui-cli` | 终端界面（只依赖协议，[说明](crates/tiechui-tui/README.md)）、CLI 与 `app-server`（[说明](crates/tiechui-cli/README.md)） |
 | `crates/tiechui-module-api` | 模块 API |
