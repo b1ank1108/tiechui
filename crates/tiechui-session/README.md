@@ -30,12 +30,17 @@ replaces; legacy usage entries count independently.
 识别正文之前的文本附件。
 
 `open` acquires a nonblocking advisory file lock before loading and holds it until
-the store is dropped, including while idle. `open_read_only` takes an unmodified
-snapshot without acquiring a writer lock and can fork that committed history.
-The lock protects cooperating local writers, including symlink aliases. It does
-not provide live attachment, handoff, or protection from noncooperating writers.
-An unexpected file length change rejects an append. After an I/O failure, reopen
-the store before writing again.
+the store is dropped, including while idle. Dropping a writable store explicitly
+unlocks the file before closing its descriptor (as do failed writable opens and
+creates after locking), so duplicated descriptors briefly inherited by concurrent
+child processes do not keep the lock held. `reload` transfers writer ownership to
+the reloaded snapshot without releasing or reacquiring the lock, and dropping a
+read-only store leaves any writer lock untouched. `open_read_only` takes an
+unmodified snapshot without acquiring a writer lock and can fork that committed
+history. The lock protects cooperating local writers, including symlink aliases.
+It does not provide live attachment, handoff, or protection from noncooperating
+writers. An unexpected file length change rejects an append. After an I/O failure,
+reopen the store before writing again.
 
 Each append writes a complete JSON line and syncs it before updating memory.
 Loading ignores malformed JSON only at an unterminated final line and reports a

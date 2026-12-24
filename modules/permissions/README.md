@@ -153,8 +153,11 @@ CLI host when the permissions module is disabled.
 Rules gate tool calls only; they do not hide skills from the catalogue or block
 explicit skill input. Static shell analysis misses some indirect writes (programs
 such as `tar` or `perl -i`, globbed destinations, scripts piped to `sh`); use an OS
-sandbox when you need a hard boundary. The workspace targets Unix: path patterns fold Windows
-separators and case, but this is untested.
+sandbox when you need a hard boundary. On Windows, path patterns fold separators
+and case, and names Windows cannot represent (`*`, `?`, `<`, reported as
+`InvalidFilename`) resolve as missing paths. The Windows CI workspace suite
+exercises both, while symlink-specific tests, the PTY suite and the container
+oracle run on Unix only.
 
 ## Verification
 
