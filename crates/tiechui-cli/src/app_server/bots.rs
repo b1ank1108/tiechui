@@ -14,7 +14,7 @@ use tiechui_model::{ModelId, ReasoningLevel};
 use tiechui_protocol::app::{
     BOTS_DISABLED_CODE, BotCreateParams, BotDeleteParams, BotListParams, BotRecord,
     BotResetHomeParams, BotResetHomeResult, BotSessionDefaults, BotUpdateParams, BotsChanged,
-    LiveState, SessionSummary,
+    LiveState, SessionMarks, SessionSummary,
 };
 use tiechui_protocol::rpc;
 #[cfg(feature = "workspace")]
@@ -559,6 +559,7 @@ async fn create_main_chat_session(
             live: None,
             capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
             runtime: Some(runtime),
+            marks: Some(SessionMarks::default()),
         })
     })
     .await
@@ -913,6 +914,10 @@ fn summary_from_persisted(
             .map(|p| p.display().to_string()),
         capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
         runtime: Some(runtime),
+        marks: Some(SessionMarks {
+            pinned: summary.meta.pinned,
+            unread: summary.meta.unread,
+        }),
     }
 }
 
@@ -946,6 +951,10 @@ fn summary_from_header_file(
         live,
         capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
         runtime: Some(runtime),
+        marks: Some(SessionMarks {
+            pinned: meta.pinned,
+            unread: meta.unread,
+        }),
     })
 }
 

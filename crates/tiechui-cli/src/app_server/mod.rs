@@ -2,6 +2,7 @@
 //! message per line. Each session runs as in the TUI, with approvals sent to the client.
 
 mod agents;
+mod auto_archive;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
@@ -2285,6 +2286,7 @@ impl Server {
         match method {
             "session/rename" => self.rename(params).await,
             "session/archive" => self.archive(params).await,
+            "session/mark" => self.mark(params).await,
             "session/trash" => self.trash(params).await,
             "session/check_holder" => holder::check(self, params).await,
             _ => Err(failure(-32601, format!("unknown method {method}"))),
@@ -5482,8 +5484,7 @@ impl Server {
     }
 
     /// Archives sessions whose last message is older than `sessions.archive_after_days`, at start,
-    /// daily and when the setting changes, notifying `session/archived` for each. Open sessions
-    /// are left alone.
+    /// daily and when the setting changes, notifying `session/archived` for each.
     async fn archive_inactive(self: Arc<Self>) {
         loop {
             let home = self.home.clone();
@@ -5491,7 +5492,7 @@ impl Server {
                 .values()
                 .map(|live| live.path.clone())
                 .collect();
-            match blocking(move |cancel| archive_before(&home, &open, cancel)).await {
+            match blocking(move |cancel| auto_archive::archive_before(&home, &open, cancel)).await {
                 Ok(archived) => {
                     for path in archived {
                         self.notify(
@@ -5521,10 +5522,31 @@ impl Server {
 
     async fn archive(self: &Arc<Self>, params: Value) -> Reply {
         let params: ArchiveParams = parse(params)?;
-        let at = params.archived.then(tiechui_session::now_ms);
-        let reply = update_meta(params.path, move |meta| meta.archived_at = at).await?;
+        let now = tiechui_session::now_ms();
+        let reply = update_meta(params.path, move |meta| {
+            if params.archived {
+                meta.archived_at = Some(now);
+                meta.restored_at = None;
+            } else if meta.archived_at.take().is_some() {
+                meta.restored_at = Some(now);
+            }
+        })
+        .await?;
         self.notify("sessions/changed", Value::Null);
         Ok(reply)
+    }
+
+    async fn mark(&self, params: Value) -> Reply {
+        let params: MarkParams = parse(params)?;
+        update_meta(params.path, move |meta| {
+            if let Some(pinned) = params.pinned {
+                meta.pinned = pinned;
+            }
+            if let Some(unread) = params.unread {
+                meta.unread = unread;
+            }
+        })
+        .await
     }
 
     async fn trash(self: &Arc<Self>, params: Value) -> Reply {
@@ -6091,34 +6113,6 @@ fn runtime_config_key(params: &Value) -> bool {
         .is_some_and(|key| KEYS.contains(&key))
 }
 
-/// The sessions it archived.
-fn archive_before(
-    home: &Path,
-    open: &[PathBuf],
-    cancel: &CancellationToken,
-) -> Result<Vec<PathBuf>, String> {
-    let config = crate::setup::user_config(&home.join("config.toml"))?;
-    let Some(days) = config.sessions.archive_after_days else {
-        return Ok(vec![]);
-    };
-    let now = tiechui_session::now_ms();
-    let before = now.saturating_sub(days.saturating_mul(24 * 60 * 60 * 1000));
-    let (summaries, _) =
-        tiechui_session::summaries_without_text(home, None, cancel).map_err(|e| e.to_string())?;
-    let mut archived = vec![];
-    for summary in summaries {
-        if summary.meta.archived_at.is_none()
-            && summary.modified < before
-            && !open.contains(&summary.path)
-        {
-            tiechui_session::update_meta(&summary.path, |meta| meta.archived_at = Some(now))
-                .map_err(|e| e.to_string())?;
-            archived.push(summary.path);
-        }
-    }
-    Ok(archived)
-}
-
 async fn update_meta(
     path: String,
     change: impl FnOnce(&mut tiechui_session::Meta) + Send + 'static,
@@ -6332,6 +6326,7 @@ struct SummaryParts {
     title: Option<String>,
     archived_at: Option<u64>,
     parent: Option<String>,
+    marks: SessionMarks,
 }
 
 fn build_session_summary(parts: SummaryParts) -> SessionSummary {
@@ -6352,6 +6347,7 @@ fn build_session_summary(parts: SummaryParts) -> SessionSummary {
         title: parts.title,
         archived_at: parts.archived_at,
         parent: parts.parent,
+        marks: Some(parts.marks),
     }
 }
 
@@ -6387,6 +6383,10 @@ fn summary_from_persisted(
         title: s.meta.title,
         archived_at: s.meta.archived_at,
         parent: s.header.parent_session.map(|p| p.display().to_string()),
+        marks: SessionMarks {
+            pinned: s.meta.pinned,
+            unread: s.meta.unread,
+        },
     })
 }
 
@@ -6442,6 +6442,10 @@ fn unspoken_bot_worktree_summary(
             .parent_session
             .as_ref()
             .map(|p| p.display().to_string()),
+        marks: SessionMarks {
+            pinned: meta.pinned,
+            unread: meta.unread,
+        },
     }))
 }
 
@@ -6655,6 +6659,15 @@ pub(super) mod tests {
         pub(in crate::app_server) fn drain_notices(&mut self) {
             self.buffered.clear();
             while self.lines.try_recv().is_some() {}
+        }
+
+        pub(in crate::app_server) fn buffered_has_method(&mut self, method: &str) -> bool {
+            while let Some(raw) = self.lines.try_recv() {
+                self.buffered.push(serde_json::from_str(&raw).unwrap());
+            }
+            self.buffered
+                .iter()
+                .any(|msg| msg.get("method") == Some(&json!(method)))
         }
 
         pub(in crate::app_server) fn buffered_has_closed(&mut self, thread: &ThreadId) -> bool {
