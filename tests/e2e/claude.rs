@@ -27,8 +27,8 @@ use support::fake_runtime::{
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
     ApprovalRequest, CommandInfo, CommandKind, DerivedReason, DerivedTurnMarker, EventKind, Item,
-    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, RuntimeModelOptions, RuntimeOption, SubagentItem,
-    SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
+    KnownItem, ModelInfo, PERMISSION_MODE_EVENT, QueuePauseReason, RuntimeModelOptions,
+    RuntimeOption, SubagentItem, SubagentState, SubagentStatus, TokenUsage, TurnId, TurnStatus,
 };
 
 const SESSION: &str = "fake-session";
@@ -3531,8 +3531,27 @@ async fn a_follow_up_queued_before_an_error_result_runs_in_a_new_process_that_re
         .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
         .await;
     submit(&mut client, &thread, "next", "follow_up").await;
+    client
+        .until(|kind| matches!(kind, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1))
+        .await;
     let events = client.until(is_completed).await;
     assert_eq!(completed_status(&events), TurnStatus::Failed);
+    assert!(events.iter().any(|ev| matches!(
+        &ev.event.event,
+        EventKind::QueueUpdated {
+            paused: true,
+            pause_reason: Some(QueuePauseReason::TurnFailed),
+            follow_up,
+            ..
+        } if follow_up.len() == 1
+    )));
+    assert_eq!(fixture.launches().len(), 1);
+    submit_op(
+        &mut client,
+        &thread,
+        json!({"kind": "set_queue_paused", "paused": false}),
+    )
+    .await;
     let events = client.until(is_completed).await;
     assert_eq!(completed_status(&events), TurnStatus::Completed);
     let launches = fixture.launches();

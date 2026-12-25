@@ -4,7 +4,9 @@ use super::runtime_e2e::{follow_ups, submit, submit_op, until_turn_started};
 use super::{Client, Fixture, is_completed, open_fake, snapshot, user_input};
 use serde_json::{Value, json};
 use tiechui_protocol::app::{ResumeMode, Snapshot};
-use tiechui_protocol::{EventKind, Item, KnownItem, QueuedInput, QueuedInputState};
+use tiechui_protocol::{
+    EventKind, Item, KnownItem, QueuePauseReason, QueuedInput, QueuedInputState, TurnStatus,
+};
 use tokio::process::Child;
 
 const PASTED: &str = "<pasted-text label=\"one\">\nfirst\n</pasted-text>";
@@ -644,4 +646,206 @@ async fn a_native_prompt_after_reopen_has_its_own_submission_id() {
         rows[0].submission_id, rows[1].submission_id,
         "command reused a queued receipt"
     );
+}
+
+fn first_queue_event(
+    view: &Snapshot,
+) -> (
+    &[QueuedInput],
+    &[QueuedInput],
+    bool,
+    Option<QueuePauseReason>,
+) {
+    view.events
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::QueueUpdated {
+                steering,
+                follow_up,
+                paused,
+                pause_reason,
+            } => Some((
+                steering.as_slice(),
+                follow_up.as_slice(),
+                *paused,
+                *pause_reason,
+            )),
+            _ => None,
+        })
+        .expect("missing queue_updated in snapshot")
+}
+
+async fn check_queue_hold_restart(
+    fixture: &Fixture,
+    open: Value,
+    decision: Value,
+    after_restart_script: Option<Value>,
+) {
+    let mut daemon = fixture.daemon().await;
+    let mut client = fixture.connect();
+    let opened = snapshot(client.ok("session/open", open).await);
+    let thread = &opened.thread_id.0;
+    let reopen = json!({"path": opened.path});
+    let view = json!({"thread_id": thread});
+
+    submit_op(&mut client, thread, user_input("start")).await;
+    let asked = client.until(is_approval).await;
+    let EventKind::ApprovalRequested {
+        approval_id,
+        turn_id,
+        ..
+    } = &asked.last().unwrap().event.event
+    else {
+        unreachable!()
+    };
+    for text in ["A", "B"] {
+        submit_op(&mut client, thread, user_input(text)).await;
+    }
+    let queued = follow_ups(&mut client, 2).await;
+
+    submit_op(
+        &mut client,
+        thread,
+        json!({
+            "kind": "approval_response",
+            "approval_id": approval_id,
+            "turn_id": turn_id,
+            "decision": decision,
+        }),
+    )
+    .await;
+    let done = client.until(is_completed).await;
+    assert!(matches!(
+        &done.last().unwrap().event.event,
+        EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Failed
+    ));
+    let before = snapshot(client.ok("session/snapshot", view.clone()).await);
+    assert_eq!(
+        first_queue_event(&before),
+        (
+            [].as_slice(),
+            queued.as_slice(),
+            true,
+            Some(QueuePauseReason::TurnFailed)
+        )
+    );
+    daemon.kill().await.unwrap();
+    drop(client);
+
+    if let Some(script) = after_restart_script {
+        fixture.script(script);
+    }
+    let mut daemon = fixture.daemon().await;
+    let mut client = fixture.connect();
+    let restored = snapshot(client.ok("session/open", reopen).await);
+    assert_eq!(
+        first_queue_event(&restored),
+        (
+            [].as_slice(),
+            queued.as_slice(),
+            true,
+            Some(QueuePauseReason::TurnFailed)
+        )
+    );
+
+    submit_op(&mut client, thread, pause(false)).await;
+    for _ in 0..2 {
+        let done = client.until(is_completed).await;
+        assert!(matches!(
+            &done.last().unwrap().event.event,
+            EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+        ));
+    }
+    let after = snapshot(client.ok("session/snapshot", view).await);
+    assert_eq!(
+        first_queue_event(&after),
+        ([].as_slice(), [].as_slice(), false, None)
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_hold_external_daemon_restart_preserves_turn_failed_pause() {
+    let fixture = Fixture::new();
+    fixture.script(json!({"turns": [{
+        "steps": [
+            {"op": "approval", "values": ["echo gate"]},
+            {"op": "turn_end", "status": "failed"}
+        ]
+    }]}));
+    check_queue_hold_restart(
+        &fixture,
+        json!({"cwd": fixture.cwd, "runtime": "fake"}),
+        json!({"kind": "allow_once"}),
+        Some(json!({"turns": [{"steps": []}, {"steps": []}]})),
+    )
+    .await;
+    assert_eq!(
+        fixture.deliveries(),
+        [
+            "start_turn \"start\"",
+            "start_turn \"A\"",
+            "start_turn \"B\""
+        ]
+    );
+}
+
+#[tokio::test]
+async fn queue_hold_native_daemon_restart_preserves_turn_failed_pause() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let fixture = Fixture::new();
+    let provider = MockServer::start().await;
+    let questions = json!({"questions":[{"id":"gate","header":"Gate","question":"Continue?"}]});
+    let gate = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"approval","type":"function","function":{
+            "name":"request_user_input","arguments":questions.to_string()
+        }}]},"finish_reason":"tool_calls"}]});
+    let done = json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]});
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {gate}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .up_to_n_times(1)
+        .mount(&provider)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(
+            json!({"error": {"type": "invalid_request_error", "message": "bad request"}}),
+        ))
+        .up_to_n_times(1)
+        .mount(&provider)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {done}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .up_to_n_times(2)
+        .mount(&provider)
+        .await;
+    std::fs::write(
+        fixture.home.join("providers.toml"),
+        format!(
+            r#"[fixture]
+wire = "openai-completions"
+base_url = "{}"
+api_key_env = "TC_E2E_FAKE_KEY"
+models = [{{ id = "model", context_window = 200000, max_output = 4096, images = true }}]
+"#,
+            provider.uri()
+        ),
+    )
+    .unwrap();
+
+    check_queue_hold_restart(
+        &fixture,
+        json!({"cwd": fixture.cwd}),
+        json!({"kind": "accept", "content": {"answers": {"gate": {"answers": ["yes"]}}}}),
+        None,
+    )
+    .await;
+    assert_eq!(provider.received_requests().await.unwrap().len(), 4);
 }
