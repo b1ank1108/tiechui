@@ -8,6 +8,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
     generator.subschema_for::<tiechui_protocol::ProgramRun>();
     generator.subschema_for::<tiechui_protocol::BackgroundNotification>();
     generator.subschema_for::<tiechui_protocol::RuntimeHandoff>();
+    generator.subschema_for::<tiechui_protocol::SessionStarted>();
     generator.subschema_for::<tiechui_protocol::SessionPlanView>();
     generator.subschema_for::<tiechui_protocol::PromptCacheEvent>();
     generator.subschema_for::<tiechui_protocol::IdleCompactionEvent>();

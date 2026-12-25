@@ -2150,6 +2150,7 @@ impl Server {
                         cwd.into(),
                         config,
                         params.inline_visuals,
+                        None,
                         AttachHolder::Open(req),
                     )
                     .await?;
@@ -2829,6 +2830,7 @@ impl Server {
                 &live_entries,
                 &mut out,
             );
+            fill_session_origins(&home, &mut out, cancel);
             out.sort_by_key(|s| std::cmp::Reverse(s.modified));
             Ok(out)
         })
@@ -2842,6 +2844,7 @@ impl Server {
         cwd: PathBuf,
         config: SessionConfigParams,
         inline_visuals: bool,
+        origin: Option<tiechui_session::SessionOrigin>,
         holder: AttachHolder,
     ) -> Result<(ThreadId, Arc<Live>), rpc::Error> {
         match runtime {
@@ -2851,6 +2854,7 @@ impl Server {
                     ExternalOpen::New {
                         cwd,
                         inline_visuals,
+                        origin,
                     },
                     config,
                     SessionEpoch(0),
@@ -2873,6 +2877,7 @@ impl Server {
                     Open::New {
                         cwd,
                         inline_visuals,
+                        origin,
                     },
                     SessionEpoch(0),
                     None,
@@ -6338,6 +6343,7 @@ struct SummaryParts {
     archived_at: Option<u64>,
     parent: Option<String>,
     marks: SessionMarks,
+    origin: Option<SessionOriginView>,
 }
 
 fn build_session_summary(parts: SummaryParts) -> SessionSummary {
@@ -6359,7 +6365,143 @@ fn build_session_summary(parts: SummaryParts) -> SessionSummary {
         archived_at: parts.archived_at,
         parent: parts.parent,
         marks: Some(parts.marks),
+        origin: parts.origin,
     }
+}
+
+#[derive(Clone, Default)]
+struct ResolvedOrigin {
+    title: Option<String>,
+    archived: bool,
+}
+
+pub(super) fn raw_origin_view(
+    origin: Option<tiechui_session::SessionOrigin>,
+) -> Option<SessionOriginView> {
+    origin.map(|origin| SessionOriginView {
+        session_id: ThreadId(origin.session_id),
+        bot_id: origin.bot_id,
+        title: None,
+        archived: false,
+    })
+}
+
+fn origin_display_title(title: Option<&str>, first_message: &str) -> Option<String> {
+    title
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!first_message.trim().is_empty()).then_some(first_message))
+        .map(str::to_owned)
+}
+
+fn is_plain_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+fn session_subdirs<'a>(home: &Path, cached: &'a mut Option<Vec<PathBuf>>) -> &'a [PathBuf] {
+    cached.get_or_insert_with(|| {
+        let Ok(entries) = std::fs::read_dir(home.join("sessions")) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+            .map(|entry| entry.path())
+            .collect();
+        dirs.sort();
+        dirs
+    })
+}
+
+fn resolve_origin_from_file(
+    path: &Path,
+    expected_id: &str,
+    cancel: &CancellationToken,
+) -> Option<ResolvedOrigin> {
+    let header = tiechui_session::read_header(path).ok()?;
+    if header.id != expected_id {
+        return None;
+    }
+    let meta = tiechui_session::meta(path).ok().unwrap_or_default();
+    let archived = meta.archived_at.is_some();
+    let title = origin_display_title(meta.title.as_deref(), "").or_else(|| {
+        tiechui_session::summary_without_text(path, cancel)
+            .ok()
+            .flatten()
+            .and_then(|summary| origin_display_title(None, &summary.first_message))
+    });
+    Some(ResolvedOrigin { title, archived })
+}
+
+fn resolve_origin_on_disk(
+    home: &Path,
+    dirs: &mut Option<Vec<PathBuf>>,
+    session_id: &str,
+    cancel: &CancellationToken,
+) -> ResolvedOrigin {
+    if cancel.is_cancelled() || !is_plain_session_id(session_id) {
+        return ResolvedOrigin::default();
+    }
+    let file_name = format!("{session_id}.jsonl");
+    for dir in session_subdirs(home, dirs) {
+        if cancel.is_cancelled() {
+            return ResolvedOrigin::default();
+        }
+        let candidate = dir.join(&file_name);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file())
+            && let Some(resolved) = resolve_origin_from_file(&candidate, session_id, cancel)
+        {
+            return resolved;
+        }
+    }
+    ResolvedOrigin::default()
+}
+
+fn apply_session_origins(
+    out: &mut [SessionSummary],
+    mut lookup: impl FnMut(&str) -> ResolvedOrigin,
+) {
+    if !out.iter().any(|item| item.origin.is_some()) {
+        return;
+    }
+    let mut cache: HashMap<String, ResolvedOrigin> = out
+        .iter()
+        .map(|item| {
+            (
+                item.thread_id.0.clone(),
+                ResolvedOrigin {
+                    title: origin_display_title(item.title.as_deref(), &item.first_message),
+                    archived: item.archived_at.is_some(),
+                },
+            )
+        })
+        .collect();
+    for item in out.iter_mut() {
+        let Some(origin) = item.origin.as_mut() else {
+            continue;
+        };
+        let resolved = cache
+            .entry(origin.session_id.0.clone())
+            .or_insert_with(|| lookup(&origin.session_id.0))
+            .clone();
+        origin.title = resolved.title;
+        origin.archived = resolved.archived;
+    }
+}
+
+pub(super) fn fill_session_origins(
+    home: &Path,
+    out: &mut [SessionSummary],
+    cancel: &CancellationToken,
+) {
+    let mut dirs = None;
+    apply_session_origins(out, |session_id| {
+        resolve_origin_on_disk(home, &mut dirs, session_id, cancel)
+    });
 }
 
 fn summary_from_persisted(
@@ -6398,6 +6540,7 @@ fn summary_from_persisted(
             pinned: s.meta.pinned,
             unread: s.meta.unread,
         },
+        origin: raw_origin_view(s.header.origin),
     })
 }
 
@@ -6457,6 +6600,7 @@ fn unspoken_bot_worktree_summary(
             pinned: meta.pinned,
             unread: meta.unread,
         },
+        origin: raw_origin_view(header.origin.clone()),
     }))
 }
 
@@ -8423,5 +8567,401 @@ pub(super) mod tests {
         assert_ne!(server.boot_id, server2.boot_id);
         server.shutdown.cancel();
         server2.shutdown.cancel();
+    }
+
+    fn seed_session_with_origin(
+        home: &Path,
+        cwd: &Path,
+        first_message: Option<&str>,
+        title: Option<&str>,
+        archived_at: Option<u64>,
+        origin: Option<tiechui_session::SessionOrigin>,
+    ) -> (String, PathBuf) {
+        let cancel = CancellationToken::new();
+        let mut store =
+            SessionStore::create_for_runtime(home, cwd, None, false, origin, &cancel).unwrap();
+        if let Some(text) = first_message {
+            store
+                .append(
+                    EntryKind::Message {
+                        message: tiechui_model::Message {
+                            role: Role::User,
+                            content: vec![tiechui_model::Content::Text {
+                                text: text.into(),
+                                opaque: None,
+                            }],
+                            opaque: None,
+                        },
+                        usage: None,
+                        model: None,
+                        stop_reason: None,
+                        reasoning: None,
+                        details: None,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+        }
+        let id = store.header().id.clone();
+        let path = store.path().to_path_buf();
+        drop(store);
+        if title.is_some() || archived_at.is_some() {
+            tiechui_session::update_meta(&path, |meta| {
+                meta.title = title.map(str::to_owned);
+                meta.archived_at = archived_at;
+            })
+            .unwrap();
+        }
+        (id, path)
+    }
+
+    #[tokio::test]
+    async fn session_origin_list_resolves_titles_archive_deleted_and_cross_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let (orig_titled, _) = seed_session_with_origin(
+            &home,
+            &proj_a,
+            Some("fallback message"),
+            Some("Explicit Origin"),
+            None,
+            None,
+        );
+        let (orig_msg, _) = seed_session_with_origin(
+            &home,
+            &proj_a,
+            Some("First message display title"),
+            None,
+            None,
+            None,
+        );
+        let (orig_archived, _) = seed_session_with_origin(
+            &home,
+            &proj_a,
+            Some("Archived origin message"),
+            None,
+            Some(1234),
+            None,
+        );
+        let (orig_other_proj, _) = seed_session_with_origin(
+            &home,
+            &proj_b,
+            Some("other proj prompt"),
+            Some("Cross Project Origin"),
+            None,
+            None,
+        );
+        let (orig_deleted, deleted_path) = seed_session_with_origin(
+            &home,
+            &proj_a,
+            Some("soon gone"),
+            Some("Deleted Origin"),
+            None,
+            None,
+        );
+        std::fs::remove_file(&deleted_path).unwrap();
+
+        let (plain_id, _) =
+            seed_session_with_origin(&home, &proj_a, Some("plain"), None, None, None);
+        let cases = [
+            (orig_titled, None, Some("Explicit Origin"), false),
+            (orig_msg, None, Some("First message display title"), false),
+            (orig_archived, None, Some("Archived origin message"), true),
+            (
+                orig_other_proj,
+                Some("bot-7"),
+                Some("Cross Project Origin"),
+                false,
+            ),
+            (orig_deleted, None, None, false),
+        ];
+        let expected: Vec<(String, SessionOriginView)> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (orig_id, bot_id, title, archived))| {
+                let child_id = seed_session_with_origin(
+                    &home,
+                    &proj_a,
+                    Some(&format!("child-{idx}")),
+                    None,
+                    None,
+                    Some(tiechui_session::SessionOrigin {
+                        session_id: orig_id.clone(),
+                        bot_id: bot_id.map(str::to_owned),
+                    }),
+                )
+                .0;
+                (
+                    child_id,
+                    SessionOriginView {
+                        session_id: ThreadId(orig_id),
+                        bot_id: bot_id.map(str::to_owned),
+                        title: title.map(str::to_owned),
+                        archived,
+                    },
+                )
+            })
+            .collect();
+
+        let mut client = TestClient::new(Server::new(home));
+        let raw_list: Value = client
+            .call_ok("session/list", json!({ "cwd": proj_a, "archived": false }))
+            .await;
+        let plain_wire = raw_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["thread_id"] == plain_id)
+            .unwrap();
+        assert!(plain_wire.get("origin").is_none());
+
+        let listed: Vec<SessionSummary> = serde_json::from_value(raw_list).unwrap();
+        let by_id: HashMap<&str, &SessionSummary> = listed
+            .iter()
+            .map(|item| (item.thread_id.0.as_str(), item))
+            .collect();
+        for (child_id, want) in expected {
+            assert_eq!(by_id[child_id.as_str()].origin, Some(want));
+        }
+        client.close().await;
+    }
+
+    #[cfg(feature = "workspace")]
+    #[tokio::test]
+    async fn session_origin_list_populates_bot_sessions_and_unspoken_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        worktree_tests::init_repo(&repo);
+
+        let server = Server::new(home.clone());
+        let mut client = TestClient::new(server.clone());
+        let bot: BotRecord = client
+            .call_ok("bots/create", json!({ "name": "编排助手" }))
+            .await;
+        let reset: BotResetHomeResult = client
+            .call_ok("bots/reset_home", json!({ "bot_id": bot.id }))
+            .await;
+        let main_id = reset.session.thread_id;
+
+        let insert_unspoken_live = |id: &str, path: PathBuf, cwd: PathBuf| {
+            let (tx, _rx) = mpsc::channel(4);
+            let (_ready, started) = watch::channel(Some(SessionEpoch(0)));
+            let live = Live::native_for_test(
+                path,
+                cwd,
+                tx,
+                Arc::new(Mutex::new(Projection::default())),
+                started,
+            );
+            lock(&server.sessions).insert(ThreadId(id.to_owned()), live);
+        };
+        let origin = tiechui_session::SessionOrigin {
+            session_id: main_id.0.clone(),
+            bot_id: Some(bot.id.clone()),
+        };
+        let (bot_child_id, _) = seed_session_with_origin(
+            &home,
+            &bot.path,
+            Some("subtask in bot"),
+            None,
+            None,
+            Some(origin.clone()),
+        );
+        let (bot_unspoken_id, bot_unspoken_path) =
+            seed_session_with_origin(&home, &bot.path, None, None, None, Some(origin.clone()));
+        insert_unspoken_live(&bot_unspoken_id, bot_unspoken_path, bot.path.clone());
+        let bot_sessions: Vec<SessionSummary> = client
+            .call_ok("session/list", json!({ "cwd": bot.path }))
+            .await;
+        let expected_bot_origin = SessionOriginView {
+            session_id: main_id.clone(),
+            bot_id: Some(bot.id.clone()),
+            title: Some("主对话".into()),
+            archived: false,
+        };
+        for sid in [&bot_child_id, &bot_unspoken_id] {
+            let item = bot_sessions.iter().find(|s| s.thread_id.0 == *sid).unwrap();
+            assert_eq!(item.origin.as_ref(), Some(&expected_bot_origin));
+        }
+
+        let wt: tiechui_protocol::workspace::WorktreeEntry = client
+            .call_ok("worktree/create", json!({ "root": repo }))
+            .await;
+        tiechui_workspace::adopt_worktree_bot_owner(
+            &home,
+            Path::new(&wt.path),
+            &bot.id,
+            Some(main_id.clone()),
+        )
+        .unwrap();
+        let (unspoken_id, unspoken_path) =
+            seed_session_with_origin(&home, Path::new(&wt.path), None, None, None, Some(origin));
+        insert_unspoken_live(&unspoken_id, unspoken_path, PathBuf::from(&wt.path));
+
+        let proj_sessions: Vec<SessionSummary> =
+            client.call_ok("session/list", json!({ "cwd": repo })).await;
+        let unspoken = proj_sessions
+            .iter()
+            .find(|s| s.thread_id.0 == unspoken_id)
+            .unwrap();
+        assert_eq!(unspoken.origin.as_ref(), Some(&expected_bot_origin));
+        client.close().await;
+    }
+
+    #[cfg(feature = "fake-runtime")]
+    #[tokio::test]
+    async fn session_origin_start_new_writes_header_origin_for_native_and_external() {
+        let Some((home, work)) = multi_client_tests::fake_lifecycle_harness::fake_home_child(
+            "TC_TEST_SESSION_ORIGIN_START_NEW",
+            "app_server::tests::session_origin_start_new_writes_header_origin_for_native_and_external",
+        ) else {
+            return;
+        };
+        let server = multi_client_tests::fake_lifecycle_harness::server_with_fakes(home.clone());
+        let mut client = TestClient::new(server.clone());
+        let _: Value = client
+            .call_ok(
+                "providers/save",
+                json!({
+                    "name": "fixture",
+                    "wire": "openai-completions",
+                    "base_url": "http://127.0.0.1:9",
+                    "api_key": "sk-test"
+                }),
+            )
+            .await;
+        let _: Value = client
+            .call_ok(
+                "providers/save_model",
+                json!({
+                    "provider": "fixture",
+                    "previous": null,
+                    "model": {
+                        "id": "main",
+                        "context_window": 64_000,
+                        "max_output": 4_096,
+                        "levels": ["off"],
+                        "mapping": {},
+                        "images": false
+                    }
+                }),
+            )
+            .await;
+        let _: Value = client
+            .call_ok(
+                "config/update",
+                json!({ "key": "model", "value": "fixture/main" }),
+            )
+            .await;
+
+        let cases = [
+            (
+                None,
+                tiechui_session::SessionOrigin {
+                    session_id: "parent-native".into(),
+                    bot_id: None,
+                },
+            ),
+            (
+                Some("fake"),
+                tiechui_session::SessionOrigin {
+                    session_id: "parent-ext".into(),
+                    bot_id: Some("bot-9".into()),
+                },
+            ),
+        ];
+        for (runtime, origin) in cases {
+            let (_, live) = server
+                .start_new(
+                    runtime,
+                    work.clone(),
+                    SessionConfigParams::default(),
+                    false,
+                    Some(origin.clone()),
+                    AttachHolder::Headless,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                tiechui_session::read_header(&live.path).unwrap().origin,
+                Some(origin)
+            );
+        }
+        client.close().await;
+    }
+
+    #[test]
+    fn session_origin_resolver_caches_per_id_and_skips_when_absent() {
+        let make = |id: &str, title: Option<&str>, origin_id: Option<&str>| SessionSummary {
+            thread_id: ThreadId(id.into()),
+            path: format!("/tmp/{id}.jsonl"),
+            cwd: "/tmp/work".into(),
+            worktree: None,
+            created_at: 1,
+            modified: 2,
+            first_message: format!("msg-{id}"),
+            title: title.map(str::to_owned),
+            archived_at: None,
+            parent: None,
+            live: None,
+            runtime: Some("chui".into()),
+            capabilities: None,
+            marks: None,
+            origin: origin_id.map(|oid| SessionOriginView {
+                session_id: ThreadId(oid.into()),
+                bot_id: None,
+                title: None,
+                archived: false,
+            }),
+        };
+
+        let mut plain = vec![make("s1", Some("A"), None), make("s2", None, None)];
+        apply_session_origins(&mut plain, |_| {
+            panic!("lookup must not run when no listed session has an origin")
+        });
+
+        let mut mixed = vec![
+            make("in-list", Some("Local Parent"), None),
+            make("c1", None, Some("in-list")),
+            make("c2", None, Some("off-list")),
+            make("c3", None, Some("off-list")),
+            make("c4", None, Some("gone")),
+            make("c5", None, Some("gone")),
+        ];
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        apply_session_origins(&mut mixed, |id| {
+            *counts.entry(id.to_owned()).or_default() += 1;
+            if id == "off-list" {
+                ResolvedOrigin {
+                    title: Some("Remote Parent".into()),
+                    archived: true,
+                }
+            } else {
+                ResolvedOrigin::default()
+            }
+        });
+        assert_eq!(counts.get("in-list"), None);
+        assert_eq!(counts.get("off-list"), Some(&1));
+        assert_eq!(counts.get("gone"), Some(&1));
+        assert_eq!(
+            mixed[1].origin.as_ref().and_then(|o| o.title.as_deref()),
+            Some("Local Parent")
+        );
+        assert_eq!(
+            mixed[2].origin.as_ref().and_then(|o| o.title.as_deref()),
+            Some("Remote Parent")
+        );
+        assert!(mixed[3].origin.as_ref().unwrap().archived);
+        assert_eq!(
+            mixed[4].origin.as_ref().and_then(|o| o.title.as_deref()),
+            None
+        );
+        assert!(!mixed[5].origin.as_ref().unwrap().archived);
     }
 }

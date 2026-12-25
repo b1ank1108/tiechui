@@ -67,6 +67,13 @@ pub fn stored_permission_mode(store: &SessionStore) -> Option<&'static str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOrigin {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub format_version: u32,
     pub id: String,
@@ -81,6 +88,9 @@ pub struct Header {
     /// Fixed when the session is created. Pre-visuals sessions are disabled.
     #[serde(default)]
     pub inline_visuals: bool,
+    /// Fixed when a session is dispatched from another session; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SessionOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

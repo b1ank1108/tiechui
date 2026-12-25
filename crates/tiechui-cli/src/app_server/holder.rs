@@ -282,6 +282,7 @@ mod tests {
             home.path(),
             Some("claude"),
             false,
+            None,
             &cancel,
         )
         .unwrap();

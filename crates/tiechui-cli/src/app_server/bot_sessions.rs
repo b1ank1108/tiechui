@@ -1757,6 +1757,7 @@ pub(super) mod bot_permission_tests {
                     ..Default::default()
                 },
                 false,
+                None,
                 super::super::AttachHolder::Headless,
             )
             .await
@@ -1842,12 +1843,13 @@ pub(super) mod bot_permission_tests {
 
         let cancel = CancellationToken::new();
         let default_native_store =
-            SessionStore::create_for_runtime(&home, &proj, None, false, &cancel).unwrap();
+            SessionStore::create_for_runtime(&home, &proj, None, false, None, &cancel).unwrap();
         let closed_default_native = ThreadId(default_native_store.header().id.clone());
         drop(default_native_store);
 
         let default_ext_store =
-            SessionStore::create_for_runtime(&home, &proj, Some("agy"), false, &cancel).unwrap();
+            SessionStore::create_for_runtime(&home, &proj, Some("agy"), false, None, &cancel)
+                .unwrap();
         let closed_default_ext = ThreadId(default_ext_store.header().id.clone());
         drop(default_ext_store);
 

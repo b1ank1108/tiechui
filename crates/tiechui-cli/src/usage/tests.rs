@@ -43,6 +43,7 @@ fn write_raw_tiechui_session(
         parent_session: None,
         runtime: runtime.map(str::to_owned),
         inline_visuals: false,
+        origin: None,
     };
     let mut buf = serde_json::to_string(&header).unwrap();
     buf.push('\n');
@@ -78,6 +79,7 @@ fn write_subagent_session(
         parent_session: None,
         runtime: None,
         inline_visuals: false,
+        origin: None,
     };
     let mut buf = serde_json::to_string(&header).unwrap();
     buf.push('\n');
@@ -1179,7 +1181,8 @@ fn real_session_store_roundtrip_parses_cleanly() {
     let cancel = CancellationToken::new();
 
     let mut store =
-        SessionStore::create_for_runtime(&home, &project, Some("claude"), false, &cancel).unwrap();
+        SessionStore::create_for_runtime(&home, &project, Some("claude"), false, None, &cancel)
+            .unwrap();
     store
         .append(
             EntryKind::Custom {

@@ -2169,6 +2169,14 @@
             "null"
           ]
         },
+        "open_steps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "output_path": {
           "type": [
             "string",
@@ -2176,6 +2184,12 @@
           ]
         },
         "output_preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime": {
           "type": [
             "string",
             "null"
@@ -2259,7 +2273,8 @@
       "type": "string",
       "enum": [
         "subagent",
-        "shell"
+        "shell",
+        "session"
       ]
     },
     "Op": {
@@ -3770,6 +3785,44 @@
           "default": 0,
           "type": "integer",
           "format": "int64"
+        }
+      }
+    },
+    "SessionStarted": {
+      "description": "Typed `Item::Custom` payload (`kind: \"runtime.session_started\"`) for a dispatched session.",
+      "type": "object",
+      "required": [
+        "id",
+        "project",
+        "project_path",
+        "runtime",
+        "session_id",
+        "title"
+      ],
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "project_path": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
         }
       }
     },

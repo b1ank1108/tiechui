@@ -60,7 +60,7 @@ same target. Inline mode uses Ctrl+O for details.
 Code blocks render without fence lines: a `▎` bar leads each line, under a dim
 language label when the fence names one. Copying drops the bar; a selection
 that reaches the label or text outside the block gets the fences back. Compaction, rewind completion and BTW sharing show as
-centered `┄` rules; finished background shells and subagents show `✓`, `×` or
+centered `┄` rules; finished background shells, subagents and sessions show `✓`, `×` or
 `−` with `completed`, `failed` or `stopped`. Glyphs and status-line Codicons
 render in both SF Mono with Symbols Nerd Font Mono and Cascadia Mono NF.
 

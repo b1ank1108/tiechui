@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
-use tiechui_protocol::{NotificationItem, NotificationOutcome};
+use tiechui_protocol::{NotificationItem, NotificationOutcome, NotificationSource};
 
 use crate::activity;
 use crate::markdown;
@@ -551,12 +551,15 @@ fn notification_line(item: &NotificationItem, width: usize, theme: &Theme) -> Li
         suffix.push(Span::styled(format!(" · {at}"), theme.dim));
     }
     let suffix_width: usize = suffix.iter().map(|span| wrap::width(&span.content)).sum();
-    let raw_label = item
-        .name
-        .as_deref()
-        .map(notification_label)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| notification_label(&item.task_id));
+    let raw_label = if matches!(item.source, NotificationSource::Session) {
+        notification_label(&item.task_id)
+    } else {
+        item.name
+            .as_deref()
+            .map(notification_label)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| notification_label(&item.task_id))
+    };
     let label = if width > 2 + suffix_width {
         wrap::fit(vec![Span::raw(raw_label)], width - 2 - suffix_width, true).to_string()
     } else {

@@ -120,7 +120,7 @@ mod tests {
         lines: &[Value],
     ) -> PathBuf {
         let cancel = CancellationToken::new();
-        let path = SessionStore::create_for_runtime(home, cwd, runtime, false, &cancel)
+        let path = SessionStore::create_for_runtime(home, cwd, runtime, false, None, &cancel)
             .unwrap()
             .path()
             .to_owned();

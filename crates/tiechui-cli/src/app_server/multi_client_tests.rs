@@ -2734,6 +2734,7 @@ pub(in crate::app_server) mod fake_lifecycle_harness {
             work,
             Some("fake"),
             false,
+            None,
             &CancellationToken::new(),
         )
         .unwrap();

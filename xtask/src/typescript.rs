@@ -97,6 +97,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ProjectTasksChanged>();
         d.visit::<app::SessionWorktree>();
         d.visit::<app::SessionMarks>();
+        d.visit::<app::SessionOriginView>();
         d.visit::<app::SessionSummary>();
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
@@ -194,6 +195,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BackgroundNotification>();
         d.visit::<tiechui_protocol::HandoffStrategy>();
         d.visit::<tiechui_protocol::RuntimeHandoff>();
+        d.visit::<tiechui_protocol::SessionStarted>();
         d.visit::<workspace::RootParams>();
         d.visit::<workspace::FileParams>();
         d.visit::<workspace::FileTree>();

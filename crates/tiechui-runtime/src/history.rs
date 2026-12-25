@@ -986,6 +986,7 @@ mod tests {
             &cwd,
             Some("mock"),
             false,
+            None,
             &CancellationToken::new(),
         )
         .unwrap();
@@ -2165,6 +2166,7 @@ mod proptests {
                 parent_session: None,
                 runtime: Some("mock".into()),
                 inline_visuals: false,
+                origin: None,
             };
             let mut bytes = serde_json::to_vec(&header).unwrap();
             bytes.push(b'\n');

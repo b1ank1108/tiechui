@@ -720,7 +720,8 @@ mod tests {
         let cwd = dir.path().join("work");
         std::fs::create_dir_all(&cwd).unwrap();
         let cancel = CancellationToken::new();
-        let store = SessionStore::create_for_runtime(&home, &cwd, runtime, false, &cancel).unwrap();
+        let store =
+            SessionStore::create_for_runtime(&home, &cwd, runtime, false, None, &cancel).unwrap();
         (dir, store)
     }
 

@@ -1355,7 +1355,8 @@ fn forged_trace_triggers_message_id_at_most_once() {
 
     let cancel = CancellationToken::new();
     let mut store =
-        SessionStore::create_for_runtime(&home, dir.path(), Some("fake"), false, &cancel).unwrap();
+        SessionStore::create_for_runtime(&home, dir.path(), Some("fake"), false, None, &cancel)
+            .unwrap();
     let path = store.path().to_path_buf();
     let make_entry = || tiechui_session::EntryKind::Message {
         message: tiechui_model::Message {

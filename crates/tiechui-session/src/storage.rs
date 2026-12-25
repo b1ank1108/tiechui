@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{Diagnostic, Entry, FORMAT_VERSION, Header, SessionError, SessionStore, check_cancel};
+use crate::{
+    Diagnostic, Entry, FORMAT_VERSION, Header, SessionError, SessionOrigin, SessionStore,
+    check_cancel,
+};
 
 fn session_options(writable: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -401,6 +404,7 @@ impl SessionStore {
         parent_session: Option<PathBuf>,
         runtime: Option<String>,
         inline_visuals: bool,
+        origin: Option<SessionOrigin>,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
         check_cancel(directory, cancel)?;
@@ -420,6 +424,7 @@ impl SessionStore {
             parent_session,
             runtime,
             inline_visuals,
+            origin,
         };
         init_created_store(&directory, path, header)
     }
@@ -451,6 +456,7 @@ impl SessionStore {
             parent_session: None,
             runtime,
             inline_visuals: false,
+            origin: None,
         };
         init_created_store(&canonical_dir, full_path, header)
     }

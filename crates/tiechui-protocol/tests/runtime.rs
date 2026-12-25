@@ -266,6 +266,110 @@ fn subagent_and_derived_turn_items_are_custom_items_that_round_trip() {
 }
 
 #[test]
+fn session_origin_protocol_types_round_trip() {
+    let legacy_summary: app::SessionSummary = serde_json::from_value(json!({
+        "thread_id": "t1",
+        "path": "/tmp/t1.jsonl",
+        "cwd": "/tmp/work",
+        "created_at": 1,
+        "modified": 2,
+        "first_message": "hi",
+        "title": null,
+        "archived_at": null,
+        "parent": null,
+        "live": null
+    }))
+    .unwrap();
+    assert_eq!(legacy_summary.origin, None);
+    let legacy_wire = serde_json::to_value(&legacy_summary).unwrap();
+    assert!(legacy_wire.get("origin").is_none());
+
+    let origin_cases = [
+        (
+            app::SessionOriginView {
+                session_id: ThreadId("orig-1".into()),
+                bot_id: None,
+                title: Some("Origin title".into()),
+                archived: false,
+            },
+            false,
+            true,
+        ),
+        (
+            app::SessionOriginView {
+                session_id: ThreadId("orig-2".into()),
+                bot_id: Some("bot-1".into()),
+                title: None,
+                archived: true,
+            },
+            true,
+            false,
+        ),
+    ];
+    for (origin, has_bot, has_title) in origin_cases {
+        let mut summary = legacy_summary.clone();
+        summary.origin = Some(origin.clone());
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(wire["origin"]["session_id"], origin.session_id.0);
+        assert_eq!(wire["origin"]["archived"], origin.archived);
+        assert_eq!(wire["origin"].get("bot_id").is_some(), has_bot);
+        assert_eq!(wire["origin"].get("title").is_some(), has_title);
+        let decoded: app::SessionSummary = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.origin, Some(origin));
+    }
+
+    let notice = NotificationItem {
+        source: NotificationSource::Session,
+        task_id: "sess-9".into(),
+        name: None,
+        outcome: NotificationOutcome::Completed,
+        summary: "session completed".into(),
+        detail: Some(NotificationDetail {
+            runtime: Some("codex".into()),
+            open_steps: Some(2),
+            ..Default::default()
+        }),
+        timestamp: 42,
+    };
+    let notice_wire = serde_json::to_value(&notice).unwrap();
+    assert_eq!(notice_wire["source"], "session");
+    assert_eq!(notice_wire["detail"]["runtime"], "codex");
+    assert_eq!(notice_wire["detail"]["open_steps"], 2);
+    let decoded_notice: NotificationItem = serde_json::from_value(notice_wire).unwrap();
+    assert_eq!(decoded_notice, notice);
+
+    let default_detail_wire = serde_json::to_value(NotificationDetail::default()).unwrap();
+    assert!(default_detail_wire.get("runtime").is_none());
+    assert!(default_detail_wire.get("open_steps").is_none());
+
+    for branch in [None, Some("wt-feat".to_owned())] {
+        let started = SessionStarted {
+            id: ItemId("ss-1".into()),
+            session_id: ThreadId("sess-2".into()),
+            title: "Build parser".into(),
+            runtime: "claude".into(),
+            project: "tiechui".into(),
+            project_path: "/tmp/tiechui".into(),
+            branch: branch.clone(),
+        };
+        let item = started.clone().into_item();
+        let wire = serde_json::to_value(&item).unwrap();
+        assert_eq!(wire["kind"], SESSION_STARTED_KIND);
+        assert_eq!(SESSION_STARTED_KIND, "runtime.session_started");
+        assert_eq!(wire["session_id"], "sess-2");
+        assert_eq!(wire.get("branch").is_some(), branch.is_some());
+        assert_eq!(SessionStarted::from_item(&item), Some(started));
+    }
+    assert_eq!(
+        SessionStarted::from_item(&Item::Known(KnownItem::AssistantMessage {
+            id: ItemId("a1".into()),
+            text: "hi".into(),
+        })),
+        None
+    );
+}
+
+#[test]
 fn open_params_and_snapshots_from_servers_without_runtimes_decode() {
     let params: app::SessionOpenParams = serde_json::from_value(json!({"cwd": "/w"})).unwrap();
     assert_eq!(params.runtime, None);

@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ItemId, KnownItem, Op, TurnId};
+use crate::{ItemId, KnownItem, Op, ThreadId, TurnId};
 
 /// The runtime of sessions opened without one.
 pub const DEFAULT_RUNTIME: &str = "chui";
@@ -24,6 +24,8 @@ pub const DERIVED_TURN_KIND: &str = "runtime.derived_turn";
 pub const NOTIFICATION_KIND: &str = "runtime.notification";
 /// `Item::Custom` kind of a cross-runtime handoff divider; payload `RuntimeHandoff`.
 pub const HANDOFF_KIND: &str = "runtime.handoff";
+/// `Item::Custom` kind of a dispatched session record; payload `SessionStarted`.
+pub const SESSION_STARTED_KIND: &str = "runtime.session_started";
 
 /// The `Op::RunCommand` name that switches the permission mode.
 pub const PERMISSIONS_COMMAND: &str = "permissions";
@@ -505,6 +507,7 @@ pub struct DerivedTurnMarker {
 pub enum NotificationSource {
     Subagent,
     Shell,
+    Session,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -552,6 +555,12 @@ pub struct NotificationDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub open_steps: Option<u64>,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -612,6 +621,21 @@ pub struct RuntimeHandoff {
     #[serde(default)]
     pub omitted_items: u32,
     pub text: String,
+}
+
+/// Typed `Item::Custom` payload (`kind: "runtime.session_started"`) for a dispatched session.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionStarted {
+    pub id: ItemId,
+    pub session_id: ThreadId,
+    pub title: String,
+    pub runtime: String,
+    pub project: String,
+    pub project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub branch: Option<String>,
 }
 
 fn custom<T: Serialize>(kind: &str, payload: &T) -> crate::Item {
@@ -682,5 +706,15 @@ impl RuntimeHandoff {
 
     pub fn from_item(item: &crate::Item) -> Option<Self> {
         payload_of(item, HANDOFF_KIND)
+    }
+}
+
+impl SessionStarted {
+    pub fn into_item(self) -> crate::Item {
+        custom(SESSION_STARTED_KIND, &self)
+    }
+
+    pub fn from_item(item: &crate::Item) -> Option<Self> {
+        payload_of(item, SESSION_STARTED_KIND)
     }
 }

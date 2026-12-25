@@ -50,6 +50,7 @@ pub enum Open {
     New {
         cwd: PathBuf,
         inline_visuals: bool,
+        origin: Option<tiechui_session::SessionOrigin>,
     },
     /// This session file, in its own working directory.
     Path(PathBuf),
@@ -58,10 +59,7 @@ pub enum Open {
         origin: SessionOrigin,
     },
     /// A child session with its own private store and no main-session side effects.
-    Subagent {
-        path: PathBuf,
-        cwd: PathBuf,
-    },
+    Subagent { path: PathBuf, cwd: PathBuf },
 }
 
 type EnvHookFn =
@@ -324,11 +322,13 @@ async fn open_runtime_store(
             Open::New {
                 cwd,
                 inline_visuals,
+                origin,
             } => SessionStore::create_for_runtime(
                 &home,
                 &cwd,
                 Some(&runtime_id),
                 inline_visuals,
+                origin,
                 &cancel,
             ),
             Open::Path(path) => SessionStore::open(&path, &cancel),
@@ -3222,6 +3222,7 @@ mod tests {
             Open::New {
                 cwd,
                 inline_visuals: false,
+                origin: None,
             },
         );
         config.interrupt_window = window;
@@ -3772,6 +3773,7 @@ mod tests {
             &cwd,
             Some("mock"),
             false,
+            None,
             &CancellationToken::new(),
         )
         .unwrap();
@@ -4084,6 +4086,7 @@ mod tests {
                 Open::New {
                     cwd: cwd.clone(),
                     inline_visuals: false,
+                    origin: None,
                 },
             ),
             shutdown1.clone(),
@@ -4183,6 +4186,7 @@ mod tests {
             Open::New {
                 cwd,
                 inline_visuals: false,
+                origin: None,
             },
         );
         config4.mode = Some("yolo".into());
@@ -4596,6 +4600,7 @@ mod tests {
             Open::New {
                 cwd: cwd.clone(),
                 inline_visuals: false,
+                origin: None,
             },
         );
         config.end_snapshot_delay = Some(Duration::from_millis(delay_ms));
@@ -5067,6 +5072,7 @@ mod tests {
                 Open::New {
                     cwd,
                     inline_visuals: false,
+                    origin: None,
                 },
             ),
             shutdown.clone(),
@@ -5327,6 +5333,7 @@ mod tests {
             Open::New {
                 cwd: dir.path().to_path_buf(),
                 inline_visuals: false,
+                origin: None,
             },
         );
         config.push_env_hook(EnvHook::new(|id, _| {
@@ -5847,6 +5854,7 @@ mod tests {
             Open::New {
                 cwd: cwd.clone(),
                 inline_visuals: false,
+                origin: None,
             },
         );
         assert_eq!(config.project_trust, ProjectTrust::Undecided);
@@ -5907,5 +5915,44 @@ mod tests {
         );
         shutdown2.cancel();
         let _ = reloaded.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn session_origin_open_new_writes_header_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let origin = tiechui_session::SessionOrigin {
+            session_id: "origin-ext-1".into(),
+            bot_id: Some("bot-42".into()),
+        };
+        let (_tx, rx) = mpsc::channel(8);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            RuntimeCapabilities::default(),
+            Box::new(Mock {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                events: Some(rx),
+                steer: Steered::Accepted,
+                starts: Arc::new(Mutex::new(VecDeque::new())),
+            }),
+            SessionConfig::new(
+                home,
+                Open::New {
+                    cwd,
+                    inline_visuals: false,
+                    origin: Some(origin.clone()),
+                },
+            ),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let header = tiechui_session::read_header(&opened.path).unwrap();
+        assert_eq!(header.origin, Some(origin));
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
     }
 }

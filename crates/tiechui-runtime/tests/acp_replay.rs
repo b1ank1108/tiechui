@@ -357,6 +357,7 @@ async fn streaming_text_thinking_tools_plan_commands_and_usage_map_to_session_ev
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         rig.config(),
@@ -579,6 +580,7 @@ async fn permission_requests_and_form_elicitation_round_trip_decisions() {
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         rig.config(),
@@ -846,6 +848,7 @@ async fn dialect_hooks_support_question_conversion_subagents_and_error_notices()
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         cfg,
@@ -1011,6 +1014,7 @@ async fn interrupt_sends_session_cancel_withdraws_pending_approval_and_completes
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         rig.config(),
@@ -1197,6 +1201,7 @@ async fn resume_prefers_session_resume_falls_back_to_session_load_and_discards_r
             Open::New {
                 cwd: rig.cwd.clone(),
                 inline_visuals: false,
+                origin: None,
             },
             acp_capabilities(),
             rig.config(),
@@ -1340,6 +1345,7 @@ async fn resume_falls_back_to_session_new_on_unknown_session_but_fails_on_auth_t
             Open::New {
                 cwd: rig.cwd.clone(),
                 inline_visuals: false,
+                origin: None,
             },
             acp_capabilities(),
             rig.config(),
@@ -1506,6 +1512,7 @@ async fn post_end_turn_updates_open_a_derived_turn_and_close_on_idle_or_next_tur
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         rig.config(),
@@ -1658,6 +1665,7 @@ async fn starting_a_new_turn_during_an_open_wakeup_flushes_derived_text_before_c
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         cfg,
@@ -1745,6 +1753,7 @@ async fn turns_record_git_snapshots_and_commands_and_set_model_flow_through_sess
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         rig.config(),
@@ -1971,6 +1980,7 @@ async fn crash_closes_channel_and_subagents_errors_and_mode_switches_settle_clea
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         cfg,
@@ -2157,6 +2167,7 @@ async fn dialect_classifies_skills_and_close_reaps_detached_pgid_grandchild() {
         Open::New {
             cwd: rig.cwd.clone(),
             inline_visuals: false,
+            origin: None,
         },
         acp_capabilities(),
         config,

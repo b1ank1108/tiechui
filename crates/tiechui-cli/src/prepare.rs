@@ -1427,12 +1427,20 @@ fn load_session_store(
     let path = match (open, resume) {
         (Open::Path(path), _) => path.clone(),
         (Open::Args, Some(id)) => find_resume_session(home, cwd, id, cancel)?.path,
-        (Open::New { inline_visuals, .. }, _) => {
+        (
+            Open::New {
+                inline_visuals,
+                origin,
+                ..
+            },
+            _,
+        ) => {
             return SessionStore::create_for_runtime(
                 home,
                 session_cwd,
                 None,
                 *inline_visuals,
+                origin.clone(),
                 cancel,
             )
             .map_err(runtime_error);
@@ -1960,6 +1968,7 @@ pub(crate) mod resume_tests {
                 &fx.project,
                 Some("codex"),
                 false,
+                None,
                 &cancel,
             )
             .unwrap();
@@ -1989,12 +1998,18 @@ pub(crate) mod resume_tests {
         assert_eq!(by_path.0, 2);
         assert!(by_path.1.contains("codex") && by_path.1.contains("desktop app"));
 
-        let native_explicit_id =
-            SessionStore::create_for_runtime(&fx.home, &fx.project, Some("chui"), false, &cancel)
-                .unwrap()
-                .header()
-                .id
-                .clone();
+        let native_explicit_id = SessionStore::create_for_runtime(
+            &fx.home,
+            &fx.project,
+            Some("chui"),
+            false,
+            None,
+            &cancel,
+        )
+        .unwrap()
+        .header()
+        .id
+        .clone();
         let opened_native = load_session_store(
             &fx.home,
             &fx.project,

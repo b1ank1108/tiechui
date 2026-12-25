@@ -1772,6 +1772,7 @@ async fn managed_worktree_inherits_project_root_trust_and_blocks_home_ancestor_l
         crate::exec::Open::New {
             cwd: Path::new(&wt_trusted.path).to_path_buf(),
             inline_visuals: false,
+            origin: None,
         },
         tiechui_protocol::SessionEpoch(0),
         &schedules,

@@ -175,7 +175,11 @@ pub(crate) enum Open {
     /// `--resume <ID>` when given, otherwise a new session, in `--cwd`.
     Args,
     /// A new session in this directory.
-    New { cwd: PathBuf, inline_visuals: bool },
+    New {
+        cwd: PathBuf,
+        inline_visuals: bool,
+        origin: Option<tiechui_session::SessionOrigin>,
+    },
     /// This session file, in its own working directory.
     Path(PathBuf),
 }

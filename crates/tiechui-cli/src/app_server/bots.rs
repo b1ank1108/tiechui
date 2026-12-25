@@ -527,6 +527,7 @@ async fn create_main_chat_session(
             &bot_dir,
             super::requested_runtime(Some(&runtime)),
             false,
+            None,
             cancel,
         )
         .map_err(|e| e.to_string())?;
@@ -560,6 +561,7 @@ async fn create_main_chat_session(
             capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
             runtime: Some(runtime),
             marks: Some(SessionMarks::default()),
+            origin: None,
         })
     })
     .await
@@ -851,6 +853,7 @@ fn collect_bot_summaries(
     };
     append_unspoken_sessions(&unspoken_ctx, live_sessions, &mut seen, &mut out);
     out.retain(|item| include_archived || item.archived_at.is_none());
+    super::fill_session_origins(home, &mut out, cancel);
     sort_bot_summaries(&mut out);
     Ok(out)
 }
@@ -918,6 +921,7 @@ fn summary_from_persisted(
             pinned: summary.meta.pinned,
             unread: summary.meta.unread,
         }),
+        origin: super::raw_origin_view(summary.header.origin),
     }
 }
 
@@ -955,6 +959,7 @@ fn summary_from_header_file(
             pinned: meta.pinned,
             unread: meta.unread,
         }),
+        origin: super::raw_origin_view(header.origin.clone()),
     })
 }
 

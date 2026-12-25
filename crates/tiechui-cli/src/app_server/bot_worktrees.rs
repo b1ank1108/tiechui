@@ -377,6 +377,7 @@ async fn launch_worker_session(
             cwd,
             config,
             false,
+            None,
             super::AttachHolder::Headless,
         )
         .await
