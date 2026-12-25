@@ -13,6 +13,7 @@ use tiechui_protocol::{
     ApprovalId, ApprovalRequest, DEFAULT_RUNTIME, Event, EventKind, InputContent, InputDelivery,
     Item, KnownItem, Op, SteeringMode, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
 };
+use tiechui_runtime::PermissionRank;
 use tiechui_session::{EntryKind, SessionStore, Summary};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -433,7 +434,15 @@ async fn dispatch_action(
             message,
         } => {
             let id = reject_self_target(caller_id, &session_id)?;
-            exec_send(server, &caller_bot.name, &id, &message).await
+            let caller_mode = server.live_permission_mode(&ThreadId(caller_id.to_owned()));
+            exec_send(
+                server,
+                &caller_bot.name,
+                caller_mode.as_deref(),
+                &id,
+                &message,
+            )
+            .await
         }
         BotSessionAction::Stop { session_id } => {
             let id = reject_self_target(caller_id, &session_id)?;
@@ -1318,9 +1327,71 @@ fn scan_session_subdir(dir: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
+pub(super) fn host_default_permission_mode(home: &Path) -> &'static str {
+    match crate::setup::user_config(&home.join("config.toml"))
+        .ok()
+        .and_then(|cfg| cfg.permissions.mode)
+    {
+        Some(tiechui_config::PermissionMode::Auto) => "auto",
+        Some(tiechui_config::PermissionMode::Yolo) => "yolo",
+        Some(tiechui_config::PermissionMode::Rules) | None => "rules",
+    }
+}
+
+fn closed_target_permission_mode(
+    home: &Path,
+    session_id: &str,
+    cancel: &CancellationToken,
+) -> Result<&'static str, String> {
+    let path = find_session_file_sync(home, session_id, cancel)?;
+    let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
+    if let Some(mode) = tiechui_session::stored_permission_mode(&store) {
+        return Ok(mode);
+    }
+    let is_external = tiechui_session::stored_runtime(&store)
+        .is_some_and(|rt| !rt.is_empty() && rt != DEFAULT_RUNTIME);
+    Ok(if is_external {
+        "rules"
+    } else {
+        host_default_permission_mode(home)
+    })
+}
+
+pub(super) async fn ensure_bot_send_permitted(
+    server: &Server,
+    caller_mode: Option<&str>,
+    target_thread: &ThreadId,
+) -> Result<(), String> {
+    let caller_rank = PermissionRank::parse(caller_mode);
+    let target_mode = match server.live_permission_mode(target_thread) {
+        Some(mode) => mode,
+        None => {
+            let home = server.home.clone();
+            let id = target_thread.0.clone();
+            tokio::task::spawn_blocking(move || {
+                closed_target_permission_mode(&home, &id, &CancellationToken::new())
+            })
+            .await
+            .map_err(|e| e.to_string())??
+            .to_owned()
+        }
+    };
+    let target_rank = PermissionRank::parse(Some(&target_mode));
+    if target_rank > caller_rank {
+        return Err(format!(
+            "refusing to send to session {} with higher permission mode ({}) from current bot session ({})",
+            target_thread.0,
+            target_rank.as_str(),
+            caller_rank.as_str(),
+        ));
+    }
+    Ok(())
+}
+
 async fn exec_send(
     server: &Arc<Server>,
     bot_name: &str,
+    caller_mode: Option<&str>,
     target_id: &str,
     raw_message: &str,
 ) -> Result<Value, String> {
@@ -1328,8 +1399,9 @@ async fn exec_send(
     if trimmed.is_empty() {
         return Err("message must not be empty".into());
     }
-    let prefixed = format!("[来自 Bot {bot_name}]\n{trimmed}");
     let target_thread = ThreadId(target_id.to_owned());
+    ensure_bot_send_permitted(server, caller_mode, &target_thread).await?;
+    let prefixed = format!("[来自 Bot {bot_name}]\n{trimmed}");
     let (live, woke) = ensure_target_open(server, &target_thread).await?;
     let (delivery, label) = choose_send_delivery(&live, woke);
     let op = Op::UserInput {
@@ -1578,5 +1650,261 @@ mod tests {
         assert_eq!(after_t3.turns.len(), 3);
         assert_eq!(after_t3.turns[2].status, TurnStatus::Interrupted);
         assert!(after_t3.in_flight_tools.is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(super) mod bot_permission_tests {
+    #[cfg(all(unix, feature = "workspace"))]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(all(unix, feature = "workspace"))]
+    use serde_json::json;
+    #[cfg(all(unix, feature = "workspace"))]
+    use tiechui_protocol::PERMISSION_MODE_EVENT;
+
+    #[cfg(all(unix, feature = "workspace"))]
+    use super::*;
+
+    #[cfg(all(unix, feature = "workspace"))]
+    const FAKE_AGY_MJS: &str =
+        include_str!("../../../tiechui-runtime/tests/fixtures/fake-acp-server.mjs");
+
+    #[cfg(all(unix, feature = "workspace"))]
+    pub(in crate::app_server) fn write_test_home(home: &Path, host_mode: Option<&str>) {
+        tiechui_config::private::create_dir_all(home).unwrap();
+        let providers = "[alpha]\nwire = \"openai-completions\"\nbase_url = \"http://127.0.0.1:9\"\napi_key = \"sk-test\"\nmodels = [{ id = \"m1\", context_window = 128000, max_output = 4096 }]\n";
+        fs::write(home.join("providers.toml"), providers).unwrap();
+        let mut config = String::from("model = \"alpha/m1\"\n");
+        if let Some(mode) = host_mode {
+            config.push_str(&format!("[permissions]\nmode = \"{mode}\"\n"));
+        }
+        fs::write(home.join("config.toml"), config).unwrap();
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    pub(in crate::app_server) fn install_fake_agy(dir: &Path, bin: &Path) -> PathBuf {
+        let mjs = dir.join("fake-agy.mjs");
+        let scenario = dir.join("agy-scenario.json");
+        let log = dir.join("agy.log");
+        fs::write(&mjs, FAKE_AGY_MJS).unwrap();
+        fs::write(
+            &scenario,
+            r#"{"cliVersion":"1.5.14","turns":[{"echoPrompt":true}]}"#,
+        )
+        .unwrap();
+        let node = tiechui_runtime::resolve_in_path("node", std::env::var_os("PATH").as_deref())
+            .expect("node on PATH");
+        let wrapper = bin.join("agy");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nFAKE_AGY_SCENARIO=\"{}\" FAKE_AGY_LOG=\"{}\" exec \"{}\" \"{}\" \"$@\"\n",
+                scenario.display(),
+                log.display(),
+                node.display(),
+                mjs.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        log
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    pub(in crate::app_server) fn make_bot_record(
+        home: &Path,
+        id: &str,
+        runtime: &str,
+    ) -> BotRecord {
+        let path = home.join("bots").join(id);
+        fs::create_dir_all(&path).unwrap();
+        BotRecord {
+            id: id.into(),
+            name: id.into(),
+            slug: id.into(),
+            avatar: None,
+            runtime: runtime.into(),
+            model: (runtime == DEFAULT_RUNTIME).then(|| "alpha/m1".into()),
+            thinking: None,
+            runtime_options: None,
+            permission_mode: Some("yolo".into()),
+            paused: false,
+            first_run: false,
+            chat_session_id: None,
+            path,
+            sidebar_order: 0,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    pub(in crate::app_server) async fn open_live_with_mode(
+        server: &Arc<Server>,
+        runtime: Option<&str>,
+        cwd: PathBuf,
+        mode: &str,
+    ) -> (ThreadId, Arc<Live>) {
+        let model = runtime.is_none().then(|| "alpha/m1".to_owned());
+        let (tid, live) = server
+            .start_new(
+                runtime,
+                cwd,
+                super::super::SessionConfigParams {
+                    model,
+                    mode: Some(mode.into()),
+                    ..Default::default()
+                },
+                false,
+                super::super::AttachHolder::Headless,
+            )
+            .await
+            .unwrap();
+        super::super::wait_projection(&live, |p| {
+            p.extension_data(PERMISSION_MODE_EVENT)
+                .and_then(Value::as_str)
+                == Some(mode)
+        })
+        .await
+        .unwrap();
+        (tid, live)
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    pub(in crate::app_server) fn assert_refused_naming_both(
+        err: &str,
+        caller_mode: &str,
+        target_mode: &str,
+    ) {
+        assert!(
+            err.contains(caller_mode) && err.contains(target_mode),
+            "expected refusal error naming both {caller_mode} and {target_mode}, got: {err}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    fn send_action(session_id: &ThreadId, message: &str) -> BotSessionAction {
+        BotSessionAction::Send {
+            session_id: session_id.0.clone(),
+            message: message.into(),
+        }
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    async fn assert_closed_send_refused(
+        server: &Arc<Server>,
+        caller: &ThreadId,
+        bot: &BotRecord,
+        target: &ThreadId,
+        caller_mode: &str,
+        target_mode: &str,
+    ) {
+        let err = dispatch_action(server, &caller.0, bot, send_action(target, "no"))
+            .await
+            .expect_err("lower-mode bot must not send to higher-mode closed session");
+        assert_refused_naming_both(&err, caller_mode, target_mode);
+        assert!(
+            server.live(target).is_err(),
+            "refused closed target must remain closed"
+        );
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    #[tokio::test]
+    async fn bot_permission_send_ordinary_session_enforces_mode_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        write_test_home(&home, Some("yolo"));
+        let _agy_log = install_fake_agy(dir.path(), &bin);
+        let search =
+            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let server = Server::with_runtimes(
+            home.clone(),
+            Arc::new(tiechui_runtime::Registry::builtin(
+                tiechui_runtime::Launch { path: Some(search) },
+            )),
+        );
+        let bot = make_bot_record(&home, "bot-perm", DEFAULT_RUNTIME);
+        let (bot_rules, _) = open_live_with_mode(&server, None, bot.path.clone(), "rules").await;
+        let (bot_yolo, _) = open_live_with_mode(&server, None, bot.path.clone(), "yolo").await;
+
+        let (open_yolo, open_yolo_live) =
+            open_live_with_mode(&server, None, proj.clone(), "yolo").await;
+        let (closed_stored_yolo, _) =
+            open_live_with_mode(&server, None, proj.clone(), "yolo").await;
+        server.force_close(&closed_stored_yolo).await;
+
+        let cancel = CancellationToken::new();
+        let default_native_store =
+            SessionStore::create_for_runtime(&home, &proj, None, false, &cancel).unwrap();
+        let closed_default_native = ThreadId(default_native_store.header().id.clone());
+        drop(default_native_store);
+
+        let default_ext_store =
+            SessionStore::create_for_runtime(&home, &proj, Some("agy"), false, &cancel).unwrap();
+        let closed_default_ext = ThreadId(default_ext_store.header().id.clone());
+        drop(default_ext_store);
+
+        let (open_rules, _) =
+            open_live_with_mode(&server, Some("agy"), proj.clone(), "rules").await;
+        let (closed_auto, _) =
+            open_live_with_mode(&server, Some("agy"), proj.clone(), "auto").await;
+        server.force_close(&closed_auto).await;
+
+        let err = dispatch_action(&server, &bot_rules.0, &bot, send_action(&open_yolo, "no"))
+            .await
+            .expect_err("rules bot must not send to open yolo session");
+        assert_refused_naming_both(&err, "rules", "yolo");
+        assert!(
+            fold_snapshot_events(&lock(&open_yolo_live.projection).snapshot())
+                .turns
+                .is_empty(),
+            "nothing should be submitted to refused open target"
+        );
+
+        for closed_higher in [&closed_stored_yolo, &closed_default_native] {
+            assert_closed_send_refused(&server, &bot_rules, &bot, closed_higher, "rules", "yolo")
+                .await;
+        }
+
+        let delivered_ext = dispatch_action(
+            &server,
+            &bot_rules.0,
+            &bot,
+            send_action(&closed_default_ext, "ext-ok"),
+        )
+        .await
+        .expect("closed external session without stored mode defaults to rules");
+        assert_eq!(delivered_ext["delivery"], json!("woken"));
+        assert!(server.live(&closed_default_ext).is_ok());
+
+        let delivered_eq = dispatch_action(
+            &server,
+            &bot_rules.0,
+            &bot,
+            send_action(&open_rules, "eq-ok"),
+        )
+        .await
+        .expect("equal mode send must succeed");
+        assert_eq!(delivered_eq["delivery"], json!("new_turn"));
+
+        let delivered_lo = dispatch_action(
+            &server,
+            &bot_yolo.0,
+            &bot,
+            send_action(&closed_auto, "lo-ok"),
+        )
+        .await
+        .expect("higher caller sending to lower closed target must succeed");
+        assert_eq!(delivered_lo["delivery"], json!("woken"));
+        assert!(server.live(&closed_auto).is_ok());
+
+        server.shutdown_all().await;
     }
 }

@@ -592,6 +592,8 @@ export type LiveState = "idle" | "running" | "waiting" | "failed";
 
 export type LogParams = { root: string, limit: number, };
 
+export type MarkParams = { path: string, pinned?: boolean, unread?: boolean, };
+
 export type McpAuthorize = { name: string, url: string, };
 
 export type McpParams = { name: string, };
@@ -1052,6 +1054,8 @@ export type SessionListParams = { cwd: string,
  */
 archived: boolean, };
 
+export type SessionMarks = { pinned: boolean, unread: boolean, };
+
 export type SessionOpenParams = { cwd: string | null, path: string | null, 
 /**
  * Only used for creation in `cwd`. An existing session uses its own header.
@@ -1135,7 +1139,11 @@ runtime?: string,
 /**
  * What the runtime implements. Servers that predate runtimes omit it: the native set.
  */
-capabilities?: RuntimeCapabilities, };
+capabilities?: RuntimeCapabilities, 
+/**
+ * Client-owned marks persisted beside the session. Older servers omit it.
+ */
+marks?: SessionMarks, };
 
 export type SessionWorktree = { path: string, name: string, branch: string, base_branch: string, 
 /**

@@ -96,6 +96,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ProjectTaskUnlinkSessionParams>();
         d.visit::<tiechui_protocol::ProjectTasksChanged>();
         d.visit::<app::SessionWorktree>();
+        d.visit::<app::SessionMarks>();
         d.visit::<app::SessionSummary>();
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
@@ -119,6 +120,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::SessionCheckHolderResult>();
         d.visit::<app::RenameParams>();
         d.visit::<app::ArchiveParams>();
+        d.visit::<app::MarkParams>();
         d.visit::<app::PathParams>();
         d.visit::<app::TrashWorktreePolicy>();
         d.visit::<app::TrashParams>();

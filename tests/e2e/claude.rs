@@ -3509,6 +3509,65 @@ async fn an_error_result_fails_the_turn_and_the_process_group_is_reaped_within_t
 }
 
 #[tokio::test]
+async fn a_false_error_result_completes_without_reaping_and_keeps_the_same_process() {
+    let fixture = Fixture::new();
+    let pid = fixture.path("fake.pid");
+    let mut steps = vec![json!({"self_pid": pid})];
+    steps.extend(handshake());
+    steps.push(user_message("go"));
+    steps.extend([
+        system("init", json!({"model": "claude-fake"})),
+        message_start("msg_1"),
+    ]);
+    steps.extend(streamed_block("msg_1", 0, "text", &["all good"]));
+    steps.push(frame(
+        "assistant",
+        json!({"message": {"id": "msg_1", "model": "claude-fake", "role": "assistant",
+            "content": [{"type": "text", "text": "all good"}]}}),
+    ));
+    steps.extend(message_end("msg_1", usage_json(1, 2, 0, 0), "end_turn"));
+    steps.push(frame(
+        "result",
+        json!({"subtype": "success", "is_error": true, "result": "all good",
+            "terminal_reason": "completed", "stop_reason": "end_turn", "api_error_status": null}),
+    ));
+    steps.push(user_message("next"));
+    steps.extend(simple_turn("msg_2", "still here", usage_json(1, 2, 0, 0)));
+    fixture.script(steps);
+
+    let mut client = fixture.client_with(&[("CHUI_CLAUDE_REAP_TIMEOUT_MS", "300")]);
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+
+    submit(&mut client, &thread, "go", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    assert!(matches!(
+        &events.last().unwrap().event.event,
+        EventKind::TurnCompleted { turn } if turn.error.is_none()
+    ));
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    #[cfg(unix)]
+    assert!(alive(pid_in(&pid)), "process stayed alive past reap grace");
+
+    submit(&mut client, &thread, "next", "follow_up").await;
+    let events = client.until(is_completed).await;
+    assert_eq!(completed_status(&events), TurnStatus::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    assert!(
+        known(&events).iter().any(
+            |item| matches!(item, KnownItem::AssistantMessage { text, .. } if text == "still here")
+        ),
+        "{:?}",
+        known(&events)
+    );
+    assert_eq!(fixture.launches().len(), 1);
+    assert_script_followed(&fixture);
+}
+
+#[tokio::test]
 async fn a_follow_up_queued_before_an_error_result_runs_in_a_new_process_that_resumes() {
     let fixture = Fixture::new();
     let mut steps = handshake();
@@ -3674,33 +3733,48 @@ async fn host_environment_variables_do_not_reach_claude() {
     let fixture = Fixture::new();
     fixture.script(handshake());
     let log = fixture.path("env.log");
-    let mut client = fixture.client_with(&[
-        (FAKE_CLAUDE_ENV_LOG, log.to_str().unwrap()),
+    let stripped = [
         ("CLAUDECODE", "1"),
-        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
-        ("CLAUDE_CODE_SSE_PORT", "1234"),
         ("CLAUDE_CODE_SESSION_ID", "outer"),
+        ("CLAUDE_CODE_CHILD_SESSION", "1"),
+        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ("CLAUDE_CODE_EXECPATH", "/usr/bin/claude"),
+        ("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/outer.sock"),
+        ("CLAUDE_CODE_MESSAGING_TOKEN", "outer-token"),
+        ("CLAUDE_CODE_SESSION_ATTENDED", "1"),
+        ("CLAUDE_CODE_CHILD_NOTES_DIR", "/tmp/notes"),
+        ("CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "1"),
+        ("CLAUDE_CODE_SSE_PORT", "1234"),
         ("ELECTRON_RUN_AS_NODE", "1"),
+    ];
+    let kept = [
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+        ("CLAUDE_CODE_USE_MANTLE", "1"),
+        ("CLAUDE_CODE_PLUGIN_DIRS", "/keep/plugins"),
+        ("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1"),
         ("CLAUDE_CONFIG_DIR", "/keep/config"),
         ("ANTHROPIC_API_KEY", "keep-key"),
-    ]);
+    ];
+    let mut vars = vec![(FAKE_CLAUDE_ENV_LOG, log.to_str().unwrap())];
+    vars.extend(stripped);
+    vars.extend(kept);
+    let mut client = fixture.client_with(&vars);
     open(&mut client, &fixture, None).await;
     let env = std::fs::read_to_string(&log).unwrap();
-    let names: Vec<&str> = env
-        .lines()
+    let lines: Vec<&str> = env.lines().collect();
+    let names: Vec<&str> = lines
+        .iter()
         .filter_map(|line| line.split_once('=').map(|(name, _)| name))
         .collect();
-    for stripped in [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SSE_PORT",
-        "CLAUDE_CODE_SESSION_ID",
-        "ELECTRON_RUN_AS_NODE",
-    ] {
-        assert!(!names.contains(&stripped), "{stripped} leaked:\n{env}");
+    for (name, _) in stripped {
+        assert!(!names.contains(&name), "{name} leaked:\n{env}");
     }
-    assert!(env.contains("CLAUDE_CONFIG_DIR=/keep/config"), "{env}");
-    assert!(env.contains("ANTHROPIC_API_KEY=keep-key"), "{env}");
+    for (name, value) in kept {
+        let entry = format!("{name}={value}");
+        assert!(lines.contains(&entry.as_str()), "{entry} missing:\n{env}");
+    }
     assert!(
         env.contains(&format!("HOME={}", fixture.root.path().display())),
         "HOME is left alone:\n{env}"

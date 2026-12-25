@@ -1675,10 +1675,7 @@ for await (const line of rl) {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn project_settings_hold_passes_flags_and_env_past_strip_filter() {
-        assert!(items::is_host_variable(
-            project_settings::ADDITIONAL_DIRS_CLAUDE_MD_ENV
-        ));
+    async fn project_settings_hold_passes_flags_and_overrides_additional_dirs_env() {
         let bin_dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
