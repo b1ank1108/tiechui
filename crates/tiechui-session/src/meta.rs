@@ -27,6 +27,13 @@ pub struct Meta {
     pub runtime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// Unix milliseconds when the session was restored from archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_at: Option<u64>,
 }
 
 fn meta_path(session: &Path) -> PathBuf {
@@ -147,5 +154,46 @@ mod tests {
             meta(&renamed).unwrap().title.as_deref(),
             Some("User Custom")
         );
+    }
+
+    #[test]
+    fn auto_archive_meta_marks_and_restored_at_omit_defaults_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        fs::write(&session, "{}\n").unwrap();
+
+        update_meta(&session, |m| m.title = Some("Named".into())).unwrap();
+        let raw = fs::read_to_string(meta_path(&session)).unwrap();
+        assert!(!raw.contains("pinned"));
+        assert!(!raw.contains("unread"));
+        assert!(!raw.contains("restored_at"));
+
+        update_meta(&session, |m| {
+            m.pinned = true;
+            m.unread = true;
+            m.restored_at = Some(123_456);
+        })
+        .unwrap();
+        let loaded = meta(&session).unwrap();
+        assert!(loaded.pinned);
+        assert!(loaded.unread);
+        assert_eq!(loaded.restored_at, Some(123_456));
+
+        update_meta(&session, |m| {
+            m.title = None;
+            m.pinned = false;
+            m.unread = false;
+            m.restored_at = None;
+        })
+        .unwrap();
+        assert!(!meta_path(&session).exists());
+        assert_eq!(meta(&session).unwrap(), Meta::default());
+
+        fs::write(meta_path(&session), r#"{"title":"Legacy"}"#).unwrap();
+        let legacy = meta(&session).unwrap();
+        assert_eq!(legacy.title.as_deref(), Some("Legacy"));
+        assert!(!legacy.pinned);
+        assert!(!legacy.unread);
+        assert_eq!(legacy.restored_at, None);
     }
 }
