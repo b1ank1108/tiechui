@@ -24,6 +24,7 @@ pub enum Builtin {
     Trust,
     Quit,
     Retry,
+    Queue,
     Compact,
 }
 
@@ -97,6 +98,12 @@ pub fn catalog(modules: &[CommandInfo]) -> Vec<Command> {
         builtin("quit", "Quit Tiechui", None, Builtin::Quit),
         builtin("retry", "Retry the failed request", None, Builtin::Retry),
         builtin(
+            "queue",
+            "Resume the paused input queue",
+            Some("resume"),
+            Builtin::Queue,
+        ),
+        builtin(
             "compact",
             "Compact conversation context",
             Some("instructions"),
@@ -129,6 +136,7 @@ pub fn parse<'a>(commands: &'a [Command], text: &'a str) -> Option<(&'a Command,
 pub struct Availability {
     pub thinking: bool,
     pub retry: bool,
+    pub queue_paused: bool,
 }
 
 impl Availability {
@@ -136,6 +144,7 @@ impl Availability {
         match command.action {
             Action::Builtin(Builtin::Thinking) => self.thinking,
             Action::Builtin(Builtin::Retry) => self.retry,
+            Action::Builtin(Builtin::Queue) => self.queue_paused,
             _ => true,
         }
     }
@@ -207,9 +216,10 @@ pub struct ArgumentCompletion {
     pub choices: Vec<ArgumentChoice>,
 }
 
-fn static_argument_choices(command: &str) -> &'static [(&'static str, &'static str)] {
-    match command {
-        "permissions" => &[
+const STATIC_ARGUMENT_CHOICES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "permissions",
+        &[
             ("rules", "Ask about anything the rules do not allow"),
             (
                 "auto",
@@ -218,36 +228,61 @@ fn static_argument_choices(command: &str) -> &'static [(&'static str, &'static s
             ("yolo", "Approve everything except explicit denies"),
             ("show", "Show effective rules and recent decisions"),
         ],
-        "trust" => &[
+    ),
+    (
+        "trust",
+        &[
             ("allow", "Trust this project directory"),
             ("deny", "Deny project configuration in this directory"),
         ],
-        "context" => &[
+    ),
+    (
+        "context",
+        &[
             ("system", "Inspect system prompt context"),
             ("tools", "Inspect registered tool definitions"),
             ("injections", "Inspect injected context references"),
             ("messages", "Inspect conversation messages"),
             ("cache", "Inspect prompt cache breakdown"),
         ],
-        "goal" => &[
+    ),
+    (
+        "goal",
+        &[
             ("edit", "Edit the current goal objective"),
             ("pause", "Pause the active goal"),
             ("resume", "Resume a paused goal"),
             ("clear", "Clear the current goal"),
         ],
-        "shells" => &[
+    ),
+    ("queue", &[("resume", "Resume sending queued messages")]),
+    (
+        "shells",
+        &[
             ("output", "Show output for a shell task"),
             ("background", "Move a running shell task to the background"),
             ("stop", "Stop a running shell task"),
         ],
-        "subagents" => &[
+    ),
+    (
+        "subagents",
+        &[
             ("background", "Move a running subagent to the background"),
             ("stop", "Stop a running subagent"),
         ],
-        "rewind" => &[("detach", "Detach refilled images from the draft")],
-        "btw" => &[("model", "Switch the side conversation model")],
-        _ => &[],
-    }
+    ),
+    (
+        "rewind",
+        &[("detach", "Detach refilled images from the draft")],
+    ),
+    ("btw", &[("model", "Switch the side conversation model")]),
+];
+
+fn static_argument_choices(command: &str) -> &'static [(&'static str, &'static str)] {
+    STATIC_ARGUMENT_CHOICES
+        .iter()
+        .find_map(|(name, choices)| (*name == command).then_some(*choices))
+        .unwrap_or(&[])
 }
 
 fn thinking_description(level: ThinkingLevel) -> &'static str {
@@ -684,6 +719,9 @@ mod tests {
             ])
         );
         assert_eq!(values("/goal p"), Some(vec!["pause".into()]));
+        assert_eq!(values("/queue "), Some(vec!["resume".into()]));
+        assert_eq!(values("/queue r"), Some(vec!["resume".into()]));
+        assert_eq!(values("/queue resume extra"), None);
         assert_eq!(
             values("/shells "),
             Some(vec!["output".into(), "background".into(), "stop".into()])
@@ -733,18 +771,23 @@ mod tests {
         let restricted = Availability {
             thinking: false,
             retry: false,
+            queue_paused: false,
         };
         assert!(!names("", restricted).contains(&"thinking"));
         assert!(!names("", restricted).contains(&"retry"));
+        assert!(!names("", restricted).contains(&"queue"));
         assert!(names("think", restricted).is_empty());
         assert!(names("retry", restricted).is_empty());
+        assert!(names("queue", restricted).is_empty());
 
         let enabled = Availability {
             thinking: true,
             retry: true,
+            queue_paused: true,
         };
         assert!(names("think", enabled).contains(&"thinking"));
         assert!(names("retry", enabled).contains(&"retry"));
+        assert!(names("queue", enabled).contains(&"queue"));
     }
 
     #[test]

@@ -969,3 +969,136 @@ fn ctrl_alt_7_performs_redo_after_undo() {
     ));
     assert_eq!(draft(&mut app), ["› one two"]);
 }
+
+#[test]
+fn queue_hold_renders_pause_reason_and_recovery_command() {
+    let mut app = ready_app(Options::default());
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: true,
+        pause_reason: Some(QueuePauseReason::TurnFailed),
+        steering: vec![],
+        follow_up: vec![queued("f1", "after failure")],
+    }));
+    let rows = screen(&mut app).join("\n");
+    assert!(
+        rows.contains("queue paused after a failed turn") && rows.contains("/queue resume"),
+        "expected failure pause banner and recovery hint:\n{rows}"
+    );
+    assert!(rows.contains("after failure"));
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: true,
+        pause_reason: Some(QueuePauseReason::User),
+        steering: vec![],
+        follow_up: vec![queued("f1", "after failure")],
+    }));
+    let rows = screen(&mut app).join("\n");
+    assert!(
+        rows.contains("queue paused")
+            && !rows.contains("queue paused after a failed turn")
+            && rows.contains("/queue resume"),
+        "expected user pause banner without failure reason:\n{rows}"
+    );
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: true,
+        pause_reason: None,
+        steering: vec![],
+        follow_up: vec![],
+    }));
+    let rows = screen(&mut app).join("\n");
+    assert!(
+        rows.contains("queue paused") && rows.contains("/queue resume"),
+        "expected legacy empty user pause banner:\n{rows}"
+    );
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: false,
+        pause_reason: None,
+        steering: vec![],
+        follow_up: vec![],
+    }));
+    let rows = screen(&mut app).join("\n");
+    assert!(
+        !rows.contains("queue paused") && !rows.contains("/queue resume"),
+        "pause banner must clear once unpaused:\n{rows}"
+    );
+}
+
+#[test]
+fn queue_hold_slash_menu_visibility_completion_and_resume_submission() {
+    let mut app = ready_app(Options::default());
+
+    typed(&mut app, "/queue");
+    let menu_unpaused = screen(&mut app).join("\n");
+    assert!(
+        menu_unpaused.contains("No matching commands")
+            && !menu_unpaused.contains("Resume the paused input queue"),
+        "unpaused queue must not list /queue in / menu:\n{menu_unpaused}"
+    );
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: true,
+        pause_reason: Some(QueuePauseReason::TurnFailed),
+        steering: vec![],
+        follow_up: vec![queued("f1", "next")],
+    }));
+
+    typed(&mut app, "/queue");
+    let menu_paused = screen(&mut app).join("\n");
+    assert!(
+        menu_paused.contains("/queue") && menu_paused.contains("Resume the paused input queue"),
+        "paused queue must list /queue in / menu:\n{menu_paused}"
+    );
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    typed(&mut app, "/queue r");
+    app.key(key(KeyCode::Tab));
+    assert_eq!(draft(&mut app), ["› /queue resume"]);
+    assert!(ops(&mut app).is_empty());
+
+    app.key(key(KeyCode::Enter));
+    assert_eq!(ops(&mut app), [Op::SetQueuePaused { paused: false }]);
+
+    app.paste("/queue resume");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(ops(&mut app), [Op::SetQueuePaused { paused: false }]);
+
+    for invalid in ["/queue", "/queue extra"] {
+        typed(&mut app, invalid);
+        app.key(key(KeyCode::Enter));
+        assert!(ops(&mut app).is_empty(), "unexpected op for {invalid}");
+        assert!(
+            screen(&mut app).join("\n").contains("Usage: /queue resume"),
+            "expected usage notice for {invalid}"
+        );
+    }
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: false,
+        pause_reason: None,
+        steering: vec![],
+        follow_up: vec![],
+    }));
+    typed(&mut app, "/queue");
+    let menu_resumed = screen(&mut app).join("\n");
+    assert!(
+        menu_resumed.contains("No matching commands"),
+        "/queue must disappear from / menu once resumed:\n{menu_resumed}"
+    );
+    app.key(with(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    app.event(event(EventKind::QueueUpdated {
+        paused: true,
+        pause_reason: Some(QueuePauseReason::TurnFailed),
+        steering: vec![],
+        follow_up: vec![queued("f2", "stale")],
+    }));
+    typed(&mut app, "/new");
+    app.key(key(KeyCode::Enter));
+    assert!(app.take_switch().is_some());
+    let after_switch = screen(&mut app).join("\n");
+    assert!(!after_switch.contains("queue paused"));
+}
