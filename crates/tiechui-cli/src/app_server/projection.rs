@@ -311,6 +311,10 @@ impl Projection {
         self.core.state()
     }
 
+    pub(super) fn core(&self) -> &SessionProjection {
+        &self.core
+    }
+
     /// Whether a turn, a side reply, an approval, a compaction or queued input is under way.
     pub fn busy(&self) -> bool {
         self.core.busy()
@@ -359,6 +363,12 @@ impl Projection {
 
     pub(super) fn untrack_submission(&mut self, id: &SubmissionId) -> Option<String> {
         self.tracked_submissions.remove(id)?.error
+    }
+
+    pub(super) fn tracked_submission_error(&self, id: &SubmissionId) -> Option<&str> {
+        self.tracked_submissions
+            .get(id)
+            .and_then(|tracked| tracked.error.as_deref())
     }
 
     pub(super) fn pending_approval_turn(

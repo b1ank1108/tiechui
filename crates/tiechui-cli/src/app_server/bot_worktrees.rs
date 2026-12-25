@@ -27,10 +27,9 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "workspace")]
 use super::bot_sessions::{
-    LiveSessionSnap, active_turn_id, choose_send_delivery, compact_preview,
-    ensure_bot_send_permitted, ensure_target_open, find_session_file_sync, first_user_in_turns,
-    fold_snapshot_events, host_default_permission_mode, live_state_name, resolve_display_title,
-    snapshot_open_sessions,
+    LiveSessionSnap, active_turn_id, compact_preview, ensure_bot_send_permitted,
+    ensure_target_open, find_session_file_sync, first_user_in_turns, fold_snapshot_events,
+    host_default_permission_mode, live_state_name, resolve_display_title, snapshot_open_sessions,
 };
 #[cfg(feature = "workspace")]
 use super::{Live, failure, internal, invalid, lock, parse, value};
@@ -727,26 +726,15 @@ async fn exec_worktree_send(
         );
     }
 
-    let (live, woke) = ensure_target_open(server, &target_thread).await?;
-    let (delivery, label) = choose_send_delivery(&live, woke);
+    let (live, _) = ensure_target_open(server, &target_thread).await?;
     let prefixed = format!("[来自 Bot {}]\n{trimmed}", caller_bot.name);
-    let submitted = server
-        .submit(
-            &target_thread,
-            Op::UserInput {
-                content: vec![InputContent::Text { text: prefixed }],
-                delivery,
-                client_id: None,
-            },
-        )
-        .await
-        .map_err(|e| e.message)?;
+    let report = super::delivery::send_text(server, &live, prefixed, false).await?;
     server.notify("sessions/changed", Value::Null);
     serde_json::to_value(BotWorktreeSendResult {
         session_id: target_thread,
         worktree_path: worktree.path,
-        delivery: label.into(),
-        submission_id: submitted.submission_id,
+        delivery: report.delivered.as_str().into(),
+        submission_id: report.submission_id,
     })
     .map_err(|e| e.to_string())
 }
@@ -1309,18 +1297,17 @@ mod project_settings_tests {
 mod bot_permission_tests {
     #[cfg(all(unix, feature = "workspace"))]
     mod inner {
-        #[cfg(feature = "fake-runtime")]
-        use std::os::unix::fs::PermissionsExt;
-
         use serde_json::json;
         use tiechui_protocol::{BotProjectEntry, PERMISSION_MODE_EVENT};
         #[cfg(feature = "fake-runtime")]
         use tiechui_session::SessionStore;
 
-        #[cfg(feature = "fake-runtime")]
-        use super::super::super::bot_sessions::bot_permission_tests::install_fake_agy;
         use super::super::super::bot_sessions::bot_permission_tests::{
             assert_refused_naming_both, make_bot_record, open_live_with_mode, write_test_home,
+        };
+        #[cfg(feature = "fake-runtime")]
+        use super::super::super::bot_sessions::bot_permission_tests::{
+            codex_handshake_steps, install_fake_agy, install_fake_codex_script,
         };
         use super::super::*;
 
@@ -1363,72 +1350,13 @@ mod bot_permission_tests {
 
         #[cfg(feature = "fake-runtime")]
         fn install_fake_codex(dir: &Path, bin: &Path) -> PathBuf {
-            let script = dir.join("codex.ndjson");
-            let log = dir.join("codex.log");
-            let steps = [
-                json!({"expect": {"method": "initialize"}}),
-                json!({"emit": {"id": "$id", "result": {
-                    "userAgent": "fake/0.171.0 (test)",
-                    "codexHome": "/x",
-                    "platformFamily": "unix",
-                    "platformOs": "test"
-                }}}),
-                json!({"expect": {"method": "initialized"}}),
-                json!({"expect": {"method": "thread/start"}}),
-                json!({"emit": {"id": "$id", "result": {
-                    "thread": {"id": "thr-bot-perm", "turns": []},
-                    "model": "gpt-fake",
-                    "modelProvider": "openai",
-                    "approvalPolicy": "untrusted",
-                    "sandbox": {"type": "readOnly"},
-                    "cwd": "/x"
-                }}}),
-                json!({"expect": {"method": "model/list"}}),
-                json!({"emit": {"id": "$id", "result": {"data": [{
-                    "id": "gpt-fake",
-                    "model": "gpt-fake",
-                    "displayName": "GPT-FAKE",
-                    "description": "",
-                    "hidden": false,
-                    "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": "medium"}],
-                    "defaultReasoningEffort": "medium",
-                    "isDefault": true
-                }], "nextCursor": null}}}),
-                json!({"expect": {"method": "skills/list"}}),
-                json!({"emit": {"id": "$id", "result": {"data": []}}}),
-                json!({"expect": {"method": "thread/goal/get"}}),
-                json!({"emit": {"id": "$id", "result": {"goal": null}}}),
+            let mut steps = codex_handshake_steps("thr-bot-perm");
+            steps.extend([
                 json!({"expect": {"method": "turn/start"}}),
                 json!({"emit": {"id": "$id", "result": {"turn": {"id": "turn-1", "items": [], "status": "inProgress"}}}}),
                 json!({"emit": {"method": "turn/completed", "params": {"threadId": "thr-bot-perm", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}}),
-            ];
-            let body: Vec<String> = steps.iter().map(Value::to_string).collect();
-            std::fs::write(&script, body.join("\n")).unwrap();
-            let exe = std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(format!("fake-codex{}", std::env::consts::EXE_SUFFIX));
-            assert!(
-                exe.is_file(),
-                "missing fake-codex binary at {}",
-                exe.display()
-            );
-            let wrapper = bin.join("codex");
-            std::fs::write(
-                &wrapper,
-                format!(
-                    "#!/bin/sh\nFAKE_CODEX_SCRIPT=\"{}\" FAKE_CODEX_LOG=\"{}\" exec \"{}\" \"$@\"\n",
-                    script.display(),
-                    log.display(),
-                    exe.display(),
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-            log
+            ]);
+            install_fake_codex_script(dir, bin, &steps)
         }
 
         #[cfg(feature = "fake-runtime")]

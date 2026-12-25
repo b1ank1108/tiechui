@@ -10,8 +10,8 @@ use serde_json::Value;
 use tiechui_model::{Content, Role};
 use tiechui_protocol::app::{BotRecord, LiveState};
 use tiechui_protocol::{
-    ApprovalId, ApprovalRequest, DEFAULT_RUNTIME, Event, EventKind, InputContent, InputDelivery,
-    Item, KnownItem, Op, SteeringMode, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
+    ApprovalId, ApprovalRequest, DEFAULT_RUNTIME, Event, EventKind, InputContent, Item, KnownItem,
+    Op, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
 };
 use tiechui_runtime::PermissionRank;
 use tiechui_session::{EntryKind, SessionStore, Summary};
@@ -1402,21 +1402,12 @@ async fn exec_send(
     let target_thread = ThreadId(target_id.to_owned());
     ensure_bot_send_permitted(server, caller_mode, &target_thread).await?;
     let prefixed = format!("[来自 Bot {bot_name}]\n{trimmed}");
-    let (live, woke) = ensure_target_open(server, &target_thread).await?;
-    let (delivery, label) = choose_send_delivery(&live, woke);
-    let op = Op::UserInput {
-        content: vec![InputContent::Text { text: prefixed }],
-        delivery,
-        client_id: None,
-    };
-    let submitted = server
-        .submit(&target_thread, op)
-        .await
-        .map_err(|e| e.message)?;
+    let (live, _) = ensure_target_open(server, &target_thread).await?;
+    let report = super::delivery::send_text(server, &live, prefixed, false).await?;
     serde_json::to_value(BotSessionSendResult {
         session_id: target_id.to_owned(),
-        delivery: label.into(),
-        submission_id: submitted.submission_id.0,
+        delivery: report.delivered.as_str().into(),
+        submission_id: report.submission_id.0,
     })
     .map_err(|e| e.to_string())
 }
@@ -1441,20 +1432,6 @@ pub(super) async fn ensure_target_open(
         .map_err(|e| e.message)?;
     server.notify("sessions/changed", Value::Null);
     Ok((live, true))
-}
-
-pub(super) fn choose_send_delivery(live: &Live, woke: bool) -> (InputDelivery, &'static str) {
-    if active_turn_id(live).is_some() {
-        if live.capabilities.steering == SteeringMode::Inject {
-            (InputDelivery::Steer, "steer")
-        } else {
-            (InputDelivery::FollowUp, "queue")
-        }
-    } else if woke {
-        (InputDelivery::FollowUp, "woken")
-    } else {
-        (InputDelivery::FollowUp, "new_turn")
-    }
 }
 
 async fn exec_stop(server: &Server, target_id: &str) -> Result<Value, String> {
@@ -1661,7 +1638,7 @@ pub(super) mod bot_permission_tests {
     #[cfg(all(unix, feature = "workspace"))]
     use serde_json::json;
     #[cfg(all(unix, feature = "workspace"))]
-    use tiechui_protocol::PERMISSION_MODE_EVENT;
+    use tiechui_protocol::{InputDelivery, PERMISSION_MODE_EVENT};
 
     #[cfg(all(unix, feature = "workspace"))]
     use super::*;
@@ -1883,7 +1860,7 @@ pub(super) mod bot_permission_tests {
         )
         .await
         .expect("closed external session without stored mode defaults to rules");
-        assert_eq!(delivered_ext["delivery"], json!("woken"));
+        assert_eq!(delivered_ext["delivery"], json!("sent"));
         assert!(server.live(&closed_default_ext).is_ok());
 
         let delivered_eq = dispatch_action(
@@ -1894,7 +1871,7 @@ pub(super) mod bot_permission_tests {
         )
         .await
         .expect("equal mode send must succeed");
-        assert_eq!(delivered_eq["delivery"], json!("new_turn"));
+        assert_eq!(delivered_eq["delivery"], json!("sent"));
 
         let delivered_lo = dispatch_action(
             &server,
@@ -1904,9 +1881,181 @@ pub(super) mod bot_permission_tests {
         )
         .await
         .expect("higher caller sending to lower closed target must succeed");
-        assert_eq!(delivered_lo["delivery"], json!("woken"));
+        assert_eq!(delivered_lo["delivery"], json!("sent"));
         assert!(server.live(&closed_auto).is_ok());
 
+        server.shutdown_all().await;
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    pub(in crate::app_server) fn install_fake_codex_script(
+        dir: &Path,
+        bin: &Path,
+        steps: &[Value],
+    ) -> PathBuf {
+        let script = dir.join("codex.ndjson");
+        let log = dir.join("codex.log");
+        let body: Vec<String> = steps.iter().map(Value::to_string).collect();
+        fs::write(&script, body.join("\n")).unwrap();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("fake-codex{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            exe.is_file(),
+            "missing fake-codex binary at {}",
+            exe.display()
+        );
+        let wrapper = bin.join("codex");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nFAKE_CODEX_SCRIPT=\"{}\" FAKE_CODEX_LOG=\"{}\" exec \"{}\" \"$@\"\n",
+                script.display(),
+                log.display(),
+                exe.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        log
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    pub(in crate::app_server) fn codex_handshake_steps(thread: &str) -> Vec<Value> {
+        vec![
+            json!({"expect": {"method": "initialize"}}),
+            json!({"emit": {"id": "$id", "result": {
+                "userAgent": "fake/0.171.0 (test)",
+                "codexHome": "/x",
+                "platformFamily": "unix",
+                "platformOs": "test"
+            }}}),
+            json!({"expect": {"method": "initialized"}}),
+            json!({"expect": {"method": "thread/start"}}),
+            json!({"emit": {"id": "$id", "result": {
+                "thread": {"id": thread, "turns": []},
+                "model": "gpt-fake",
+                "modelProvider": "openai",
+                "approvalPolicy": "untrusted",
+                "sandbox": {"type": "readOnly"},
+                "cwd": "/x"
+            }}}),
+            json!({"expect": {"method": "model/list"}}),
+            json!({"emit": {"id": "$id", "result": {"data": [{
+                "id": "gpt-fake",
+                "model": "gpt-fake",
+                "displayName": "GPT-FAKE",
+                "description": "",
+                "hidden": false,
+                "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": "medium"}],
+                "defaultReasoningEffort": "medium",
+                "isDefault": true
+            }], "nextCursor": null}}}),
+            json!({"expect": {"method": "skills/list"}}),
+            json!({"emit": {"id": "$id", "result": {"data": []}}}),
+            json!({"expect": {"method": "thread/goal/get"}}),
+            json!({"emit": {"id": "$id", "result": {"goal": null}}}),
+        ]
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    pub(in crate::app_server) fn codex_turn_start(
+        thread: &str,
+        text: &str,
+        turn: &str,
+    ) -> Vec<Value> {
+        vec![
+            json!({"expect": {"method": "turn/start", "params": {
+                "threadId": thread, "input": [{"type": "text", "text": text}]
+            }}}),
+            json!({"emit": {"id": "$id", "result": {"turn": {"id": turn, "items": [], "status": "inProgress"}}}}),
+            json!({"emit": {"method": "turn/started", "params": {
+                "threadId": thread, "turn": {"id": turn, "items": [], "status": "inProgress"}
+            }}}),
+        ]
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    pub(in crate::app_server) fn codex_turn_done(thread: &str, turn: &str) -> Value {
+        json!({"emit": {"method": "turn/completed", "params": {
+            "threadId": thread, "turn": {"id": turn, "items": [], "status": "completed"}
+        }}})
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    #[tokio::test]
+    async fn session_delivery_bot_send_refused_codex_steer_reports_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        write_test_home(&home, Some("rules"));
+
+        let mut steps = codex_handshake_steps("thr-refuse");
+        steps.extend(codex_turn_start("thr-refuse", "first", "turn-1"));
+        steps.extend([
+            json!({"expect": {"method": "turn/steer", "params": {
+                "threadId": "thr-refuse",
+                "expectedTurnId": "turn-1",
+                "input": [{"type": "text", "text": "[来自 Bot bot-deliv]\nalso this"}]
+            }}}),
+            json!({"emit": {"id": "$id", "error": {"code": -32600, "message": "turn is not steerable"}}}),
+            codex_turn_done("thr-refuse", "turn-1"),
+        ]);
+        steps.extend(codex_turn_start(
+            "thr-refuse",
+            "[来自 Bot bot-deliv]\nalso this",
+            "turn-2",
+        ));
+        steps.push(codex_turn_done("thr-refuse", "turn-2"));
+        let _codex_log = install_fake_codex_script(dir.path(), &bin, &steps);
+        let search =
+            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let server = Server::with_runtimes(
+            home.clone(),
+            Arc::new(tiechui_runtime::Registry::builtin(
+                tiechui_runtime::Launch { path: Some(search) },
+            )),
+        );
+        let bot = make_bot_record(&home, "bot-deliv", DEFAULT_RUNTIME);
+        let (caller, _) = open_live_with_mode(&server, None, bot.path.clone(), "rules").await;
+        let (target, target_live) =
+            open_live_with_mode(&server, Some("codex"), proj.clone(), "rules").await;
+
+        server
+            .submit(
+                &target,
+                Op::UserInput {
+                    content: vec![InputContent::Text {
+                        text: "first".into(),
+                    }],
+                    delivery: InputDelivery::FollowUp,
+                    client_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        super::super::wait_projection(&target_live, |p| p.state() == LiveState::Running)
+            .await
+            .unwrap();
+
+        let res = dispatch_action(&server, &caller.0, &bot, send_action(&target, "also this"))
+            .await
+            .unwrap();
+        assert_eq!(res["delivery"], json!("queued"));
+
+        super::super::wait_projection(&target_live, |p| {
+            fold_snapshot_events(&p.snapshot()).turns.len() == 2 && p.state() == LiveState::Idle
+        })
+        .await
+        .unwrap();
         server.shutdown_all().await;
     }
 }

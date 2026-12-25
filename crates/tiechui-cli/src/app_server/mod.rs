@@ -15,6 +15,7 @@ mod btw;
 mod btw_tests;
 mod builtin_mcp;
 mod client;
+mod delivery;
 #[cfg(feature = "workspace")]
 mod github;
 mod holder;
@@ -4776,10 +4777,26 @@ impl Server {
         Fut: std::future::Future<Output = Result<Op, rpc::Error>>,
     {
         let op = normalize(op, live.shutdown.child_token()).await?;
-        let id = self
+        let (id, _) = self
             .send_submission_at_epoch(thread, &live, Some(expected_epoch), op, false)
             .await?;
         Ok(SubmitResult { submission_id: id })
+    }
+
+    pub(super) async fn submit_with_receipt(
+        &self,
+        live: &Arc<Live>,
+        expected_epoch: SessionEpoch,
+        op: Op,
+        track: bool,
+    ) -> Result<(SubmissionId, Option<tiechui_core::SubmissionReceipt>), rpc::Error> {
+        #[cfg(feature = "workspace")]
+        let op = self
+            .prepare_bot_submission(&live.thread_id, live, op)
+            .await?;
+        let op = media::normalize_op(op, live.shutdown.child_token()).await?;
+        self.send_submission_at_epoch(&live.thread_id, live, Some(expected_epoch), op, track)
+            .await
     }
 
     async fn submit_tracked(
@@ -4791,6 +4808,7 @@ impl Server {
     ) -> Result<SubmissionId, rpc::Error> {
         self.send_submission_at_epoch(thread, live, expected_epoch, op, true)
             .await
+            .map(|(id, _)| id)
     }
 
     async fn send_submission(
@@ -4802,6 +4820,7 @@ impl Server {
     ) -> Result<SubmissionId, rpc::Error> {
         self.send_submission_at_epoch(thread, live, None, op, track)
             .await
+            .map(|(id, _)| id)
     }
 
     async fn send_submission_at_epoch(
@@ -4811,7 +4830,7 @@ impl Server {
         expected_epoch: Option<SessionEpoch>,
         op: Op,
         track: bool,
-    ) -> Result<SubmissionId, rpc::Error> {
+    ) -> Result<(SubmissionId, Option<tiechui_core::SubmissionReceipt>), rpc::Error> {
         let id = self.next_submission_id();
         #[cfg(feature = "workspace")]
         let starts_turn = matches!(op, Op::UserInput { .. } | Op::Retry | Op::RunCommand { .. });
@@ -4870,12 +4889,14 @@ impl Server {
         }
         #[cfg(feature = "workspace")]
         drop(_checkout_gate);
+        let mut receipt_outcome = None;
         if let Some(receipt) = receipt {
             let outcome = tokio::select! {
                 biased;
                 res = receipt.recv() => res,
                 _ = live.shutdown.cancelled() => tiechui_core::SubmissionReceipt::Closed,
             };
+            receipt_outcome = Some(outcome);
             match outcome {
                 tiechui_core::SubmissionReceipt::Accepted => {}
                 tiechui_core::SubmissionReceipt::QueueApplied
@@ -4911,7 +4932,7 @@ impl Server {
                 }
             }
         }
-        Ok(id)
+        Ok((id, receipt_outcome))
     }
 
     fn record_client_close_locked(&self, client_id: u64, thread: &ThreadId, inbound_seq: u64) {
