@@ -18,9 +18,9 @@ use tiechui_core::queue::{
 use tiechui_core::{EventBus, SessionHandle, SubmissionReceipt};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, CommandInfo, DerivedReason,
-    IdleCompactionOutcome, IdleCompactionSkip, InputContent, InputDelivery, Item, ItemId,
-    MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget,
+    ApprovalDecision, ApprovalId, ApprovalRequest, CLAUDE_PROJECT_SETTINGS_EVENT, CommandInfo,
+    DerivedReason, IdleCompactionOutcome, IdleCompactionSkip, InputContent, InputDelivery, Item,
+    ItemId, MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget,
     QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch,
     SessionPlanView, SubagentItem, SubagentState, SubagentStatus, Submission, ThreadId, TokenUsage,
     TurnId, TurnStatus,
@@ -180,6 +180,7 @@ pub struct SessionConfig {
     pub idle_compaction: Option<IdleCompactionPolicy>,
     pub env_hook: Option<EnvHook>,
     pub mcp_hook: Option<McpHook>,
+    pub project_trust: ProjectTrust,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
 }
@@ -197,6 +198,7 @@ impl SessionConfig {
             idle_compaction: None,
             env_hook: None,
             mcp_hook: None,
+            project_trust: ProjectTrust::Undecided,
             #[cfg(test)]
             end_snapshot_delay: None,
         }
@@ -643,7 +645,7 @@ pub async fn open_session(
         resume_at: resume_point.resume_at,
         env,
         builtin_mcp,
-        project_trust: ProjectTrust::Trusted,
+        project_trust: config.project_trust,
     };
     let started_backend = start_and_configure_backend(
         runtime,
@@ -1569,6 +1571,7 @@ impl Session {
         }
         self.turns
             .emit_extension(PERMISSION_MODE_EVENT.into(), self.mode.clone().into());
+        self.emit_project_settings();
         self.emit_session_updated();
         self.turns.emit_models_updated(self.models.clone());
         self.turns.emit_commands_updated(self.commands.clone());
@@ -1583,6 +1586,24 @@ impl Session {
         }
         self.turns.emit_retry_available(false);
         Ok(())
+    }
+
+    fn emit_project_settings(&self) {
+        if self.runtime == "claude" || self.started.held_project_settings.is_some() {
+            let data = serde_json::to_value(&self.started.held_project_settings)
+                .unwrap_or(serde_json::Value::Null);
+            self.turns
+                .emit_extension(CLAUDE_PROJECT_SETTINGS_EVENT.into(), data);
+        }
+    }
+
+    fn handle_extension_event(&mut self, name: &'static str, data: serde_json::Value) {
+        if name == CLAUDE_PROJECT_SETTINGS_EVENT
+            && let Ok(held) = serde_json::from_value(data.clone())
+        {
+            self.started.held_project_settings = held;
+        }
+        self.turns.emit_extension(name.into(), data);
     }
 
     async fn publish_pending_events(&mut self, count: usize) -> Result<(), String> {
@@ -2823,7 +2844,7 @@ impl Session {
                     .await
             }
             BackendEvent::Extension { name, data } => {
-                self.turns.emit_extension(name.into(), data);
+                self.handle_extension_event(name, data);
                 Ok(())
             }
             BackendEvent::Commands(commands) => {
@@ -5294,5 +5315,169 @@ mod tests {
                 (crate::backend::TASK_CHUI_ENV.into(), "/usr/bin/chui".into()),
             ]
         );
+    }
+
+    async fn initial_project_settings_event(
+        events: &mut broadcast::Receiver<Event>,
+    ) -> Option<serde_json::Value> {
+        let mut seen = None;
+        while let Ok(ev) = events.recv().await {
+            if let EventKind::Extension { name, data } = &ev.event
+                && name == CLAUDE_PROJECT_SETTINGS_EVENT
+            {
+                seen = Some(data.clone());
+            }
+            if matches!(ev.event, EventKind::RetryAvailable { .. }) {
+                break;
+            }
+        }
+        seen
+    }
+
+    async fn next_project_settings_event(
+        events: &mut broadcast::Receiver<Event>,
+    ) -> serde_json::Value {
+        loop {
+            let ev = events.recv().await.unwrap();
+            if let EventKind::Extension { name, data } = ev.event
+                && name == CLAUDE_PROJECT_SETTINGS_EVENT
+            {
+                return data;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn project_settings_event_flows_from_session_config_and_syncs_on_restart() {
+        use tiechui_protocol::{
+            ClaudeProjectSettingItem, ClaudeProjectSettingKind, ClaudeProjectSettingsDecision,
+            ClaudeProjectSettingsEvent,
+        };
+
+        struct TrustBackend {
+            seen_trust: Arc<Mutex<Option<ProjectTrust>>>,
+            held: Option<ClaudeProjectSettingsEvent>,
+            events: Option<mpsc::Receiver<BackendEvent>>,
+        }
+
+        #[async_trait]
+        impl Backend for TrustBackend {
+            async fn start(
+                &mut self,
+                params: StartParams,
+            ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+                *self.seen_trust.lock().unwrap() = Some(params.project_trust);
+                Ok((
+                    Started {
+                        external_id: "claude-1".into(),
+                        resumed: params.resume.is_some(),
+                        model: options::model_without_options("claude", "default", 0),
+                        runtime_options: RuntimeOptions::default(),
+                        held_project_settings: self.held.clone(),
+                    },
+                    self.events.take().unwrap(),
+                ))
+            }
+            async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+                Ok(TurnStart::Started)
+            }
+            async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+                Ok(Steered::Accepted)
+            }
+            async fn interrupt(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn answer_approval(
+                &mut self,
+                _: &str,
+                _: ApprovalDecision,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn shutdown(&mut self) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let held_event = ClaudeProjectSettingsEvent {
+            decision: ClaudeProjectSettingsDecision::Denied,
+            items: vec![ClaudeProjectSettingItem {
+                source: ".claude/settings.json".into(),
+                kind: ClaudeProjectSettingKind::Hook,
+                label: Some("SessionStart".into()),
+                command: "echo hi".into(),
+            }],
+        };
+
+        let seen = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel(16);
+        let mut config = SessionConfig::new(
+            home.clone(),
+            Open::New {
+                cwd: cwd.clone(),
+                inline_visuals: false,
+            },
+        );
+        assert_eq!(config.project_trust, ProjectTrust::Undecided);
+        config.project_trust = ProjectTrust::Denied;
+        let shutdown = CancellationToken::new();
+        let mut opened = open_session(
+            "claude",
+            RuntimeCapabilities::default(),
+            Box::new(TrustBackend {
+                seen_trust: seen.clone(),
+                held: Some(held_event.clone()),
+                events: Some(rx),
+            }),
+            config,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(ProjectTrust::Denied));
+        assert_eq!(
+            initial_project_settings_event(&mut opened.handle.events).await,
+            Some(serde_json::json!(held_event))
+        );
+
+        tx.send(BackendEvent::Extension {
+            name: CLAUDE_PROJECT_SETTINGS_EVENT,
+            data: serde_json::Value::Null,
+        })
+        .await
+        .unwrap();
+        let cleared = next_project_settings_event(&mut opened.handle.events).await;
+        assert!(cleared.is_null(), "{cleared}");
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+
+        let seen_trusted = Arc::new(Mutex::new(None));
+        let (_tx2, rx2) = mpsc::channel(8);
+        let mut config2 = SessionConfig::new(home, Open::Path(opened.path));
+        config2.project_trust = ProjectTrust::Trusted;
+        let shutdown2 = CancellationToken::new();
+        let mut reloaded = open_session(
+            "claude",
+            RuntimeCapabilities::default(),
+            Box::new(TrustBackend {
+                seen_trust: seen_trusted.clone(),
+                held: None,
+                events: Some(rx2),
+            }),
+            config2,
+            shutdown2.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*seen_trusted.lock().unwrap(), Some(ProjectTrust::Trusted));
+        assert_eq!(
+            initial_project_settings_event(&mut reloaded.handle.events).await,
+            Some(serde_json::Value::Null)
+        );
+        shutdown2.cancel();
+        let _ = reloaded.handle.task.await;
     }
 }

@@ -3414,6 +3414,47 @@ impl Server {
         }
     }
 
+    async fn prepare_external_config(
+        &self,
+        runtime: &str,
+        open: ExternalOpen,
+        params: SessionConfigParams,
+        epoch: SessionEpoch,
+    ) -> Result<SessionConfig, StartError> {
+        let home = self.home.clone();
+        let trust_open = open.clone();
+        let cancel = self.shutdown.clone();
+        let project_trust = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
+            res = tokio::task::spawn_blocking(move || {
+                let cwd = match &trust_open {
+                    ExternalOpen::New { cwd, .. } | ExternalOpen::Subagent { cwd, .. } => {
+                        cwd.clone()
+                    }
+                    ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
+                        tiechui_session::read_header(path)
+                            .map_err(|e| e.to_string())?
+                            .cwd
+                    }
+                };
+                crate::trust::project_trust(&home, &cwd, &cancel)
+            }) => res
+                .map_err(|e| StartError::Rpc(internal(e)))?
+                .map_err(|e| StartError::Rpc(internal(e)))?,
+        };
+        let mut config = SessionConfig::new(self.home.clone(), open);
+        config.project_trust = project_trust;
+        if runtime == "claude" {
+            config.idle_compaction = Some(self.claude_idle_compaction_policy());
+        }
+        config.epoch = epoch;
+        config.model = params.model;
+        config.runtime_options = params.runtime_options;
+        config.mode = params.mode;
+        Ok(config)
+    }
+
     async fn start_external(
         self: &Arc<Self>,
         runtime: &str,
@@ -3449,14 +3490,9 @@ impl Server {
             .map_err(|e| StartError::Rpc(internal(e)))?;
         let shutdown = CancellationToken::new();
         let abandoned = shutdown.clone().drop_guard();
-        let mut config = SessionConfig::new(self.home.clone(), open);
-        if runtime == "claude" {
-            config.idle_compaction = Some(self.claude_idle_compaction_policy());
-        }
-        config.epoch = epoch;
-        config.model = params.model;
-        config.runtime_options = params.runtime_options;
-        config.mode = params.mode;
+        let mut config = self
+            .prepare_external_config(runtime, open, params, epoch)
+            .await?;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime);

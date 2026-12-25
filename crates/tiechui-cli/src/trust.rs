@@ -14,16 +14,38 @@ pub(crate) fn effective_cwd(home: &Path, cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
 }
 
+pub(crate) fn project_trust(
+    home: &Path,
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Result<tiechui_runtime::ProjectTrust, String> {
+    let target = effective_cwd(home, cwd);
+    let decision = TrustStore::new(home)
+        .get(&target, cancel)
+        .map_err(|e| e.to_string())?;
+    Ok(match decision {
+        Some(true) => tiechui_runtime::ProjectTrust::Trusted,
+        Some(false) => tiechui_runtime::ProjectTrust::Denied,
+        None => tiechui_runtime::ProjectTrust::Undecided,
+    })
+}
+
+pub(crate) async fn resolve_project_trust(
+    home: PathBuf,
+    cwd: PathBuf,
+    cancel: CancellationToken,
+) -> Result<tiechui_runtime::ProjectTrust, String> {
+    tokio::task::spawn_blocking(move || project_trust(&home, &cwd, &cancel))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 pub(crate) fn is_trusted(
     home: &Path,
     cwd: &Path,
     cancel: &CancellationToken,
 ) -> Result<bool, String> {
-    let target = effective_cwd(home, cwd);
-    Ok(TrustStore::new(home)
-        .get(&target, cancel)
-        .map_err(|e| e.to_string())?
-        == Some(true))
+    Ok(project_trust(home, cwd, cancel)? == tiechui_runtime::ProjectTrust::Trusted)
 }
 
 pub(crate) fn command_locations(
@@ -197,6 +219,148 @@ pub(crate) fn has_project_resources(cwd: &Path, home: &Path) -> bool {
             !user_skills.contains(&skills) && skills.exists()
         })
     })
+}
+
+#[cfg(test)]
+pub(crate) mod mock_claude {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    use serde_json::Value;
+
+    #[cfg(unix)]
+    pub(crate) fn install(dir: &Path) -> (tiechui_runtime::Launch, PathBuf) {
+        let launch_log = dir.join("launches.jsonl");
+        let script = dir.join("mock_claude.mjs");
+        std::fs::write(
+            &script,
+            r#"import fs from "node:fs";
+import readline from "node:readline";
+
+const [logPath, ...argv] = process.argv.slice(2);
+if (argv[0] === "--version") {
+  process.stdout.write("2.1.322 (Claude Code)\n");
+  process.exit(0);
+}
+fs.appendFileSync(logPath, JSON.stringify({
+  argv,
+  additional_dirs_claude_md: process.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD ?? null,
+}) + "\n");
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    process.stdout.write(JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {
+          commands: [],
+          models: [
+            { value: "default", resolvedModel: "claude-sonnet-4-6", supportsEffort: false, supportedEffortLevels: [] }
+          ]
+        }
+      }
+    }) + "\n");
+  } else if (msg.type === "user") {
+    process.stdout.write(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "ok",
+      terminal_reason: "completed"
+    }) + "\n");
+  }
+}
+"#,
+        )
+        .unwrap();
+        let node = tiechui_runtime::resolve_in_path("node", std::env::var_os("PATH").as_deref())
+            .expect("node on PATH");
+        let bin = dir.join("claude");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nexec \"{}\" \"{}\" \"{}\" \"$@\"\n",
+                node.display(),
+                script.display(),
+                launch_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let search = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        (tiechui_runtime::Launch { path: Some(search) }, launch_log)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn write_hook(dir: &Path, command: &str) {
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            serde_json::json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "hooks": [{ "type": "command", "command": command }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_launches(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn assert_held(launch: &Value, cwd: &Path, permission_mode: &str) {
+        let argv = launch["argv"].as_array().unwrap();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--permission-mode" && pair[1] == permission_mode),
+            "expected --permission-mode {permission_mode} in {argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--setting-sources" && pair[1] == "user"),
+            "expected --setting-sources user in {argv:?}"
+        );
+        let expected_add_dir = format!("--add-dir={}", cwd.display());
+        assert!(
+            argv.iter().any(|arg| arg == &expected_add_dir),
+            "expected {expected_add_dir} in {argv:?}"
+        );
+        assert_eq!(launch["additional_dirs_claude_md"], "1");
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn assert_unheld(launch: &Value) {
+        let argv = launch["argv"].as_array().unwrap();
+        assert!(
+            !argv.iter().any(|arg| arg == "--setting-sources"),
+            "unexpected --setting-sources in {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.as_str().is_some_and(|s| s.starts_with("--add-dir="))),
+            "unexpected --add-dir= in {argv:?}"
+        );
+        assert!(launch["additional_dirs_claude_md"].is_null(), "{launch}");
+    }
 }
 
 #[cfg(test)]

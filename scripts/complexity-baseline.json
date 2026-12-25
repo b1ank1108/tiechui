@@ -231,7 +231,7 @@
   },
   "crates/tiechui-cli/src/subagents.rs": {
     "run": [
-      39
+      38
     ]
   },
   "crates/tiechui-cli/src/task_cli.rs": {

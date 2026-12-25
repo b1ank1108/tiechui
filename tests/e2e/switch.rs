@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use client::Client;
 use serde_json::{Value, json};
 use support::fake_runtime::{
-    FAKE_CLAUDE_LOG, FAKE_CLAUDE_SCRIPT, FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT,
+    FAKE_CLAUDE_ENV_LOG, FAKE_CLAUDE_LOG, FAKE_CLAUDE_SCRIPT, FAKE_CODEX_LOG, FAKE_CODEX_SCRIPT,
 };
 use tempfile::TempDir;
 use tiechui_protocol::app::{SessionSummary, Snapshot};
-use tiechui_protocol::{EventKind, HandoffStrategy, RuntimeHandoff, TurnStatus};
+use tiechui_protocol::{
+    CLAUDE_PROJECT_SETTINGS_EVENT, ClaudeProjectSettingsDecision, ClaudeProjectSettingsEvent,
+    EventKind, HandoffStrategy, RuntimeHandoff, TurnStatus,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -318,6 +321,10 @@ impl MultiRuntimeFixture {
     }
 
     fn spawn_client(&self) -> Client {
+        self.spawn_client_with(&[])
+    }
+
+    fn spawn_client_with(&self, extra_env: &[(&str, &str)]) -> Client {
         let search = support::minimal_search_path(&[self.bin.as_path()]);
         let mut command = support::command();
         command
@@ -334,6 +341,9 @@ impl MultiRuntimeFixture {
             .env("CHUI_FAKE_RUNTIME_LOG", &self.fake_log)
             .current_dir(&self.cwd)
             .arg("app-server");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         Client::spawn(command)
     }
 }
@@ -860,5 +870,114 @@ async fn switch_from_external_with_foreign_model_change_to_native() {
     assert!(body.contains("started-in-fake"));
     assert!(body.contains("fake-turn-1"));
     assert!(body.contains("now-in-chui"));
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn switch_runtime_to_claude_holds_untrusted_project_settings() {
+    let fixture = MultiRuntimeFixture::new("http://127.0.0.1:1");
+    std::fs::create_dir_all(fixture.cwd.join(".claude")).unwrap();
+    std::fs::write(
+        fixture.cwd.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo switched-hook"}]}]}}"#,
+    )
+    .unwrap();
+    let mut codex_steps = codex_start_handshake();
+    codex_steps.extend(codex_turn("turn-1", "item-1", "codex-first-turn"));
+    write_ndjson(&fixture.codex_script, &codex_steps);
+
+    let claude_handshake = vec![
+        expect(json!({"type": "control_request", "request": {"subtype": "initialize"}})),
+        emit(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "$id", "response": {"commands": []}}})),
+    ];
+    write_ndjson(&fixture.claude_script, &claude_handshake);
+
+    let env_log = fixture.root.path().join("claude.env.log");
+    let mut client = fixture.spawn_client_with(&[(FAKE_CLAUDE_ENV_LOG, env_log.to_str().unwrap())]);
+    let opened = snapshot(
+        client
+            .ok(
+                "session/open",
+                json!({"cwd": fixture.cwd, "runtime": "codex", "mode": "yolo"}),
+            )
+            .await,
+    );
+    let thread_id = opened.thread_id.0.clone();
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread_id, "op": user_input("hello codex")}),
+        )
+        .await;
+    let events = client
+        .until(|k| matches!(k, EventKind::TurnCompleted { .. }))
+        .await;
+    assert!(events.iter().any(|ev| matches!(
+        &ev.event.event,
+        EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+    )));
+
+    client
+        .ok(
+            "session/submit",
+            json!({"thread_id": thread_id, "op": switch_op("claude")}),
+        )
+        .await;
+    let switched = snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread_id}))
+            .await,
+    );
+    assert_eq!(snap_runtime(&switched), "claude");
+
+    let launches: Vec<Vec<String>> = read_json_log(&fixture.claude_log)
+        .into_iter()
+        .filter_map(|line| line["argv"].as_array().cloned())
+        .map(|argv| {
+            argv.into_iter()
+                .map(|arg| arg.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|argv| argv != &["--version"])
+        .collect();
+    assert_eq!(launches.len(), 1);
+    let argv = &launches[0];
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--permission-mode", "bypassPermissions"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--setting-sources", "user"]),
+        "{argv:?}"
+    );
+    let expected_add_dir = format!("--add-dir={}", fixture.cwd.display());
+    assert!(argv.iter().any(|arg| arg == &expected_add_dir), "{argv:?}");
+    let env_text = std::fs::read_to_string(&env_log).unwrap();
+    assert!(
+        env_text
+            .lines()
+            .any(|line| line == "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1"),
+        "{env_text}"
+    );
+
+    let event_data = switched
+        .events
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.event {
+            EventKind::Extension { name, data } if name == CLAUDE_PROJECT_SETTINGS_EVENT => {
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .expect("missing project settings event after switch");
+    let held: ClaudeProjectSettingsEvent = serde_json::from_value(event_data).unwrap();
+    assert_eq!(held.decision, ClaudeProjectSettingsDecision::Undecided);
+    assert_eq!(held.items.len(), 1);
+    assert_eq!(held.items[0].command, "echo switched-hook");
+
     client.finish().await;
 }

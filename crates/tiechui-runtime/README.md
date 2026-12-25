@@ -43,7 +43,10 @@ Claude 在握手结束后通过控制请求应用选项。模型声明 `supports
 `ultracode` 开关设置模式，离开时显式关闭。会话按 `applied` 的回执更新选中值，
 包括重启后还原的结果。内置 MCP 配置原子写入 `$TIECHUI_HOME/run/` 下的 `0600`
 临时文件并经 `--mcp-config <路径>` 传入，不在命令行参数中携带令牌，并在进程退出
-或丢弃时清理。agy 的执行档位由模型 ID 表达。
+或丢弃时清理。`SessionConfig.project_trust` 将目录信任决定（默认 `Undecided`）
+传入 `StartParams.project_trust`；Claude 会话在启动、重载与分支回放时发布
+`tiechui.claude.project_settings`（停用时列出来源、类别与截断后的命令或环境变量名，
+已加载时为 `null`），并在内部重启上报变化时同步更新。agy 的执行档位由模型 ID 表达。
 
 Codex、Claude 和 ACP 对同一待答请求只登记一次。agy 的子代理结果可以在根回合
 结束后到达，结果与状态跟随原始调用 ID，客户端按 `agent_id` 取最新状态。
