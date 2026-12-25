@@ -1143,3 +1143,147 @@ async fn is_coordinator_usable(server: &Server, bot: &BotRecord, coord_id: &Thre
     .await
     .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod project_settings_tests {
+    #[cfg(all(unix, feature = "workspace"))]
+    use super::*;
+    #[cfg(all(unix, feature = "workspace"))]
+    use tiechui_protocol::{
+        BotProjectEntry, CLAUDE_PROJECT_SETTINGS_EVENT, ClaudeProjectSettingsDecision,
+        ClaudeProjectSettingsEvent,
+    };
+
+    #[cfg(all(unix, feature = "workspace"))]
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Tiechui",
+                "-c",
+                "user.email=tiechui@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    fn worker_project_settings(server: &Server, thread_id: &str) -> Option<Value> {
+        let live = server.live(&ThreadId(thread_id.to_owned())).unwrap();
+        super::super::lock(&live.projection)
+            .extension_data(CLAUDE_PROJECT_SETTINGS_EVENT)
+            .cloned()
+    }
+
+    #[cfg(all(unix, feature = "workspace"))]
+    #[tokio::test]
+    async fn bot_worktree_dispatch_project_settings_inherit_project_root_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("bot-repo");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        tiechui_config::private::create_dir_all(&home).unwrap();
+
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        crate::trust::mock_claude::write_hook(&repo, "echo bot-worktree-hook");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let git_env = super::super::workspace::git_env(&home);
+        tiechui_workspace::sync_bot_projects(
+            &home,
+            &[BotProjectEntry {
+                id: "proj-1".into(),
+                name: "bot-repo".into(),
+                path: repo.display().to_string(),
+            }],
+            &git_env,
+        )
+        .unwrap();
+
+        let (launch, launch_log) = crate::trust::mock_claude::install(&bin);
+        let server = Server::with_runtimes(
+            home.clone(),
+            Arc::new(tiechui_runtime::Registry::builtin(launch)),
+        );
+        let bot = BotRecord {
+            id: "bot-1".into(),
+            name: "claude-bot".into(),
+            slug: "claude-bot".into(),
+            avatar: None,
+            runtime: "claude".into(),
+            model: None,
+            thinking: None,
+            runtime_options: None,
+            permission_mode: Some("yolo".into()),
+            paused: false,
+            first_run: false,
+            chat_session_id: None,
+            path: home.join("bots/claude-bot"),
+            sidebar_order: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let dispatch = |prompt: &str| {
+            let server = server.clone();
+            let bot = bot.clone();
+            let prompt = prompt.to_owned();
+            async move {
+                dispatch_action(
+                    &server,
+                    "coord-1",
+                    &bot,
+                    BotSessionAction::WorktreeStart(BotWorktreeStartParams {
+                        project: "bot-repo".into(),
+                        prompt,
+                        base_branch: None,
+                        runtime: Some("claude".into()),
+                        model: None,
+                        thinking: None,
+                        runtime_options: None,
+                    }),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let first = dispatch("first task").await;
+        let wt1_path = PathBuf::from(first["worktree"]["path"].as_str().unwrap());
+        let wt1_thread = first["session_id"].as_str().unwrap();
+        let launches = crate::trust::mock_claude::read_launches(&launch_log);
+        assert_eq!(launches.len(), 1);
+        crate::trust::mock_claude::assert_held(&launches[0], &wt1_path, "manual");
+        let held: ClaudeProjectSettingsEvent = serde_json::from_value(
+            worker_project_settings(&server, wt1_thread)
+                .expect("missing project settings event on bot worker"),
+        )
+        .unwrap();
+        assert_eq!(held.decision, ClaudeProjectSettingsDecision::Undecided);
+        assert_eq!(held.items.len(), 1);
+        assert_eq!(held.items[0].command, "echo bot-worktree-hook");
+
+        tiechui_config::TrustStore::new(&home)
+            .set(&repo, Some(true), &CancellationToken::new())
+            .unwrap();
+        let second = dispatch("second task").await;
+        let wt2_thread = second["session_id"].as_str().unwrap();
+        let launches = crate::trust::mock_claude::read_launches(&launch_log);
+        assert_eq!(launches.len(), 2);
+        crate::trust::mock_claude::assert_unheld(&launches[1]);
+        assert_eq!(
+            worker_project_settings(&server, wt2_thread),
+            Some(Value::Null)
+        );
+
+        server.shutdown_all().await;
+    }
+}

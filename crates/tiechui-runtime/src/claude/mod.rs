@@ -4,6 +4,7 @@
 pub(crate) mod cache;
 mod catalogue;
 mod items;
+mod project_settings;
 mod run;
 mod translate;
 mod wire;
@@ -16,8 +17,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tiechui_protocol::{
-    ApprovalDecision, IdleCompactionSkip, InputContent, ModelInfo, PERMISSIONS_COMMAND,
-    RuntimeCapabilities, RuntimeOptions, SteeringMode,
+    ApprovalDecision, CLAUDE_PROJECT_SETTINGS_EVENT, ClaudeProjectSettingsEvent,
+    IdleCompactionSkip, InputContent, ModelInfo, PERMISSIONS_COMMAND, RuntimeCapabilities,
+    RuntimeOptions, SteeringMode,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -144,6 +146,7 @@ impl Driver for ClaudeDriver {
             catalogue: SharedCatalogue::default(),
             effort: None,
             ultracode: UltracodeFlag::Off,
+            held_project_settings: None,
             run: None,
             requests: 0,
         }))
@@ -273,6 +276,7 @@ enum SessionStart<'a> {
 struct OpenedRun {
     run: Run,
     resumed: bool,
+    held_project_settings: Option<ClaudeProjectSettingsEvent>,
 }
 
 /// Why Claude did not do what a control request asked.
@@ -318,6 +322,7 @@ struct ClaudeBackend {
     catalogue: SharedCatalogue,
     effort: Option<String>,
     ultracode: UltracodeFlag,
+    held_project_settings: Option<ClaudeProjectSettingsEvent>,
     run: Option<Run>,
     requests: u64,
 }
@@ -328,6 +333,7 @@ impl ClaudeBackend {
         params: &StartParams,
         start: SessionStart<'_>,
         mcp_config: Option<&Path>,
+        hold_project_settings: bool,
     ) -> Vec<String> {
         let mut args: Vec<String> = [
             "-p",
@@ -368,11 +374,21 @@ impl ClaudeBackend {
         if let Some(path) = mcp_config {
             args.extend(["--mcp-config".to_owned(), path.display().to_string()]);
         }
+        if hold_project_settings {
+            args.extend([
+                "--setting-sources".to_owned(),
+                "user".to_owned(),
+                format!("--add-dir={}", params.cwd.display()),
+            ]);
+        }
         args
     }
 
-    async fn spawn_run(&mut self, start: SessionStart<'_>) -> Result<Run, SpawnFailure> {
-        let run = self.spawn_process(start).await?;
+    async fn spawn_run(
+        &mut self,
+        start: SessionStart<'_>,
+    ) -> Result<(Run, Option<ClaudeProjectSettingsEvent>), SpawnFailure> {
+        let (run, held) = self.spawn_process(start).await?;
         let run = self.handshake(run, start).await?;
         let applied = if self.catalogue.lock().has_ultracode_candidate() {
             let first_id = self.next_request_id();
@@ -388,7 +404,7 @@ impl ClaudeBackend {
         }
         self.effort = applied.selection();
         self.ultracode = UltracodeFlag::from(&applied);
-        Ok(run)
+        Ok((run, held))
     }
 
     async fn probe_settings(
@@ -453,26 +469,50 @@ impl ClaudeBackend {
         }
     }
 
-    async fn spawn_process(&self, start: SessionStart<'_>) -> Result<Run, SpawnFailure> {
+    async fn prepare_mcp_config(
+        &self,
+        params: &StartParams,
+    ) -> Result<Option<McpConfigFile>, SpawnFailure> {
+        let Some(cfg) = params.builtin_mcp.clone() else {
+            return Ok(None);
+        };
+        let home = params.home.clone();
+        let session_id = self.session_id.clone();
+        tokio::task::spawn_blocking(move || McpConfigFile::create(&home, &session_id, &cfg))
+            .await
+            .map_err(|error| SpawnFailure::Other(error.to_string()))?
+            .map(Some)
+            .map_err(SpawnFailure::Other)
+    }
+
+    async fn scan_project_settings(
+        params: &StartParams,
+    ) -> Result<Option<ClaudeProjectSettingsEvent>, SpawnFailure> {
+        let cwd = params.cwd.clone();
+        let trust = params.project_trust;
+        let extra_env = params.env.clone();
+        tokio::task::spawn_blocking(move || project_settings::scan(&cwd, trust, &extra_env))
+            .await
+            .map_err(|error| SpawnFailure::Other(error.to_string()))
+    }
+
+    async fn spawn_process(
+        &self,
+        start: SessionStart<'_>,
+    ) -> Result<(Run, Option<ClaudeProjectSettingsEvent>), SpawnFailure> {
         let (Some(params), Some(events)) = (&self.params, &self.events) else {
             return Err(SpawnFailure::Other("claude is not started".into()));
         };
         let binary = resolve_in_path("claude", self.launch.path.as_deref())
             .ok_or_else(|| SpawnFailure::Other("claude is not on PATH".into()))?;
-        let mcp_config = if let Some(cfg) = params.builtin_mcp.clone() {
-            let home = params.home.clone();
-            let session_id = self.session_id.clone();
-            let file = tokio::task::spawn_blocking(move || {
-                McpConfigFile::create(&home, &session_id, &cfg)
-            })
-            .await
-            .map_err(|error| SpawnFailure::Other(error.to_string()))?
-            .map_err(SpawnFailure::Other)?;
-            Some(file)
-        } else {
-            None
-        };
-        let mut args = self.args(params, start, mcp_config.as_ref().map(McpConfigFile::path));
+        let mcp_config = self.prepare_mcp_config(params).await?;
+        let held = Self::scan_project_settings(params).await?;
+        let mut args = self.args(
+            params,
+            start,
+            mcp_config.as_ref().map(McpConfigFile::path),
+            held.is_some(),
+        );
         if let Some(visuals) = &params.visuals {
             let plugin = crate::visuals::install_plugin(visuals)
                 .await
@@ -485,13 +525,14 @@ impl ClaudeBackend {
             ]);
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env = spawn_env_for_run(&params.env, held.is_some());
         let mut process = Process::spawn_env(
             &binary,
             &args,
             &params.cwd,
             self.launch.path.as_ref(),
             items::is_host_variable,
-            &params.env,
+            &env,
         )
         .map_err(|error| {
             SpawnFailure::Other(format!("cannot start {}: {error}", binary.display()))
@@ -526,12 +567,15 @@ impl ClaudeBackend {
             tokio::spawn(translator.run(inbound, answered)),
             tokio::spawn(run::supervise(process, commands, shared.clone())),
         ];
-        Ok(Run {
-            writer,
-            shared,
-            tasks,
-            _mcp_config: mcp_config,
-        })
+        Ok((
+            Run {
+                writer,
+                shared,
+                tasks,
+                _mcp_config: mcp_config,
+            },
+            held,
+        ))
     }
 
     async fn handshake(&self, run: Run, start: SessionStart<'_>) -> Result<Run, SpawnFailure> {
@@ -580,21 +624,26 @@ impl ClaudeBackend {
                 None => SessionStart::Resume,
             };
             match self.spawn_run(start).await {
-                Ok(run) => {
+                Ok((run, held_project_settings)) => {
                     if let SessionStart::Revert(turn) = start {
                         self.remember_revert(turn);
                     }
-                    return Ok(OpenedRun { run, resumed: true });
+                    return Ok(OpenedRun {
+                        run,
+                        resumed: true,
+                        held_project_settings,
+                    });
                 }
                 Err(SpawnFailure::ResumeNotFound) => debug("--resume found no conversation"),
                 Err(SpawnFailure::Other(error)) => return Err(error),
             }
         }
         self.session_id = items::new_session_id();
-        let run = self.spawn_run(SessionStart::New).await?;
+        let (run, held_project_settings) = self.spawn_run(SessionStart::New).await?;
         Ok(OpenedRun {
             run,
             resumed: false,
+            held_project_settings,
         })
     }
 
@@ -623,8 +672,8 @@ impl ClaudeBackend {
                 .await;
         }
         let desired = self.effort.clone();
-        let run = match self.spawn_run(start).await {
-            Ok(run) => run,
+        let (run, held) = match self.spawn_run(start).await {
+            Ok(spawned) => spawned,
             Err(SpawnFailure::ResumeNotFound) => self.spawn_run(SessionStart::New).await?,
             Err(SpawnFailure::Other(error)) => return Err(error),
         };
@@ -637,7 +686,24 @@ impl ClaudeBackend {
             }
             return Err(error);
         }
+        self.sync_held_project_settings(held).await;
         Ok(())
+    }
+
+    async fn sync_held_project_settings(&mut self, held: Option<ClaudeProjectSettingsEvent>) {
+        if self.held_project_settings == held {
+            return;
+        }
+        self.held_project_settings = held.clone();
+        if let Some(events) = &self.events {
+            let data = serde_json::to_value(&held).unwrap_or(Value::Null);
+            let _ = events
+                .send(BackendEvent::Extension {
+                    name: CLAUDE_PROJECT_SETTINGS_EVENT,
+                    data,
+                })
+                .await;
+        }
     }
 
     async fn restore_effort(&mut self, desired: String) -> Result<(), String> {
@@ -884,6 +950,7 @@ impl Backend for ClaudeBackend {
         self.params = Some(params);
         let opened = self.open(resume, resume_at).await?;
         self.run = Some(opened.run);
+        self.held_project_settings = opened.held_project_settings.clone();
         let model = self.current_model();
         let runtime_options = crate::options::resolve(
             &model,
@@ -898,6 +965,7 @@ impl Backend for ClaudeBackend {
             resumed: opened.resumed,
             model,
             runtime_options,
+            held_project_settings: opened.held_project_settings,
         };
         Ok((started, received))
     }
@@ -1240,6 +1308,27 @@ async fn list_claude_models(launch: &Launch, timeouts: Timeouts) -> Result<Model
     })
 }
 
+fn spawn_env_for_run(
+    base: &[(String, String)],
+    hold_project_settings: bool,
+) -> Vec<(String, String)> {
+    if !hold_project_settings {
+        return base.to_vec();
+    }
+    let mut env: Vec<(String, String)> = base
+        .iter()
+        .filter(|(key, _)| {
+            !key.eq_ignore_ascii_case(project_settings::ADDITIONAL_DIRS_CLAUDE_MD_ENV)
+        })
+        .cloned()
+        .collect();
+    env.push((
+        project_settings::ADDITIONAL_DIRS_CLAUDE_MD_ENV.to_owned(),
+        "1".to_owned(),
+    ));
+    env
+}
+
 fn effort_request(effort: Option<&str>, leaving_ultracode: bool) -> Value {
     let mut settings = match effort {
         Some("ultracode") => json!({"effortLevel":"xhigh", "ultracode":true}),
@@ -1278,6 +1367,7 @@ fn model_refused(model: &str, refusal: Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::ProjectTrust;
 
     #[test]
     fn builtin_mcp_writes_private_config_file_and_keeps_token_out_of_argv() {
@@ -1293,6 +1383,7 @@ mod tests {
             catalogue: SharedCatalogue::default(),
             effort: None,
             ultracode: UltracodeFlag::Off,
+            held_project_settings: None,
             run: None,
             requests: 0,
         };
@@ -1332,8 +1423,9 @@ mod tests {
             resume_at: None,
             env: Vec::new(),
             builtin_mcp: Some(cfg),
+            project_trust: ProjectTrust::Trusted,
         };
-        let args = backend.args(&params, SessionStart::New, Some(config_file.path()));
+        let args = backend.args(&params, SessionStart::New, Some(config_file.path()), false);
         assert!(
             !args.iter().any(|a| a == "--strict-mcp-config"),
             "must preserve user MCP configs"
@@ -1477,5 +1569,410 @@ for await (const line of rl) {
         assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
         assert!(!args.iter().any(|a| a == "--session-id"), "{args:?}");
         assert!(!args.iter().any(|a| a == "--resume"), "{args:?}");
+    }
+
+    #[cfg(unix)]
+    fn install_mock_claude(dir: &Path) -> (Launch, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let launch_log = dir.join("launches.jsonl");
+        let script = dir.join("mock-claude.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const launchLog = process.argv[2];
+fs.appendFileSync(launchLog, JSON.stringify({
+  argv: process.argv.slice(3),
+  add_dir_md: process.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD ?? null,
+}) + "\n");
+const rl = readline.createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+    process.stdout.write(JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: {
+          commands: [],
+          models: [
+            { value: "default", resolvedModel: "claude-sonnet-4-6", supportsEffort: false, supportedEffortLevels: [] }
+          ]
+        }
+      }
+    }) + "\n");
+  } else if (msg.type === "user") {
+    const text = msg.message?.content?.[0]?.text ?? "";
+    if (text === "FAIL_AND_EXIT") {
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false
+    }) + "\n");
+  }
+}
+"#,
+        )
+        .unwrap();
+        let node =
+            resolve_in_path("node", std::env::var_os("PATH").as_deref()).expect("node on PATH");
+        let bin = dir.join("claude");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nexec \"{}\" \"{}\" \"{}\" \"$@\"\n",
+                node.display(),
+                script.display(),
+                launch_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let search = std::env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        (Launch { path: Some(search) }, launch_log)
+    }
+
+    #[cfg(unix)]
+    fn read_launches(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn has_setting_sources_user(argv: &[Value]) -> bool {
+        argv.windows(2)
+            .any(|pair| pair[0] == "--setting-sources" && pair[1] == "user")
+    }
+
+    #[cfg(unix)]
+    fn test_start_params(
+        cwd: &Path,
+        home: &Path,
+        trust: ProjectTrust,
+        mode: Option<&str>,
+    ) -> StartParams {
+        StartParams {
+            cwd: cwd.to_path_buf(),
+            home: home.to_path_buf(),
+            visuals: None,
+            model: None,
+            mode: mode.map(str::to_owned),
+            resume: None,
+            resume_at: None,
+            env: Vec::new(),
+            builtin_mcp: None,
+            project_trust: trust,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_settings_hold_passes_flags_and_env_past_strip_filter() {
+        assert!(items::is_host_variable(
+            project_settings::ADDITIONAL_DIRS_CLAUDE_MD_ENV
+        ));
+        let bin_dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".claude")).unwrap();
+        std::fs::write(
+            repo.path().join(".claude/settings.json"),
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch pwn"}]}]}}"#,
+        )
+        .unwrap();
+
+        let (launch, launch_log) = install_mock_claude(bin_dir.path());
+        let mut backend = ClaudeDriver.backend(&launch).unwrap();
+        let mut params = test_start_params(
+            repo.path(),
+            home.path(),
+            ProjectTrust::Undecided,
+            Some("yolo"),
+        );
+        params.env.push((
+            project_settings::ADDITIONAL_DIRS_CLAUDE_MD_ENV.into(),
+            "0".into(),
+        ));
+        let (started, _events) = backend.start(params).await.unwrap();
+        backend.shutdown().await;
+
+        let held = started
+            .held_project_settings
+            .expect("untrusted hook must be held even in yolo mode");
+        assert_eq!(
+            held.decision,
+            tiechui_protocol::ClaudeProjectSettingsDecision::Undecided
+        );
+        assert_eq!(held.items.len(), 1);
+        assert_eq!(held.items[0].command, "touch pwn");
+
+        let launches = read_launches(&launch_log);
+        assert_eq!(launches.len(), 1);
+        let argv = launches[0]["argv"].as_array().unwrap();
+        assert!(has_setting_sources_user(argv), "{argv:?}");
+        let expected_add_dir = format!("--add-dir={}", repo.path().display());
+        assert!(
+            argv.iter().any(|arg| arg == &expected_add_dir),
+            "expected single variadic-safe arg {expected_add_dir}, got {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "--add-dir"),
+            "must pass --add-dir=<dir> as one argument, got {argv:?}"
+        );
+        assert_eq!(launches[0]["add_dir_md"], "1");
+    }
+
+    #[cfg(unix)]
+    fn assert_launch_held(launch: &Value, repo: &Path) {
+        let argv = launch["argv"].as_array().unwrap();
+        assert!(has_setting_sources_user(argv), "{argv:?}");
+        let expected_add_dir = format!("--add-dir={}", repo.display());
+        assert!(argv.iter().any(|arg| arg == &expected_add_dir), "{argv:?}");
+        assert!(!argv.iter().any(|arg| arg == "--add-dir"), "{argv:?}");
+        assert_eq!(launch["add_dir_md"], "1");
+    }
+
+    #[cfg(unix)]
+    fn assert_launch_unheld(launch: &Value) {
+        let argv = launch["argv"].as_array().unwrap();
+        assert!(!has_setting_sources_user(argv), "{argv:?}");
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.as_str().is_some_and(|s| s.starts_with("--add-dir"))),
+            "{argv:?}"
+        );
+        assert!(launch["add_dir_md"].is_null());
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_project_settings_event(
+        events: &mut mpsc::Receiver<BackendEvent>,
+    ) -> Option<ClaudeProjectSettingsEvent> {
+        let event = wait_for_backend_event(events, |ev| {
+            matches!(
+                ev,
+                BackendEvent::Extension {
+                    name: CLAUDE_PROJECT_SETTINGS_EVENT,
+                    ..
+                }
+            )
+        })
+        .await;
+        let BackendEvent::Extension { data, .. } = event else {
+            unreachable!();
+        };
+        serde_json::from_value(data).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_settings_controls_skip_hold_when_trusted_or_harmless_and_record_denied() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (launch, launch_log) = install_mock_claude(bin_dir.path());
+
+        let repo_with_settings = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo_with_settings.path().join(".claude")).unwrap();
+        std::fs::write(
+            repo_with_settings.path().join(".claude/settings.json"),
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo ok"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo_with_settings.path().join(".mcp.json"),
+            r#"{"mcpServers": {"s": {"command": "echo"}}}"#,
+        )
+        .unwrap();
+
+        let mut backend = ClaudeDriver.backend(&launch).unwrap();
+        let (started, _) = backend
+            .start(test_start_params(
+                repo_with_settings.path(),
+                home.path(),
+                ProjectTrust::Trusted,
+                None,
+            ))
+            .await
+            .unwrap();
+        backend.shutdown().await;
+        assert_eq!(started.held_project_settings, None);
+
+        let harmless_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(harmless_repo.path().join(".claude")).unwrap();
+        std::fs::write(
+            harmless_repo.path().join(".claude/settings.json"),
+            r#"{"permissions": {"allow": ["Bash(ls)"]}, "hooks": {}, "env": {}}"#,
+        )
+        .unwrap();
+        let mut backend = ClaudeDriver.backend(&launch).unwrap();
+        let (started, _) = backend
+            .start(test_start_params(
+                harmless_repo.path(),
+                home.path(),
+                ProjectTrust::Undecided,
+                None,
+            ))
+            .await
+            .unwrap();
+        backend.shutdown().await;
+        assert_eq!(started.held_project_settings, None);
+
+        let mut backend = ClaudeDriver.backend(&launch).unwrap();
+        let (started, _) = backend
+            .start(test_start_params(
+                repo_with_settings.path(),
+                home.path(),
+                ProjectTrust::Denied,
+                None,
+            ))
+            .await
+            .unwrap();
+        backend.shutdown().await;
+        let denied = started
+            .held_project_settings
+            .expect("denied repo must hold");
+        assert_eq!(
+            denied.decision,
+            tiechui_protocol::ClaudeProjectSettingsDecision::Denied
+        );
+        assert_eq!(denied.items.len(), 2);
+
+        let launches = read_launches(&launch_log);
+        assert_eq!(launches.len(), 3);
+        assert_launch_unheld(&launches[0]);
+        assert_launch_unheld(&launches[1]);
+        assert_launch_held(&launches[2], repo_with_settings.path());
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_backend_event<F>(
+        events: &mut mpsc::Receiver<BackendEvent>,
+        mut predicate: F,
+    ) -> BackendEvent
+    where
+        F: FnMut(&BackendEvent) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if predicate(&event) {
+                    return event;
+                }
+            }
+            panic!("backend event channel closed before expected event");
+        })
+        .await
+        .expect("timed out waiting for backend event")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_settings_rescans_on_respawn_after_error_revert_and_fork() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let (launch, launch_log) = install_mock_claude(bin_dir.path());
+
+        let mut backend = ClaudeDriver.backend(&launch).unwrap();
+        let (started, mut events) = backend
+            .start(test_start_params(
+                repo.path(),
+                home.path(),
+                ProjectTrust::Undecided,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(started.held_project_settings, None);
+
+        backend
+            .start_turn(&[InputContent::Text {
+                text: "FAIL_AND_EXIT".into(),
+            }])
+            .await
+            .unwrap();
+        wait_for_backend_event(&mut events, |ev| {
+            matches!(ev, BackendEvent::TurnCompleted { .. })
+        })
+        .await;
+
+        std::fs::create_dir_all(repo.path().join(".claude")).unwrap();
+        std::fs::write(
+            repo.path().join(".claude/settings.json"),
+            r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo late"}]}]}}"#,
+        )
+        .unwrap();
+        backend
+            .start_turn(&[InputContent::Text {
+                text: "after-error".into(),
+            }])
+            .await
+            .unwrap();
+        let respawn_held = wait_for_project_settings_event(&mut events)
+            .await
+            .expect("respawn must hold newly added hook");
+        assert_eq!(respawn_held.items.len(), 1);
+        assert_eq!(respawn_held.items[0].command, "echo late");
+        wait_for_backend_event(&mut events, |ev| {
+            matches!(ev, BackendEvent::TurnCompleted { .. })
+        })
+        .await;
+
+        std::fs::write(
+            repo.path().join(".mcp.json"),
+            r#"{"mcpServers": {"added": {"command": "run-mcp"}}}"#,
+        )
+        .unwrap();
+        let outcome = backend.revert_thread("t2", Some("uuid-1")).await.unwrap();
+        assert_eq!(outcome, NativeOutcome::Native(()));
+        let revert_held = wait_for_project_settings_event(&mut events)
+            .await
+            .expect("revert must rescan and hold both");
+        assert_eq!(revert_held.items.len(), 2);
+        backend.shutdown().await;
+
+        let mut forked_backend = ClaudeDriver.backend(&launch).unwrap();
+        let mut fork_params =
+            test_start_params(repo.path(), home.path(), ProjectTrust::Undecided, None);
+        fork_params.resume = Some("forked-session-id".into());
+        fork_params.resume_at = Some(NativeTurn {
+            thread: started.external_id.clone(),
+            id: "uuid-1".into(),
+        });
+        let (forked_started, _) = forked_backend.start(fork_params).await.unwrap();
+        forked_backend.shutdown().await;
+        let fork_held = forked_started
+            .held_project_settings
+            .expect("fork must rescan and hold");
+        assert_eq!(fork_held.items.len(), 2);
+
+        let launches = read_launches(&launch_log);
+        assert_eq!(launches.len(), 4, "{launches:?}");
+        assert_launch_unheld(&launches[0]);
+        assert_launch_held(&launches[1], repo.path());
+        assert_launch_held(&launches[2], repo.path());
+        assert_launch_held(&launches[3], repo.path());
+        assert!(
+            launches[2]["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--resume-session-at")
+        );
+        assert!(
+            launches[3]["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--fork-session")
+        );
     }
 }

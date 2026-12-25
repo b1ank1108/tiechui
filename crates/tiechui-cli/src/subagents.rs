@@ -294,6 +294,40 @@ impl ExternalChildren {
                 .await;
         });
     }
+
+    async fn prepare_config(
+        &self,
+        request: &mut ExternalChildRequest,
+        cancel: &CancellationToken,
+    ) -> Result<tiechui_runtime::SessionConfig, ToolError> {
+        let store_path = request.store_path.take().ok_or_else(|| {
+            ToolError("External subagent requires a persisted child session path".into())
+        })?;
+        let open = tiechui_runtime::Open::Subagent {
+            path: store_path,
+            cwd: request.cwd.clone(),
+        };
+        let mut config = tiechui_runtime::SessionConfig::new(self.home.clone(), open);
+        config.project_trust = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError("Child cancelled".into())),
+            res = crate::trust::resolve_project_trust(
+                self.home.clone(),
+                request.cwd.clone(),
+                cancel.clone(),
+            ) => res.map_err(ToolError)?,
+        };
+        let effective_mode = tiechui_runtime::clamp_child_permission_mode(
+            Some(permission_mode_name(self.permission_mode.get())),
+            None,
+        );
+        config.mode = Some(effective_mode);
+        if !request.resumed {
+            config.model = request.model.clone();
+            config.runtime_options = request.runtime_options.clone();
+        }
+        Ok(config)
+    }
 }
 
 #[async_trait]
@@ -336,23 +370,7 @@ impl ExternalRuntimes for ExternalChildren {
             .ok_or_else(|| ToolError(format!("Unknown runtime '{}'", request.runtime)))?;
         let capabilities = driver.capabilities();
         let backend = driver.backend(self.runtimes.launch()).map_err(ToolError)?;
-        let store_path = request.store_path.take().ok_or_else(|| {
-            ToolError("External subagent requires a persisted child session path".into())
-        })?;
-        let open = tiechui_runtime::Open::Subagent {
-            path: store_path,
-            cwd: request.cwd.clone(),
-        };
-        let mut config = tiechui_runtime::SessionConfig::new(self.home.clone(), open);
-        let effective_mode = tiechui_runtime::clamp_child_permission_mode(
-            Some(permission_mode_name(self.permission_mode.get())),
-            None,
-        );
-        config.mode = Some(effective_mode);
-        if !request.resumed {
-            config.model = request.model.clone();
-            config.runtime_options = request.runtime_options;
-        }
+        let config = self.prepare_config(&mut request, &cancel).await?;
         let session_shutdown = CancellationToken::new();
         let opened = tokio::select! {
             biased;
@@ -698,5 +716,70 @@ mod tests {
                 .unwrap(),
             BeforeToolCall::Deny(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_external_subagent_project_settings_follow_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        let bin = dir.path().join("bin");
+        let sessions = dir.path().join("subagents");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        tiechui_config::private::create_dir_all(&home).unwrap();
+        crate::trust::mock_claude::write_hook(&cwd, "echo native-subagent-hook");
+
+        let (launch, launch_log) = crate::trust::mock_claude::install(&bin);
+        let permission_mode = SharedPermissionMode::default();
+        permission_mode.set(PermissionMode::Yolo);
+        let runner = ExternalChildren {
+            home: home.clone(),
+            runtimes: Arc::new(tiechui_runtime::Registry::builtin(launch)),
+            initial_available: vec!["claude".into()],
+            permission_mode,
+            interactions: None,
+        };
+        let make_request = |name: &str| ExternalChildRequest {
+            agent_id: name.into(),
+            runtime: "claude".into(),
+            model: None,
+            runtime_options: None,
+            system: String::new(),
+            task: "ping".into(),
+            cwd: cwd.clone(),
+            store_path: Some(sessions.join(format!("{name}.jsonl"))),
+            resumed: false,
+            steer: None,
+        };
+
+        runner
+            .run(
+                make_request("ag-untrusted"),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let launches = crate::trust::mock_claude::read_launches(&launch_log);
+        assert_eq!(launches.len(), 1);
+        crate::trust::mock_claude::assert_held(&launches[0], &cwd, "bypassPermissions");
+
+        tiechui_config::TrustStore::new(&home)
+            .set(&cwd, Some(true), &CancellationToken::new())
+            .unwrap();
+        runner
+            .run(
+                make_request("ag-trusted"),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let launches = crate::trust::mock_claude::read_launches(&launch_log);
+        assert_eq!(launches.len(), 2);
+        crate::trust::mock_claude::assert_unheld(&launches[1]);
     }
 }

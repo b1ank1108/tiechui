@@ -20,8 +20,8 @@ use tiechui_runtime::acp::{
     interaction_permission_as_questions,
 };
 use tiechui_runtime::{
-    Backend, BuiltinMcpConfig, Launch, NativeOutcome, Open, Opened, SessionConfig, StartParams,
-    Started, open_session,
+    Backend, BuiltinMcpConfig, Launch, NativeOutcome, Open, Opened, ProjectTrust, SessionConfig,
+    StartParams, Started, open_session,
 };
 use tiechui_session::SessionStore;
 use tokio::sync::{broadcast, mpsc};
@@ -116,6 +116,7 @@ impl AcpRig {
                     url: "http://127.0.0.1:49999/mcp".into(),
                     bearer_token: "test-token".into(),
                 }),
+                project_trust: ProjectTrust::Trusted,
             })
             .await
             .unwrap();

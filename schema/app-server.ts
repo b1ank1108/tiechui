@@ -222,6 +222,26 @@ export type CiConclusion = "passed" | "failed" | "cancelled";
 
 export type CiResult = { turn_id: TurnId, repo: string, number: number, head_sha: string, run_id: string, run_attempt: number, conclusion: CiConclusion, };
 
+export type ClaudeProjectSettingItem = { 
+/**
+ * Path to the settings file, relative to the session working directory.
+ */
+source: string, kind: ClaudeProjectSettingKind, 
+/**
+ * Hook event/matcher, helper key, MCP server name, or invalid field name.
+ */
+label?: string, 
+/**
+ * Command, URL, prompt, env variable name, or read/parse error, clipped to 300 characters.
+ */
+command: string, };
+
+export type ClaudeProjectSettingKind = "hook" | "helper" | "env" | "mcp_server" | "unreadable";
+
+export type ClaudeProjectSettingsDecision = "undecided" | "denied";
+
+export type ClaudeProjectSettingsEvent = { decision: ClaudeProjectSettingsDecision, items: Array<ClaudeProjectSettingItem>, };
+
 export type CommandInfo = { name: string, description: string, argument_hint?: string | null, kind?: CommandKind, };
 
 export type CommandKind = "command" | "skill";

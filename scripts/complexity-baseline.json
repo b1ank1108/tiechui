@@ -231,7 +231,7 @@
   },
   "crates/tiechui-cli/src/subagents.rs": {
     "run": [
-      39
+      38
     ]
   },
   "crates/tiechui-cli/src/task_cli.rs": {
@@ -446,9 +446,6 @@
       13
     ],
     "set_model": [
-      10
-    ],
-    "spawn_process": [
       10
     ],
     "switch_permissions": [

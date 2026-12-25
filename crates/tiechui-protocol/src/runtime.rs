@@ -49,6 +49,52 @@ pub enum PromptCacheEvent {
 
 pub const IDLE_COMPACTION_EVENT: &str = "tiechui.idle_compaction";
 
+pub const CLAUDE_PROJECT_SETTINGS_EVENT: &str = "tiechui.claude.project_settings";
+
+/// Recorded folder trust state while Claude Code project settings are held.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeProjectSettingsDecision {
+    Undecided,
+    Denied,
+}
+
+/// Category of an auto-executing project setting held before launching Claude Code.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeProjectSettingKind {
+    Hook,
+    Helper,
+    Env,
+    McpServer,
+    Unreadable,
+}
+
+/// One held project setting (or unreadable settings file) listed in `tiechui.claude.project_settings`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeProjectSettingItem {
+    /// Path to the settings file, relative to the session working directory.
+    pub source: String,
+    pub kind: ClaudeProjectSettingKind,
+    /// Hook event/matcher, helper key, MCP server name, or invalid field name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub label: Option<String>,
+    /// Command, URL, prompt, env variable name, or read/parse error, clipped to 300 characters.
+    pub command: String,
+}
+
+/// Payload of `tiechui.claude.project_settings` while project settings are held (`null` when loaded).
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeProjectSettingsEvent {
+    pub decision: ClaudeProjectSettingsDecision,
+    pub items: Vec<ClaudeProjectSettingItem>,
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IdleCompactionEvent {

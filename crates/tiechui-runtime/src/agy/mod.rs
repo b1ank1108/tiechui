@@ -467,6 +467,7 @@ mod tests {
                     resume_at: None,
                     env: Vec::new(),
                     builtin_mcp: None,
+                    project_trust: crate::backend::ProjectTrust::Trusted,
                 },
             )
             .unwrap();

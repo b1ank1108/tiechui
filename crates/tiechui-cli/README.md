@@ -57,6 +57,13 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 生效目标配置。Bot 的外部默认值同样使用 `runtime_options`，工作树派发接受 `--effort`
 和 `--service-tier`。原生会话使用 `thinking` 与 `set_thinking`。
 
+启动外部会话与子代理时（新建、重开、重载、切换 Runtime、分叉、Bot 派发、内置 MCP
+子代理与原生会话派出的外部子代理，`yolo` 模式不例外），服务从共享的 `TrustStore`
+查询工作目录的信任决定（受管工作树继承所属项目根的决定）并传入 `SessionConfig.project_trust`。
+Claude Code 会话未信任且存在自动执行项目设置时停用项目级与本地级设置并发布
+`tiechui.claude.project_settings`，已加载时该事件数据为 `null`；调用 `trust` 与
+`session/reload` 后按新信任状态重启并续接原对话。
+
 ## 会话输入队列
 
 `session/submit` 通过 `move_queued`、`edit_queued`、`delete_queued` 和

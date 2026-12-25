@@ -1829,6 +1829,12 @@ impl BuiltinMcpHub {
                 cwd: spec.cwd.clone(),
             },
         );
+        config.project_trust = crate::trust::resolve_project_trust(
+            self.home.clone(),
+            spec.cwd.clone(),
+            child_shutdown.clone(),
+        )
+        .await?;
         config.mode = Some(spec.effective_mode.clone());
         if !spec.resumed {
             config.model = spec.model.clone();
@@ -4847,5 +4853,79 @@ pub(super) mod tests {
         finish_gate.notify_one();
         wait_projection_until(&h.live, |p| !p.has_active_subagent(), "child settled").await;
         h.server.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn builtin_mcp_subagent_project_settings_follow_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        tiechui_config::private::create_dir_all(&home).unwrap();
+        crate::trust::mock_claude::write_hook(&cwd, "echo mcp-child-hook");
+
+        let (launch, launch_log) = crate::trust::mock_claude::install(&bin);
+        let registry = Arc::new(tiechui_runtime::Registry::builtin(launch));
+        let server = Server::with_runtimes(home.clone(), registry);
+        let _parent = register_live_parent(&server, "thr-mcp-trust", &cwd, "yolo");
+        let (plans_tx, _plans_rx) = mpsc::channel(1);
+        let lease = ActiveMcpLease {
+            lease_id: 1,
+            token: "tok".into(),
+            thread_id: ThreadId("thr-mcp-trust".into()),
+            cwd: cwd.clone(),
+            runtime: "claude".into(),
+            is_bot: false,
+            unlocked_tools: HashSet::new(),
+            write_visual: None,
+            plans: plans_tx,
+        };
+
+        let first = server
+            .builtin_mcp
+            .call_tool(
+                &lease,
+                "subagent",
+                json!({
+                    "runtime": "claude",
+                    "name": "untrusted-child",
+                    "task": "ping",
+                    "background": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!first.is_error, "{}", first.text);
+        let canonical_cwd = cwd.canonicalize().unwrap();
+        let launches = crate::trust::mock_claude::read_launches(&launch_log);
+        assert_eq!(launches.len(), 1);
+        crate::trust::mock_claude::assert_held(&launches[0], &canonical_cwd, "bypassPermissions");
+
+        tiechui_config::TrustStore::new(&home)
+            .set(&cwd, Some(true), &CancellationToken::new())
+            .unwrap();
+        let second = server
+            .builtin_mcp
+            .call_tool(
+                &lease,
+                "subagent",
+                json!({
+                    "runtime": "claude",
+                    "name": "trusted-child",
+                    "task": "ping",
+                    "background": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!second.is_error, "{}", second.text);
+        let launches = crate::trust::mock_claude::read_launches(&launch_log);
+        assert_eq!(launches.len(), 2);
+        crate::trust::mock_claude::assert_unheld(&launches[1]);
+
+        server.shutdown_all().await;
     }
 }

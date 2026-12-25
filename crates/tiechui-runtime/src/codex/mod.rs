@@ -528,6 +528,7 @@ impl CodexBackend {
             resumed,
             model,
             runtime_options: self.runtime_options.clone(),
+            held_project_settings: None,
         })
     }
 

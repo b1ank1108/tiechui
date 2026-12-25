@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalRequest, CommandInfo, InputContent, ItemId, KnownItem, ModelInfo,
-    QueueError, RuntimeOptions, SessionPlanView, SteeringMode, SubagentState, TokenUsage,
-    TurnStatus,
+    ApprovalDecision, ApprovalRequest, ClaudeProjectSettingsEvent, CommandInfo, InputContent,
+    ItemId, KnownItem, ModelInfo, QueueError, RuntimeOptions, SessionPlanView, SteeringMode,
+    SubagentState, TokenUsage, TurnStatus,
 };
 use tokio::sync::mpsc;
 
@@ -58,6 +58,14 @@ pub fn clamp_child_permission_mode(parent_mode: Option<&str>, requested: Option<
     effective.as_str().to_owned()
 }
 
+/// Trust decision recorded for the session's working directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectTrust {
+    Trusted,
+    Denied,
+    Undecided,
+}
+
 /// What `Backend::start` is given.
 #[derive(Debug, Clone)]
 pub struct StartParams {
@@ -79,6 +87,8 @@ pub struct StartParams {
     pub env: Vec<(String, String)>,
     /// Optional built-in local Streamable HTTP MCP server injected by `chui app-server`.
     pub builtin_mcp: Option<BuiltinMcpConfig>,
+    /// Trust decision for `cwd`.
+    pub project_trust: ProjectTrust,
 }
 
 /// What `Backend::start` reports.
@@ -90,6 +100,8 @@ pub struct Started {
     pub resumed: bool,
     pub model: ModelInfo,
     pub runtime_options: RuntimeOptions,
+    /// Project settings held on startup, or `None` when project settings were loaded.
+    pub held_project_settings: Option<ClaudeProjectSettingsEvent>,
 }
 
 /// A native operation either succeeded or requires a fresh thread with handoff context.

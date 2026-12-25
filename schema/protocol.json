@@ -474,6 +474,73 @@
         }
       }
     },
+    "ClaudeProjectSettingItem": {
+      "description": "One held project setting (or unreadable settings file) listed in `tiechui.claude.project_settings`.",
+      "type": "object",
+      "required": [
+        "command",
+        "kind",
+        "source"
+      ],
+      "properties": {
+        "command": {
+          "description": "Command, URL, prompt, env variable name, or read/parse error, clipped to 300 characters.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ClaudeProjectSettingKind"
+        },
+        "label": {
+          "description": "Hook event/matcher, helper key, MCP server name, or invalid field name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Path to the settings file, relative to the session working directory.",
+          "type": "string"
+        }
+      }
+    },
+    "ClaudeProjectSettingKind": {
+      "description": "Category of an auto-executing project setting held before launching Claude Code.",
+      "type": "string",
+      "enum": [
+        "hook",
+        "helper",
+        "env",
+        "mcp_server",
+        "unreadable"
+      ]
+    },
+    "ClaudeProjectSettingsDecision": {
+      "description": "Recorded folder trust state while Claude Code project settings are held.",
+      "type": "string",
+      "enum": [
+        "undecided",
+        "denied"
+      ]
+    },
+    "ClaudeProjectSettingsEvent": {
+      "description": "Payload of `tiechui.claude.project_settings` while project settings are held (`null` when loaded).",
+      "type": "object",
+      "required": [
+        "decision",
+        "items"
+      ],
+      "properties": {
+        "decision": {
+          "$ref": "#/definitions/ClaudeProjectSettingsDecision"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ClaudeProjectSettingItem"
+          }
+        }
+      }
+    },
     "CommandInfo": {
       "type": "object",
       "required": [
