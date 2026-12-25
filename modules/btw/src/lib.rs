@@ -416,19 +416,20 @@ fn text(text: String) -> Content {
     Content::Text { text, opaque: None }
 }
 fn side_tool(name: &str) -> bool {
-    !matches!(
-        name,
-        "subagent"
-            | "create_worktree"
-            | "create_goal"
-            | "get_goal"
-            | "update_goal"
-            | "context_status"
-            | "compact_history"
-            | "search_history"
-            | "read_history"
-            | "context"
-    )
+    !name.starts_with("session_")
+        && !matches!(
+            name,
+            "subagent"
+                | "create_worktree"
+                | "create_goal"
+                | "get_goal"
+                | "update_goal"
+                | "context_status"
+                | "compact_history"
+                | "search_history"
+                | "read_history"
+                | "context"
+        )
 }
 fn request(thread: &Thread) -> ModelRequest {
     let mut messages = vec![Message {

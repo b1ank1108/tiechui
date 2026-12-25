@@ -2261,6 +2261,18 @@ async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval
         f.call("bot_worktree_list", json!({})).await,
         BeforeToolCall::Allow
     );
+    assert_eq!(
+        f.call("session_targets", json!({})).await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(
+        f.call("session_list", json!({})).await,
+        BeforeToolCall::Allow
+    );
+    assert_eq!(
+        f.call("session_read", json!({"session_id": "s1"})).await,
+        BeforeToolCall::Allow
+    );
     assert_eq!(f.asks(), 0);
 
     denied(

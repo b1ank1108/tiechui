@@ -577,7 +577,7 @@ fn load_known_bots(_server: &Server) -> Vec<BotRecord> {
     Vec::new()
 }
 
-fn bot_id_for_cwd(bots: &[BotRecord], cwd: &Path) -> Option<String> {
+pub(super) fn bot_id_for_cwd(bots: &[BotRecord], cwd: &Path) -> Option<String> {
     #[cfg(feature = "workspace")]
     {
         bots.iter()
@@ -885,7 +885,7 @@ pub(super) fn live_state_name(state: LiveState) -> &'static str {
     }
 }
 
-fn turn_status_name(status: TurnStatus) -> &'static str {
+pub(super) fn turn_status_name(status: TurnStatus) -> &'static str {
     match status {
         TurnStatus::InProgress => "in_progress",
         TurnStatus::Completed => "completed",
@@ -915,7 +915,7 @@ pub(super) fn resolve_display_title(title: Option<&str>, fallback: Option<&str>)
         .unwrap_or_else(|| "(无标题)".into())
 }
 
-fn user_content_text(content: &[InputContent]) -> String {
+pub(super) fn user_content_text(content: &[InputContent]) -> String {
     content
         .iter()
         .filter_map(|part| match part {
@@ -1234,7 +1234,7 @@ fn summarize_turn(turn: &Turn) -> BotSessionTurnView {
     }
 }
 
-fn summarize_item(item: &Item) -> Option<BotSessionStepView> {
+pub(super) fn summarize_item(item: &Item) -> Option<BotSessionStepView> {
     match item {
         Item::Known(known) => summarize_known_item(known),
         _ => SubagentItem::from_item(item).and_then(|sub| {

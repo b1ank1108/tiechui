@@ -24,7 +24,7 @@
   },
   "crates/tiechui-cli/src/app_server/builtin_mcp.rs": {
     "call_tool": [
-      17
+      15
     ],
     "format_children_summary": [
       10

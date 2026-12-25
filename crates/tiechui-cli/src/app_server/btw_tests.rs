@@ -234,7 +234,7 @@ fn parse_btw_event(msg: &Value, thread_id: &ThreadId) -> Option<BtwEvent> {
     }
 }
 
-async fn wait_btw_idle(client: &mut TestClient, thread_id: &ThreadId) -> BtwView {
+pub(super) async fn wait_btw_idle(client: &mut TestClient, thread_id: &ThreadId) -> BtwView {
     client
         .wait_matching("btw idle update", |msg| {
             match parse_btw_event(msg, thread_id)? {

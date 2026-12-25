@@ -173,6 +173,7 @@ struct EnvironmentStage {
     prompts: Arc<Prompts>,
     bot_host: Option<crate::bot::BotHostRef>,
     task_host: Option<crate::task_cli::TaskHostRef>,
+    session_host: Option<crate::session_tools::SessionHostRef>,
     runtimes: Arc<tiechui_runtime::Registry>,
 }
 
@@ -365,6 +366,7 @@ async fn resolve_environment(
         prompts,
         bot_host: options.bot_host.clone(),
         task_host: options.task_host.clone(),
+        session_host: options.session_host.clone(),
         runtimes: options
             .runtimes
             .as_ref()
@@ -792,7 +794,7 @@ async fn attach_runtime_modules(
     let registry = registry_slot
         .as_mut()
         .ok_or_else(|| runtime_error("missing prepared registry"))?;
-    register_bot_context_provider(env, registry, warnings).await?;
+    register_bot_context_provider(env, session, registry, warnings).await?;
     load_and_register_context_files(env, &mut session.store, registry, &cancel, warnings).await?;
     Ok((prompts, mcp_hot, subagents))
 }
@@ -1083,8 +1085,31 @@ fn attach_task_tools(
     Ok(())
 }
 
+fn attach_session_tools(
+    env: &EnvironmentStage,
+    session: &SessionStage,
+    registry: &mut Registry,
+    bot_id: Option<String>,
+) -> Result<(), Failure> {
+    let Some(host_ref) = &env.session_host else {
+        return Ok(());
+    };
+    let kind = crate::session_tools::CallerKind::from_identity(
+        session.store.header().origin.is_some(),
+        bot_id,
+    );
+    let caller = crate::session_tools::SessionCaller {
+        session_id: session.store.header().id.clone(),
+        cwd: env.cwd.clone(),
+        kind,
+    };
+    crate::session_tools::register_native_session_tools(registry, host_ref.0.clone(), caller)
+        .map_err(runtime_error)
+}
+
 async fn register_bot_context_provider(
     env: &EnvironmentStage,
+    session: &SessionStage,
     registry: &mut Registry,
     warnings: &mut Vec<String>,
 ) -> Result<(), Failure> {
@@ -1092,18 +1117,22 @@ async fn register_bot_context_provider(
     {
         let _ = warnings;
         attach_task_tools(env, registry, false)?;
+        attach_session_tools(env, session, registry, None)?;
         Ok(())
     }
     #[cfg(feature = "workspace")]
     {
         let (home, cwd) = (env.home.clone(), env.cwd.clone());
-        let loaded = tokio::task::spawn_blocking(move || {
-            tiechui_workspace::load_bot_prompt_context(&home, &cwd)
+        let (loaded, bot_id) = tokio::task::spawn_blocking(move || {
+            let loaded = tiechui_workspace::load_bot_prompt_context(&home, &cwd);
+            let bot_id = tiechui_workspace::bot_for_cwd(&home, &cwd).map(|bot| bot.id);
+            (loaded, bot_id)
         })
         .await
         .map_err(runtime_error)?;
         let is_bot = matches!(loaded, Ok(Some(_)));
         attach_task_tools(env, registry, is_bot)?;
+        attach_session_tools(env, session, registry, bot_id)?;
         match loaded {
             Ok(Some(ctx)) => {
                 registry.register_context_provider(Arc::new(BotContextProvider {

@@ -24,6 +24,7 @@ mod mcp;
 mod media;
 #[cfg(test)]
 mod multi_client_tests;
+mod orchestration;
 mod projection;
 mod prompts;
 mod providers;
@@ -897,6 +898,7 @@ struct Server {
     retention_task: Mutex<Option<JoinHandle<()>>>,
     bot_sessions: Arc<bot_sessions::BotSessionHub>,
     task_sessions: Arc<task_sessions::TaskSessionHub>,
+    orchestration: Arc<orchestration::SessionOrchestrationHub>,
     builtin_mcp: Arc<builtin_mcp::BuiltinMcpHub>,
     #[cfg(feature = "workspace")]
     bots_lock: tokio::sync::Mutex<()>,
@@ -1544,6 +1546,7 @@ impl Server {
         let server = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let bot_sessions = bot_sessions::BotSessionHub::new(home.clone(), weak.clone());
             let task_sessions = task_sessions::TaskSessionHub::new(home.clone(), weak.clone());
+            let orchestration = orchestration::SessionOrchestrationHub::new(weak.clone());
             let builtin_mcp = builtin_mcp::BuiltinMcpHub::new(home.clone(), weak.clone());
             #[cfg(feature = "workspace")]
             let workspace = {
@@ -1598,6 +1601,7 @@ impl Server {
                 retention_task: Mutex::default(),
                 bot_sessions,
                 task_sessions,
+                orchestration,
                 builtin_mcp,
                 #[cfg(feature = "workspace")]
                 bots_lock: tokio::sync::Mutex::new(()),
@@ -3300,6 +3304,9 @@ impl Server {
         options.home.get_or_insert_with(|| self.home.clone());
         options.bot_host = Some(crate::bot::BotHostRef(self.bot_sessions.clone()));
         options.task_host = Some(crate::task_cli::TaskHostRef(self.task_sessions.clone()));
+        options.session_host = Some(crate::session_tools::SessionHostRef(
+            self.orchestration.clone(),
+        ));
         options.runtimes = Some(crate::exec::RuntimeRegistryRef(self.runtimes.clone()));
         let shutdown = CancellationToken::new();
         let abandoned = shutdown.clone().drop_guard();
@@ -3402,6 +3409,7 @@ impl Server {
         &self,
         config: &mut SessionConfig,
         runtime: &str,
+        has_origin: bool,
     ) -> Arc<Mutex<Option<Arc<builtin_mcp::BuiltinMcpLease>>>> {
         let slot = Arc::new(Mutex::new(None));
         let hub = self.builtin_mcp.clone();
@@ -3409,7 +3417,8 @@ impl Server {
         let runtime_id = runtime.to_owned();
         config.mcp_hook = Some(tiechui_runtime::McpHook::new(
             move |id, cwd, visuals, plans| {
-                let (cfg, lease) = hub.issue_lease(id, cwd, &runtime_id, visuals, plans)?;
+                let (cfg, lease) =
+                    hub.issue_lease(id, cwd, &runtime_id, has_origin, visuals, plans)?;
                 *lock(&slot_ref) = Some(lease);
                 Ok(Some(cfg))
             },
@@ -3438,25 +3447,25 @@ impl Server {
         open: ExternalOpen,
         params: SessionConfigParams,
         epoch: SessionEpoch,
-    ) -> Result<SessionConfig, StartError> {
+    ) -> Result<(SessionConfig, bool), StartError> {
         let home = self.home.clone();
         let trust_open = open.clone();
         let cancel = self.shutdown.clone();
-        let project_trust = tokio::select! {
+        let (project_trust, has_origin) = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
             res = tokio::task::spawn_blocking(move || {
-                let cwd = match &trust_open {
-                    ExternalOpen::New { cwd, .. } | ExternalOpen::Subagent { cwd, .. } => {
-                        cwd.clone()
-                    }
+                let (cwd, has_origin) = match &trust_open {
+                    ExternalOpen::New { cwd, origin, .. } => (cwd.clone(), origin.is_some()),
+                    ExternalOpen::Subagent { cwd, .. } => (cwd.clone(), false),
                     ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
-                        tiechui_session::read_header(path)
-                            .map_err(|e| e.to_string())?
-                            .cwd
+                        let header = tiechui_session::read_header(path)
+                            .map_err(|e| e.to_string())?;
+                        (header.cwd, header.origin.is_some())
                     }
                 };
-                crate::trust::project_trust(&home, &cwd, &cancel)
+                let trust = crate::trust::project_trust(&home, &cwd, &cancel)?;
+                Ok::<_, String>((trust, has_origin))
             }) => res
                 .map_err(|e| StartError::Rpc(internal(e)))?
                 .map_err(|e| StartError::Rpc(internal(e)))?,
@@ -3470,7 +3479,7 @@ impl Server {
         config.model = params.model;
         config.runtime_options = params.runtime_options;
         config.mode = params.mode;
-        Ok(config)
+        Ok((config, has_origin))
     }
 
     async fn start_external(
@@ -3508,12 +3517,12 @@ impl Server {
             .map_err(|e| StartError::Rpc(internal(e)))?;
         let shutdown = CancellationToken::new();
         let abandoned = shutdown.clone().drop_guard();
-        let mut config = self
+        let (mut config, has_origin) = self
             .prepare_external_config(runtime, open, params, epoch)
             .await?;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
-        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime);
+        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, has_origin);
         let opened = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
@@ -4192,17 +4201,14 @@ impl Server {
         self.submit(thread, op).await
     }
 
-    async fn runtime_models(&self, params: Value) -> Reply {
-        let params: RuntimeModelsParams = parse(params)?;
-        let runtime = params.runtime.trim();
-        if runtime.is_empty() {
-            return Err(invalid("runtime must not be empty"));
-        }
+    pub(super) async fn load_runtime_models(
+        &self,
+        runtime: &str,
+        refresh: bool,
+    ) -> Result<tiechui_protocol::app::RuntimeModelsResult, rpc::Error> {
         if runtime == tiechui_protocol::DEFAULT_RUNTIME {
             let home = self.home.clone();
-            return blocking(move |_| runtime_models::native_models(&home))
-                .await
-                .and_then(value);
+            return blocking(move |_| runtime_models::native_models(&home)).await;
         }
         let driver = self
             .runtimes
@@ -4213,11 +4219,21 @@ impl Server {
             .get(
                 driver,
                 self.runtimes.launch().clone(),
-                params.refresh,
+                refresh,
                 self.shutdown.clone(),
             )
             .await
             .map_err(internal)
+    }
+
+    async fn runtime_models(&self, params: Value) -> Reply {
+        let params: RuntimeModelsParams = parse(params)?;
+        let runtime = params.runtime.trim();
+        if runtime.is_empty() {
+            return Err(invalid("runtime must not be empty"));
+        }
+        self.load_runtime_models(runtime, params.refresh)
+            .await
             .and_then(value)
     }
 
