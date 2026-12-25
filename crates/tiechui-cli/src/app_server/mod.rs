@@ -64,7 +64,6 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tiechui_config::TrustStore;
 use tiechui_core::{SessionProjection, SessionState};
 #[cfg(test)]
 use tiechui_model::Role;
@@ -5891,7 +5890,7 @@ impl Server {
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", params.cwd))?;
             let trust_cwd = crate::trust::effective_cwd(&home, &cwd);
-            let store = TrustStore::new(&home);
+            let store = crate::trust::store(&home);
             if let Some(allow) = params.allow {
                 store
                     .set(&trust_cwd, Some(allow), cancel)

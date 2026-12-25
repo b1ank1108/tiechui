@@ -14,13 +14,18 @@ pub(crate) fn effective_cwd(home: &Path, cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
 }
 
+pub(crate) fn store(home: &Path) -> TrustStore {
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    TrustStore::new(&home)
+}
+
 pub(crate) fn project_trust(
     home: &Path,
     cwd: &Path,
     cancel: &CancellationToken,
 ) -> Result<tiechui_runtime::ProjectTrust, String> {
     let target = effective_cwd(home, cwd);
-    let decision = TrustStore::new(home)
+    let decision = store(home)
         .get(&target, cancel)
         .map_err(|e| e.to_string())?;
     Ok(match decision {

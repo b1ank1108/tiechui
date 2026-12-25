@@ -329,3 +329,39 @@ async fn managed_worktree_inherits_project_root_trust() {
     assert!(client.finish().await.success());
     assert_script_followed(&fixture);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_home_holds_untrusted_project_settings_and_reloads_after_trust() {
+    let fixture = Fixture::new();
+    let real_home = fixture.path("home").canonicalize().unwrap();
+    let link_home = fixture.path("link-home");
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+    write_project_hooks_and_mcp(&fixture.cwd);
+    fixture.script(handshake());
+    let env_log = fixture.path("env.log");
+    let mut client = fixture.client_with(&[
+        ("TIECHUI_HOME", link_home.to_str().unwrap()),
+        (FAKE_CLAUDE_ENV_LOG, env_log.to_str().unwrap()),
+    ]);
+
+    let opened = open(&mut client, &fixture, None).await;
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 1);
+    assert_held_launch(&launches[0], &env_log, &fixture.cwd);
+    let event = project_settings_event(&opened).expect("missing project settings event");
+    let held: ClaudeProjectSettingsEvent = serde_json::from_value(event).unwrap();
+    assert_eq!(held.decision, ClaudeProjectSettingsDecision::Undecided);
+    assert_eq!(held.items, expected_items());
+
+    let trust = json!({ "cwd": fixture.cwd, "allow": true });
+    assert_eq!(client.ok("trust", trust).await["allowed"], true);
+    let reload = json!({ "thread_id": opened.thread_id });
+    let reloaded = snapshot(client.ok("session/reload", reload).await);
+    assert_eq!(project_settings_event(&reloaded), Some(Value::Null));
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 2);
+    assert_unheld_launch(&launches[1], &env_log);
+    assert!(client.finish().await.success());
+    assert_script_followed(&fixture);
+}
