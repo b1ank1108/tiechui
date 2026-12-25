@@ -19,9 +19,9 @@ use tiechui_module_api::Tool;
 use tiechui_module_subagents::child_session_path;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
-    DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,
-    PERMISSION_MODE_EVENT, RuntimeOptions, SUBAGENTS_EVENT, SessionEpoch, SubagentsView,
-    Submission, SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
+    DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op, RuntimeOptions,
+    SUBAGENTS_EVENT, SessionEpoch, SubagentsView, Submission, SubmissionId, ThinkingLevel,
+    ThreadId, TokenUsage,
 };
 use tiechui_runtime::{
     BuiltinMcpConfig, McpPlanRequest, Open as ExternalOpen, clamp_child_permission_mode,
@@ -892,21 +892,6 @@ impl BuiltinMcpHub {
         }
     }
 
-    fn parent_permission_mode(&self, thread_id: &ThreadId) -> String {
-        let Some(server) = self.server.upgrade() else {
-            return "rules".into();
-        };
-        let sessions = lock(&server.sessions);
-        let Some(live) = sessions.get(thread_id) else {
-            return "rules".into();
-        };
-        let proj = lock(&live.projection);
-        proj.extension_data(PERMISSION_MODE_EVENT)
-            .and_then(Value::as_str)
-            .unwrap_or("rules")
-            .to_owned()
-    }
-
     async fn call_tool(
         self: &Arc<Self>,
         lease: &ActiveMcpLease,
@@ -1410,7 +1395,9 @@ impl BuiltinMcpHub {
             .server
             .upgrade()
             .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let parent_mode = self.parent_permission_mode(&lease.thread_id);
+        let parent_mode = server
+            .live_permission_mode(&lease.thread_id)
+            .unwrap_or_else(|| "rules".into());
         validate_batch_runtimes(&server.runtimes, &parsed.tasks).await?;
         Ok(parent_mode)
     }
@@ -1671,7 +1658,11 @@ impl BuiltinMcpHub {
         if message.trim().is_empty() {
             return Err("`message` must not be empty".into());
         }
-        let parent_mode = self.parent_permission_mode(thread_id);
+        let parent_mode = self
+            .server
+            .upgrade()
+            .and_then(|server| server.live_permission_mode(thread_id))
+            .unwrap_or_else(|| "rules".into());
         let (resume_spec, slots) = match self.prepare_resume_spec(
             thread_id,
             parent_cwd,
@@ -3308,6 +3299,8 @@ fn json_response(status: StatusCode, session_id: &str, body: Value) -> Response 
 
 #[cfg(test)]
 pub(super) mod tests {
+    use tiechui_protocol::PERMISSION_MODE_EVENT;
+
     use super::*;
     use crate::app_server::Server;
 

@@ -165,6 +165,47 @@ where
     })
 }
 
+async fn wait_file_approving(client: &mut Client, thread_id: &str, path: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            if let Some(idx) = client.events.iter().position(|e| {
+                e.event.thread_id.0 == thread_id
+                    && matches!(e.event.event, EventKind::ApprovalRequested { .. })
+            }) {
+                if let EventKind::ApprovalRequested { approval_id, .. } =
+                    client.events.remove(idx).event.event
+                {
+                    client
+                        .ok(
+                            "session/submit",
+                            json!({
+                                "thread_id": thread_id,
+                                "op": {
+                                    "kind": "approval_response",
+                                    "approval_id": approval_id,
+                                    "decision": ApprovalDecision::AllowOnce
+                                }
+                            }),
+                        )
+                        .await;
+                }
+                continue;
+            }
+            if let Ok(msg) = tokio::time::timeout(Duration::from_millis(20), client.read()).await {
+                if msg["method"] == "session/event" {
+                    let parsed: tiechui_protocol::app::SessionEvent =
+                        serde_json::from_value(msg["params"].clone()).unwrap();
+                    client.events.push(parsed);
+                } else if msg.get("method").is_some() {
+                    client.notifications.push(msg);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+}
+
 async fn wait_file(path: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !path.exists() {
@@ -329,7 +370,7 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
         client
             .ok(
                 "session/open",
-                json!({ "cwd": proj_dir, "mode": "yolo", "model": "alpha/m1" }),
+                json!({ "cwd": proj_dir, "mode": "rules", "model": "alpha/m1" }),
             )
             .await,
     )
@@ -341,7 +382,7 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
             json!({ "thread_id": &running_id, "op": user_input("开始慢查询") }),
         )
         .await;
-    wait_file(&gate_ready).await;
+    wait_file_approving(&mut client, &running_id, &gate_ready).await;
 
     let bot: BotRecord = serde_json::from_value(
         client
@@ -665,7 +706,7 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
             json!({ "thread_id": &running_id, "op": user_input("第二次慢查询") }),
         )
         .await;
-    wait_file(&gate_ready_stop).await;
+    wait_file_approving(&mut client, &running_id, &gate_ready_stop).await;
 
     client
         .ok(

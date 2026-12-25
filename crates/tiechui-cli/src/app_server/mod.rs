@@ -2536,6 +2536,17 @@ impl Server {
             .ok_or_else(|| invalid(format!("session {} is not open", thread.0)))
     }
 
+    pub(super) fn live_permission_mode(&self, thread: &ThreadId) -> Option<String> {
+        let live = self.live(thread).ok()?;
+        let proj = lock(&live.projection);
+        Some(
+            proj.extension_data(tiechui_protocol::PERMISSION_MODE_EVENT)
+                .and_then(Value::as_str)
+                .unwrap_or("rules")
+                .to_owned(),
+        )
+    }
+
     fn live_with_epoch(&self, thread: &ThreadId) -> Result<(Arc<Live>, SessionEpoch), rpc::Error> {
         let sessions = lock(&self.sessions);
         let live = sessions

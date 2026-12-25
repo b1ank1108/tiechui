@@ -27,9 +27,10 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "workspace")]
 use super::bot_sessions::{
-    LiveSessionSnap, active_turn_id, choose_send_delivery, compact_preview, ensure_target_open,
-    find_session_file_sync, first_user_in_turns, fold_snapshot_events, live_state_name,
-    resolve_display_title, snapshot_open_sessions,
+    LiveSessionSnap, active_turn_id, choose_send_delivery, compact_preview,
+    ensure_bot_send_permitted, ensure_target_open, find_session_file_sync, first_user_in_turns,
+    fold_snapshot_events, host_default_permission_mode, live_state_name, resolve_display_title,
+    snapshot_open_sessions,
 };
 #[cfg(feature = "workspace")]
 use super::{Live, failure, internal, invalid, lock, parse, value};
@@ -275,7 +276,15 @@ pub(super) async fn dispatch_action(
             serde_json::to_value(BotWorktreeListResult { worktrees }).map_err(|e| e.to_string())
         }
         BotSessionAction::WorktreeSend(params) => {
-            exec_worktree_send(server, caller_id, caller_bot, params).await
+            let caller_mode = server.live_permission_mode(&ThreadId(caller_id.to_owned()));
+            exec_worktree_send(
+                server,
+                caller_id,
+                caller_mode.as_deref(),
+                caller_bot,
+                params,
+            )
+            .await
         }
         BotSessionAction::WorktreeStop(params) => {
             exec_worktree_stop(server, caller_id, caller_bot, params).await
@@ -298,10 +307,12 @@ async fn exec_worktree_start(
     if prompt.is_empty() {
         return Err("prompt must not be empty".into());
     }
-    let (runtime, config) = resolve_dispatch_defaults(server, caller_bot, &params)?;
+    let coord_id = ThreadId(caller_id.to_owned());
+    let caller_mode = server.live_permission_mode(&coord_id);
+    let (runtime, config) =
+        resolve_dispatch_defaults(server, caller_bot, caller_mode.as_deref(), &params)?;
     let home = server.home.clone();
     let bot_id = caller_bot.id.clone();
-    let coord_id = ThreadId(caller_id.to_owned());
     let project_query = params.project.clone();
     let base_branch = params.base_branch.clone();
     let (project, worktree) = tokio::task::spawn_blocking(move || {
@@ -405,6 +416,7 @@ async fn rollback_created_worktree(home: &Path, wt_path: &str) {
 fn resolve_dispatch_defaults(
     server: &Server,
     caller_bot: &BotRecord,
+    caller_mode: Option<&str>,
     params: &BotWorktreeStartParams,
 ) -> Result<(String, super::SessionConfigParams), String> {
     let mut runtime = caller_bot.runtime.clone();
@@ -450,13 +462,15 @@ fn resolve_dispatch_defaults(
         runtime_options.as_ref(),
     )
     .map_err(|e| e.message)?;
+    let host_default = host_default_permission_mode(&server.home);
+    let mode = tiechui_runtime::clamp_child_permission_mode(caller_mode, Some(host_default));
     Ok((
         runtime,
         super::SessionConfigParams {
             model,
             thinking,
             runtime_options,
-            mode: None,
+            mode: Some(mode),
         },
     ))
 }
@@ -684,6 +698,7 @@ async fn resolve_owned_target(
 async fn exec_worktree_send(
     server: &Arc<Server>,
     caller_id: &str,
+    caller_mode: Option<&str>,
     caller_bot: &BotRecord,
     params: BotWorktreeSendParams,
 ) -> Result<Value, String> {
@@ -696,6 +711,7 @@ async fn exec_worktree_send(
     if target_thread.0 == caller_id {
         return Err("refusing self-targeted send on current bot session".into());
     }
+    ensure_bot_send_permitted(server, caller_mode, &target_thread).await?;
     let home = server.home.clone();
     let wt_path = worktree.path.clone();
     let new_coord = ThreadId(caller_id.to_owned());
@@ -1285,5 +1301,419 @@ mod project_settings_tests {
         );
 
         server.shutdown_all().await;
+    }
+}
+
+#[cfg(test)]
+mod bot_permission_tests {
+    #[cfg(all(unix, feature = "workspace"))]
+    mod inner {
+        #[cfg(feature = "fake-runtime")]
+        use std::os::unix::fs::PermissionsExt;
+
+        use serde_json::json;
+        use tiechui_protocol::{BotProjectEntry, PERMISSION_MODE_EVENT};
+        #[cfg(feature = "fake-runtime")]
+        use tiechui_session::SessionStore;
+
+        #[cfg(feature = "fake-runtime")]
+        use super::super::super::bot_sessions::bot_permission_tests::install_fake_agy;
+        use super::super::super::bot_sessions::bot_permission_tests::{
+            assert_refused_naming_both, make_bot_record, open_live_with_mode, write_test_home,
+        };
+        use super::super::*;
+
+        fn init_repo_and_project(home: &Path, repo: &Path) {
+            std::fs::create_dir_all(repo).unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.name", "Tiechui"][..],
+                &["config", "user.email", "tiechui@example.com"][..],
+                &["config", "commit.gpgsign", "false"][..],
+            ] {
+                let st = std::process::Command::new("git")
+                    .current_dir(repo)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+            for args in [&["add", "."][..], &["commit", "-q", "-m", "init"][..]] {
+                let st = std::process::Command::new("git")
+                    .current_dir(repo)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            let git_env = super::super::super::workspace::git_env(home);
+            tiechui_workspace::sync_bot_projects(
+                home,
+                &[BotProjectEntry {
+                    id: "proj-1".into(),
+                    name: "bot-repo".into(),
+                    path: repo.display().to_string(),
+                }],
+                &git_env,
+            )
+            .unwrap();
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        fn install_fake_codex(dir: &Path, bin: &Path) -> PathBuf {
+            let script = dir.join("codex.ndjson");
+            let log = dir.join("codex.log");
+            let steps = [
+                json!({"expect": {"method": "initialize"}}),
+                json!({"emit": {"id": "$id", "result": {
+                    "userAgent": "fake/0.171.0 (test)",
+                    "codexHome": "/x",
+                    "platformFamily": "unix",
+                    "platformOs": "test"
+                }}}),
+                json!({"expect": {"method": "initialized"}}),
+                json!({"expect": {"method": "thread/start"}}),
+                json!({"emit": {"id": "$id", "result": {
+                    "thread": {"id": "thr-bot-perm", "turns": []},
+                    "model": "gpt-fake",
+                    "modelProvider": "openai",
+                    "approvalPolicy": "untrusted",
+                    "sandbox": {"type": "readOnly"},
+                    "cwd": "/x"
+                }}}),
+                json!({"expect": {"method": "model/list"}}),
+                json!({"emit": {"id": "$id", "result": {"data": [{
+                    "id": "gpt-fake",
+                    "model": "gpt-fake",
+                    "displayName": "GPT-FAKE",
+                    "description": "",
+                    "hidden": false,
+                    "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": "medium"}],
+                    "defaultReasoningEffort": "medium",
+                    "isDefault": true
+                }], "nextCursor": null}}}),
+                json!({"expect": {"method": "skills/list"}}),
+                json!({"emit": {"id": "$id", "result": {"data": []}}}),
+                json!({"expect": {"method": "thread/goal/get"}}),
+                json!({"emit": {"id": "$id", "result": {"goal": null}}}),
+                json!({"expect": {"method": "turn/start"}}),
+                json!({"emit": {"id": "$id", "result": {"turn": {"id": "turn-1", "items": [], "status": "inProgress"}}}}),
+                json!({"emit": {"method": "turn/completed", "params": {"threadId": "thr-bot-perm", "turn": {"id": "turn-1", "items": [], "status": "completed"}}}}),
+            ];
+            let body: Vec<String> = steps.iter().map(Value::to_string).collect();
+            std::fs::write(&script, body.join("\n")).unwrap();
+            let exe = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(format!("fake-codex{}", std::env::consts::EXE_SUFFIX));
+            assert!(
+                exe.is_file(),
+                "missing fake-codex binary at {}",
+                exe.display()
+            );
+            let wrapper = bin.join("codex");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nFAKE_CODEX_SCRIPT=\"{}\" FAKE_CODEX_LOG=\"{}\" exec \"{}\" \"$@\"\n",
+                    script.display(),
+                    log.display(),
+                    exe.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            log
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        fn read_jsonl(path: &Path) -> Vec<Value> {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        fn assert_claude_wire_mode(expected: &str, claude_log: &Path) {
+            let launches = crate::trust::mock_claude::read_launches(claude_log);
+            let argv = launches.last().unwrap()["argv"].as_array().unwrap();
+            let flag = if expected == "yolo" {
+                "bypassPermissions"
+            } else {
+                "manual"
+            };
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--permission-mode" && pair[1] == flag),
+                "claude expected --permission-mode {flag}, got {argv:?}"
+            );
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        fn assert_codex_wire_mode(expected: &str, codex_log: &Path) {
+            let starts: Vec<Value> = read_jsonl(codex_log)
+                .into_iter()
+                .filter(|entry| entry["method"] == "thread/start")
+                .collect();
+            let params = &starts.last().unwrap()["params"];
+            let (approval, sandbox) = if expected == "yolo" {
+                ("never", "danger-full-access")
+            } else {
+                ("untrusted", "read-only")
+            };
+            assert_eq!(params["approvalPolicy"], approval, "{params}");
+            assert_eq!(params["sandbox"], sandbox, "{params}");
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        fn assert_agy_wire_mode(expected: &str, agy_log: &Path) {
+            let spawns: Vec<Value> = read_jsonl(agy_log)
+                .into_iter()
+                .filter(|e| {
+                    e["kind"] == "spawn"
+                        && e["argv"]
+                            .as_array()
+                            .is_some_and(|a| a.first().and_then(Value::as_str) == Some("acp"))
+                })
+                .collect();
+            let argv = spawns.last().unwrap()["argv"].as_array().unwrap();
+            let has_skip = argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions");
+            assert_eq!(has_skip, expected == "yolo", "agy argv: {argv:?}");
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        fn assert_runtime_wire_mode(
+            runtime: &str,
+            expected: &str,
+            claude_log: &Path,
+            codex_log: &Path,
+            agy_log: &Path,
+        ) {
+            match runtime {
+                "claude" => assert_claude_wire_mode(expected, claude_log),
+                "codex" => assert_codex_wire_mode(expected, codex_log),
+                "agy" => assert_agy_wire_mode(expected, agy_log),
+                _ => {}
+            }
+        }
+
+        fn worktree_start_action(runtime: &str, prompt: String) -> BotSessionAction {
+            BotSessionAction::WorktreeStart(BotWorktreeStartParams {
+                project: "bot-repo".into(),
+                prompt,
+                base_branch: None,
+                runtime: Some(runtime.into()),
+                model: (runtime == DEFAULT_RUNTIME).then(|| "alpha/m1".into()),
+                thinking: None,
+                runtime_options: None,
+            })
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        async fn read_worker_mode(server: &Server, worker_id: &ThreadId) -> String {
+            if let Ok(live) = server.live(worker_id) {
+                let _ = super::super::super::wait_projection(&live, |p| {
+                    p.extension_data(PERMISSION_MODE_EVENT).is_some()
+                })
+                .await;
+                if let Some(mode) = lock(&live.projection)
+                    .extension_data(PERMISSION_MODE_EVENT)
+                    .and_then(Value::as_str)
+                {
+                    return mode.to_owned();
+                }
+            }
+            let path =
+                find_session_file_sync(&server.home, &worker_id.0, &CancellationToken::new())
+                    .unwrap();
+            let store = SessionStore::open_read_only(&path, &CancellationToken::new()).unwrap();
+            tiechui_session::stored_permission_mode(&store)
+                .unwrap_or("rules")
+                .to_owned()
+        }
+
+        fn setup_worktree_env() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let repo = dir.path().join("bot-repo");
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            write_test_home(&home, Some("yolo"));
+            init_repo_and_project(&home, &repo);
+            (dir, home, bin)
+        }
+
+        fn worktree_coordinator(home: &Path, wt_path: &Path) -> Option<ThreadId> {
+            tiechui_workspace::session_worktree(home, wt_path)
+                .unwrap()
+                .coordinator_session_id
+        }
+
+        #[cfg(feature = "fake-runtime")]
+        #[tokio::test]
+        async fn bot_permission_dispatch_clamps_to_lower_of_caller_and_host_default_across_all_runtimes()
+         {
+            let (dir, home, bin) = setup_worktree_env();
+            let (launch, claude_log) = crate::trust::mock_claude::install(&bin);
+            let codex_log = install_fake_codex(dir.path(), &bin);
+            let agy_log = install_fake_agy(dir.path(), &bin);
+            let server = Server::with_runtimes(
+                home.clone(),
+                Arc::new(tiechui_runtime::Registry::builtin(launch)),
+            );
+            let bot = make_bot_record(&home, "bot-dispatch", DEFAULT_RUNTIME);
+
+            for (host_mode, bot_mode, expected) in [
+                ("yolo", "rules", "rules"),
+                ("rules", "yolo", "rules"),
+                ("yolo", "yolo", "yolo"),
+            ] {
+                write_test_home(&home, Some(host_mode));
+                let (coord_id, _) =
+                    open_live_with_mode(&server, None, bot.path.clone(), bot_mode).await;
+                for runtime in [DEFAULT_RUNTIME, "claude", "codex", "agy"] {
+                    let prompt = format!("check {host_mode}/{bot_mode}/{runtime}");
+                    let res = dispatch_action(
+                        &server,
+                        &coord_id.0,
+                        &bot,
+                        worktree_start_action(runtime, prompt),
+                    )
+                    .await
+                    .unwrap();
+                    let worker_id = ThreadId(res["session_id"].as_str().unwrap().to_owned());
+                    let actual = read_worker_mode(&server, &worker_id).await;
+                    assert_eq!(
+                        actual, expected,
+                        "runtime={runtime} host={host_mode} bot={bot_mode}"
+                    );
+                    assert_runtime_wire_mode(runtime, expected, &claude_log, &codex_log, &agy_log);
+                    let path =
+                        find_session_file_sync(&home, &worker_id.0, &CancellationToken::new())
+                            .unwrap();
+                    let store =
+                        SessionStore::open_read_only(&path, &CancellationToken::new()).unwrap();
+                    assert_eq!(
+                        tiechui_session::stored_permission_mode(&store),
+                        Some(expected),
+                        "stored mode mismatch for runtime={runtime} host={host_mode} bot={bot_mode}"
+                    );
+                    server.force_close(&worker_id).await;
+                }
+                server.force_close(&coord_id).await;
+            }
+            server.shutdown_all().await;
+        }
+
+        #[tokio::test]
+        async fn bot_permission_worktree_send_enforces_mode_ceiling() {
+            let (_dir, home, bin) = setup_worktree_env();
+            let (launch, _claude_log) = crate::trust::mock_claude::install(&bin);
+            let server = Server::with_runtimes(
+                home.clone(),
+                Arc::new(tiechui_runtime::Registry::builtin(launch)),
+            );
+            let bot = make_bot_record(&home, "bot-wt-send", "claude");
+            let (coord_yolo, _) =
+                open_live_with_mode(&server, None, bot.path.clone(), "yolo").await;
+            let (coord_rules, _) =
+                open_live_with_mode(&server, None, bot.path.clone(), "rules").await;
+
+            let started_yolo = dispatch_action(
+                &server,
+                &coord_yolo.0,
+                &bot,
+                worktree_start_action("claude", "initial yolo work".into()),
+            )
+            .await
+            .unwrap();
+            let worker_yolo = ThreadId(started_yolo["session_id"].as_str().unwrap().to_owned());
+            let wt_yolo_path = PathBuf::from(started_yolo["worktree"]["path"].as_str().unwrap());
+            server.force_close(&worker_yolo).await;
+
+            let send = |target: &ThreadId, message: &str| {
+                BotSessionAction::WorktreeSend(BotWorktreeSendParams {
+                    target: target.0.clone(),
+                    message: message.into(),
+                })
+            };
+
+            let err = dispatch_action(&server, &coord_rules.0, &bot, send(&worker_yolo, "blocked"))
+                .await
+                .expect_err("rules bot must not send to closed yolo worktree session");
+            assert_refused_naming_both(&err, "rules", "yolo");
+            assert!(
+                server.live(&worker_yolo).is_err(),
+                "refused closed worktree worker must stay closed"
+            );
+            assert_eq!(
+                worktree_coordinator(&home, &wt_yolo_path),
+                Some(coord_yolo.clone()),
+                "coordinator must not change on refused closed worktree send"
+            );
+
+            let (live_yolo, _) = ensure_target_open(&server, &worker_yolo).await.unwrap();
+            super::super::super::wait_projection(&live_yolo, |p| {
+                p.extension_data(PERMISSION_MODE_EVENT)
+                    .and_then(Value::as_str)
+                    == Some("yolo")
+            })
+            .await
+            .unwrap();
+            let turns_before = fold_snapshot_events(&lock(&live_yolo.projection).snapshot())
+                .turns
+                .len();
+
+            let err = dispatch_action(&server, &coord_rules.0, &bot, send(&worker_yolo, "blocked"))
+                .await
+                .expect_err("rules bot must not send to open yolo worktree session");
+            assert_refused_naming_both(&err, "rules", "yolo");
+            assert_eq!(
+                worktree_coordinator(&home, &wt_yolo_path),
+                Some(coord_yolo.clone()),
+                "coordinator must not change on refused open worktree send"
+            );
+            assert_eq!(
+                fold_snapshot_events(&lock(&live_yolo.projection).snapshot())
+                    .turns
+                    .len(),
+                turns_before,
+                "nothing should be submitted to refused open worktree worker"
+            );
+
+            let ok_eq = dispatch_action(&server, &coord_yolo.0, &bot, send(&worker_yolo, "eq-ok"))
+                .await
+                .expect("equal-mode worktree send must succeed");
+            assert_eq!(ok_eq["session_id"], json!(worker_yolo.0));
+
+            let started_rules = dispatch_action(
+                &server,
+                &coord_rules.0,
+                &bot,
+                worktree_start_action("claude", "initial rules work".into()),
+            )
+            .await
+            .unwrap();
+            let worker_rules = ThreadId(started_rules["session_id"].as_str().unwrap().to_owned());
+            let wt_rules_path = PathBuf::from(started_rules["worktree"]["path"].as_str().unwrap());
+            let ok_lo = dispatch_action(&server, &coord_yolo.0, &bot, send(&worker_rules, "lo-ok"))
+                .await
+                .expect("higher caller sending to lower worktree worker must succeed");
+            assert_eq!(ok_lo["session_id"], json!(worker_rules.0));
+            assert_eq!(
+                worktree_coordinator(&home, &wt_rules_path),
+                Some(coord_yolo.clone())
+            );
+
+            server.shutdown_all().await;
+        }
     }
 }
