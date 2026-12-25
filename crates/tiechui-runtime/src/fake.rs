@@ -282,6 +282,7 @@ impl Backend for FakeBackend {
                     &RuntimeOptions::default(),
                     None,
                 ),
+                held_project_settings: None,
             },
             rx,
         ))

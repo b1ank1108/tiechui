@@ -448,9 +448,6 @@
     "set_model": [
       10
     ],
-    "spawn_process": [
-      10
-    ],
     "switch_permissions": [
       11
     ]

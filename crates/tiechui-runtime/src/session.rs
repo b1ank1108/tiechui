@@ -33,8 +33,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    Backend, BackendEvent, BackendItem, BuiltinMcpConfig, CommandAction, StartParams, Started,
-    SteerOutcome, Steered, TurnStart,
+    Backend, BackendEvent, BackendItem, BuiltinMcpConfig, CommandAction, ProjectTrust, StartParams,
+    Started, SteerOutcome, Steered, TurnStart,
 };
 use crate::{history, options};
 
@@ -643,6 +643,7 @@ pub async fn open_session(
         resume_at: resume_point.resume_at,
         env,
         builtin_mcp,
+        project_trust: ProjectTrust::Trusted,
     };
     let started_backend = start_and_configure_backend(
         runtime,
@@ -3079,6 +3080,7 @@ mod tests {
                     resumed: params.resume.is_some(),
                     model: options::model_without_options("mock", "m", 0),
                     runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
                 },
                 self.events.take().unwrap(),
             ))
@@ -3952,6 +3954,7 @@ mod tests {
                         resumed: params.resume.is_some(),
                         model: options::model_without_options("mock", "m", 0),
                         runtime_options: RuntimeOptions::default(),
+                        held_project_settings: None,
                     },
                     self.events.take().unwrap(),
                 ))

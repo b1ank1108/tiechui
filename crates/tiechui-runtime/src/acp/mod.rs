@@ -247,6 +247,7 @@ impl AcpBackend {
             resumed,
             model: final_model,
             runtime_options: Default::default(),
+            held_project_settings: None,
         })
     }
 
