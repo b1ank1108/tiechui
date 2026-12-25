@@ -1919,7 +1919,7 @@ async fn editing_a_paused_external_message_preserves_attachments_identity_and_ex
     expected["content"][0]["text"] = json!(format!("{attachments}\n\nB edited"));
     assert_eq!(
         queue,
-        &json!({"kind":"queue_updated","paused":true,"steering":[],"follow_up":[expected]})
+        &json!({"kind":"queue_updated","paused":true,"pause_reason":"user","steering":[],"follow_up":[expected]})
     );
     assert!(
         !fixture
@@ -2126,7 +2126,7 @@ async fn send_now_injects_only_the_selected_message_and_resume_drains_the_rest()
             .await,
     );
     assert!(paused.events.iter().any(|event| matches!(&event.event,
-        EventKind::QueueUpdated { steering, follow_up, paused: true }
+        EventKind::QueueUpdated { steering, follow_up, paused: true, .. }
             if steering.is_empty() && follow_up.as_slice() == std::slice::from_ref(a))));
     client.ok("session/submit", pause(false)).await;
     client.until(is_completed).await;

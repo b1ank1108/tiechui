@@ -957,6 +957,7 @@ mod tests {
         }));
         p.apply(&event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![],
         }));

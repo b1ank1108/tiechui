@@ -18,6 +18,7 @@ contract and settle promptly, including cleaning up any child processes.
 移动在同一队列内按相邻消息定位，重放同一次移动不覆盖后来的排序。
 原生插话在响应或工具批次结束时接收一条，后续输入在当前回合结束后按序开轮。
 暂停期间只投递明确选中的消息。自动出队只取执行配置匹配的队首。
+根回合失败且队列非空时自动进入 `turn_failed` 暂停（保留已有的 `user` 暂停）；失败暂停期间空闲提交的新消息直接开轮，原队列保持暂停，重试成功、手动恢复或清空队列时解除暂停并落盘。
 中断只影响指定的活动回合，队列保留消息及其附件。
 
 Branch and reload first cancel and settle active
@@ -83,8 +84,9 @@ Esc and pauses the activity timer until the retry starts, just as for prompts.
 
 `Op::Retry` (the TUI's argument-free `/retry`) runs one manual recovery attempt,
 or starts the scheduled attempt immediately during backoff. It adds no input and
-does not re-execute settled tools. Interactions and queued inputs block recovery;
-new input cancels a pending wait. Model/thinking changes keep the wait active and
+does not re-execute settled tools. Interactions and non-empty queues block recovery
+except when the queue is paused for `turn_failed`, in which case a successful retry
+lifts that pause; new input cancels a pending wait. Model/thinking changes keep the wait active and
 apply to its next attempt. A branch-local `request_recovery` entry preserves
 the failed request's system/input context and diagnostic, including empty failures,
 so resume offers manual recovery without restarting timers or input hooks.

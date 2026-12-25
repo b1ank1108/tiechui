@@ -1252,6 +1252,16 @@
                 "queue_updated"
               ]
             },
+            "pause_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/QueuePauseReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "paused": {
               "type": "boolean"
             },
@@ -3255,6 +3265,13 @@
             }
           }
         }
+      ]
+    },
+    "QueuePauseReason": {
+      "type": "string",
+      "enum": [
+        "user",
+        "turn_failed"
       ]
     },
     "QueuePosition": {

@@ -1614,6 +1614,7 @@ pub(super) mod tests {
                 epoch: SessionEpoch(0),
                 event: EventKind::QueueUpdated {
                     paused: false,
+                    pause_reason: None,
                     steering: vec![QueuedInput {
                         message_id: MessageId("q-s1".into()),
                         state: tiechui_protocol::QueuedInputState::Queued,
@@ -1643,6 +1644,7 @@ pub(super) mod tests {
                 epoch: SessionEpoch(0),
                 event: EventKind::QueueUpdated {
                     paused: false,
+                    pause_reason: None,
                     steering: vec![],
                     follow_up: vec![],
                 },

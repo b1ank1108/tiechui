@@ -2448,7 +2448,7 @@ async fn send_now_matches_the_selected_codex_message_to_the_active_turn() {
     let view = current_snapshot(&mut client, thread).await;
     assert_eq!(view.runtime.as_deref(), Some("codex"));
     assert!(view.events.iter().any(|e| matches!(&e.event,
-        EventKind::QueueUpdated { follow_up, steering, paused: true }
+        EventKind::QueueUpdated { follow_up, steering, paused: true, .. }
             if follow_up == &queued && steering.is_empty())));
     let starts = turn_starts(&fixture);
     assert_eq!(starts.len(), 1);
@@ -5071,6 +5071,7 @@ async fn a_rejected_explicit_steer_does_not_auto_retry_the_batch_on_turn_end() {
                 paused: false,
                 follow_up,
                 steering,
+                ..
             } if steering.is_empty() => Some(json!(follow_up)),
             _ => None,
         })
@@ -5140,7 +5141,7 @@ async fn timed_out_batch_waits_for_the_late_steer_receipt_before_reconciling() {
     until_error(&mut client, "timed out").await;
     let pending = current_snapshot(&mut client, thread).await;
     assert!(pending.events.iter().any(|e| matches!(&e.event,
-        EventKind::QueueUpdated { steering, follow_up, paused:true }
+        EventKind::QueueUpdated { steering, follow_up, paused:true, .. }
             if follow_up.is_empty() && steering.len() == 2 && steering.iter().zip(&queued).all(|(actual, original)|
                 actual.message_id == original.message_id && actual.state == tiechui_protocol::QueuedInputState::Sending))),
         "a missing receipt cannot make a dispatched batch retryable");

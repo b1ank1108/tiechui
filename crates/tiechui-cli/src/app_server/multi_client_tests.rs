@@ -1005,6 +1005,7 @@ async fn verify_split_lag_btw_submission(live: &Arc<Live>, thread: &ThreadId, bu
         epoch: SessionEpoch(0),
         event: EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![],
         },
@@ -1999,6 +2000,7 @@ mod background_keep_alive {
                 1,
                 EventKind::QueueUpdated {
                     paused: true,
+                    pause_reason: Some(tiechui_protocol::QueuePauseReason::User),
                     steering: vec![],
                     follow_up: vec![sample_queued_input()],
                 },
@@ -2020,6 +2022,7 @@ mod background_keep_alive {
                 1,
                 EventKind::QueueUpdated {
                     paused: false,
+                    pause_reason: None,
                     steering: vec![],
                     follow_up: vec![],
                 },

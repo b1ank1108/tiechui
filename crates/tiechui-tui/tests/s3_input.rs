@@ -345,6 +345,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![queued(&steer_id, "redirect")],
             follow_up: vec![queued("f1", "later")],
         }),
@@ -353,6 +354,7 @@ fn steer_confirmation_swallows_one_interrupt_then_second_interrupts_normally() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![queued("f1", "later")],
         }),
@@ -571,6 +573,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![queued("s1", "steer")],
             follow_up: vec![],
         }),
@@ -579,6 +582,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![],
         }),
@@ -596,6 +600,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     app2.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![queued("s2", "steer")],
             follow_up: vec![],
         }),
@@ -607,6 +612,7 @@ fn steer_interrupt_guard_expires_and_does_not_arm_after_retract() {
     app2.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![],
         }),
@@ -630,6 +636,7 @@ fn demoted_steer_does_not_arm_interrupt_guard() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![queued(&steer_id, "demoted steer")],
             follow_up: vec![],
         }),
@@ -638,6 +645,7 @@ fn demoted_steer_does_not_arm_interrupt_guard() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![queued(&steer_id, "demoted steer")],
         }),
@@ -669,6 +677,7 @@ fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![queued(&steer_id, "early receipt")],
             follow_up: vec![],
         }),
@@ -694,6 +703,7 @@ fn early_user_message_receipt_before_queue_clear_still_arms_steer_guard() {
     app.event_at(
         event(EventKind::QueueUpdated {
             paused: false,
+            pause_reason: None,
             steering: vec![],
             follow_up: vec![],
         }),

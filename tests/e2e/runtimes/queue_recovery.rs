@@ -77,6 +77,7 @@ fn queue(view: &Snapshot) -> (&[QueuedInput], &[QueuedInput], bool) {
                 steering,
                 follow_up,
                 paused,
+                ..
             } => Some((steering.as_slice(), follow_up.as_slice(), *paused)),
             _ => None,
         })

@@ -220,6 +220,7 @@ pub struct SessionActor {
     /// Runtime extension asked first for idle work, so one cannot starve the others.
     next_extension: usize,
     settled: Option<TurnStatus>,
+    turn_is_retry: bool,
     retry_available: bool,
     retry_wake: Option<CancellationToken>,
     compacting: bool,
@@ -355,6 +356,7 @@ impl SessionActor {
             automatic_input: None,
             next_extension: 0,
             settled: None,
+            turn_is_retry: false,
             retry_available: false,
             retry_wake: None,
             compacting: false,
@@ -1074,6 +1076,7 @@ impl SessionActor {
 
     async fn startup_session(&mut self) -> Result<bool, String> {
         self.restore()?;
+        self.clear_empty_failure_pause().await?;
         self.ensure_settings().await?;
         self.publish_thread(false);
         self.runtime(tiechui_module_api::RuntimeEvent::Restore { navigation: false })
@@ -1283,6 +1286,7 @@ impl SessionActor {
         if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
             self.append(entry).await?;
         }
+        self.clear_empty_failure_pause().await?;
         let previous = self.submission.replace(submission.id.clone());
         let result = change.and_then(|change| self.apply_queue_change(change));
         self.submission = previous;
@@ -1504,6 +1508,14 @@ impl SessionActor {
         }
     }
 
+    async fn clear_empty_failure_pause(&mut self) -> Result<bool, String> {
+        let Some(entry) = self.queue.clear_failure_pause_if_empty() else {
+            return Ok(false);
+        };
+        self.append(entry).await?;
+        Ok(true)
+    }
+
     fn publish_queue(&self) {
         self.emit(self.queue.snapshot());
     }
@@ -1561,6 +1573,7 @@ impl SessionActor {
             .ok_or("session epoch exhausted")?;
         self.pending_shell = None;
         self.restore()?;
+        self.clear_empty_failure_pause().await?;
         self.ensure_settings().await?;
         self.publish_thread(replay);
         self.runtime(tiechui_module_api::RuntimeEvent::Restore { navigation: replay })
@@ -1895,7 +1908,8 @@ impl SessionActor {
         for item in input.items(queue::UserItemIds::Entry(&id)) {
             self.item(item);
         }
-        if self.queue.accept(&input) {
+        let accepted = self.queue.accept(&input);
+        if self.clear_empty_failure_pause().await? || accepted {
             self.publish_queue();
         }
         Ok(())
@@ -1998,7 +2012,9 @@ impl SessionActor {
     fn retry_blocked(&self) -> Option<&'static str> {
         if self.prompts.head().is_some() {
             Some("Finish the current interaction before retrying.")
-        } else if !self.queue.is_empty() {
+        } else if !self.queue.is_empty()
+            && self.queue.pause_reason() != Some(QueuePauseReason::TurnFailed)
+        {
             Some("Finish queued messages before retrying.")
         } else {
             None
@@ -3690,6 +3706,7 @@ impl SessionActor {
     fn open_turn(&mut self, submission: &SubmissionId, model: Option<String>) {
         self.sequence += 1;
         self.submission = Some(submission.clone());
+        self.turn_is_retry = false;
         self.cancel = CancellationToken::new();
         self.turn_deadline = None;
         self.turn_context.clear();
@@ -3954,11 +3971,27 @@ impl SessionActor {
         }
     }
 
-    async fn complete(&mut self, status: TurnStatus) {
-        if let Some(mut turn) = self.turn.take() {
-            if turn.model.is_some() && self.queue.release_reservations_except(None) {
-                self.publish_queue();
+    async fn settle_turn_queue(&mut self, status: TurnStatus, retry: bool, mut changed: bool) {
+        let entry = match status {
+            TurnStatus::Failed => self.queue.pause_after_turn_failed(),
+            TurnStatus::Completed if retry => self.queue.clear_failure_pause(),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            if let Err(message) = self.append(entry).await {
+                self.emit(EventKind::Error { message });
             }
+            changed = true;
+        }
+        if changed {
+            self.publish_queue();
+        }
+    }
+
+    async fn complete(&mut self, status: TurnStatus) {
+        let retry = std::mem::take(&mut self.turn_is_retry);
+        if let Some(mut turn) = self.turn.take() {
+            let released = turn.model.is_some() && self.queue.release_reservations_except(None);
             self.settled = Some(status);
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
@@ -3968,6 +4001,7 @@ impl SessionActor {
             if let Some(anchor) = self.turn_anchor.take() {
                 self.record_turn_end_entry(anchor, &turn).await;
             }
+            self.settle_turn_queue(status, retry, released).await;
             self.emit(EventKind::TurnCompleted { turn });
         }
         self.turn_total = Usage::default();

@@ -13,6 +13,8 @@ enum Update<'a> {
     },
     Operation {
         op: Cow<'a, Op>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_reason: Option<QueuePauseReason>,
     },
     Remove {
         message_ids: Vec<MessageId>,
@@ -82,13 +84,27 @@ impl InputQueue {
         Ok(())
     }
 
+    fn apply_stored_op(
+        &mut self,
+        op: &Op,
+        pause_reason: Option<QueuePauseReason>,
+    ) -> Result<(), String> {
+        if !matches!(self.apply(op, None), Some(Ok(QueueChange::Updated))) {
+            return Err("invalid stored queue operation".into());
+        }
+        if matches!(op, Op::SetQueuePaused { paused: true })
+            && let Some(reason) = pause_reason
+        {
+            self.pause = Some(reason);
+        }
+        Ok(())
+    }
+
     fn apply_update(&mut self, update: Update<'_>) -> Result<(), String> {
         match update {
             Update::Enqueue { input, delivery } => self.insert(input.into_owned(), delivery),
-            Update::Operation { op } => {
-                if !matches!(self.apply(&op, None), Some(Ok(QueueChange::Updated))) {
-                    return Err("invalid stored queue operation".into());
-                }
+            Update::Operation { op, pause_reason } => {
+                return self.apply_stored_op(&op, pause_reason);
             }
             Update::Remove { message_ids } => {
                 self.entries
@@ -142,6 +158,7 @@ impl InputQueue {
         let update = match change.as_ref().ok()? {
             QueueChange::Updated => Update::Operation {
                 op: Cow::Borrowed(op),
+                pause_reason: None,
             },
             QueueChange::Retracted(inputs) if !inputs.is_empty() => Update::Remove {
                 message_ids: message_ids(inputs),
@@ -149,6 +166,36 @@ impl InputQueue {
             _ => return None,
         };
         Some(self.entry(update))
+    }
+
+    fn pause_entry(&self, paused: bool, pause_reason: Option<QueuePauseReason>) -> EntryKind {
+        self.entry(Update::Operation {
+            op: Cow::Owned(Op::SetQueuePaused { paused }),
+            pause_reason,
+        })
+    }
+
+    pub fn pause_after_turn_failed(&mut self) -> Option<EntryKind> {
+        if self.entries.is_empty() || self.pause.is_some() {
+            return None;
+        }
+        self.pause = Some(QueuePauseReason::TurnFailed);
+        Some(self.pause_entry(true, Some(QueuePauseReason::TurnFailed)))
+    }
+
+    pub fn clear_failure_pause(&mut self) -> Option<EntryKind> {
+        if self.pause != Some(QueuePauseReason::TurnFailed) {
+            return None;
+        }
+        self.pause = None;
+        Some(self.pause_entry(false, None))
+    }
+
+    pub fn clear_failure_pause_if_empty(&mut self) -> Option<EntryKind> {
+        self.entries
+            .is_empty()
+            .then(|| self.clear_failure_pause())
+            .flatten()
     }
 
     pub fn dispatch_entry(&self, batch: &InputBatch, delivery: InputDelivery) -> EntryKind {

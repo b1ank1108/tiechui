@@ -9,7 +9,8 @@ use serde_json::Value;
 use tiechui_model::{Content, Message, Role};
 use tiechui_protocol::{
     EventKind, InputContent, InputDelivery, Item, ItemId, KnownItem, MessageId, Op, QueueError,
-    QueuePosition, QueueTarget, QueuedInput, QueuedInputState, SubmissionId, Turn, TurnId,
+    QueuePauseReason, QueuePosition, QueueTarget, QueuedInput, QueuedInputState, SubmissionId,
+    Turn, TurnId,
 };
 use tiechui_session::EntryKind;
 
@@ -308,7 +309,7 @@ pub struct InputQueue {
     session_id: String,
     queued_client_ids: HashSet<String>,
     entries: VecDeque<Entry>,
-    paused: bool,
+    pause: Option<QueuePauseReason>,
     moves: HashMap<String, (MessageId, MessageId, QueuePosition)>,
 }
 
@@ -324,8 +325,14 @@ impl InputQueue {
         self.entries.is_empty()
     }
 
+    pub fn pause_reason(&self) -> Option<QueuePauseReason> {
+        self.pause
+    }
+
     pub fn can_start_directly(&self, delivery: InputDelivery) -> bool {
-        delivery == InputDelivery::Steer || (!self.paused && self.is_empty())
+        delivery == InputDelivery::Steer
+            || self.pause == Some(QueuePauseReason::TurnFailed)
+            || (self.pause.is_none() && self.is_empty())
     }
 
     pub fn snapshot(&self) -> EventKind {
@@ -343,7 +350,8 @@ impl InputQueue {
         EventKind::QueueUpdated {
             steering,
             follow_up,
-            paused: self.paused,
+            paused: self.pause.is_some(),
+            pause_reason: self.pause,
         }
     }
 
@@ -409,12 +417,12 @@ impl InputQueue {
                     QueueChange::Updated
                 }),
             Op::SetQueuePaused { paused } => {
-                let previous = std::mem::replace(&mut self.paused, *paused);
-                Ok(if previous == *paused {
-                    QueueChange::Unchanged
+                if self.pause.is_some() == *paused {
+                    Ok(QueueChange::Unchanged)
                 } else {
-                    QueueChange::Updated
-                })
+                    self.pause = paused.then_some(QueuePauseReason::User);
+                    Ok(QueueChange::Updated)
+                }
             }
             Op::SendQueuedNow { message_id } => Ok(QueueChange::SendNow {
                 message_id: message_id.clone(),
@@ -604,7 +612,7 @@ impl InputQueue {
         let (index, first) = self.entries.iter().enumerate().find(|(_, entry)| {
             entry.dispatch == Dispatch::Waiting && entry.input.failure.is_none()
         })?;
-        (!self.paused
+        (self.pause.is_none()
             && (!steering_only || first.delivery == InputDelivery::Steer)
             && first.input.target == *target)
             .then_some(index)
