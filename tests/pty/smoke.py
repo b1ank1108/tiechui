@@ -839,6 +839,35 @@ def queue(f):
     s.exit()
 
 
+def queue_hold(f):
+    (f.cwd / "note.txt").write_text("hello\n", encoding="utf-8")
+    with f.config.open("a") as config:
+        config.write("\n[retry]\nenabled=false\n")
+    s = f.start()
+    s.draft("/queue")
+    s.wait("No matching commands")
+    s.check("/queue " not in s.screen.text() and "Resume the paused input queue" not in s.screen.text(),
+            "Unpaused queue listed /queue in / menu")
+    s.send("\x03")
+    s.wait("alpha", absent="No matching commands")
+    s.command("start task", "HOLD_BEFORE_FAIL")
+    s.draft("queued next")
+    s.send("\t")
+    s.wait("Queued follow-up inputs")
+    s.wait("queued next")
+    s.check(len(f.mock.requests) == 1, "Queued message sent before active turn finished")
+    f.mock.replies[0].release.set()
+    s.wait("queue paused after a failed turn")
+    s.wait("/queue resume")
+    s.pump(0.2)
+    s.check(len(f.mock.requests) == 2, "Failed turn dequeued the held message")
+    s.command("/queue resume", "RESUMED_NEXT")
+    s.wait("RESUMED_NEXT", absent="queue paused after a failed turn")
+    users = [[message_text(m) for m in r["messages"] if m["role"] == "user"] for r in f.mock.requests]
+    s.check(len(users) == 3 and users[2][-1] == "queued next", "Wrong resumed queue requests: " + repr(users))
+    s.exit()
+
+
 def paste(f):
     s = f.start()
     payload = "paste first\nsecond line\nthird line\n" + "long text " * 100
@@ -2661,6 +2690,11 @@ CASES = {
     "interrupt": (interrupt, lambda: [Reply("INTERRUPT_PART\n", hold=True)]),
     "retry-interrupt": (retry_interrupt, lambda: [Reply(status=503), Reply("RETRY_RESUMED")]),
     "queue": (queue, lambda: [Reply("QUEUE_HOLD\n", hold=True), Reply("STEER_DONE"), Reply("FOLLOW_ONE"), Reply("QUEUE_LAST")]),
+    "queue_hold": (queue_hold, lambda: [
+        Reply("HOLD_BEFORE_FAIL\n", tools=[("read", {"path": "note.txt"})], hold=True),
+        Reply(status=500),
+        Reply("RESUMED_NEXT"),
+    ]),
     "paste": (paste, lambda: [Reply("PASTE_DONE")]),
     "cjk": (cjk, lambda: [Reply("中文回答完成")]),
     "resize": (resize, lambda: []),

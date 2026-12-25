@@ -15,8 +15,8 @@ use ratatui_core::style::{Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use tiechui_protocol::{
     ApprovalId, Event, EventKind, InputContent, InputDelivery, Item, KnownItem, MessageId,
-    ModelInfo, Op, QueuedInput, SessionEpoch, Submission, SubmissionId, ThinkingLevel, ThreadId,
-    TokenUsage, TurnId, TurnStatus,
+    ModelInfo, Op, QueuePauseReason, QueuedInput, SessionEpoch, Submission, SubmissionId,
+    ThinkingLevel, ThreadId, TokenUsage, TurnId, TurnStatus,
 };
 
 use crate::activity::{self, elapsed};
@@ -170,6 +170,7 @@ pub struct App {
     saved_refill: bool,
     steering: Vec<QueuedInput>,
     follow_up: Vec<QueuedInput>,
+    queue_pause: Option<QueuePauseReason>,
     /// Drafts of inputs sent while a turn runs, restored exactly on retraction. The flag
     /// records whether the input has been seen in a queue, so consumed ones can be dropped.
     drafts: HashMap<SubmissionId, (Draft, bool)>,
@@ -412,6 +413,7 @@ impl App {
             saved_refill: false,
             steering: Vec::new(),
             follow_up: Vec::new(),
+            queue_pause: None,
             drafts: HashMap::new(),
             backfills: VecDeque::new(),
             interrupting: false,
@@ -675,6 +677,7 @@ impl App {
         self.outbox.clear();
         self.steering.clear();
         self.follow_up.clear();
+        self.queue_pause = None;
         self.drafts.clear();
         self.backfills.clear();
         self.interrupting = false;
@@ -1168,8 +1171,14 @@ impl App {
             EventKind::QueueUpdated {
                 steering,
                 follow_up,
-                ..
-            } => self.on_queue_updated(steering, follow_up, now),
+                paused,
+                pause_reason,
+            } => self.on_queue_updated(
+                steering,
+                follow_up,
+                paused.then(|| pause_reason.unwrap_or(QueuePauseReason::User)),
+                now,
+            ),
             EventKind::InputRetracted { inputs } => self.backfill(&inputs),
             _ => {}
         }
@@ -1395,6 +1404,7 @@ impl App {
         &mut self,
         steering: Vec<QueuedInput>,
         follow_up: Vec<QueuedInput>,
+        pause: Option<QueuePauseReason>,
         now: Instant,
     ) {
         let live: HashSet<&SubmissionId> = steering
@@ -1411,6 +1421,10 @@ impl App {
         self.track_steer_queue_transition(&steering, &follow_up, now);
         self.steering = steering;
         self.follow_up = follow_up;
+        if self.queue_pause != pause {
+            self.queue_pause = pause;
+            self.refresh_menu();
+        }
     }
 
     fn track_steer_queue_transition(
@@ -1807,6 +1821,7 @@ impl App {
                     now_ms(),
                 ));
             }
+            Builtin::Queue => self.run_queue_command(&arguments),
             Builtin::New
             | Builtin::Reload
             | Builtin::Help
@@ -1843,6 +1858,14 @@ impl App {
             self.notice = Some("Finish the current interaction before retrying.".into());
         } else {
             self.send(Op::Retry);
+        }
+    }
+
+    fn run_queue_command(&mut self, arguments: &str) {
+        if arguments.trim() == "resume" {
+            self.send(Op::SetQueuePaused { paused: false });
+        } else {
+            self.notice = Some("Usage: /queue resume".into());
         }
     }
 
@@ -1889,7 +1912,8 @@ impl App {
             | Builtin::Thinking
             | Builtin::Statusline
             | Builtin::Theme
-            | Builtin::Resume => {}
+            | Builtin::Resume
+            | Builtin::Queue => {}
         }
     }
 
@@ -2005,6 +2029,7 @@ impl App {
         commands::Availability {
             thinking: self.thinking_supported(),
             retry: self.retry_available || self.retry_countdown.is_some(),
+            queue_paused: self.queue_pause.is_some(),
         }
     }
 
@@ -4014,7 +4039,38 @@ impl App {
                 &indent,
             ));
         }
+        self.push_queue_pause(lines);
         lines.push(Line::default());
+    }
+
+    fn push_queue_pause(&self, lines: &mut Vec<Line<'static>>) {
+        let Some(reason) = self.queue_pause else {
+            return;
+        };
+        let (label, style) = match reason {
+            QueuePauseReason::TurnFailed => {
+                ("queue paused after a failed turn", self.theme.warning)
+            }
+            QueuePauseReason::User => ("queue paused", self.theme.dim),
+        };
+        let has_preview = !self.steering.is_empty() || !self.follow_up.is_empty();
+        if !has_preview {
+            lines.push(Line::default());
+        }
+        let indent = if has_preview {
+            [Span::raw("      ")]
+        } else {
+            [Span::raw("  ")]
+        };
+        lines.extend(wrap::wrap(
+            &[
+                Span::styled(label, style),
+                Span::styled(" · /queue resume", self.theme.dim),
+            ],
+            self.width,
+            &indent,
+            &indent,
+        ));
     }
 
     fn render_bottom_modal(

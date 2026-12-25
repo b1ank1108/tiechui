@@ -338,6 +338,7 @@ fn queued(id: &str, text: &str) -> QueuedInput {
 fn queue(steering: &[(&str, &str)], follow_up: &[(&str, &str)]) -> Event {
     event(EventKind::QueueUpdated {
         paused: false,
+        pause_reason: None,
         steering: steering.iter().map(|(id, t)| queued(id, t)).collect(),
         follow_up: follow_up.iter().map(|(id, t)| queued(id, t)).collect(),
     })

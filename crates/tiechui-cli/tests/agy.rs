@@ -130,7 +130,7 @@ async fn send_now_requires_explicit_interrupt_when_agy_does_not_declare_concurre
             .await,
     );
     assert!(view.events.iter().any(|e| matches!(&e.event,
-        EventKind::QueueUpdated { follow_up, steering, paused:true }
+        EventKind::QueueUpdated { follow_up, steering, paused:true, .. }
         if follow_up == &queued && steering.is_empty())));
     assert!(view.events.iter().any(|e| matches!(&e.event,
         EventKind::TurnStarted { turn: current }
@@ -175,7 +175,7 @@ async fn send_now_uses_a_concurrent_agy_prompt_without_settling_the_root_or_appr
         .await;
     let sent = client
         .until(|e| {
-            matches!(e, EventKind::QueueUpdated { follow_up, steering, paused:true }
+            matches!(e, EventKind::QueueUpdated { follow_up, steering, paused:true, .. }
                 if follow_up == &queued[..1] && steering.is_empty())
         })
         .await;

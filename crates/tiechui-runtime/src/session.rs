@@ -1425,6 +1425,15 @@ impl Session {
         self.is_turn_idle(self.awaiting_steers()) && self.queue.ready(&self.queue_target())
     }
 
+    fn can_start_direct_turn(&self, delivery: InputDelivery) -> bool {
+        let blocked_by_snapshot =
+            self.end_snapshots.is_busy() && self.queue.pause_reason().is_none();
+        !blocked_by_snapshot
+            && self.starting_turn.is_none()
+            && !self.awaiting_steers()
+            && self.queue.can_start_directly(delivery)
+    }
+
     async fn apply_step(&mut self, step: DriveStep) -> Result<(), String> {
         match step {
             DriveStep::Op(submission) => self.handle_op(submission).await,
@@ -1541,6 +1550,7 @@ impl Session {
     }
 
     async fn persist_initial_entries(&mut self) -> Result<(), String> {
+        self.clear_empty_failure_pause().await?;
         self.persist_initial_switch().await?;
         if self.persist_thread {
             let kind = history::thread_entry(&self.runtime, &self.started.external_id);
@@ -1601,6 +1611,23 @@ impl Session {
             runtime_options: self.started.runtime_options.clone(),
             thinking: None,
         }
+    }
+
+    async fn clear_empty_failure_pause(&mut self) -> Result<(), String> {
+        if let Some(entry) = self.queue.clear_failure_pause_if_empty() {
+            self.append(entry).await?;
+        }
+        Ok(())
+    }
+
+    async fn pause_queue_on_failure(&mut self) {
+        let Some(entry) = self.queue.pause_after_turn_failed() else {
+            return;
+        };
+        if let Err(message) = self.append(entry).await {
+            self.turns.emit_error(message);
+        }
+        self.publish_queue();
     }
 
     fn publish_queue(&self) {
@@ -1704,6 +1731,7 @@ impl Session {
         )
         .await?;
         self.queue.accept(&batch);
+        self.clear_empty_failure_pause().await?;
         for item in batch.items(UserItemIds::Indexed(&turn_id.0)) {
             self.turns.show_item(Item::Known(item));
         }
@@ -1825,10 +1853,15 @@ impl Session {
         if self.is_subagent {
             return tokio::spawn(async {});
         }
+        let end_snapshots = self.end_snapshots.clone();
         let (home, cwd, anchor) = (self.home.clone(), self.cwd.clone(), anchor.to_owned());
         let (session, cancel) = (self.turns.thread().0.clone(), self.cancel.clone());
-        tokio::task::spawn_blocking(move || {
-            record_external_snapshot(&home, &cwd, &session, &anchor, &cancel);
+        tokio::spawn(async move {
+            end_snapshots.wait().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                record_external_snapshot(&home, &cwd, &session, &anchor, &cancel);
+            })
+            .await;
         })
     }
 
@@ -1897,6 +1930,9 @@ impl Session {
                 self.tracks_turn_end = true;
             }
             if !closing.is_derived() {
+                if status == TurnStatus::Failed {
+                    self.pause_queue_on_failure().await;
+                }
                 self.schedule_compaction(status);
                 self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
@@ -1939,6 +1975,7 @@ impl Session {
         if let Some(entry) = self.queue.change_entry(&submission.op, &change) {
             self.append(entry).await?;
         }
+        self.clear_empty_failure_pause().await?;
         let previous = self.turns.set_submission(Some(submission.id.clone()));
         let receipt = self.apply_queue_change(change).await?;
         self.turns.set_submission(previous);
@@ -2271,6 +2308,7 @@ impl Session {
             .append(user_entry(&input, InputDelivery::Steer, anchor))
             .await?;
         self.queue.accept(&input);
+        self.clear_empty_failure_pause().await?;
         for item in input.items(UserItemIds::Indexed(&entry)) {
             self.turns
                 .show_steer(closed_turn.clone(), Item::Known(item));
@@ -2381,11 +2419,7 @@ impl Session {
             return Ok(Some(input));
         }
         self.flush_and_close_derived().await?;
-        if !self.end_snapshots.is_busy()
-            && self.starting_turn.is_none()
-            && !self.awaiting_steers()
-            && self.queue.can_start_directly(delivery)
-        {
+        if self.can_start_direct_turn(delivery) {
             self.begin_root_turn(input.into(), TurnSource::Direct)
                 .await?;
             return Ok(None);
@@ -4447,6 +4481,16 @@ mod tests {
         };
         assert_eq!(turn.status, TurnStatus::Failed);
         assert_eq!(turn.error.as_deref(), Some("start failed"));
+        assert!(failed.iter().any(|kind| matches!(
+            kind,
+            EventKind::QueueUpdated {
+                paused: true,
+                pause_reason: Some(tiechui_protocol::QueuePauseReason::TurnFailed),
+                follow_up,
+                ..
+            } if follow_up.len() == 1
+        )));
+        h.submit(Op::SetQueuePaused { paused: false }).await;
         h.until(started).await;
         h.backend.send(completed()).await.unwrap();
         h.until(is_turn_completed).await;
@@ -5291,5 +5335,389 @@ mod tests {
                 (crate::backend::TASK_CHUI_ENV.into(), "/usr/bin/chui".into()),
             ]
         );
+    }
+
+    mod queue_hold_tests {
+        use super::*;
+        use tiechui_protocol::QueuePauseReason;
+
+        fn latest_queue(
+            state: &tiechui_core::SessionState,
+        ) -> (
+            Vec<QueuedInput>,
+            Vec<QueuedInput>,
+            bool,
+            Option<QueuePauseReason>,
+        ) {
+            let (view, _) = state.resync();
+            view.snapshot()
+                .into_iter()
+                .find_map(|event| match event.event {
+                    EventKind::QueueUpdated {
+                        steering,
+                        follow_up,
+                        paused,
+                        pause_reason,
+                    } => Some((steering, follow_up, paused, pause_reason)),
+                    _ => None,
+                })
+                .expect("snapshot must contain queue_updated")
+        }
+
+        fn failed(error: &str) -> BackendEvent {
+            BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some(error.into()),
+            }
+        }
+
+        async fn fail_root_with_queued(queued: &[&str]) -> (Harness, Vec<QueuedInput>) {
+            let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+            h.input("start", InputDelivery::FollowUp).await;
+            h.until(started).await;
+            for body in queued {
+                h.input(body, InputDelivery::FollowUp).await;
+            }
+            let expected = queued.len();
+            let events = h
+                .until(|k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == expected))
+                .await;
+            let EventKind::QueueUpdated { follow_up, .. } = events.last().unwrap() else {
+                unreachable!()
+            };
+            let follow_up = follow_up.clone();
+            h.backend.send(failed("backend 500")).await.unwrap();
+            let done = h.until(is_turn_completed).await;
+            assert!(matches!(
+                done.last().unwrap(),
+                EventKind::TurnCompleted {
+                    turn: Turn {
+                        status: TurnStatus::Failed,
+                        ..
+                    }
+                }
+            ));
+            (h, follow_up)
+        }
+
+        fn texts(inputs: &[QueuedInput]) -> Vec<String> {
+            inputs.iter().map(|input| text(&input.content)).collect()
+        }
+
+        fn stored_pause_updates(path: &std::path::Path) -> Vec<serde_json::Value> {
+            let store = SessionStore::open(path, &CancellationToken::new()).unwrap();
+            store
+                .entries()
+                .iter()
+                .filter_map(|entry| match &entry.kind {
+                    EntryKind::Custom { kind, data }
+                        if kind == "queue.update"
+                            && data["update"]["kind"] == "operation"
+                            && data["update"]["op"]["kind"] == "set_queue_paused" =>
+                    {
+                        Some(data["update"].clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn failed_turn_pauses_nonempty_queue_with_turn_failed_without_dequeuing() {
+            let (h, queued) = fail_root_with_queued(&["A", "B"]).await;
+            let (steering, follow_up, paused, reason) = latest_queue(&h.state);
+            assert!(steering.is_empty());
+            assert_eq!(follow_up, queued);
+            assert!(paused);
+            assert_eq!(reason, Some(QueuePauseReason::TurnFailed));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(h.calls(), ["turn start"]);
+            h.shutdown.cancel();
+            let _ = h.task.await;
+
+            let mut empty =
+                harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+            empty.input("start", InputDelivery::FollowUp).await;
+            empty.until(started).await;
+            empty.backend.send(failed("backend 500")).await.unwrap();
+            empty.until(is_turn_completed).await;
+            let (_, follow_up, paused, reason) = latest_queue(&empty.state);
+            assert!(follow_up.is_empty());
+            assert!(!paused);
+            assert_eq!(reason, None);
+            empty.shutdown.cancel();
+            let _ = empty.task.await;
+        }
+
+        fn is_unpaused_empty(kind: &EventKind) -> bool {
+            matches!(
+                kind,
+                EventKind::QueueUpdated {
+                    steering,
+                    follow_up,
+                    paused: false,
+                    pause_reason: None,
+                } if steering.is_empty() && follow_up.is_empty()
+            )
+        }
+
+        #[tokio::test]
+        async fn interrupted_turn_does_not_pause_queue_and_dequeues_next() {
+            let mut h = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+            h.input("start", InputDelivery::FollowUp).await;
+            let started_events = h.until(started).await;
+            let EventKind::TurnStarted { turn } = started_events.last().unwrap() else {
+                unreachable!()
+            };
+            let turn_id = turn.id.clone();
+            h.input("next", InputDelivery::FollowUp).await;
+            h.until(
+                |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1),
+            )
+            .await;
+            h.submit(Op::Interrupt { turn_id }).await;
+            h.backend
+                .send(BackendEvent::TurnCompleted {
+                    status: TurnStatus::Interrupted,
+                    error: None,
+                })
+                .await
+                .unwrap();
+            h.until(is_turn_completed).await;
+            h.until(started).await;
+            h.backend.send(completed()).await.unwrap();
+            h.until(is_turn_completed).await;
+            assert_eq!(h.calls(), ["turn start", "interrupt", "turn next"]);
+            let (_, follow_up, paused, reason) = latest_queue(&h.state);
+            assert!(follow_up.is_empty());
+            assert!(!paused);
+            assert_eq!(reason, None);
+            h.shutdown.cancel();
+            let _ = h.task.await;
+        }
+
+        #[tokio::test]
+        async fn user_pause_is_preserved_across_failure_and_empty_queue() {
+            let mut u = harness(Steered::Accepted, RuntimeCapabilities::minimal(), WINDOW).await;
+            u.input("start", InputDelivery::FollowUp).await;
+            u.until(started).await;
+            u.submit(Op::SetQueuePaused { paused: true }).await;
+            u.input("A", InputDelivery::FollowUp).await;
+            u.until(
+                |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 1),
+            )
+            .await;
+            u.backend.send(failed("backend 500")).await.unwrap();
+            u.until(is_turn_completed).await;
+            let (_, follow_up, paused, reason) = latest_queue(&u.state);
+            assert!(paused);
+            assert_eq!(reason, Some(QueuePauseReason::User));
+            assert_eq!(texts(&follow_up), ["A"]);
+            let a_id = follow_up[0].message_id.clone();
+
+            u.input("B", InputDelivery::FollowUp).await;
+            u.until(
+                |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 2),
+            )
+            .await;
+            let (_, both, _, _) = latest_queue(&u.state);
+            assert_eq!(texts(&both), ["A", "B"]);
+            assert_eq!(u.calls(), ["turn start"]);
+
+            let b_id = both[1].message_id.clone();
+            u.submit(Op::DeleteQueued { message_id: a_id }).await;
+            u.submit(Op::DeleteQueued { message_id: b_id }).await;
+            u.until(
+                |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.is_empty()),
+            )
+            .await;
+            let (_, follow_up, paused, reason) = latest_queue(&u.state);
+            assert!(follow_up.is_empty());
+            assert!(paused);
+            assert_eq!(reason, Some(QueuePauseReason::User));
+            u.shutdown.cancel();
+            let _ = u.task.await;
+        }
+
+        #[tokio::test]
+        async fn new_input_runs_directly_during_failure_pause_even_while_end_snapshot_runs() {
+            let mut rig = open_delayed_snapshot_rig(250, false).await;
+            let id = rig.opened.id.clone();
+            send_rig_follow_up(&rig.opened.handle.submissions, &id, "s1", "start").await;
+            recv_matching(&mut rig.opened.handle.events, started).await;
+            send_rig_follow_up(&rig.opened.handle.submissions, &id, "s2", "A").await;
+            send_rig_follow_up(&rig.opened.handle.submissions, &id, "s3", "B").await;
+            let queued = recv_matching(
+                &mut rig.opened.handle.events,
+                |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 2),
+            )
+            .await;
+            let EventKind::QueueUpdated {
+                follow_up: original,
+                ..
+            } = queued
+            else {
+                unreachable!()
+            };
+            rig.backend_tx.send(failed("backend 500")).await.unwrap();
+            recv_matching(&mut rig.opened.handle.events, is_turn_completed).await;
+            assert!(
+                rig.opened.end_snapshots.is_busy(),
+                "end snapshot should still be running"
+            );
+
+            send_rig_follow_up(&rig.opened.handle.submissions, &id, "s4", "fresh").await;
+            recv_matching(&mut rig.opened.handle.events, started).await;
+            send_rig_follow_up(&rig.opened.handle.submissions, &id, "s5", "C").await;
+            recv_matching(
+                &mut rig.opened.handle.events,
+                |k| matches!(k, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 3),
+            )
+            .await;
+            rig.backend_tx.send(completed()).await.unwrap();
+            recv_matching(&mut rig.opened.handle.events, is_turn_completed).await;
+
+            let (steering, follow_up, paused, reason) = latest_queue(&rig.opened.handle.state);
+            assert!(steering.is_empty());
+            assert!(paused);
+            assert_eq!(reason, Some(QueuePauseReason::TurnFailed));
+            assert_eq!(texts(&follow_up), ["A", "B", "C"]);
+            assert_eq!(follow_up[0].message_id, original[0].message_id);
+            assert_eq!(follow_up[1].message_id, original[1].message_id);
+            assert_eq!(*rig.calls.lock().unwrap(), ["turn start", "turn fresh"]);
+
+            rig.shutdown.cancel();
+            let _ = rig.opened.handle.task.await;
+        }
+
+        #[tokio::test]
+        async fn resume_lifts_failure_pause_and_runs_queued_messages() {
+            let (mut h, _) = fail_root_with_queued(&["A", "B"]).await;
+            h.submit(Op::SetQueuePaused { paused: false }).await;
+            h.until(started).await;
+            h.backend.send(completed()).await.unwrap();
+            h.until(is_turn_completed).await;
+            h.until(started).await;
+            h.backend.send(completed()).await.unwrap();
+            h.until(is_turn_completed).await;
+            assert_eq!(h.calls(), ["turn start", "turn A", "turn B"]);
+            let (_, follow_up, paused, reason) = latest_queue(&h.state);
+            assert!(follow_up.is_empty());
+            assert!(!paused);
+            assert_eq!(reason, None);
+            h.shutdown.cancel();
+            let _ = h.task.await;
+        }
+
+        #[tokio::test]
+        async fn clearing_queue_lifts_failure_pause() {
+            let (mut del, queued) = fail_root_with_queued(&["A"]).await;
+            del.submit(Op::DeleteQueued {
+                message_id: queued[0].message_id.clone(),
+            })
+            .await;
+            del.until(is_unpaused_empty).await;
+            let del_path = del.path.clone();
+            del.shutdown.cancel();
+            let _ = del.task.await;
+            assert_eq!(
+                stored_pause_updates(&del_path),
+                [
+                    serde_json::json!({"kind": "operation", "op": {"kind": "set_queue_paused", "paused": true}, "pause_reason": "turn_failed"}),
+                    serde_json::json!({"kind": "operation", "op": {"kind": "set_queue_paused", "paused": false}}),
+                ]
+            );
+
+            let (mut ret, queued) = fail_root_with_queued(&["A"]).await;
+            ret.submit(Op::Retract {
+                message_ids: vec![queued[0].message_id.clone()],
+            })
+            .await;
+            ret.until(is_unpaused_empty).await;
+            ret.shutdown.cancel();
+            let _ = ret.task.await;
+
+            let (mut now, queued) = fail_root_with_queued(&["A"]).await;
+            now.submit(Op::SendQueuedNow {
+                message_id: queued[0].message_id.clone(),
+            })
+            .await;
+            now.until(started).await;
+            now.backend.send(completed()).await.unwrap();
+            now.until(is_turn_completed).await;
+            let (_, follow_up, paused, reason) = latest_queue(&now.state);
+            assert!(follow_up.is_empty());
+            assert!(!paused);
+            assert_eq!(reason, None);
+            now.shutdown.cancel();
+            let _ = now.task.await;
+
+            let (mut steer, queued) = fail_root_with_queued(&["A"]).await;
+            steer.input("fresh", InputDelivery::FollowUp).await;
+            steer.until(started).await;
+            steer
+                .submit(Op::SendQueuedNow {
+                    message_id: queued[0].message_id.clone(),
+                })
+                .await;
+            steer.until(is_unpaused_empty).await;
+            steer.backend.send(completed()).await.unwrap();
+            steer.until(is_turn_completed).await;
+            assert_eq!(steer.calls(), ["turn start", "turn fresh", "steer A"]);
+            steer.shutdown.cancel();
+            let _ = steer.task.await;
+        }
+
+        #[tokio::test]
+        async fn reopen_preserves_failure_pause_and_uses_legacy_set_queue_paused_records() {
+            let (h, queued) = fail_root_with_queued(&["A"]).await;
+            let path = h.path.clone();
+            let home = h._home.path().join("home");
+            h.shutdown.cancel();
+            let _ = h.task.await;
+
+            assert_eq!(
+                stored_pause_updates(&path),
+                [serde_json::json!({
+                    "kind": "operation",
+                    "op": {"kind": "set_queue_paused", "paused": true},
+                    "pause_reason": "turn_failed"
+                })]
+            );
+
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let (_tx, rx) = mpsc::channel(64);
+            let shutdown = CancellationToken::new();
+            let opened = open_session(
+                "mock",
+                RuntimeCapabilities::minimal(),
+                Box::new(Mock {
+                    calls: calls.clone(),
+                    events: Some(rx),
+                    steer: Steered::Accepted,
+                    starts: Arc::default(),
+                }),
+                SessionConfig::new(home, Open::Path(path)),
+                shutdown.clone(),
+            )
+            .await
+            .unwrap();
+            let mut events = opened.handle.events;
+            let initial =
+                recv_matching(&mut events, |k| matches!(k, EventKind::QueueUpdated { .. })).await;
+            assert_eq!(
+                initial,
+                EventKind::QueueUpdated {
+                    steering: vec![],
+                    follow_up: queued,
+                    paused: true,
+                    pause_reason: Some(QueuePauseReason::TurnFailed),
+                }
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(calls.lock().unwrap().is_empty());
+            shutdown.cancel();
+            let _ = opened.handle.task.await;
+        }
     }
 }

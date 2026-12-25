@@ -418,6 +418,14 @@ pub enum QueuePosition {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum QueuePauseReason {
+    User,
+    TurnFailed,
+}
+
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum QueuedInputState {
     Queued,
     Sending,
@@ -793,6 +801,9 @@ pub enum EventKind {
         steering: Vec<QueuedInput>,
         follow_up: Vec<QueuedInput>,
         paused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        pause_reason: Option<QueuePauseReason>,
     },
     /// Inputs actually removed by `Op::Retract`, in queue order.
     InputRetracted {

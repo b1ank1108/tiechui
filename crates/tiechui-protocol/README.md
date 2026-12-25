@@ -15,7 +15,7 @@
 `Snapshot` 的 `runtime_options` 返回完整生效值，未提供的字段表示没有已知值。
 原生 `SessionUpdated` 只返回 `thinking`。
 
-`QueueUpdated` 的 `steering`、`follow_up` 和 `paused` 组成完整的待发状态。
+`QueueUpdated` 的 `steering`、`follow_up`、`paused` 及暂停时的 `pause_reason`（`user` 或 `turn_failed`，未暂停时省略）组成完整的待发状态。
 `QueuedInput.message_id` 对应送达后的 `UserMessage.message_id`，移动和编辑
 保留原始提交 ID、客户端 ID、附件及 `target` 中的模型和选项。
 `MoveQueued` 用两个消息 ID 和 `before` 或 `after` 定位，重放时沿用同一

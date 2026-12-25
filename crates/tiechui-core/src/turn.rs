@@ -239,6 +239,7 @@ impl SessionActor {
         match submission {
             TurnRequest::Retry(id) => {
                 self.open_turn(&id, model);
+                self.turn_is_retry = true;
                 self.record_manual_retry_anchor(previous_notification)
                     .await?;
                 self.turn_context = context;

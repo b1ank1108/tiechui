@@ -97,6 +97,9 @@ is busy, concurrent sends are still refused). While a main turn is running,
 终端按 `message_id` 取回尚未消费的消息，用原始 `submission_id` 找回对应草稿。
 
 Enter steers after the next tool call and Tab or Alt+Enter queues a follow-up.
+When the queue is paused, the queued preview shows the pause reason (`queue paused after a failed turn`
+or `queue paused`) together with `/queue resume`, and `/queue` appears in the `/` menu only while paused;
+`/queue resume` submits `set_queue_paused` with `paused: false`.
 Ctrl+Enter interrupts the active turn instead. When queued messages exist, the
 draft stays in the composer, the first queued message starts the next turn, and
 any remaining steering items move to the follow-up queue. When the queue is

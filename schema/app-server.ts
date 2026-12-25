@@ -322,7 +322,7 @@ context: TokenUsage | null,
 /**
  * Cumulative usage for the thread, including inactive branches.
  */
-total: TokenUsage, } | { "kind": "queue_updated", steering: Array<QueuedInput>, follow_up: Array<QueuedInput>, paused: boolean, } | { "kind": "input_retracted", inputs: Array<QueuedInput>, } | { "kind": "models_updated", models: Array<ModelInfo>, } | { "kind": "resources_updated", resources: Array<Resource>, } | { "kind": "commands_updated", commands: Array<CommandInfo>, } | { "kind": "command_output", name: string, text: string, } | { "kind": "command_panel", name: string, panel: ContextSnapshot, view: ContextView, text: string, };
+total: TokenUsage, } | { "kind": "queue_updated", steering: Array<QueuedInput>, follow_up: Array<QueuedInput>, paused: boolean, pause_reason?: QueuePauseReason, } | { "kind": "input_retracted", inputs: Array<QueuedInput>, } | { "kind": "models_updated", models: Array<ModelInfo>, } | { "kind": "resources_updated", resources: Array<Resource>, } | { "kind": "commands_updated", commands: Array<CommandInfo>, } | { "kind": "command_output", name: string, text: string, } | { "kind": "command_panel", name: string, panel: ContextSnapshot, view: ContextView, text: string, };
 
 export type Failure = { jsonrpc: Version, id: Id, error: Error, };
 
@@ -826,6 +826,8 @@ fixed_options?: boolean, };
 export type QuestionOption = { label: string, description: string, };
 
 export type QueueError = { "kind": "message_not_found" } | { "kind": "not_queue_head" } | { "kind": "anchor_not_found" } | { "kind": "same_message" } | { "kind": "different_queue" } | { "kind": "in_flight" } | { "kind": "invalid_operation_id" } | { "kind": "operation_conflict" } | { "kind": "empty_message" } | { "kind": "target_mismatch" } | { "kind": "cannot_steer" } | { "kind": "interrupt_required" };
+
+export type QueuePauseReason = "user" | "turn_failed";
 
 export type QueuePosition = "before" | "after";
 
