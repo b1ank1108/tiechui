@@ -38,11 +38,14 @@ pub struct Incoming {
     pub is_replay: bool,
     /// `assistant` and `user`.
     pub message: Option<Message>,
+    pub error: Value,
     /// `result`.
     pub is_error: bool,
     pub result: Option<String>,
     pub errors: Vec<String>,
     pub terminal_reason: Option<String>,
+    pub stop_reason: Option<String>,
+    pub api_error_status: Value,
     #[serde(rename = "modelUsage")]
     pub model_usage: std::collections::BTreeMap<String, ModelUsage>,
     /// `system` `commands_changed`: the whole new list.
@@ -202,6 +205,7 @@ pub struct Delta {
 #[serde(default)]
 pub struct Message {
     pub id: Option<String>,
+    pub model: Option<String>,
     /// A string for plain user text, a list of blocks otherwise.
     pub content: Value,
 }

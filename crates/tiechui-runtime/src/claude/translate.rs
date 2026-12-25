@@ -17,8 +17,8 @@ use super::items;
 use super::items::Pending;
 use super::run::{ActiveTurn, Handshake, Shared, SupervisorCommand, Writer};
 use super::wire::{
-    Block, ControlResponse, Incoming, Initialized, Request, RequestIdOnly, StreamEvent, Usage,
-    control_error,
+    Block, ControlResponse, Incoming, Initialized, Message, Request, RequestIdOnly, StreamEvent,
+    Usage, control_error,
 };
 use crate::agents::{self as runtime_agents, ScopedItemId};
 use crate::backend::{BackendEvent, BackendItem};
@@ -49,6 +49,48 @@ struct UnresolvedCall {
     input: Value,
 }
 
+struct LastReply {
+    message_id: String,
+    text_blocks: Vec<String>,
+    has_tool_use: bool,
+}
+
+impl LastReply {
+    fn record(current: &mut Option<Self>, message_id: &str, blocks: &[Block]) {
+        let text_blocks = blocks
+            .iter()
+            .filter(|block| block.kind == "text" && !block.text.is_empty())
+            .map(|block| block.text.clone());
+        let has_tool_use = blocks
+            .iter()
+            .any(|block| matches!(block.kind.as_str(), "tool_use" | "mcp_tool_use"));
+        if let Some(reply) = current.as_mut()
+            && !message_id.is_empty()
+            && reply.message_id == message_id
+        {
+            reply.text_blocks.extend(text_blocks);
+            reply.has_tool_use |= has_tool_use;
+            return;
+        }
+        *current = Some(Self {
+            message_id: message_id.to_owned(),
+            text_blocks: text_blocks.collect(),
+            has_tool_use,
+        });
+    }
+
+    fn matches(&self, result: &str) -> bool {
+        let target = result.trim();
+        if target.is_empty() || self.text_blocks.is_empty() {
+            return false;
+        }
+        self.text_blocks
+            .last()
+            .is_some_and(|last| last.trim() == target)
+            || self.text_blocks.concat().trim() == target
+    }
+}
+
 pub struct Translator {
     shared: Arc<Shared>,
     writer: Writer,
@@ -68,6 +110,7 @@ pub struct Translator {
     child_calls: HashMap<String, ChildCall>,
     next_child_block_index: HashMap<ScopedItemId, u32>,
     outside_turn_output_seen: bool,
+    last_reply: Option<LastReply>,
 }
 
 impl Translator {
@@ -99,6 +142,7 @@ impl Translator {
             child_calls: HashMap::new(),
             next_child_block_index: HashMap::new(),
             outside_turn_output_seen: false,
+            last_reply: None,
         }
     }
 
@@ -644,9 +688,15 @@ impl Translator {
 
     /// The `assistant` frame carries a tool call's complete input; its stream deltas do not.
     async fn assistant(&mut self, incoming: Incoming) -> bool {
-        let Some(message) = incoming.message else {
+        let blocks = incoming
+            .message
+            .as_ref()
+            .map(Message::blocks)
+            .unwrap_or_default();
+        self.record_reply(&incoming, &blocks);
+        if incoming.message.is_none() {
             return true;
-        };
+        }
         if !incoming.is_replay
             && !self
                 .out
@@ -655,7 +705,7 @@ impl Translator {
         {
             return false;
         }
-        for block in message.blocks() {
+        for block in blocks {
             if block.kind == "tool_use"
                 && !self
                     .announce_once(&block.id, &block.name, &block.input)
@@ -665,6 +715,25 @@ impl Translator {
             }
         }
         true
+    }
+
+    fn record_reply(&mut self, incoming: &Incoming, blocks: &[Block]) {
+        if incoming.is_replay {
+            return;
+        }
+        if has_error(&incoming.error) {
+            self.last_reply = None;
+            return;
+        }
+        let Some(message) = incoming.message.as_ref() else {
+            return;
+        };
+        if message.model.as_deref() == Some("<synthetic>") {
+            self.last_reply = None;
+            return;
+        }
+        let id = message.id.as_deref().unwrap_or_default();
+        LastReply::record(&mut self.last_reply, id, blocks);
     }
 
     async fn announce_once(&mut self, id: &str, tool: &str, input: &Value) -> bool {
@@ -692,8 +761,13 @@ impl Translator {
             return true;
         };
         for block in message.blocks() {
-            if block.kind == "tool_result" && !self.tool_result(&block).await {
-                return false;
+            if block.kind == "tool_result" {
+                if !incoming.is_replay {
+                    self.last_reply = None;
+                }
+                if !self.tool_result(&block).await {
+                    return false;
+                }
             }
         }
         true
@@ -794,7 +868,8 @@ impl Translator {
     }
 
     async fn result(&mut self, incoming: Incoming) -> bool {
-        let (failed, message) = outcome(&incoming);
+        let last_reply = self.last_reply.take();
+        let (failed, message) = outcome(&incoming, last_reply.as_ref());
         if failed
             && self
                 .shared
@@ -947,9 +1022,56 @@ fn result_item(call: String, output: Value, is_error: bool) -> KnownItem {
     }
 }
 
-fn outcome(incoming: &Incoming) -> (bool, String) {
+fn has_error(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(_) => true,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+fn has_api_error_status(value: &Value) -> bool {
+    match value {
+        Value::Number(code) => code.as_f64().is_some_and(|status| status >= 400.0),
+        Value::String(text) => !text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn result_fields_completed(incoming: &Incoming) -> bool {
+    incoming.subtype.as_deref() == Some("success")
+        && incoming.errors.iter().all(|error| error.trim().is_empty())
+        && !has_api_error_status(&incoming.api_error_status)
+        && matches!(
+            incoming.terminal_reason.as_deref(),
+            None | Some("completed")
+        )
+        && matches!(
+            incoming.stop_reason.as_deref(),
+            None | Some("end_turn" | "stop_sequence")
+        )
+}
+
+fn is_false_error(incoming: &Incoming, last_reply: Option<&LastReply>) -> bool {
+    let Some(reply) = last_reply else {
+        return false;
+    };
+    incoming.is_error
+        && !reply.has_tool_use
+        && result_fields_completed(incoming)
+        && incoming
+            .result
+            .as_deref()
+            .is_some_and(|text| reply.matches(text))
+}
+
+fn outcome(incoming: &Incoming, last_reply: Option<&LastReply>) -> (bool, String) {
     let subtype = incoming.subtype.as_deref().unwrap_or_default();
-    let failed = incoming.is_error || !matches!(subtype, "" | "success");
+    let failed = (incoming.is_error && !is_false_error(incoming, last_reply))
+        || !matches!(subtype, "" | "success");
     (failed, failure_text(incoming, subtype))
 }
 
@@ -1042,5 +1164,310 @@ mod tests {
         );
         assert!(translator.frame(&error_result()).await);
         assert!(matches!(events.try_recv(), Ok(BackendEvent::Error(message)) if message == "boom"));
+    }
+
+    fn assistant_frame(id: &str, blocks: Value) -> Value {
+        json!({
+            "type": "assistant",
+            "message": {"id": id, "model": "claude-opus-4-6", "content": blocks},
+        })
+    }
+
+    fn text_block(text: &str) -> Value {
+        json!({"type": "text", "text": text})
+    }
+
+    fn tool_block(kind: &str) -> Value {
+        json!({"type": kind, "id": "tu_1", "name": "Bash", "input": {"command": "ls"}})
+    }
+
+    fn false_error_result() -> Value {
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "result": "Done.",
+            "terminal_reason": "completed",
+            "stop_reason": "end_turn",
+            "api_error_status": null,
+        })
+    }
+
+    fn with_field(mut frame: Value, key: &str, value: Value) -> Value {
+        frame[key] = value;
+        frame
+    }
+
+    fn tool_result_frame() -> Value {
+        json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok", "is_error": false}
+            ]},
+        })
+    }
+
+    async fn run_turn_frames(frames: &[Value]) -> (TurnStatus, Option<String>, bool) {
+        let (out, mut events) = mpsc::channel(32);
+        let (mut translator, shared) = translator(out);
+        for frame in frames {
+            if shared.turn().is_none() {
+                *shared.turn() = Some(ActiveTurn::User);
+            }
+            let bytes = frame.to_string().into_bytes();
+            assert!(translator.frame(&bytes).await);
+        }
+        let mut completed = None;
+        while let Ok(event) = events.try_recv() {
+            if let BackendEvent::TurnCompleted { status, error } = event {
+                completed = Some((status, error));
+            }
+        }
+        let (status, error) = completed.expect("turn should complete");
+        (status, error, shared.is_usable())
+    }
+
+    fn accepted_false_error_cases() -> Vec<(&'static str, Vec<Value>)> {
+        let reply = assistant_frame("m1", json!([text_block("Done.")]));
+        let result = false_error_result();
+        let result_with =
+            |key: &str, value: Value| vec![reply.clone(), with_field(result.clone(), key, value)];
+        let split_reply = |result_text: &str| {
+            vec![
+                assistant_frame("m1", json!([text_block("First. ")])),
+                assistant_frame("m1", json!([text_block("Second.")])),
+                with_field(result.clone(), "result", json!(result_text)),
+            ]
+        };
+        let replay_synthetic = json!({
+            "type": "assistant",
+            "isReplay": true,
+            "message": {"id": "m2", "model": "<synthetic>", "content": [text_block("old")]},
+        });
+        vec![
+            ("base sample", vec![reply.clone(), result.clone()]),
+            (
+                "stop_sequence stop_reason",
+                result_with("stop_reason", json!("stop_sequence")),
+            ),
+            ("null stop_reason", result_with("stop_reason", Value::Null)),
+            (
+                "missing terminal_reason",
+                result_with("terminal_reason", Value::Null),
+            ),
+            (
+                "whitespace-only errors",
+                result_with("errors", json!(["  "])),
+            ),
+            (
+                "api_error_status below 400",
+                result_with("api_error_status", json!(399)),
+            ),
+            (
+                "blank api_error_status string",
+                result_with("api_error_status", json!("  ")),
+            ),
+            (
+                "empty assistant error",
+                vec![
+                    with_field(reply.clone(), "error", json!("")),
+                    result.clone(),
+                ],
+            ),
+            (
+                "trimmed last block of multi-frame reply",
+                split_reply(" Second. "),
+            ),
+            (
+                "joined blocks of multi-frame reply",
+                split_reply("First. Second."),
+            ),
+            (
+                "replayed synthetic frame does not erase real reply",
+                vec![reply.clone(), replay_synthetic, result.clone()],
+            ),
+            (
+                "subagent tool_result does not erase root reply",
+                vec![
+                    reply.clone(),
+                    with_field(tool_result_frame(), "parent_tool_use_id", json!("tu_sub")),
+                    result.clone(),
+                ],
+            ),
+            (
+                "thinking block on same message id keeps text blocks",
+                vec![
+                    reply,
+                    assistant_frame("m1", json!([{"type": "thinking", "thinking": "hmm"}])),
+                    result,
+                ],
+            ),
+        ]
+    }
+
+    fn rejected_false_error_cases() -> Vec<(&'static str, Vec<Value>)> {
+        let reply = assistant_frame("m1", json!([text_block("Done.")]));
+        let result = false_error_result();
+        let result_with =
+            |key: &str, value: Value| vec![reply.clone(), with_field(result.clone(), key, value)];
+        let synthetic = json!({
+            "type": "assistant",
+            "message": {"id": "m_syn", "model": "<synthetic>", "content": [text_block("Done.")]},
+        });
+        let stream_only = vec![
+            json!({"type": "stream_event", "api_message_id": "m1",
+                "event": {"type": "content_block_start", "index": 0, "content_block": text_block("")}}),
+            json!({"type": "stream_event", "api_message_id": "m1",
+                "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Done."}}}),
+            result.clone(),
+        ];
+        let prior_aborted_result = json!({
+            "type": "result", "subtype": "success", "is_error": false,
+            "result": "Done.", "terminal_reason": "aborted_streaming",
+        });
+        vec![
+            (
+                "non-success subtype",
+                result_with("subtype", json!("error_during_execution")),
+            ),
+            ("missing subtype", result_with("subtype", Value::Null)),
+            (
+                "non-empty errors",
+                result_with("errors", json!(["Stop hook failed"])),
+            ),
+            (
+                "api_error_status number >= 400",
+                result_with("api_error_status", json!(400)),
+            ),
+            (
+                "api_error_status non-empty string",
+                result_with("api_error_status", json!("503")),
+            ),
+            (
+                "non-completed terminal_reason",
+                result_with("terminal_reason", json!("blocking_limit")),
+            ),
+            (
+                "non-normal stop_reason",
+                result_with("stop_reason", json!("tool_use")),
+            ),
+            ("blank result", result_with("result", json!("   "))),
+            ("null result", result_with("result", Value::Null)),
+            (
+                "mismatched result text",
+                result_with("result", json!("API Error: 503")),
+            ),
+            (
+                "first block only of multi-block reply",
+                vec![
+                    assistant_frame("m1", json!([text_block("First.")])),
+                    assistant_frame("m1", json!([text_block("Second.")])),
+                    with_field(result.clone(), "result", json!("First.")),
+                ],
+            ),
+            ("stream_event only without assistant frame", stream_only),
+            (
+                "replayed assistant frame only",
+                vec![
+                    with_field(reply.clone(), "isReplay", json!(true)),
+                    result.clone(),
+                ],
+            ),
+            (
+                "subagent assistant frame only",
+                vec![
+                    with_field(reply.clone(), "parent_tool_use_id", json!("tu_sub")),
+                    result.clone(),
+                ],
+            ),
+            ("synthetic model", vec![synthetic.clone(), result.clone()]),
+            (
+                "synthetic frame after real reply forgets it",
+                vec![reply.clone(), synthetic, result.clone()],
+            ),
+            (
+                "assistant string error",
+                vec![
+                    with_field(reply.clone(), "error", json!("server_error")),
+                    result.clone(),
+                ],
+            ),
+            (
+                "assistant object error",
+                vec![
+                    with_field(reply.clone(), "error", json!({"type": "api_error"})),
+                    result.clone(),
+                ],
+            ),
+            (
+                "assistant error after real reply forgets it",
+                vec![
+                    reply.clone(),
+                    with_field(
+                        assistant_frame("m2", json!([text_block("err")])),
+                        "error",
+                        json!("overloaded"),
+                    ),
+                    result.clone(),
+                ],
+            ),
+            (
+                "tool_use in same assistant frame",
+                vec![
+                    assistant_frame("m1", json!([text_block("Done."), tool_block("tool_use")])),
+                    result.clone(),
+                ],
+            ),
+            (
+                "tool_use in later frame of same message id",
+                vec![
+                    reply.clone(),
+                    assistant_frame("m1", json!([tool_block("tool_use")])),
+                    result.clone(),
+                ],
+            ),
+            (
+                "mcp_tool_use in assistant frame",
+                vec![
+                    assistant_frame(
+                        "m1",
+                        json!([text_block("Done."), tool_block("mcp_tool_use")]),
+                    ),
+                    result.clone(),
+                ],
+            ),
+            (
+                "root user tool_result forgets reply",
+                vec![reply.clone(), tool_result_frame(), result.clone()],
+            ),
+            (
+                "previous result forgets reply",
+                vec![reply, prior_aborted_result, result],
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn false_error_result_detection_table() {
+        for (case, frames) in accepted_false_error_cases() {
+            let (status, error, usable) = run_turn_frames(&frames).await;
+            assert_eq!(
+                status,
+                TurnStatus::Completed,
+                "accepted case failed: {case}"
+            );
+            assert_eq!(error, None, "accepted case had error: {case}");
+            assert!(usable, "accepted case marked unusable: {case}");
+        }
+        for (case, frames) in rejected_false_error_cases() {
+            let (status, error, usable) = run_turn_frames(&frames).await;
+            assert_eq!(
+                status,
+                TurnStatus::Failed,
+                "rejected case did not fail: {case}"
+            );
+            assert!(error.is_some(), "rejected case lost error text: {case}");
+            assert!(!usable, "rejected case stayed usable: {case}");
+        }
     }
 }
