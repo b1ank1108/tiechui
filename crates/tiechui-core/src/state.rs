@@ -8,8 +8,8 @@ use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
     ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
-    PLAN_EVENT, QueueError, RuntimeOptions, SessionEpoch, SessionPlanView, SubmissionId,
-    TokenUsage, Turn, TurnId,
+    PLAN_EVENT, QueueError, QueuedInput, RuntimeOptions, SessionEpoch, SessionPlanView,
+    SubmissionId, TokenUsage, Turn, TurnId,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -120,6 +120,29 @@ impl SessionProjection {
                 }
                 _ => {}
             }
+        }
+    }
+
+    pub fn completed_turns(&self) -> &[Turn] {
+        match self.thread.as_ref().map(|e| &e.event) {
+            Some(EventKind::ThreadStarted { thread, .. }) => &thread.turns,
+            _ => &[],
+        }
+    }
+
+    pub fn open_turn_events(&self) -> &[Event] {
+        &self.turn
+    }
+
+    pub fn queue_state(&self) -> (&[QueuedInput], &[QueuedInput], bool) {
+        match self.latest.get("queue").map(|e| &e.event) {
+            Some(EventKind::QueueUpdated {
+                steering,
+                follow_up,
+                paused,
+                ..
+            }) => (steering, follow_up, *paused),
+            _ => (&[], &[], false),
         }
     }
 

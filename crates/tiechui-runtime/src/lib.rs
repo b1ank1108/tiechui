@@ -36,7 +36,7 @@ pub use history::{
     DERIVED_ENTRY, ITEM_ENTRY, NativeTurn, THREAD_ENTRY, external_id, external_id_for,
     handoff_entry, item_id, native_turn_for, read_external_id_for, runtime_options_entry, turns,
 };
-pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process};
+pub use process::{DeltaCoalescer, Frame, FrameReader, MAX_FRAME, Process, overridable};
 pub use registry::{
     Driver, Launch, ModelCatalogue, PROBE_TIMEOUT, Probe, Registry, at_least, capabilities_of,
     parse_version, probe_binary, resolve_in_path,

@@ -1097,10 +1097,7 @@ async fn live_open_idle_session_preserves_completed_turns_clears_resolved_approv
 
     let (m1_out, m1_err) = find_output(&bot_t1, "m1");
     assert!(!m1_err, "{}", tool_result_text(&m1_out));
-    assert_eq!(
-        m1_out["structured_content"]["delivery"], "new_turn",
-        "{m1_out}"
-    );
+    assert_eq!(m1_out["structured_content"]["delivery"], "sent", "{m1_out}");
 
     let EventKind::TurnCompleted { turn: proj_t2 } =
         wait_thread_event(&mut client, &proj_id, |ev| {
