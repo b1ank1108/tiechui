@@ -383,13 +383,27 @@ pub fn permission_mode(mode: Option<&str>) -> &'static str {
     }
 }
 
+const HOST_VARIABLES: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_SSE_PORT",
+    "ELECTRON_RUN_AS_NODE",
+];
+
 /// The variables of the host's own Claude Code session (and of an Electron host) that must not
 /// leak into the Claude the driver starts: it would attach to the host's session or run as Node.
 pub fn is_host_variable(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    name.starts_with("CLAUDECODE")
-        || name.starts_with("CLAUDE_CODE_")
-        || name == "ELECTRON_RUN_AS_NODE"
+    HOST_VARIABLES
+        .iter()
+        .any(|var| name.eq_ignore_ascii_case(var))
 }
 
 /// `--session-id` takes a version 4 UUID.
@@ -439,24 +453,40 @@ mod tests {
     }
 
     #[test]
-    fn host_variables_are_the_claude_code_ones_and_electron_run_as_node() {
-        for name in [
-            "CLAUDECODE",
-            "CLAUDECODE_X",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "claude_code_sse_port",
-            "ELECTRON_RUN_AS_NODE",
+    fn host_variables_match_only_the_listed_names_ignoring_ascii_case() {
+        for (name, expected) in [
+            ("claudecode", true),
+            ("CLAUDE_CODE_SESSION_ID", true),
+            ("claude_code_child_session", true),
+            ("Claude_Code_Entrypoint", true),
+            ("CLAUDE_CODE_EXECPATH", true),
+            ("claude_code_messaging_socket", true),
+            ("Claude_Code_Messaging_Token", true),
+            ("CLAUDE_CODE_SESSION_ATTENDED", true),
+            ("claude_code_child_notes_dir", true),
+            ("CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", true),
+            ("claude_code_sse_port", true),
+            ("electron_run_as_node", true),
+            ("CLAUDE_CODE_USE_BEDROCK", false),
+            ("CLAUDE_CODE_USE_VERTEX", false),
+            ("CLAUDE_CODE_USE_FOUNDRY", false),
+            ("CLAUDE_CODE_USE_MANTLE", false),
+            ("CLAUDE_CODE_PLUGIN_DIRS", false),
+            ("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", false),
+            ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", false),
+            ("CLAUDECODE_X", false),
+            ("CLAUDE_CODE_CUSTOM", false),
+            ("CLAUDE_CONFIG_DIR", false),
+            ("ANTHROPIC_API_KEY", false),
+            ("HOME", false),
+            ("CLAUDE_EFFORT", false),
+            ("ELECTRON_OTHER", false),
         ] {
-            assert!(is_host_variable(name), "{name}");
-        }
-        for name in [
-            "CLAUDE_CONFIG_DIR",
-            "ANTHROPIC_API_KEY",
-            "HOME",
-            "CLAUDE_EFFORT",
-            "ELECTRON_OTHER",
-        ] {
-            assert!(!is_host_variable(name), "{name}");
+            assert_eq!(is_host_variable(name), expected, "{name}");
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(is_host_variable(&upper), expected, "{upper}");
+            let lower = name.to_ascii_lowercase();
+            assert_eq!(is_host_variable(&lower), expected, "{lower}");
         }
     }
 

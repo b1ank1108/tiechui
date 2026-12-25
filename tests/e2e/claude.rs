@@ -3674,33 +3674,48 @@ async fn host_environment_variables_do_not_reach_claude() {
     let fixture = Fixture::new();
     fixture.script(handshake());
     let log = fixture.path("env.log");
-    let mut client = fixture.client_with(&[
-        (FAKE_CLAUDE_ENV_LOG, log.to_str().unwrap()),
+    let stripped = [
         ("CLAUDECODE", "1"),
-        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
-        ("CLAUDE_CODE_SSE_PORT", "1234"),
         ("CLAUDE_CODE_SESSION_ID", "outer"),
+        ("CLAUDE_CODE_CHILD_SESSION", "1"),
+        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ("CLAUDE_CODE_EXECPATH", "/usr/bin/claude"),
+        ("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/outer.sock"),
+        ("CLAUDE_CODE_MESSAGING_TOKEN", "outer-token"),
+        ("CLAUDE_CODE_SESSION_ATTENDED", "1"),
+        ("CLAUDE_CODE_CHILD_NOTES_DIR", "/tmp/notes"),
+        ("CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "1"),
+        ("CLAUDE_CODE_SSE_PORT", "1234"),
         ("ELECTRON_RUN_AS_NODE", "1"),
+    ];
+    let kept = [
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+        ("CLAUDE_CODE_USE_MANTLE", "1"),
+        ("CLAUDE_CODE_PLUGIN_DIRS", "/keep/plugins"),
+        ("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1"),
         ("CLAUDE_CONFIG_DIR", "/keep/config"),
         ("ANTHROPIC_API_KEY", "keep-key"),
-    ]);
+    ];
+    let mut vars = vec![(FAKE_CLAUDE_ENV_LOG, log.to_str().unwrap())];
+    vars.extend(stripped);
+    vars.extend(kept);
+    let mut client = fixture.client_with(&vars);
     open(&mut client, &fixture, None).await;
     let env = std::fs::read_to_string(&log).unwrap();
-    let names: Vec<&str> = env
-        .lines()
+    let lines: Vec<&str> = env.lines().collect();
+    let names: Vec<&str> = lines
+        .iter()
         .filter_map(|line| line.split_once('=').map(|(name, _)| name))
         .collect();
-    for stripped in [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SSE_PORT",
-        "CLAUDE_CODE_SESSION_ID",
-        "ELECTRON_RUN_AS_NODE",
-    ] {
-        assert!(!names.contains(&stripped), "{stripped} leaked:\n{env}");
+    for (name, _) in stripped {
+        assert!(!names.contains(&name), "{name} leaked:\n{env}");
     }
-    assert!(env.contains("CLAUDE_CONFIG_DIR=/keep/config"), "{env}");
-    assert!(env.contains("ANTHROPIC_API_KEY=keep-key"), "{env}");
+    for (name, value) in kept {
+        let entry = format!("{name}={value}");
+        assert!(lines.contains(&entry.as_str()), "{entry} missing:\n{env}");
+    }
     assert!(
         env.contains(&format!("HOME={}", fixture.root.path().display())),
         "HOME is left alone:\n{env}"
