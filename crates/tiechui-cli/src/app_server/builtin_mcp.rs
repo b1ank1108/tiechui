@@ -4033,6 +4033,7 @@ pub(super) mod tests {
                 submissions: sub_tx,
                 events: ev_rx,
                 state: tiechui_core::SessionState::empty(),
+                inbox: tiechui_core::SessionInbox::empty(),
                 task,
             },
             ctid,

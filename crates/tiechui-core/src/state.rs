@@ -619,8 +619,13 @@ impl EventBus {
     }
 
     pub fn emit(&self, event: Event) {
+        self.emit_then(event, || {});
+    }
+
+    pub fn emit_then(&self, event: Event, after_apply: impl FnOnce()) {
         let mut inner = self.state.lock();
         inner.projection.apply(&event);
+        after_apply();
         if let Some(sender) = &inner.sender {
             let _ = sender.send(event);
         }

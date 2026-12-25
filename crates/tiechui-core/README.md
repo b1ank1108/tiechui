@@ -21,6 +21,8 @@ contract and settle promptly, including cleaning up any child processes.
 根回合失败且队列非空时自动进入 `turn_failed` 暂停（保留已有的 `user` 暂停）；失败暂停期间空闲提交的新消息直接开轮，原队列保持暂停，重试成功、手动恢复或清空队列时解除暂停并落盘。
 中断只影响指定的活动回合，队列保留消息及其附件。
 
+派出会话完成通知经 `SessionHandle.inbox`（仅内存）在首条到达 500 毫秒后合并为一次隐藏通知回合，位于可启动的用户队列消息之后；队列暂停、队首不可发或草稿打开不阻塞通知，且不改变队列状态。`record_started` 将 `runtime.session_started` 写入当前回合（无活动回合时开独立衍生回合），重开与跨运行时回放保持同一条目。
+
 Branch and reload first cancel and settle active
 work, then increment the epoch and discard queues from the previous branch.
 Submissions and tool updates from old epochs are ignored. `SessionConfig.epoch`

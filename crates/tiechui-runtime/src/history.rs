@@ -697,6 +697,29 @@ impl TurnBuilder {
         }
     }
 
+    fn push_custom_item(&mut self, entry: &Entry, kind: &str, data: &Value) {
+        match kind {
+            ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
+            tiechui_protocol::PLAN_EVENT => {
+                if let Some(built) = self.turns.last_mut() {
+                    built
+                        .turn
+                        .items
+                        .push(tiechui_protocol::plan_item(entry.id.clone(), data.clone()));
+                }
+            }
+            tiechui_protocol::SESSION_STARTED_KIND => {
+                if let Some(built) = self.turns.last_mut()
+                    && let Some(item) = tiechui_core::session_started_item(&entry.id, data)
+                {
+                    built.turn.items.push(item);
+                }
+            }
+            HANDOFF_KIND => self.push_handoff_entry(entry, data),
+            _ => {}
+        }
+    }
+
     fn push_custom(&mut self, entry: &Entry, kind: &str, data: &Value) {
         match kind {
             THREAD_ENTRY => {
@@ -712,17 +735,7 @@ impl TurnBuilder {
                 });
             }
             DERIVED_ENTRY => self.push_derived_entry(entry, data),
-            ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
-            tiechui_protocol::PLAN_EVENT => {
-                if let Some(built) = self.turns.last_mut() {
-                    built
-                        .turn
-                        .items
-                        .push(tiechui_protocol::plan_item(entry.id.clone(), data.clone()));
-                }
-            }
-            HANDOFF_KIND => self.push_handoff_entry(entry, data),
-            _ => {}
+            _ => self.push_custom_item(entry, kind, data),
         }
     }
 

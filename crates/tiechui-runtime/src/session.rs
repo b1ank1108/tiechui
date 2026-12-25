@@ -4,6 +4,8 @@
 
 mod branch;
 mod idle_compaction;
+#[cfg(test)]
+mod session_notice_tests;
 pub use branch::{SessionHistory, starts_turn};
 pub use idle_compaction::IdleCompactionPolicy;
 
@@ -15,15 +17,18 @@ use std::time::Duration;
 use tiechui_core::queue::{
     InputBatch, InputQueue, QueueChange, UserAnchor, UserItemIds, queued_input, user_entry,
 };
-use tiechui_core::{EventBus, SessionHandle, SubmissionReceipt};
+use tiechui_core::{
+    EventBus, NoticeInFlight, SessionHandle, SessionInbox, SessionInboxReceiver, SubmissionReceipt,
+};
 use tiechui_model::ModelId;
 use tiechui_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, CLAUDE_PROJECT_SETTINGS_EVENT, CommandInfo,
-    DerivedReason, IdleCompactionOutcome, IdleCompactionSkip, InputContent, InputDelivery, Item,
-    ItemId, MessageId, ModelInfo, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget,
-    QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch,
-    SessionPlanView, SubagentItem, SubagentState, SubagentStatus, Submission, ThreadId, TokenUsage,
-    TurnId, TurnStatus,
+    ApprovalDecision, ApprovalId, ApprovalRequest, BackgroundNotification,
+    CLAUDE_PROJECT_SETTINGS_EVENT, CommandInfo, DerivedReason, IdleCompactionOutcome,
+    IdleCompactionSkip, InputContent, InputDelivery, Item, ItemId, MessageId, ModelInfo,
+    NotificationItem, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget, QueuedInput,
+    RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch, SessionPlanView,
+    SessionStarted, SubagentItem, SubagentState, SubagentStatus, Submission, SubmissionId,
+    ThreadId, TokenUsage, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -709,6 +714,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
     let cwd = store.header().cwd.clone();
     let id = store.header().id.clone();
     let (events, receiver, state) = EventBus::new_with_receipts(EVENT_CAPACITY);
+    let (inbox, session_inbox) = SessionInbox::channel();
     let (submissions, ops) = mpsc::channel(64);
     let (history, history_requests) = branch::channel();
     let StartedBackend {
@@ -741,6 +747,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         backend_events,
         history_requests,
         mcp_plans,
+        session_inbox,
         store: Some(store),
         path: path.clone(),
         mode: launch.effective_mode,
@@ -796,6 +803,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
             submissions,
             events: receiver,
             state,
+            inbox,
             task,
         },
         id,
@@ -956,6 +964,17 @@ mod turn_state {
             model_ref: ModelRef,
             runtime_options: RuntimeOptions,
         ) {
+            self.start_turn_with_hook(id, derived, model_ref, runtime_options, || {});
+        }
+
+        pub(super) fn start_turn_with_hook(
+            &mut self,
+            id: TurnId,
+            derived: bool,
+            model_ref: ModelRef,
+            runtime_options: RuntimeOptions,
+            after_apply: impl FnOnce(),
+        ) {
             self.turn_totals.remove(&id);
             let turn = Turn {
                 id,
@@ -966,7 +985,15 @@ mod turn_state {
                 error: None,
                 model: tiechui_core::model_display_id(&model_ref),
             };
-            self.emit(EventKind::TurnStarted { turn: turn.clone() });
+            self.events.emit_then(
+                Event {
+                    submission_id: self.submission.clone(),
+                    thread_id: self.thread.clone(),
+                    epoch: self.epoch,
+                    event: EventKind::TurnStarted { turn: turn.clone() },
+                },
+                after_apply,
+            );
             self.turn = Some(OpenTurn {
                 turn,
                 derived,
@@ -1190,10 +1217,25 @@ struct PendingSteer {
 
 struct StartingTurn {
     input: InputBatch,
-    source: TurnSource,
+    kind: StartKind,
     entry: String,
     snapshot: tokio::task::JoinHandle<()>,
     after_start: Vec<Submission>,
+}
+
+enum StartKind {
+    Direct,
+    Queue,
+    Notice {
+        notifications: Vec<NotificationItem>,
+        guard: Option<NoticeInFlight>,
+    },
+}
+
+impl StartKind {
+    fn is_queue(&self) -> bool {
+        matches!(self, Self::Queue)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1217,11 +1259,17 @@ enum TurnOptions {
     Rejected(String),
 }
 
+enum InboxStep {
+    McpPlan(McpPlanRequest),
+    SessionStarted(SessionStarted),
+    SessionNotice,
+}
+
 enum DriveStep {
     History(branch::Request),
     Op(Submission),
     Backend(Option<BackendEvent>),
-    McpPlan(McpPlanRequest),
+    Inbox(InboxStep),
     StartSnapshotReady,
     EndSnapshotsIdle,
     Expired,
@@ -1325,6 +1373,7 @@ struct Session {
     backend_events: mpsc::Receiver<BackendEvent>,
     history_requests: mpsc::Receiver<branch::Request>,
     mcp_plans: mpsc::Receiver<McpPlanRequest>,
+    session_inbox: SessionInboxReceiver,
     store: Option<SessionStore>,
     path: PathBuf,
     mode: String,
@@ -1394,6 +1443,7 @@ impl Session {
             let deadline = self.interrupt_at;
             let waiting_end = self.waiting_on_end_snapshots();
             let can_read_backend = self.starting_turn.is_none();
+            let can_deliver_notice = self.can_deliver_notice();
             let step = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Ok(()),
@@ -1403,10 +1453,12 @@ impl Session {
                 },
                 Some(request) = self.history_requests.recv() => DriveStep::History(request),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
-                Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::McpPlan(request),
+                Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::Inbox(InboxStep::McpPlan(request)),
+                started = self.session_inbox.recv_started_when(can_read_backend) => DriveStep::Inbox(InboxStep::SessionStarted(started)),
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
+                () = self.session_inbox.wait_notice_ready_when(can_deliver_notice) => DriveStep::Inbox(InboxStep::SessionNotice),
                 blocker = self.compaction.wait(&mut self.idle_compaction, self.turns.thread()) => DriveStep::Compact(blocker),
             };
             self.apply_step(step).await?;
@@ -1424,8 +1476,26 @@ impl Session {
             && self.starting_turn.is_none()
     }
 
+    fn can_deliver_notice_without_snapshots(&self) -> bool {
+        self.is_turn_idle(self.awaiting_steers())
+            && self.pending_completion.is_none()
+            && self.pending_steers.is_empty()
+            && self.approvals.is_empty()
+            && self.interrupt_at.is_none()
+            && !self.cancel.is_cancelled()
+            && !self.queue.ready(&self.queue_target())
+    }
+
+    fn can_deliver_notice(&self) -> bool {
+        !self.end_snapshots.is_busy() && self.can_deliver_notice_without_snapshots()
+    }
+
     fn waiting_on_end_snapshots(&self) -> bool {
-        self.is_turn_idle(self.awaiting_steers()) && self.queue.ready(&self.queue_target())
+        let queue_ready =
+            self.is_turn_idle(self.awaiting_steers()) && self.queue.ready(&self.queue_target());
+        let notice_idle =
+            self.end_snapshots.is_busy() && self.can_deliver_notice_without_snapshots();
+        queue_ready || notice_idle
     }
 
     fn can_start_direct_turn(&self, delivery: InputDelivery) -> bool {
@@ -1437,6 +1507,18 @@ impl Session {
             && self.queue.can_start_directly(delivery)
     }
 
+    async fn apply_inbox_step(&mut self, step: InboxStep) -> Result<(), String> {
+        match step {
+            InboxStep::McpPlan(request) => {
+                let result = self.record_plan(request.plan).await;
+                let _ = request.reply.send(result.clone());
+                result
+            }
+            InboxStep::SessionStarted(started) => self.record_session_started(started).await,
+            InboxStep::SessionNotice => self.deliver_session_notices().await,
+        }
+    }
+
     async fn apply_step(&mut self, step: DriveStep) -> Result<(), String> {
         match step {
             DriveStep::Op(submission) => self.handle_op(submission).await,
@@ -1446,11 +1528,7 @@ impl Session {
             }
             DriveStep::Backend(Some(event)) => self.handle_backend(event).await,
             DriveStep::Backend(None) => Err(format!("{} exited", self.runtime)),
-            DriveStep::McpPlan(request) => {
-                let result = self.record_plan(request.plan).await;
-                let _ = request.reply.send(result.clone());
-                result
-            }
+            DriveStep::Inbox(step) => self.apply_inbox_step(step).await,
             DriveStep::StartSnapshotReady => self.finish_starting_turn().await,
             DriveStep::EndSnapshotsIdle => self.drain_queue().await,
             DriveStep::Expired => self.interrupt_expired().await,
@@ -1462,12 +1540,12 @@ impl Session {
     }
 
     async fn close(&mut self, error: Option<&str>) -> Result<(), String> {
-        if let Some(starting) = self.starting_turn.take() {
+        if let Some(mut starting) = self.starting_turn.take() {
             starting.snapshot.abort();
             if self.turns.open_derived() {
                 self.close_derived(TurnStatus::Completed).await;
             }
-            self.open_root_turn(&starting);
+            self.open_root_turn(&mut starting);
         }
         let cancelled = self.cancel_unsent_steers().await;
         self.cancel_approvals(ApprovalDecision::Cancel).await;
@@ -1699,21 +1777,41 @@ impl Session {
         Ok(())
     }
 
-    fn open_root_turn(&mut self, starting: &StartingTurn) -> TurnId {
+    fn open_root_turn(&mut self, starting: &mut StartingTurn) -> TurnId {
         self.persisted.clear();
         let input = starting.input.first();
         self.turns.set_submission(Some(input.submission_id.clone()));
         let turn_id = TurnId(starting.entry.clone());
-        self.turns.start_turn(
+        let notice_guard = match &mut starting.kind {
+            StartKind::Notice { guard, .. } => guard.take(),
+            StartKind::Direct | StartKind::Queue => None,
+        };
+        self.turns.start_turn_with_hook(
             turn_id.clone(),
             false,
             self.model_ref.clone(),
             input.target.runtime_options.clone(),
+            move || drop(notice_guard),
         );
-        if starting.source == TurnSource::Direct {
-            for item in starting.input.items(UserItemIds::Indexed(&starting.entry)) {
-                self.turns.show_item(Item::Known(item));
+        match &mut starting.kind {
+            StartKind::Direct => {
+                for item in starting.input.items(UserItemIds::Indexed(&starting.entry)) {
+                    self.turns.show_item(Item::Known(item));
+                }
             }
+            StartKind::Notice { notifications, .. } => {
+                let notifications = std::mem::take(notifications);
+                if !notifications.is_empty() {
+                    self.turns.show_item(
+                        BackgroundNotification {
+                            id: ItemId(starting.entry.clone()),
+                            notifications,
+                        }
+                        .into_item(),
+                    );
+                }
+            }
+            StartKind::Queue => {}
         }
         turn_id
     }
@@ -1724,17 +1822,51 @@ impl Session {
         source: TurnSource,
     ) -> Result<(), String> {
         self.ensure_turn_end_tracking().await?;
-        let entry = match source {
-            TurnSource::Direct => {
+        let (entry, kind) = match source {
+            TurnSource::Direct => (
                 self.append(user_entry(&input, InputDelivery::FollowUp, None))
-                    .await?
-            }
-            TurnSource::Queue => tiechui_session::new_id(),
+                    .await?,
+                StartKind::Direct,
+            ),
+            TurnSource::Queue => (tiechui_session::new_id(), StartKind::Queue),
         };
         let snapshot = self.capture_snapshot(&entry);
         self.starting_turn = Some(StartingTurn {
             input,
-            source,
+            kind,
+            entry,
+            snapshot,
+            after_start: Vec::new(),
+        });
+        Ok(())
+    }
+
+    async fn deliver_session_notices(&mut self) -> Result<(), String> {
+        let can = self.can_deliver_notice();
+        let Some((notices, guard)) = self.session_inbox.take_ready_notices_if(can) else {
+            return Ok(());
+        };
+        self.cancel_compaction(IdleCompactionSkip::NewMessage);
+        let blocks: Vec<String> = notices.iter().map(|n| n.text.clone()).collect();
+        let notifications: Vec<NotificationItem> = notices.into_iter().map(|n| n.item).collect();
+        let joined = blocks.join("\n\n");
+        let entry_kind =
+            tiechui_core::session_notice_entry(&self.turns.thread().0, blocks, &notifications);
+        self.ensure_turn_end_tracking().await?;
+        let entry = self.append(entry_kind).await?;
+        let snapshot = self.capture_snapshot(&entry);
+        let input = queued_input(
+            SubmissionId(format!("notice-{entry}")),
+            vec![InputContent::Text { text: joined }],
+            None,
+            self.queue_target(),
+        );
+        self.starting_turn = Some(StartingTurn {
+            input: input.into(),
+            kind: StartKind::Notice {
+                notifications,
+                guard: Some(guard),
+            },
             entry,
             snapshot,
             after_start: Vec::new(),
@@ -1778,14 +1910,14 @@ impl Session {
         &mut self,
         turn_id: TurnId,
         input: InputBatch,
-        source: TurnSource,
+        from_queue: bool,
         handoff: Option<RuntimeHandoff>,
         result: Result<TurnStart, String>,
     ) -> Result<(), String> {
         let rejected = result.is_err();
         match result {
             Ok(TurnStart::Started) => {
-                if source == TurnSource::Queue {
+                if from_queue {
                     self.accept_queued_start(&turn_id, input).await?;
                 }
                 self.pending_turn_start = None;
@@ -1796,7 +1928,7 @@ impl Session {
                 self.pending_turn_start = Some(PendingTurnStart {
                     id,
                     turn_id,
-                    queued: (source == TurnSource::Queue).then_some(input),
+                    queued: from_queue.then_some(input),
                     options: TurnOptions::Sent {
                         effective: self.started.runtime_options.clone(),
                         preferences: options::matching_preferences(
@@ -1809,7 +1941,7 @@ impl Session {
                 self.in_flight_handoff = handoff;
             }
             Ok(TurnStart::Unconfirmed(error)) | Err(error) => {
-                if rejected && source == TurnSource::Queue {
+                if rejected && from_queue {
                     self.release_inputs(&input, Some(&error)).await?;
                     self.publish_queue();
                 }
@@ -1821,13 +1953,13 @@ impl Session {
     }
 
     async fn finish_starting_turn(&mut self) -> Result<(), String> {
-        let Some(starting) = self.starting_turn.take() else {
+        let Some(mut starting) = self.starting_turn.take() else {
             return Ok(());
         };
         if self.turns.open_derived() {
             self.close_derived(TurnStatus::Completed).await;
         }
-        let turn_id = self.open_root_turn(&starting);
+        let turn_id = self.open_root_turn(&mut starting);
         self.interrupt_at = None;
         let handoff = self
             .pending_handoff
@@ -1835,7 +1967,8 @@ impl Session {
             .filter(|h| !h.text.is_empty())
             .cloned();
         let handoff_text = handoff.as_ref().map(|h| h.text.as_str());
-        if starting.source == TurnSource::Queue {
+        let from_queue = starting.kind.is_queue();
+        if from_queue {
             self.append(
                 self.queue
                     .dispatch_entry(&starting.input, InputDelivery::FollowUp),
@@ -1846,7 +1979,7 @@ impl Session {
             .backend
             .start_turn_with_handoff(&starting.input.content(), handoff_text)
             .await;
-        self.settle_started_turn(turn_id, starting.input, starting.source, handoff, result)
+        self.settle_started_turn(turn_id, starting.input, from_queue, handoff, result)
             .await?;
         self.apply_after_start(starting.after_start).await
     }
@@ -1933,7 +2066,19 @@ impl Session {
         }
     }
 
+    async fn drain_session_started_best_effort(&mut self) {
+        while self.turns.is_open() {
+            let Some(started) = self.session_inbox.try_recv_started() else {
+                break;
+            };
+            if let Err(message) = self.record_session_started_in_open_turn(started).await {
+                self.turns.emit_error(message);
+            }
+        }
+    }
+
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
+        self.drain_session_started_best_effort().await;
         self.pending_completion = None;
         let keep_interrupt = self.turns.open_root()
             && status == TurnStatus::Completed
@@ -1980,8 +2125,9 @@ impl Session {
         if let Some(input) = self.queue.start_next(&self.queue_target()) {
             self.publish_queue();
             self.begin_root_turn(input, TurnSource::Queue).await?;
+            return Ok(());
         }
-        Ok(())
+        self.deliver_session_notices().await
     }
 
     async fn try_handle_queue_op(&mut self, submission: &Submission) -> Result<bool, String> {
@@ -2477,15 +2623,15 @@ impl Session {
     }
 
     async fn interrupt_starting_turn(&mut self) -> Result<bool, String> {
-        let Some(starting) = self.starting_turn.take() else {
+        let Some(mut starting) = self.starting_turn.take() else {
             return Ok(false);
         };
         starting.snapshot.abort();
         if self.turns.open_derived() {
             self.close_derived(TurnStatus::Completed).await;
         }
-        self.open_root_turn(&starting);
-        if starting.source == TurnSource::Queue {
+        self.open_root_turn(&mut starting);
+        if starting.kind.is_queue() {
             self.release_inputs(&starting.input, Some("Input interrupted before delivery."))
                 .await?;
             self.publish_queue();
@@ -2935,6 +3081,29 @@ impl Session {
         self.turns.emit_models_updated(models);
     }
 
+    async fn record_session_started_in_open_turn(
+        &mut self,
+        started: SessionStarted,
+    ) -> Result<(), String> {
+        if let Some(pending) = &self.pending_turn_start {
+            self.accept_pending_start(pending.id).await?;
+        }
+        let (entry, item) = tiechui_core::prepare_session_started(started)?;
+        self.append(entry).await?;
+        self.turns.show_item(item);
+        Ok(())
+    }
+
+    async fn record_session_started(&mut self, started: SessionStarted) -> Result<(), String> {
+        let standalone = !self.turns.is_open();
+        self.ensure_turn(DerivedReason::Runtime).await?;
+        self.record_session_started_in_open_turn(started).await?;
+        if standalone {
+            self.close_derived(TurnStatus::Completed).await;
+        }
+        Ok(())
+    }
+
     async fn record_plan(&mut self, plan: SessionPlanView) -> Result<(), String> {
         if plan.source == tiechui_protocol::PlanSource::SetPlan
             && let Some(pending) = &self.pending_turn_start
@@ -3113,13 +3282,13 @@ mod tests {
 
     use super::*;
 
-    type TurnStarts = Arc<Mutex<VecDeque<Result<TurnStart, String>>>>;
+    pub(super) type TurnStarts = Arc<Mutex<VecDeque<Result<TurnStart, String>>>>;
 
-    struct Mock {
-        calls: Arc<Mutex<Vec<String>>>,
-        events: Option<mpsc::Receiver<BackendEvent>>,
-        steer: Steered,
-        starts: TurnStarts,
+    pub(super) struct Mock {
+        pub(super) calls: Arc<Mutex<Vec<String>>>,
+        pub(super) events: Option<mpsc::Receiver<BackendEvent>>,
+        pub(super) steer: Steered,
+        pub(super) starts: TurnStarts,
     }
 
     #[async_trait]
@@ -3191,25 +3360,35 @@ mod tests {
             .collect()
     }
 
-    struct Harness {
-        _home: tempfile::TempDir,
-        thread_id: ThreadId,
-        path: PathBuf,
-        submissions: mpsc::Sender<Box<Submission>>,
-        events: broadcast::Receiver<Event>,
-        state: Arc<tiechui_core::SessionState>,
-        backend: mpsc::Sender<BackendEvent>,
-        calls: Arc<Mutex<Vec<String>>>,
-        starts: TurnStarts,
-        task: tokio::task::JoinHandle<Result<(), String>>,
-        shutdown: CancellationToken,
-        next: u64,
+    pub(super) struct Harness {
+        pub(super) _home: tempfile::TempDir,
+        pub(super) thread_id: ThreadId,
+        pub(super) path: PathBuf,
+        pub(super) submissions: mpsc::Sender<Box<Submission>>,
+        pub(super) events: broadcast::Receiver<Event>,
+        pub(super) state: Arc<tiechui_core::SessionState>,
+        pub(super) inbox: SessionInbox,
+        pub(super) backend: mpsc::Sender<BackendEvent>,
+        pub(super) calls: Arc<Mutex<Vec<String>>>,
+        pub(super) starts: TurnStarts,
+        pub(super) task: tokio::task::JoinHandle<Result<(), String>>,
+        pub(super) shutdown: CancellationToken,
+        pub(super) next: u64,
     }
 
-    async fn harness(
+    pub(super) async fn harness(
         steer: Steered,
         capabilities: RuntimeCapabilities,
         window: Duration,
+    ) -> Harness {
+        harness_with_snapshot_delay(steer, capabilities, window, None).await
+    }
+
+    pub(super) async fn harness_with_snapshot_delay(
+        steer: Steered,
+        capabilities: RuntimeCapabilities,
+        window: Duration,
+        end_snapshot_delay: Option<Duration>,
     ) -> Harness {
         let home = tempfile::tempdir().unwrap();
         let cwd = home.path().join("work");
@@ -3226,6 +3405,7 @@ mod tests {
             },
         );
         config.interrupt_window = window;
+        config.end_snapshot_delay = end_snapshot_delay;
         let shutdown = CancellationToken::new();
         let opened = open_session(
             "mock",
@@ -3248,6 +3428,7 @@ mod tests {
             submissions: opened.handle.submissions,
             events: opened.handle.events,
             state: opened.handle.state,
+            inbox: opened.handle.inbox,
             backend,
             calls,
             starts,
@@ -3258,7 +3439,7 @@ mod tests {
     }
 
     impl Harness {
-        async fn submit(&mut self, op: Op) -> SubmissionId {
+        pub(super) async fn submit(&mut self, op: Op) -> SubmissionId {
             self.next += 1;
             let id = SubmissionId(format!("s{}", self.next));
             self.submissions
@@ -3273,7 +3454,7 @@ mod tests {
             id
         }
 
-        async fn input(&mut self, text: &str, delivery: InputDelivery) -> SubmissionId {
+        pub(super) async fn input(&mut self, text: &str, delivery: InputDelivery) -> SubmissionId {
             self.submit(Op::UserInput {
                 content: vec![InputContent::Text { text: text.into() }],
                 delivery,
@@ -3282,7 +3463,10 @@ mod tests {
             .await
         }
 
-        async fn until(&mut self, matches: impl Fn(&EventKind) -> bool) -> Vec<EventKind> {
+        pub(super) async fn until(
+            &mut self,
+            matches: impl Fn(&EventKind) -> bool,
+        ) -> Vec<EventKind> {
             let mut seen = Vec::new();
             loop {
                 let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
@@ -3297,11 +3481,11 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<String> {
+        pub(super) fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
 
-        async fn calls_len(&self, count: usize) -> Vec<String> {
+        pub(super) async fn calls_len(&self, count: usize) -> Vec<String> {
             for _ in 0..100 {
                 if self.calls().len() >= count {
                     break;
@@ -3312,22 +3496,22 @@ mod tests {
         }
     }
 
-    fn completed() -> BackendEvent {
+    pub(super) fn completed() -> BackendEvent {
         BackendEvent::TurnCompleted {
             status: TurnStatus::Completed,
             error: None,
         }
     }
 
-    fn is_turn_completed(kind: &EventKind) -> bool {
+    pub(super) fn is_turn_completed(kind: &EventKind) -> bool {
         matches!(kind, EventKind::TurnCompleted { .. })
     }
 
-    fn started(kind: &EventKind) -> bool {
+    pub(super) fn started(kind: &EventKind) -> bool {
         matches!(kind, EventKind::TurnStarted { .. })
     }
 
-    const WINDOW: Duration = Duration::from_secs(10);
+    pub(super) const WINDOW: Duration = Duration::from_secs(10);
 
     #[tokio::test]
     async fn a_rejected_steer_runs_after_the_turn_in_order() {
@@ -3819,6 +4003,7 @@ mod tests {
             submissions: opened.handle.submissions,
             events: opened.handle.events,
             state: opened.handle.state,
+            inbox: opened.handle.inbox,
             backend,
             calls: Arc::new(Mutex::new(Vec::new())),
             starts: Arc::default(),
