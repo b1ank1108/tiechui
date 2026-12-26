@@ -135,13 +135,14 @@ impl Drop for InFlightGuard<'_> {
 
 pub(super) async fn send_tracked(
     server: &Arc<Server>,
+    caller_id: &str,
     thread_id: &ThreadId,
     live: &Arc<Live>,
     text: String,
     interrupt: bool,
     requester: Option<NoticeRequester>,
 ) -> Result<DeliveryReport, String> {
-    let payload = SendPayload::from(text);
+    let payload = SendPayload::for_caller(caller_id, text);
     let mut guard = requester.map(|requester| {
         let tracker = &server.orchestration.notices;
         if interrupt {
@@ -457,4 +458,4 @@ async fn resolve_recipient(
 
 #[cfg(test)]
 #[path = "orchestration_notices_tests.rs"]
-mod tests;
+pub(super) mod tests;

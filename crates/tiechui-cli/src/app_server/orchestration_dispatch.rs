@@ -224,7 +224,7 @@ impl DispatchDefaults {
     }
 }
 
-fn core_model_id(runtime: &str, core: &SessionProjection) -> Option<String> {
+pub(super) fn core_model_id(runtime: &str, core: &SessionProjection) -> Option<String> {
     let info = core.model()?;
     let id = if runtime == DEFAULT_RUNTIME {
         builtin_mcp::format_model_label(info)
@@ -362,7 +362,17 @@ pub(super) async fn send_first_or_rollback(
             .await
             .map_err(|e| e.to_string())??;
         }
-        send_tracked(server, thread_id, live, prompt, false, Some(requester)).await
+        let caller_id = requester.session_id.0.clone();
+        send_tracked(
+            server,
+            &caller_id,
+            thread_id,
+            live,
+            prompt,
+            false,
+            Some(requester),
+        )
+        .await
     }
     .await;
     if res.is_err() {
@@ -644,20 +654,13 @@ pub(super) async fn exec_send(
     let prepared = prepare_send(server, caller, &caller_live, &target_tid).await?;
     let text = format!("{}\n{message}", prepared.prefix);
     let server_owned = Arc::clone(server);
-    let limit_caller = prepared
-        .dispatched_by_caller
-        .then(|| caller.session_id.clone());
-    let requester = prepared.wants_notice.then(|| NoticeRequester {
-        session_id: caller_tid,
-        bot_id: caller.bot_id().map(str::to_owned),
-    });
+    let caller_owned = caller.clone();
     let report = tokio::spawn(async move {
         run_send_detached(
             server_owned,
-            limit_caller,
-            requester,
+            caller_owned,
+            prepared,
             target_tid,
-            prepared.target_path,
             text,
             interrupt,
         )
@@ -674,25 +677,37 @@ pub(super) async fn exec_send(
 
 async fn run_send_detached(
     server: Arc<Server>,
-    limit_caller: Option<String>,
-    requester: Option<NoticeRequester>,
+    caller: SessionCaller,
+    prepared: PreparedSend,
     target_tid: ThreadId,
-    target_path: PathBuf,
     text: String,
     interrupt: bool,
 ) -> Result<DeliveryReport, String> {
-    let _slot = limit_caller
-        .as_deref()
-        .map(|caller_id| {
+    let _slot = prepared
+        .dispatched_by_caller
+        .then(|| {
             server
                 .orchestration
                 .limiter
-                .reserve(&server, caller_id, Some(&target_tid))
+                .reserve(&server, &caller.session_id, Some(&target_tid))
         })
         .transpose()?;
+    let requester = prepared.wants_notice.then(|| NoticeRequester {
+        session_id: ThreadId(caller.session_id.clone()),
+        bot_id: caller.bot_id().map(str::to_owned),
+    });
     let (live, opened_by_us) =
-        ensure_target_open_at_path(&server, &target_tid, target_path).await?;
-    let res = send_tracked(&server, &target_tid, &live, text, interrupt, requester).await;
+        ensure_target_open_at_path(&server, &target_tid, prepared.target_path).await?;
+    let res = send_tracked(
+        &server,
+        &caller.session_id,
+        &target_tid,
+        &live,
+        text,
+        interrupt,
+        requester,
+    )
+    .await;
     if opened_by_us {
         server.arm_headless_idle_close(&target_tid, &live);
     }
@@ -701,14 +716,14 @@ async fn run_send_detached(
     Ok(report)
 }
 
-struct PreparedSend {
-    target_path: PathBuf,
+pub(super) struct PreparedSend {
+    pub(super) target_path: PathBuf,
     dispatched_by_caller: bool,
     wants_notice: bool,
     prefix: String,
 }
 
-async fn prepare_send(
+pub(super) async fn prepare_send(
     server: &Server,
     caller: &SessionCaller,
     caller_live: &Live,
@@ -774,6 +789,20 @@ fn load_send_target_sync(
     Ok((path, header.cwd, header.origin, mode))
 }
 
+pub(super) fn check_control_origin(
+    caller: &SessionCaller,
+    origin: Option<&SessionOrigin>,
+    target_id: &str,
+) -> Result<bool, String> {
+    let dispatched_by_caller = origin.is_some_and(|o| o.session_id == caller.session_id);
+    if caller.bot_id().is_none() && !dispatched_by_caller {
+        return Err(format!(
+            "session {target_id} was not dispatched by this session"
+        ));
+    }
+    Ok(dispatched_by_caller)
+}
+
 fn validate_send_target_sync(
     home: &Path,
     caller: &SessionCaller,
@@ -785,14 +814,7 @@ fn validate_send_target_sync(
 ) -> Result<PreparedSend, String> {
     let (target_path, target_cwd, origin, target_mode) =
         load_send_target_sync(home, target_id, target_live, cancel)?;
-    let dispatched_by_caller = origin
-        .as_ref()
-        .is_some_and(|o| o.session_id == caller.session_id);
-    if caller.bot_id().is_none() && !dispatched_by_caller {
-        return Err(format!(
-            "session {target_id} was not dispatched by this session"
-        ));
-    }
+    let dispatched_by_caller = check_control_origin(caller, origin.as_ref(), target_id)?;
     let meta = tiechui_session::meta(&target_path).map_err(|e| e.to_string())?;
     if meta.archived_at.is_some() {
         return Err(format!("session {target_id} is archived"));

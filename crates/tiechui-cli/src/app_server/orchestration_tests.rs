@@ -42,6 +42,9 @@ use crate::session_tools::{DISPATCHED_REFUSAL, SessionAccess, mcp_tool_defs};
 pub(in crate::app_server) struct Mcp<'a>(&'a Server, String);
 
 impl<'a> Mcp<'a> {
+    pub(in crate::app_server) fn from_token(server: &'a Server, token: String) -> Self {
+        Self(server, token)
+    }
     pub(in crate::app_server) fn token(&self) -> &str {
         &self.1
     }
@@ -332,7 +335,7 @@ async fn read_chunks(
 fn session_authority_tool_defs_stay_compact() {
     let defs = mcp_tool_defs(SessionAccess::Full);
     let bytes = serde_json::to_string(&defs).unwrap().len();
-    assert!(bytes < 5 * KB, "too large: {bytes}");
+    assert!(bytes <= 6 * KB, "too large: {bytes}");
 }
 
 #[test]
@@ -793,6 +796,12 @@ async fn session_authority_native_visibility_and_refusal() {
         ("d-targets", "session_targets", json!({})),
         ("d-start", "session_start", json!({"prompt": "nope"})),
         ("d-send", "session_send", send),
+        ("d-stop", "session_stop", json!({"session_id": "x"})),
+        (
+            "d-switch",
+            "session_switch_runtime",
+            json!({"session_id": "x", "runtime": "chui"}),
+        ),
         ("d-list", "session_list", json!({})),
     ]);
     let replies = vec![
@@ -836,6 +845,8 @@ async fn session_authority_native_visibility_and_refusal() {
         "session_read",
         "session_send",
         "session_start",
+        "session_stop",
+        "session_switch_runtime",
         "session_targets",
     ];
     let ro = ["session_list", "session_read"];
@@ -853,7 +864,7 @@ async fn session_authority_native_visibility_and_refusal() {
 
 #[cfg(feature = "workspace")]
 fn assert_native_dispatched_results(req: &WireReq, disp_live: &Live) {
-    for cid in ["d-targets", "d-start", "d-send"] {
+    for cid in ["d-targets", "d-start", "d-send", "d-stop", "d-switch"] {
         assert_eq!(req.tool_result(cid), DISPATCHED_REFUSAL);
     }
     assert!(serde_json::from_str::<Value>(req.tool_result("d-list")).is_ok());
@@ -863,6 +874,8 @@ fn assert_native_dispatched_results(req: &WireReq, disp_live: &Live) {
         ("d-targets", true),
         ("d-start", true),
         ("d-send", true),
+        ("d-stop", true),
+        ("d-switch", true),
         ("d-list", false),
     ];
     for (cid, want_err) in want {
@@ -969,6 +982,8 @@ async fn assert_external_tools(s: &Server, thread: &ThreadId, dispatched: bool) 
                 "session_read",
                 "session_start",
                 "session_send",
+                "session_stop",
+                "session_switch_runtime",
             ]
         );
         for (idx, def) in defs.iter().enumerate() {

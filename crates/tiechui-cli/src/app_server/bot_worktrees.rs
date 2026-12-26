@@ -655,6 +655,7 @@ async fn exec_worktree_send(
     };
     let res = send_tracked(
         server,
+        caller_id,
         &target_thread,
         &live,
         prefixed,

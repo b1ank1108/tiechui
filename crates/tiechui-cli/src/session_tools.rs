@@ -77,6 +77,8 @@ pub(crate) enum SessionToolKind {
     Read,
     Start,
     Send,
+    Stop,
+    SwitchRuntime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -92,6 +94,18 @@ pub(crate) struct SessionStartParams {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub runtime: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub runtime_options: Option<RuntimeOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct SessionSwitchRuntimeParams {
+    pub session_id: String,
+    pub runtime: String,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -124,6 +138,11 @@ pub(crate) enum SessionAction {
         message: String,
         interrupt: bool,
     },
+    Stop {
+        session_id: String,
+        cascade: bool,
+    },
+    SwitchRuntime(Box<SessionSwitchRuntimeParams>),
 }
 
 pub(crate) struct SessionToolDef {
@@ -175,6 +194,22 @@ pub(crate) const SESSION_TOOL_DEFS: &[SessionToolDef] = &[
         read_only: false,
         dispatched_visible: false,
         schema: send_schema,
+    },
+    SessionToolDef {
+        kind: SessionToolKind::Stop,
+        name: "session_stop",
+        description: "Stop a session's active turn, withdraw your queued messages, and by default cascade to its dispatched sessions and background subagents.",
+        read_only: false,
+        dispatched_visible: false,
+        schema: stop_schema,
+    },
+    SessionToolDef {
+        kind: SessionToolKind::SwitchRuntime,
+        name: "session_switch_runtime",
+        description: "Switch an idle session's runtime, keeping its session id and history.",
+        read_only: false,
+        dispatched_visible: false,
+        schema: switch_runtime_schema,
     },
 ];
 
@@ -312,6 +347,50 @@ fn send_schema() -> Value {
     })
 }
 
+fn stop_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id"],
+        "properties": {
+            "session_id": {
+                "type": "string",
+                "description": "Target session id."
+            },
+            "cascade": {
+                "type": "boolean",
+                "description": "Also stop dispatched sessions and background subagents (default true)."
+            }
+        }
+    })
+}
+
+fn switch_runtime_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "runtime"],
+        "properties": {
+            "session_id": {
+                "type": "string",
+                "description": "Target session id."
+            },
+            "runtime": {
+                "type": "string",
+                "description": "Target runtime id from session_targets."
+            },
+            "model": {
+                "type": "string",
+                "description": "Model id from session_targets."
+            },
+            "thinking": {
+                "type": "string",
+                "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "description": "Thinking level (native chui runtime)."
+            },
+            "runtime_options": RuntimeOptions::tool_schema()
+        }
+    })
+}
+
 #[derive(Deserialize)]
 struct TargetsArgs {
     #[serde(default)]
@@ -349,6 +428,13 @@ struct SendArgs {
     message: String,
     #[serde(default)]
     interrupt: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct StopArgs {
+    session_id: String,
+    #[serde(default)]
+    cascade: Option<bool>,
 }
 
 pub(crate) fn is_session_tool_name(name: &str) -> bool {
@@ -403,6 +489,8 @@ fn parse_action_for_kind(kind: SessionToolKind, args: &Value) -> Result<SessionA
         SessionToolKind::Read => parse_read_action(args),
         SessionToolKind::Start => parse_start_action(args),
         SessionToolKind::Send => parse_send_action(args),
+        SessionToolKind::Stop => parse_stop_action(args),
+        SessionToolKind::SwitchRuntime => parse_switch_runtime_action(args),
     }
 }
 
@@ -467,6 +555,25 @@ fn parse_send_action(args: &Value) -> Result<SessionAction, String> {
         message: trim_required(parsed.message, "message")?,
         interrupt: parsed.interrupt.unwrap_or(false),
     })
+}
+
+fn parse_stop_action(args: &Value) -> Result<SessionAction, String> {
+    let parsed: StopArgs =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    Ok(SessionAction::Stop {
+        session_id: trim_required(parsed.session_id, "session_id")?,
+        cascade: parsed.cascade.unwrap_or(true),
+    })
+}
+
+fn parse_switch_runtime_action(args: &Value) -> Result<SessionAction, String> {
+    let mut params: SessionSwitchRuntimeParams =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    params.session_id = trim_required(params.session_id, "session_id")?;
+    params.runtime = trim_required(params.runtime, "runtime")?;
+    params.model = trim_non_empty(params.model.take(), "model")?;
+    params.runtime_options = params.runtime_options.filter(|opts| !opts.is_empty());
+    Ok(SessionAction::SwitchRuntime(Box::new(params)))
 }
 
 fn validate_read_cursor(

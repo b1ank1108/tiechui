@@ -20,7 +20,10 @@ use super::bot_sessions::{
     fold_snapshot_events, live_state_name, resolve_display_title, summarize_item, turn_status_name,
     user_content_text,
 };
-use super::{Live, Server, builtin_mcp, lock, orchestration_dispatch, orchestration_notices};
+use super::{
+    Live, Server, builtin_mcp, lock, orchestration_control, orchestration_dispatch,
+    orchestration_notices,
+};
 use crate::session_tools::{CallerKind, SessionAction, SessionCaller, SessionToolHost};
 
 const KB: usize = 1024;
@@ -111,6 +114,13 @@ impl SessionToolHost for SessionOrchestrationHub {
                     interrupt,
                 )
                 .await
+            }
+            SessionAction::Stop {
+                session_id,
+                cascade,
+            } => orchestration_control::exec_stop(&server, &caller, &session_id, cascade).await,
+            SessionAction::SwitchRuntime(params) => {
+                orchestration_control::exec_switch_runtime(&server, &caller, *params).await
             }
         }
     }

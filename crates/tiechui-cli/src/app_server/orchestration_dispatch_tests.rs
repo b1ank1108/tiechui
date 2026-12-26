@@ -101,7 +101,6 @@ mod unix_dispatch_tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use tiechui_protocol::{
         BotProjectEntry, DEFAULT_RUNTIME, InputContent, InputDelivery, Op, PERMISSION_MODE_EVENT,
@@ -126,6 +125,7 @@ mod unix_dispatch_tests {
         orchestration::tests::{
             Mcp, codex_env, create_bot, lease_mcp, new_store, seed, write_ndjson,
         },
+        orchestration_notices::tests::wait_until,
         wait_projection,
         worktree_tests::init_repo,
     };
@@ -478,16 +478,6 @@ mod unix_dispatch_tests {
             .unwrap();
         let pq = send_ok(mcp, id, "held-paused", false).await;
         assert_eq!(pq, json!({"session_id": id, "delivered": "queued"}));
-    }
-
-    async fn wait_until(mut cond: impl FnMut() -> bool, msg: &str) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !cond() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect(msg);
     }
 
     async fn wait_closed(server: &Server, tid: &ThreadId) {

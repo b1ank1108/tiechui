@@ -1907,13 +1907,17 @@ pub(super) mod bot_permission_tests {
     }
 
     #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
-    pub(in crate::app_server) fn install_fake_codex_script(
+    fn install_fake_bin_script(
         dir: &Path,
         bin: &Path,
+        name: &str,
+        fake_bin: &str,
+        script_env: &str,
+        log_env: &str,
         steps: &[Value],
     ) -> PathBuf {
-        let script = dir.join("codex.ndjson");
-        let log = dir.join("codex.log");
+        let script = dir.join(format!("{name}.ndjson"));
+        let log = dir.join(format!("{name}.log"));
         let body: Vec<String> = steps.iter().map(Value::to_string).collect();
         fs::write(&script, body.join("\n")).unwrap();
         let exe = std::env::current_exe()
@@ -1922,17 +1926,17 @@ pub(super) mod bot_permission_tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join(format!("fake-codex{}", std::env::consts::EXE_SUFFIX));
+            .join(format!("{fake_bin}{}", std::env::consts::EXE_SUFFIX));
         assert!(
             exe.is_file(),
-            "missing fake-codex binary at {}",
+            "missing {fake_bin} binary at {}",
             exe.display()
         );
-        let wrapper = bin.join("codex");
+        let wrapper = bin.join(name);
         fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nFAKE_CODEX_SCRIPT=\"{}\" FAKE_CODEX_LOG=\"{}\" exec \"{}\" \"$@\"\n",
+                "#!/bin/sh\n{script_env}=\"{}\" {log_env}=\"{}\" exec \"{}\" \"$@\"\n",
                 script.display(),
                 log.display(),
                 exe.display(),
@@ -1941,6 +1945,40 @@ pub(super) mod bot_permission_tests {
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         log
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    pub(in crate::app_server) fn install_fake_codex_script(
+        dir: &Path,
+        bin: &Path,
+        steps: &[Value],
+    ) -> PathBuf {
+        install_fake_bin_script(
+            dir,
+            bin,
+            "codex",
+            "fake-codex",
+            "FAKE_CODEX_SCRIPT",
+            "FAKE_CODEX_LOG",
+            steps,
+        )
+    }
+
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+    pub(in crate::app_server) fn install_fake_claude_script(
+        dir: &Path,
+        bin: &Path,
+        steps: &[Value],
+    ) -> PathBuf {
+        install_fake_bin_script(
+            dir,
+            bin,
+            "claude",
+            "fake-claude",
+            "FAKE_CLAUDE_SCRIPT",
+            "FAKE_CLAUDE_LOG",
+            steps,
+        )
     }
 
     #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]

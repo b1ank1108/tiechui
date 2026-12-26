@@ -25,6 +25,7 @@ mod media;
 #[cfg(test)]
 mod multi_client_tests;
 mod orchestration;
+mod orchestration_control;
 mod orchestration_dispatch;
 mod orchestration_notices;
 mod projection;

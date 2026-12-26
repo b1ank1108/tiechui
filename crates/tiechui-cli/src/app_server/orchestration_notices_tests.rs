@@ -166,7 +166,7 @@ impl Env {
             session_id: caller.clone(),
             bot_id: bot,
         });
-        send_tracked(&self.server, t.0, t.1, "msg".into(), false, req)
+        send_tracked(&self.server, &caller.0, t.0, t.1, "msg".into(), false, req)
             .await
             .unwrap();
     }
@@ -195,7 +195,7 @@ async fn send_msg(mcp: &Mcp<'_>, target: &ThreadId, msg: &str) {
     let _ = mcp.ok("session_send", args).await;
 }
 
-fn notices_of(turns: &[Turn]) -> Vec<BackgroundNotification> {
+pub(in crate::app_server) fn notices_of(turns: &[Turn]) -> Vec<BackgroundNotification> {
     turns
         .iter()
         .flat_map(|t| &t.items)
@@ -230,7 +230,7 @@ async fn wait_idle_turns(live: &Live, min: usize) {
     wait_projection(live, pred).await.unwrap();
 }
 
-async fn wait_until(mut cond: impl FnMut() -> bool, msg: &str) {
+pub(in crate::app_server) async fn wait_until(mut cond: impl FnMut() -> bool, msg: &str) {
     let fut = async {
         while !cond() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -286,7 +286,11 @@ fn codex_plan_approval_steps(thread: &str) -> Vec<Value> {
     s
 }
 
-fn subagents_view_event(session_id: &str, state: &str, pending_notifications: u64) -> EventKind {
+pub(in crate::app_server) fn subagents_view_event(
+    session_id: &str,
+    state: &str,
+    pending_notifications: u64,
+) -> EventKind {
     let data = json!({
         "records": [{"id": "d1", "session_id": session_id, "mode": "parallel", "background": true, "started_at": 1,
             "tasks": [{"id": "a1", "background": true, "agent": "explorer", "task": "k", "state": state,
@@ -301,7 +305,7 @@ fn subagents_view_event(session_id: &str, state: &str, pending_notifications: u6
     }
 }
 
-fn ext_subagent_turn_event(running: bool) -> EventKind {
+pub(in crate::app_server) fn ext_subagent_turn_event(running: bool) -> EventKind {
     let (id, state) = if running {
         ("t-sub-run", "running")
     } else {

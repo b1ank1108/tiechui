@@ -93,6 +93,23 @@ pub(super) struct SendPayload {
     pub(super) client_id: String,
 }
 
+impl SendPayload {
+    pub(super) fn caller_prefix(caller_id: &str) -> String {
+        format!("send-{caller_id}-")
+    }
+
+    pub(super) fn for_caller(caller_id: &str, text: String) -> Self {
+        Self {
+            text,
+            client_id: format!(
+                "{}{}",
+                Self::caller_prefix(caller_id),
+                tiechui_session::new_id()
+            ),
+        }
+    }
+}
+
 impl From<String> for SendPayload {
     fn from(text: String) -> Self {
         Self {
@@ -428,7 +445,7 @@ fn resolve_placement(
     }
 }
 
-fn active_turn_id(core: &SessionProjection) -> Option<&TurnId> {
+pub(super) fn active_turn_id(core: &SessionProjection) -> Option<&TurnId> {
     core.open_turn_events()
         .iter()
         .find_map(|event| match &event.event {
@@ -1172,6 +1189,7 @@ pub(super) mod tests {
     pub(in crate::app_server) enum NativeAction {
         Text(&'static str),
         Fail(&'static str),
+        ToolCalls(Vec<tiechui_model::ToolCall>),
         WaitAndText(Arc<Notify>, Arc<Notify>, &'static str),
         WaitAndFail(Arc<Notify>, Arc<Notify>, &'static str),
         HoldUntilRelease(Arc<Notify>, Arc<Notify>),
@@ -1192,6 +1210,10 @@ pub(super) mod tests {
 
         pub(in crate::app_server) fn prompts(&self) -> Vec<String> {
             self.prompts.lock().unwrap().clone()
+        }
+
+        pub(in crate::app_server) fn push(&self, action: NativeAction) {
+            self.actions.lock().unwrap().push_back(action);
         }
     }
 
@@ -1230,6 +1252,7 @@ pub(super) mod tests {
                 NativeAction::Fail(msg) => {
                     return Err(ProviderError::new(ErrorKind::InvalidRequest, msg));
                 }
+                NativeAction::ToolCalls(calls) => tool_call_stream_events(calls),
                 NativeAction::WaitAndText(entered, release, text) => {
                     wait_gate_or_cancel(&entered, &release, &cancel).await?;
                     text_stream_events(text)
@@ -1276,6 +1299,25 @@ pub(super) mod tests {
         ]
     }
 
+    fn tool_call_stream_events(
+        calls: Vec<tiechui_model::ToolCall>,
+    ) -> Vec<Result<StreamEvent, ProviderError>> {
+        calls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, call)| {
+                Ok(StreamEvent::ContentComplete {
+                    index: idx as u32,
+                    content: tiechui_model::Content::ToolCall(call),
+                })
+            })
+            .chain(std::iter::once(Ok(StreamEvent::Finish {
+                reason: StopReason::ToolUse,
+                usage: Usage::default(),
+            })))
+            .collect()
+    }
+
     pub(in crate::app_server) async fn attach_in_memory_native(
         server: &Arc<Server>,
         home: &Path,
@@ -1283,6 +1325,27 @@ pub(super) mod tests {
         provider: Arc<InMemoryProvider>,
         origin: Option<tiechui_session::SessionOrigin>,
         background_work: Option<tiechui_runtime::BackgroundWork>,
+    ) -> (ThreadId, Arc<Live>) {
+        attach_in_memory_native_with(
+            server,
+            home,
+            cwd,
+            provider,
+            origin,
+            background_work,
+            |_, _| None,
+        )
+        .await
+    }
+
+    pub(in crate::app_server) async fn attach_in_memory_native_with(
+        server: &Arc<Server>,
+        home: &Path,
+        cwd: &Path,
+        provider: Arc<dyn ModelProvider>,
+        origin: Option<tiechui_session::SessionOrigin>,
+        background_work: Option<tiechui_runtime::BackgroundWork>,
+        setup: impl FnOnce(&str, &mut ModuleRegistry) -> Option<tiechui_core::Inbox>,
     ) -> (ThreadId, Arc<Live>) {
         let store = SessionStore::create_for_runtime(
             home,
@@ -1296,6 +1359,8 @@ pub(super) mod tests {
         let id = store.header().id.clone();
         let path = store.path().to_path_buf();
         let shutdown = CancellationToken::new();
+        let mut registry = ModuleRegistry::default();
+        let interactions = setup(&id, &mut registry);
         let mut providers: BTreeMap<String, Arc<dyn ModelProvider>> = BTreeMap::new();
         providers.insert("mem".into(), provider);
         let config = SessionConfig {
@@ -1307,12 +1372,12 @@ pub(super) mod tests {
             },
             thinking: None,
             providers,
-            registry: ModuleRegistry::default(),
+            registry,
             retry: Arc::new(BoundedRetry {
                 max_retries: 0,
                 ..BoundedRetry::default()
             }),
-            interactions: None,
+            interactions,
             epoch: SessionEpoch(1),
             short_cache: false,
         };
