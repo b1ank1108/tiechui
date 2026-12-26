@@ -742,7 +742,7 @@ fn render_agents_md(
     let worktree_section = render_agents_worktree_section(projects);
     let tasks_section = render_agents_tasks_section(open_projects);
     let first_run_section = if record.first_run {
-        "\n## 首次对话引导\n\n这是你创建后的首次主对话：不要罗列功能清单，用 1~2 句话简短问清主人想做的第一件事或直接完成一个小实事，随后提议把确认好的职责写入 `SOUL.md`。\n"
+        "\n## 首次对话引导\n\n本节仅适用于创建后的首次主对话；首条消息以 `[来自 Bot` 开头的是交接会话，请跳过本节直接执行任务。主对话中不要罗列功能清单，用 1~2 句话简短问清主人想做的第一件事或直接完成一个小实事，随后提议把确认好的职责写入 `SOUL.md`。\n"
     } else {
         ""
     };

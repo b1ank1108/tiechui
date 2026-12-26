@@ -448,7 +448,10 @@ async fn store_card_grant(
                 );
                 Ok(StartAccess::RequireGrant)
             } else {
-                Ok(StartAccess::Once(permission_mode))
+                Ok(StartAccess::Once {
+                    bots: card.spec.bots.clone(),
+                    mode: permission_mode,
+                })
             }
         }
         Some(BotAccessAnswer {
@@ -574,3 +577,7 @@ async fn finish_card(
 #[cfg(test)]
 #[path = "orchestration_access_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "orchestration_handoff_tests.rs"]
+mod handoff_tests;

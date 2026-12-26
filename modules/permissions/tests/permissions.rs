@@ -2271,6 +2271,10 @@ async fn session_read_tools_are_safe_while_control_tools_require_approval_unless
             "session_switch_runtime",
             json!({"session_id": "s1", "runtime": "codex"}),
         ),
+        (
+            "handoff_to_bot",
+            json!({"bot": "ops", "task": "check logs"}),
+        ),
     ];
     for (idx, (tool, args)) in control_calls.iter().enumerate() {
         denied(f.call(tool, args.clone()).await);

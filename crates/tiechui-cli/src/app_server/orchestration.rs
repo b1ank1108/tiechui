@@ -12,6 +12,7 @@ use tiechui_protocol::{
     Item, KnownItem, ModelInfo, NOTIFICATION_KIND, PLAN_EVENT, PlanStepStatus, RuntimeModelOptions,
     SessionPlanView, ThinkingLevel, ThreadId, Turn, TurnId, rpc,
 };
+use tiechui_runtime::PermissionRank;
 use tiechui_session::{SessionOrigin, SessionStore, Summary};
 use tokio_util::sync::CancellationToken;
 
@@ -148,6 +149,9 @@ impl SessionToolHost for SessionOrchestrationHub {
             SessionAction::SwitchRuntime(params) => {
                 orchestration_control::exec_switch_runtime(&server, &caller, *params).await
             }
+            SessionAction::HandoffToBot(params) => {
+                orchestration_dispatch::exec_handoff(&server, &caller, *params).await
+            }
         }
     }
 }
@@ -156,6 +160,15 @@ impl SessionToolHost for SessionOrchestrationHub {
 struct TargetsOverview {
     projects: Vec<TargetProject>,
     runtimes: Vec<TargetRuntime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bots: Option<Vec<TargetBot>>,
+}
+
+#[derive(Serialize)]
+struct TargetBot {
+    name: String,
+    id: String,
+    paused: bool,
 }
 
 #[derive(Serialize)]
@@ -226,8 +239,8 @@ async fn exec_targets(
     }
     let home = server.home.clone();
     let caller_owned = caller.clone();
-    let projects =
-        tokio::task::spawn_blocking(move || collect_target_projects(&home, &caller_owned))
+    let (projects, bots) =
+        tokio::task::spawn_blocking(move || collect_targets_overview(&home, &caller_owned))
             .await
             .map_err(|e| e.to_string())?;
     let runtimes = server
@@ -242,7 +255,11 @@ async fn exec_targets(
             reason: (!info.available).then_some(info.reason).flatten(),
         })
         .collect();
-    to_compact_json(&TargetsOverview { projects, runtimes })
+    to_compact_json(&TargetsOverview {
+        projects,
+        runtimes,
+        bots,
+    })
 }
 
 async fn exec_targets_runtime(server: &Server, runtime: &str) -> Result<String, String> {
@@ -302,32 +319,88 @@ fn compact_model_options(opts: RuntimeModelOptions) -> Option<TargetModelOptions
     })
 }
 
-fn collect_target_projects(home: &Path, caller: &SessionCaller) -> Vec<TargetProject> {
-    let grants: Vec<(PathBuf, String)> = caller
-        .bot_id()
-        .map(|bot_id| {
-            load_bot_project_grants(home, bot_id)
+fn collect_target_grants(
+    home: &Path,
+    caller: &SessionCaller,
+    known_bots: &[BotRecord],
+) -> Option<Vec<Vec<(PathBuf, PermissionRank)>>> {
+    let bot_ids: Vec<&str> = match &caller.kind {
+        CallerKind::Bot { bot_id } => vec![bot_id.as_str()],
+        CallerKind::Handoff {
+            bot_id,
+            from_bot_id,
+        } => {
+            if !known_bots.iter().any(|b| b.id == *from_bot_id) {
+                return None;
+            }
+            vec![bot_id.as_str(), from_bot_id.as_str()]
+        }
+        CallerKind::Ordinary | CallerKind::Dispatched => return None,
+    };
+    let lists = bot_ids
+        .into_iter()
+        .map(|id| {
+            load_bot_project_grants(home, id)
                 .into_iter()
-                .map(|g| (canonical_key(Path::new(&g.project_path)), g.permission_mode))
+                .map(|g| {
+                    (
+                        canonical_key(Path::new(&g.project_path)),
+                        PermissionRank::parse(Some(&g.permission_mode)),
+                    )
+                })
                 .collect()
         })
-        .unwrap_or_default();
-    collect_known_projects(home, Some(caller))
+        .collect();
+    Some(lists)
+}
+
+fn effective_target_access(
+    grant_lists: Option<&[Vec<(PathBuf, PermissionRank)>]>,
+    project_key: &Path,
+) -> Option<String> {
+    let lists = grant_lists?;
+    let mut lowest: Option<PermissionRank> = None;
+    for grants in lists {
+        let rank = grants
+            .iter()
+            .find(|(key, _)| paths_same(key, project_key))
+            .map(|(_, rank)| *rank)?;
+        lowest = Some(lowest.map_or(rank, |prev| prev.min(rank)));
+    }
+    lowest.map(|r| r.as_str().to_owned())
+}
+
+fn collect_targets_overview(
+    home: &Path,
+    caller: &SessionCaller,
+) -> (Vec<TargetProject>, Option<Vec<TargetBot>>) {
+    let known_bots = list_known_bots(home);
+    let grant_lists = collect_target_grants(home, caller, &known_bots);
+    let projects = collect_known_projects(home, Some(caller))
         .into_iter()
-        .map(|entry| {
-            let access = grants
-                .iter()
-                .find(|(key, _)| paths_same(key, &entry.key))
-                .map(|(_, mode)| mode.clone());
-            TargetProject {
-                name: entry.name,
-                path: entry.raw_path,
-                git: is_git_repo(&entry.path),
-                current: entry.current.then_some(true),
-                access,
-            }
+        .map(|entry| TargetProject {
+            name: entry.name,
+            path: entry.raw_path,
+            git: is_git_repo(&entry.path),
+            current: entry.current.then_some(true),
+            access: effective_target_access(grant_lists.as_deref(), &entry.key),
         })
-        .collect()
+        .collect();
+    let bots = match &caller.kind {
+        CallerKind::Bot { bot_id } => Some(
+            known_bots
+                .into_iter()
+                .filter(|b| b.id != *bot_id)
+                .map(|b| TargetBot {
+                    name: b.name,
+                    id: b.id,
+                    paused: b.paused,
+                })
+                .collect(),
+        ),
+        CallerKind::Handoff { .. } | CallerKind::Ordinary | CallerKind::Dispatched => None,
+    };
+    (projects, bots)
 }
 
 pub(super) fn collect_known_projects(
@@ -335,7 +408,7 @@ pub(super) fn collect_known_projects(
     caller: Option<&SessionCaller>,
 ) -> Vec<KnownProject> {
     let caller_root = caller.and_then(|c| match c.kind {
-        CallerKind::Bot { .. } => None,
+        CallerKind::Bot { .. } | CallerKind::Handoff { .. } => None,
         CallerKind::Ordinary | CallerKind::Dispatched => Some(resolve_project_root(home, &c.cwd)),
     });
     let caller_key = caller_root.as_deref().map(canonical_key);

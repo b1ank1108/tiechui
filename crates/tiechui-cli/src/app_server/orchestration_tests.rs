@@ -182,8 +182,17 @@ pub(in crate::app_server) fn lease_mcp<'a>(
     id: &str,
     cwd: &Path,
 ) -> (Mcp<'a>, Arc<super::super::builtin_mcp::BuiltinMcpLease>) {
+    lease_mcp_with_origin(s, id, cwd, None)
+}
+
+pub(in crate::app_server) fn lease_mcp_with_origin<'a>(
+    s: &'a Server,
+    id: &str,
+    cwd: &Path,
+    origin: Option<&SessionOrigin>,
+) -> (Mcp<'a>, Arc<super::super::builtin_mcp::BuiltinMcpLease>) {
     let (hub, tx) = (&s.builtin_mcp, mpsc::channel(1).0);
-    let (cfg, l) = hub.issue_lease(id, cwd, "codex", false, None, tx).unwrap();
+    let (cfg, l) = hub.issue_lease(id, cwd, "codex", origin, None, tx).unwrap();
     (Mcp(s, cfg.bearer_token), l)
 }
 
@@ -346,7 +355,7 @@ async fn read_chunks(
 
 #[test]
 fn session_authority_tool_defs_stay_compact() {
-    let defs = mcp_tool_defs(SessionAccess::Full);
+    let defs = mcp_tool_defs(SessionAccess::Bot);
     let bytes = serde_json::to_string(&defs).unwrap().len();
     assert!(bytes <= 6 * KB, "too large: {bytes}");
 }

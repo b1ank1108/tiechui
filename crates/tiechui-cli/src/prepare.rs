@@ -960,6 +960,7 @@ struct BotContextProvider {
     home: PathBuf,
     cwd: PathBuf,
     ctx: tiechui_workspace::BotPromptContext,
+    allow_first_run: bool,
 }
 
 #[cfg(feature = "workspace")]
@@ -996,7 +997,7 @@ impl tiechui_module_api::ContextProvider for BotContextProvider {
         out.push(tiechui_workspace::render_bot_memory_guidelines(
             &self.ctx.bot_name,
         ));
-        if live_bot.as_ref().is_some_and(|bot| bot.first_run) {
+        if self.allow_first_run && live_bot.as_ref().is_some_and(|bot| bot.first_run) {
             out.push(tiechui_workspace::render_first_run_fragment(
                 live_bot
                     .as_ref()
@@ -1095,7 +1096,7 @@ fn attach_session_tools(
         return Ok(());
     };
     let kind = crate::session_tools::CallerKind::from_identity(
-        session.store.header().origin.is_some(),
+        session.store.header().origin.as_ref(),
         bot_id,
     );
     let caller = crate::session_tools::SessionCaller {
@@ -1139,6 +1140,7 @@ async fn register_bot_context_provider(
                     home: env.home.clone(),
                     cwd: env.cwd.clone(),
                     ctx,
+                    allow_first_run: session.store.header().origin.is_none(),
                 }));
             }
             Ok(None) => {}
@@ -2078,5 +2080,47 @@ pub(crate) mod resume_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(feature = "workspace")]
+    #[tokio::test]
+    async fn bot_handoff_access_skips_first_run_guidance() {
+        use tiechui_module_api::ContextProvider as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        tiechui_config::private::create_dir_all(&home).unwrap();
+        let reg = tiechui_workspace::BotRegistry::new(home.clone());
+        let bot = reg
+            .create(
+                &tiechui_protocol::app::BotCreateParams {
+                    name: "GuideBot".into(),
+                    ..Default::default()
+                },
+                Path::new("/usr/bin/true"),
+            )
+            .unwrap();
+        let ctx = tiechui_workspace::load_bot_prompt_context(&home, &bot.path)
+            .unwrap()
+            .unwrap();
+        let input = tiechui_module_api::TurnInput {
+            cwd: bot.path.clone(),
+            content: vec![],
+        };
+        let cancel = CancellationToken::new();
+        for (allow_first_run, expect) in [(true, true), (false, false)] {
+            let provider = BotContextProvider {
+                home: home.clone(),
+                cwd: bot.path.clone(),
+                ctx: ctx.clone(),
+                allow_first_run,
+            };
+            let frags = provider.fragments(&input, cancel.clone()).await.unwrap();
+            assert_eq!(
+                frags.iter().any(|f| f.starts_with("<bot_first_run")),
+                expect,
+                "allow_first_run={allow_first_run}: {frags:?}"
+            );
+        }
     }
 }

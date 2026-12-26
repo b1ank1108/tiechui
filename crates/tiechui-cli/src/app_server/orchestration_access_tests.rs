@@ -55,7 +55,7 @@ use super::super::{
 };
 use crate::session_tools::{CallerKind, SessionCaller, register_native_session_tools};
 
-async fn wait_for(live: &Live, pred: impl FnMut(&Projection) -> bool) {
+pub(super) async fn wait_for(live: &Live, pred: impl FnMut(&Projection) -> bool) {
     wait_projection(live, pred).await.unwrap();
 }
 
@@ -64,7 +64,7 @@ fn sync_projects(home: &Path, items: Value) {
     tiechui_workspace::sync_bot_projects(home, &synced, &BTreeMap::new()).unwrap();
 }
 
-fn access_cards(live: &Live) -> Vec<(ApprovalId, ApprovalRequest)> {
+pub(super) fn access_cards(live: &Live) -> Vec<(ApprovalId, ApprovalRequest)> {
     lock(&live.projection)
         .core()
         .snapshot()
@@ -88,11 +88,11 @@ fn access_notices_in(turns: &[Turn]) -> Vec<NotificationItem> {
         .collect()
 }
 
-fn access_notices(live: &Live) -> Vec<NotificationItem> {
+pub(super) fn access_notices(live: &Live) -> Vec<NotificationItem> {
     access_notices_in(lock(&live.projection).core().completed_turns())
 }
 
-fn live_started(live: &Live) -> Vec<SessionStarted> {
+pub(super) fn live_started(live: &Live) -> Vec<SessionStarted> {
     started_in_turns(&fold_snapshot_events(&lock(&live.projection).snapshot()))
 }
 
@@ -125,16 +125,18 @@ fn write_agy_turns(root: &Path, turns: usize) {
     fs::write(root.join("agy-scenario.json"), sc.to_string()).unwrap();
 }
 
-struct ToolOrAckProvider {
-    pending_call: Mutex<Option<ModelToolCall>>,
-    prompts: Mutex<Vec<String>>,
+pub(super) struct ToolOrAckProvider {
+    pub(super) pending_call: Mutex<Option<ModelToolCall>>,
+    pub(super) prompts: Mutex<Vec<String>>,
+    pub(super) seen_tools: Mutex<Vec<String>>,
 }
 
 impl ToolOrAckProvider {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             pending_call: Mutex::new(None),
             prompts: Mutex::new(Vec::new()),
+            seen_tools: Mutex::new(Vec::new()),
         })
     }
 }
@@ -159,6 +161,12 @@ impl ModelProvider for ToolOrAckProvider {
         req: ModelRequest,
         _: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        {
+            let mut seen = lock(&self.seen_tools);
+            if seen.is_empty() {
+                *seen = req.tools.iter().map(|t| t.name.clone()).collect();
+            }
+        }
         let last_text = req
             .messages
             .last()
@@ -206,18 +214,18 @@ impl ModelProvider for ToolOrAckProvider {
     }
 }
 
-struct AccessEnv {
+pub(super) struct AccessEnv {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    home: PathBuf,
-    proj: PathBuf,
-    plain: PathBuf,
-    bin: PathBuf,
-    server: Arc<Server>,
+    pub(super) root: PathBuf,
+    pub(super) home: PathBuf,
+    pub(super) proj: PathBuf,
+    pub(super) plain: PathBuf,
+    pub(super) bin: PathBuf,
+    pub(super) server: Arc<Server>,
 }
 
 impl AccessEnv {
-    fn new(host_mode: &str) -> Self {
+    pub(super) fn new(host_mode: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let home = root.join("home");
@@ -253,13 +261,13 @@ impl AccessEnv {
         }
     }
 
-    fn hold(&self, live: &Live) -> u64 {
+    pub(super) fn hold(&self, live: &Live) -> u64 {
         let (cid, _, _) = self.server.add_client();
         self.server.attach_holder(live, cid);
         cid
     }
 
-    async fn open_chui_bot(
+    pub(super) async fn open_chui_bot(
         &self,
         bot: &BotRecord,
         mode: &str,
@@ -272,28 +280,29 @@ impl AccessEnv {
         (tid, live, prov)
     }
 
-    async fn open_native_bot_with(
+    pub(super) async fn open_native_with_caller(
         &self,
-        bot: &BotRecord,
+        cwd: &Path,
+        origin: Option<SessionOrigin>,
+        kind: CallerKind,
         prov: Arc<dyn ModelProvider>,
         mode: &str,
         hold: bool,
     ) -> (ThreadId, Arc<Live>) {
-        let bot_id = bot.id.clone();
-        let cwd = bot.path.clone();
+        let cwd_owned = cwd.to_path_buf();
         let orch = self.server.orchestration.clone();
         let (tid, live) = attach_in_memory_native_with(
             &self.server,
             &self.home,
-            &bot.path,
+            cwd,
             prov,
-            None,
+            origin,
             None,
             move |sid, reg| {
                 let caller = SessionCaller {
                     session_id: sid.into(),
-                    cwd,
-                    kind: CallerKind::Bot { bot_id },
+                    cwd: cwd_owned,
+                    kind,
                 };
                 register_native_session_tools(reg, orch, caller).unwrap();
                 None
@@ -319,7 +328,27 @@ impl AccessEnv {
         (tid, live)
     }
 
-    async fn submit_answer(
+    async fn open_native_bot_with(
+        &self,
+        bot: &BotRecord,
+        prov: Arc<dyn ModelProvider>,
+        mode: &str,
+        hold: bool,
+    ) -> (ThreadId, Arc<Live>) {
+        self.open_native_with_caller(
+            &bot.path,
+            None,
+            CallerKind::Bot {
+                bot_id: bot.id.clone(),
+            },
+            prov,
+            mode,
+            hold,
+        )
+        .await
+    }
+
+    pub(super) async fn submit_answer(
         &self,
         tid: &ThreadId,
         approval_id: &ApprovalId,
@@ -339,7 +368,7 @@ impl AccessEnv {
     }
 }
 
-fn accept_decision(scope: BotAccessScope, mode: &str) -> ApprovalDecision {
+pub(super) fn accept_decision(scope: BotAccessScope, mode: &str) -> ApprovalDecision {
     let ans = BotAccessAnswer {
         scope,
         permission_mode: mode.into(),
@@ -1304,7 +1333,7 @@ async fn bot_access_withdraw_stale_emit_leaves_no_ghost_card() {
     server.shutdown_all().await;
 }
 
-async fn seed_closed_session(
+pub(super) async fn seed_closed_session(
     home: &Path,
     cwd: &Path,
     mode: &str,
@@ -1747,6 +1776,40 @@ async fn bot_access_control_caller_target_table() {
     env.server.shutdown_all().await;
 }
 
+pub(super) async fn spawn_held_workers(
+    env: &AccessEnv,
+    cwd: &Path,
+    origin: SessionOrigin,
+    count: usize,
+) -> (Vec<Arc<Notify>>, Vec<ThreadId>) {
+    let mut releases = Vec::with_capacity(count);
+    let mut active_ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (in_n, rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let p = InMemoryProvider::new(vec![NativeAction::WaitAndText(
+            in_n.clone(),
+            rel.clone(),
+            "ok",
+        )]);
+        let (tid, live) = attach_in_memory_native_with(
+            &env.server,
+            &env.home,
+            cwd,
+            p,
+            Some(origin.clone()),
+            None,
+            |_, _| None,
+        )
+        .await;
+        env.hold(&live);
+        submit_follow_up(&env.server, &tid, "hold").await;
+        in_n.notified().await;
+        releases.push(rel);
+        active_ids.push(tid);
+    }
+    (releases, active_ids)
+}
+
 async fn assert_switch_busy_and_dispatch_limit(
     env: &AccessEnv,
     bot2: &BotRecord,
@@ -1815,35 +1878,11 @@ async fn assert_switch_busy_and_dispatch_limit(
     assert!(access_cards(b2_live).is_empty());
     env.server.force_close(&busy_id).await;
 
-    let mut releases = Vec::new();
-    let mut active_ids = Vec::new();
-    for _ in 0..8 {
-        let (in_n, rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let p = InMemoryProvider::new(vec![NativeAction::WaitAndText(
-            in_n.clone(),
-            rel.clone(),
-            "ok",
-        )]);
-        let orig = SessionOrigin {
-            session_id: b2_id.0.clone(),
-            bot_id: Some(bot2.id.clone()),
-        };
-        let (tid, live) = attach_in_memory_native_with(
-            &env.server,
-            &env.home,
-            &env.plain,
-            p,
-            Some(orig),
-            None,
-            |_, _| None,
-        )
-        .await;
-        env.hold(&live);
-        submit_follow_up(&env.server, &tid, "hold").await;
-        in_n.notified().await;
-        releases.push(rel);
-        active_ids.push(tid);
-    }
+    let orig = SessionOrigin {
+        session_id: b2_id.0.clone(),
+        bot_id: Some(bot2.id.clone()),
+    };
+    let (releases, active_ids) = spawn_held_workers(env, &env.plain, orig, 8).await;
     let (ninth, _) = seed_closed_session(
         &env.home,
         &env.plain,

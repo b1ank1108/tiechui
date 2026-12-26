@@ -3413,7 +3413,7 @@ impl Server {
         &self,
         config: &mut SessionConfig,
         runtime: &str,
-        has_origin: bool,
+        origin: Option<tiechui_session::SessionOrigin>,
     ) -> Arc<Mutex<Option<Arc<builtin_mcp::BuiltinMcpLease>>>> {
         let slot = Arc::new(Mutex::new(None));
         let hub = self.builtin_mcp.clone();
@@ -3422,7 +3422,7 @@ impl Server {
         config.mcp_hook = Some(tiechui_runtime::McpHook::new(
             move |id, cwd, visuals, plans| {
                 let (cfg, lease) =
-                    hub.issue_lease(id, cwd, &runtime_id, has_origin, visuals, plans)?;
+                    hub.issue_lease(id, cwd, &runtime_id, origin.as_ref(), visuals, plans)?;
                 *lock(&slot_ref) = Some(lease);
                 Ok(Some(cfg))
             },
@@ -3531,7 +3531,7 @@ impl Server {
             .await?;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
-        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, origin.is_some());
+        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, origin.clone());
         let opened = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
@@ -3934,7 +3934,9 @@ impl Server {
                 let hub = self.bot_sessions.clone();
                 let tid = thread.clone();
                 let _ = tokio::task::spawn_blocking(move || hub.finish_memory_turn(&tid)).await;
-                bots::maybe_complete_first_run(self, thread, &live.cwd, turn).await;
+                if live.origin.is_none() {
+                    bots::maybe_complete_first_run(self, thread, &live.cwd, turn).await;
+                }
             }
             _ => {}
         }

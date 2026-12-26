@@ -725,7 +725,12 @@ fn bot_paused_first_run_and_memory_guard_behave_as_specified() {
     assert!(!bot.paused);
     assert!(bot.first_run);
     let agents_before = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
-    assert!(agents_before.contains("首次对话引导"), "{agents_before}");
+    assert!(
+        agents_before.contains("首次对话引导")
+            && agents_before.contains("[来自 Bot")
+            && agents_before.contains("跳过本节"),
+        "{agents_before}"
+    );
     assert!(
         agents_before.contains("bot memory forget --fact"),
         "{agents_before}"

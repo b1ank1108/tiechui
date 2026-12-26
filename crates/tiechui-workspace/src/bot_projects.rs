@@ -243,7 +243,7 @@ pub fn render_agents_worktree_section(projects: &[BotProjectEntry]) -> String {
             .join("\n")
     };
     format!(
-        "\n## 同机会话与跨项目派发\n\n你的工作目录始终保持在当前 Bot 主目录。原生与外部 Runtime 均直接提供以下工具，不再通过命令行执行：\n\n- 跨项目派发：调用 `session_start` 在其他项目派发新会话；必须指定 `project`（可用 `session_targets` 查看可派发项目与 Runtime），默认新建 Worktree，传 `worktree: false` 可直接在项目目录工作。\n- 查看会话：调用 `session_list` 与 `session_read` 查看本机其他会话。\n- 指挥会话：调用 `session_send`、`session_stop`、`session_switch_runtime` 发消息、停止或切换 Runtime；不要对当前会话自身执行。\n- 项目授权：对未授权的项目调用 `session_start`、`session_send` 或 `session_switch_runtime` 时会先向用户请求授权，工具会立即返回 `waiting_for_user`，此时请直接结束本回合且不要重试，等通知送达结果。\n- 通知与审批：派出会话结束后会自动送达通知，不要轮询；派出会话的权限与确认审批由用户在界面处理。\n\n### 同机可派发项目\n\n{project_lines}\n"
+        "\n## 同机会话与跨项目派发\n\n你的工作目录始终保持在当前 Bot 主目录。原生与外部 Runtime 均直接提供以下工具，不再通过命令行执行：\n\n- 跨项目派发：调用 `session_start` 在其他项目派发新会话；必须指定 `project`（可用 `session_targets` 查看可派发项目与 Runtime），默认新建 Worktree，传 `worktree: false` 可直接在项目目录工作。\n- 查看会话：调用 `session_list` 与 `session_read` 查看本机其他会话。\n- 指挥会话：调用 `session_send`、`session_stop`、`session_switch_runtime` 发消息、停止或切换 Runtime；不要对当前会话自身执行。\n- 交接给其他 Bot：当用户要求或这项工作属于同机另一个 Bot 时，调用 `handoff_to_bot` 交接，结果会以通知送达。\n- 项目授权：对未授权的项目调用 `session_start`、`session_send` 或 `session_switch_runtime` 时会先向用户请求授权，工具会立即返回 `waiting_for_user`，此时请直接结束本回合且不要重试，等通知送达结果。\n- 通知与审批：派出会话结束后会自动送达通知，不要轮询；派出会话的权限与确认审批由用户在界面处理。\n\n### 同机可派发项目\n\n{project_lines}\n"
     )
 }
 

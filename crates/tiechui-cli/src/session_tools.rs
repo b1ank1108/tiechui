@@ -10,12 +10,18 @@ use tiechui_module_api::{
     model::{ToolCall, ToolSpec},
 };
 use tiechui_protocol::{RuntimeOptions, ThinkingLevel};
+use tiechui_session::SessionOrigin;
 
 const INTERCEPTOR_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const SESSION_TOOL_PREFIX: &str = "session_";
+pub(crate) const HANDOFF_TOOL_NAME: &str = "handoff_to_bot";
 pub(crate) const DISPATCHED_REFUSAL: &str =
     "This session was dispatched by another session and cannot dispatch or command sessions.";
+pub(crate) const HANDOFF_REFUSAL: &str =
+    "This handoff session cannot hand off tasks to another Bot.";
+pub(crate) const ORDINARY_HANDOFF_REFUSAL: &str =
+    "Only a Bot session can hand off tasks to another Bot.";
 pub(crate) const SUBAGENT_REFUSAL: &str =
     "Subagents cannot use session tools; ask the parent session to do it.";
 
@@ -26,7 +32,9 @@ pub(crate) const MAX_READ_LIMIT: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionAccess {
-    Full,
+    Ordinary,
+    Bot,
+    Handoff,
     Dispatched,
 }
 
@@ -34,24 +42,32 @@ pub(crate) enum SessionAccess {
 pub(crate) enum CallerKind {
     Ordinary,
     Bot { bot_id: String },
+    Handoff { bot_id: String, from_bot_id: String },
     Dispatched,
 }
 
 impl CallerKind {
-    pub(crate) fn from_identity(has_origin: bool, bot_id: Option<String>) -> Self {
-        if has_origin {
-            Self::Dispatched
-        } else if let Some(bot_id) = bot_id {
-            Self::Bot { bot_id }
-        } else {
-            Self::Ordinary
+    pub(crate) fn from_identity(origin: Option<&SessionOrigin>, bot_id: Option<String>) -> Self {
+        match (origin, bot_id) {
+            (Some(origin), Some(bot_id)) => match origin.bot_id.as_deref() {
+                Some(from_bot_id) if !from_bot_id.is_empty() => Self::Handoff {
+                    bot_id,
+                    from_bot_id: from_bot_id.to_owned(),
+                },
+                _ => Self::Dispatched,
+            },
+            (Some(_), None) => Self::Dispatched,
+            (None, Some(bot_id)) => Self::Bot { bot_id },
+            (None, None) => Self::Ordinary,
         }
     }
 
     pub(crate) fn access(&self) -> SessionAccess {
         match self {
+            Self::Ordinary => SessionAccess::Ordinary,
+            Self::Bot { .. } => SessionAccess::Bot,
+            Self::Handoff { .. } => SessionAccess::Handoff,
             Self::Dispatched => SessionAccess::Dispatched,
-            Self::Ordinary | Self::Bot { .. } => SessionAccess::Full,
         }
     }
 }
@@ -66,9 +82,22 @@ pub(crate) struct SessionCaller {
 impl SessionCaller {
     pub(crate) fn bot_id(&self) -> Option<&str> {
         match &self.kind {
-            CallerKind::Bot { bot_id } => Some(bot_id.as_str()),
+            CallerKind::Bot { bot_id } | CallerKind::Handoff { bot_id, .. } => {
+                Some(bot_id.as_str())
+            }
             CallerKind::Ordinary | CallerKind::Dispatched => None,
         }
+    }
+
+    pub(crate) fn handoff_from_bot_id(&self) -> Option<&str> {
+        match &self.kind {
+            CallerKind::Handoff { from_bot_id, .. } => Some(from_bot_id.as_str()),
+            CallerKind::Ordinary | CallerKind::Bot { .. } | CallerKind::Dispatched => None,
+        }
+    }
+
+    pub(crate) fn is_handoff(&self) -> bool {
+        matches!(self.kind, CallerKind::Handoff { .. })
     }
 }
 
@@ -81,6 +110,7 @@ pub(crate) enum SessionToolKind {
     Send,
     Stop,
     SwitchRuntime,
+    HandoffToBot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -116,6 +146,14 @@ pub(crate) struct SessionSwitchRuntimeParams {
     pub runtime_options: Option<RuntimeOptions>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct HandoffToBotParams {
+    pub bot: String,
+    pub task: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionAction {
     Targets {
@@ -145,6 +183,7 @@ pub(crate) enum SessionAction {
         cascade: bool,
     },
     SwitchRuntime(Box<SessionSwitchRuntimeParams>),
+    HandoffToBot(Box<HandoffToBotParams>),
 }
 
 pub(crate) struct SessionToolDef {
@@ -212,6 +251,14 @@ pub(crate) const SESSION_TOOL_DEFS: &[SessionToolDef] = &[
         read_only: false,
         dispatched_visible: false,
         schema: switch_runtime_schema,
+    },
+    SessionToolDef {
+        kind: SessionToolKind::HandoffToBot,
+        name: HANDOFF_TOOL_NAME,
+        description: "Hand off a task to another Bot on this host and return immediately; result arrives as a notification.",
+        read_only: false,
+        dispatched_visible: false,
+        schema: handoff_to_bot_schema,
     },
 ];
 
@@ -393,6 +440,27 @@ fn switch_runtime_schema() -> Value {
     })
 }
 
+fn handoff_to_bot_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["bot", "task"],
+        "properties": {
+            "bot": {
+                "type": "string",
+                "description": "Target Bot name or id from session_targets."
+            },
+            "task": {
+                "type": "string",
+                "description": "Task for the receiving Bot."
+            },
+            "title": {
+                "type": "string",
+                "description": "Optional session title."
+            }
+        }
+    })
+}
+
 #[derive(Deserialize)]
 struct TargetsArgs {
     #[serde(default)]
@@ -440,19 +508,29 @@ struct StopArgs {
 }
 
 pub(crate) fn is_session_tool_name(name: &str) -> bool {
-    name.starts_with(SESSION_TOOL_PREFIX)
+    name.starts_with(SESSION_TOOL_PREFIX) || name == HANDOFF_TOOL_NAME
 }
 
 pub(crate) fn visible_defs(access: SessionAccess) -> impl Iterator<Item = &'static SessionToolDef> {
-    SESSION_TOOL_DEFS
-        .iter()
-        .filter(move |def| access == SessionAccess::Full || def.dispatched_visible)
+    SESSION_TOOL_DEFS.iter().filter(move |def| match access {
+        SessionAccess::Bot => true,
+        SessionAccess::Ordinary | SessionAccess::Handoff => {
+            def.kind != SessionToolKind::HandoffToBot
+        }
+        SessionAccess::Dispatched => def.dispatched_visible,
+    })
 }
 
-pub(crate) fn is_hidden_for(access: SessionAccess, name: &str) -> bool {
-    access == SessionAccess::Dispatched
-        && is_session_tool_name(name)
-        && !visible_defs(access).any(|def| def.name == name)
+pub(crate) fn hidden_refusal(access: SessionAccess, name: &str) -> Option<&'static str> {
+    if !is_session_tool_name(name) || visible_defs(access).any(|def| def.name == name) {
+        return None;
+    }
+    match access {
+        SessionAccess::Dispatched => Some(DISPATCHED_REFUSAL),
+        SessionAccess::Handoff if name == HANDOFF_TOOL_NAME => Some(HANDOFF_REFUSAL),
+        SessionAccess::Ordinary if name == HANDOFF_TOOL_NAME => Some(ORDINARY_HANDOFF_REFUSAL),
+        _ => None,
+    }
 }
 
 pub(crate) fn tool_description(def: &SessionToolDef, access: SessionAccess) -> String {
@@ -493,6 +571,7 @@ fn parse_action_for_kind(kind: SessionToolKind, args: &Value) -> Result<SessionA
         SessionToolKind::Send => parse_send_action(args),
         SessionToolKind::Stop => parse_stop_action(args),
         SessionToolKind::SwitchRuntime => parse_switch_runtime_action(args),
+        SessionToolKind::HandoffToBot => parse_handoff_action(args),
     }
 }
 
@@ -576,6 +655,15 @@ fn parse_switch_runtime_action(args: &Value) -> Result<SessionAction, String> {
     params.model = trim_non_empty(params.model.take(), "model")?;
     params.runtime_options = params.runtime_options.filter(|opts| !opts.is_empty());
     Ok(SessionAction::SwitchRuntime(Box::new(params)))
+}
+
+fn parse_handoff_action(args: &Value) -> Result<SessionAction, String> {
+    let mut params: HandoffToBotParams =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    params.bot = trim_required(params.bot, "bot")?;
+    params.task = trim_required(params.task, "task")?;
+    params.title = trim_non_empty(params.title.take(), "title")?;
+    Ok(SessionAction::HandoffToBot(Box::new(params)))
 }
 
 fn validate_read_cursor(
@@ -665,17 +753,19 @@ impl Tool for SessionTool {
     }
 }
 
-struct DispatchedSessionInterceptor;
+struct HiddenSessionToolInterceptor {
+    access: SessionAccess,
+}
 
 #[async_trait]
-impl ToolInterceptor for DispatchedSessionInterceptor {
+impl ToolInterceptor for HiddenSessionToolInterceptor {
     fn stage(&self) -> InterceptorStage {
         InterceptorStage::BeforePolicy
     }
 
     async fn before(&self, call: &ToolCall, _: ToolContext) -> Result<BeforeToolCall, ToolError> {
-        if is_hidden_for(SessionAccess::Dispatched, &call.name) {
-            return Ok(BeforeToolCall::Deny(DISPATCHED_REFUSAL.into()));
+        if let Some(refusal) = hidden_refusal(self.access, &call.name) {
+            return Ok(BeforeToolCall::Deny(refusal.into()));
         }
         Ok(BeforeToolCall::Allow)
     }
@@ -700,9 +790,11 @@ pub(crate) fn register_native_session_tools(
             spec,
         }))?;
     }
-    if access == SessionAccess::Dispatched {
-        registry
-            .register_tool_interceptor(Arc::new(DispatchedSessionInterceptor), INTERCEPTOR_TIMEOUT);
+    if access != SessionAccess::Bot {
+        registry.register_tool_interceptor(
+            Arc::new(HiddenSessionToolInterceptor { access }),
+            INTERCEPTOR_TIMEOUT,
+        );
     }
     Ok(())
 }

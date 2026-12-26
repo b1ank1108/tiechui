@@ -26,18 +26,23 @@ use super::delivery::{Delivered, DeliveryReport};
 use super::orchestration::{
     KnownProject, SessionOrchestrationHub, canonical_key, collect_known_projects, dir_display_name,
     first_user_in_core, is_dispatched_by, is_git_repo, is_path_within, is_under_bots_root,
-    list_known_bots, paths_same, resolve_project_root, worktree_owner_bot_id,
+    list_known_bots, paths_same, resolve_project_root, to_compact_json, worktree_owner_bot_id,
 };
 use super::orchestration_access::{
     AccessOutcome, BotAccessSpec, PendingAccessAction, WaitingForUserResult, modes_up_to,
 };
 use super::orchestration_notices::{NoticeRequester, send_tracked};
 use super::{AttachHolder, Live, Server, SessionConfigParams, builtin_mcp, lock};
-use crate::session_tools::{SessionCaller, SessionStartParams, SessionSwitchRuntimeParams};
+use crate::session_tools::{
+    CallerKind, DISPATCHED_REFUSAL, HANDOFF_REFUSAL, HandoffToBotParams, ORDINARY_HANDOFF_REFUSAL,
+    SessionCaller, SessionStartParams, SessionSwitchRuntimeParams,
+};
 
 pub(super) const MAX_ACTIVE_DISPATCHED: usize = 8;
 const OTHER_BOT_HOME_REFUSAL: &str =
     "cannot command a session in another Bot's home directory; use handoff_to_bot instead.";
+const HANDOFF_BOT_HOME_REFUSAL: &str =
+    "a handoff session cannot command sessions in any Bot's home directory, including its own Bot.";
 
 #[derive(Default)]
 pub(super) struct DispatchLimiter {
@@ -397,6 +402,8 @@ pub(super) struct SessionStartResult {
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot: Option<String>,
     project: String,
     cwd: String,
     runtime: String,
@@ -409,7 +416,10 @@ pub(super) struct SessionStartResult {
 pub(super) enum StartAccess {
     CheckOrPrompt,
     RequireGrant,
-    Once(String),
+    Once {
+        bots: Vec<BotAccessBot>,
+        mode: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -463,6 +473,19 @@ impl ControlAction {
     }
 }
 
+fn load_known_bot(home: &Path, bot_id: &str) -> Result<(Vec<BotRecord>, BotRecord), String> {
+    if !super::bots::bots_enabled_for_home(home) {
+        return Err(super::bots::BOTS_DISABLED_ERR.to_owned());
+    }
+    let known = list_known_bots(home);
+    let bot = known
+        .iter()
+        .find(|bot| bot.id == bot_id)
+        .cloned()
+        .ok_or_else(|| format!("bot {bot_id} not found"))?;
+    Ok((known, bot))
+}
+
 pub(super) fn load_caller_bot(
     home: &Path,
     bot_id: Option<&str>,
@@ -470,14 +493,104 @@ pub(super) fn load_caller_bot(
     let Some(bot_id) = bot_id else {
         return Ok(None);
     };
-    if !super::bots::bots_enabled_for_home(home) {
-        return Err(super::bots::BOTS_DISABLED_ERR.to_owned());
+    load_known_bot(home, bot_id).map(|(_, bot)| Some(bot))
+}
+
+struct CallerBots {
+    active: BotRecord,
+    all: Vec<BotRecord>,
+}
+
+fn load_caller_bots(home: &Path, caller: &SessionCaller) -> Result<Option<CallerBots>, String> {
+    let Some(bot_id) = caller.bot_id() else {
+        return Ok(None);
+    };
+    let (known, active) = load_known_bot(home, bot_id)?;
+    let mut all = vec![active.clone()];
+    if let Some(from_id) = caller.handoff_from_bot_id()
+        && from_id != active.id
+    {
+        let from = known
+            .iter()
+            .find(|bot| bot.id == from_id)
+            .cloned()
+            .ok_or_else(|| format!("handing-off bot '{from_id}' was deleted"))?;
+        all.push(from);
     }
-    list_known_bots(home)
-        .into_iter()
-        .find(|bot| bot.id == bot_id)
-        .map(Some)
-        .ok_or_else(|| format!("bot {bot_id} not found"))
+    Ok(Some(CallerBots { active, all }))
+}
+
+struct BotsGrantCheck {
+    lowest_grant: Option<PermissionRank>,
+    missing: Vec<BotAccessBot>,
+}
+
+async fn effective_bot_grant(
+    server: &Server,
+    bot_id: &str,
+    project_path: &Path,
+    target_session_id: Option<&str>,
+    once: Option<(&[BotAccessBot], PermissionRank)>,
+) -> Result<Option<PermissionRank>, String> {
+    if let Some((once_bots, once_rank)) = once
+        && once_bots.iter().any(|b| b.id == bot_id)
+    {
+        return Ok(Some(once_rank));
+    }
+    let proj = super::bot_grants::project_grant(server, bot_id, project_path)
+        .await?
+        .map(|m| PermissionRank::parse(Some(&m)));
+    let sess = match target_session_id {
+        Some(sid) => super::bot_grants::session_grant(server, bot_id, sid)
+            .await?
+            .map(|m| PermissionRank::parse(Some(&m))),
+        None => None,
+    };
+    Ok(match (proj, sess) {
+        (Some(p), Some(s)) => Some(p.max(s)),
+        (a, b) => a.or(b),
+    })
+}
+
+async fn check_bots_grants(
+    server: &Server,
+    bots: &[BotRecord],
+    project_path: &Path,
+    target_session_id: Option<&str>,
+    min_rank: Option<PermissionRank>,
+    once: Option<(&[BotAccessBot], PermissionRank)>,
+) -> Result<BotsGrantCheck, String> {
+    let mut lowest_grant: Option<PermissionRank> = None;
+    let mut missing = Vec::new();
+    for bot in bots {
+        let rank =
+            effective_bot_grant(server, &bot.id, project_path, target_session_id, once).await?;
+        let enough = match (rank, min_rank) {
+            (Some(r), Some(min)) => r >= min,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if let Some(r) = rank.filter(|_| enough) {
+            lowest_grant = Some(lowest_grant.map_or(r, |prev| prev.min(r)));
+        } else {
+            missing.push(BotAccessBot {
+                id: bot.id.clone(),
+                name: bot.name.clone(),
+            });
+        }
+    }
+    Ok(BotsGrantCheck {
+        lowest_grant,
+        missing,
+    })
+}
+
+fn format_missing_bots(missing: &[BotAccessBot]) -> String {
+    missing
+        .iter()
+        .map(|b| format!("'{}'", b.name))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(super) async fn exec_start(
@@ -514,13 +627,16 @@ struct StartConfig {
 fn resolve_start_config(
     server: &Server,
     caller_live: &Live,
-    bot_and_default: Option<&(BotRecord, &'static str)>,
+    bots_and_default: Option<&(CallerBots, &'static str)>,
     params: &SessionStartParams,
     want_worktree: bool,
 ) -> Result<StartConfig, String> {
     let caller_mode = caller_live.permission_mode();
-    let (mut defaults, host_default) = match bot_and_default {
-        Some((bot, host_default)) => (DispatchDefaults::from_bot(bot), Some(*host_default)),
+    let (mut defaults, host_default) = match bots_and_default {
+        Some((bots, host_default)) => (
+            DispatchDefaults::from_bot(&bots.active),
+            Some(*host_default),
+        ),
         None => (DispatchDefaults::from_live(caller_live), None),
     };
     defaults.apply(
@@ -551,43 +667,44 @@ async fn resolve_bot_start_access(
     server: &Server,
     caller: &SessionCaller,
     params: &SessionStartParams,
-    bot: Option<&BotRecord>,
+    bots: &[BotRecord],
     project: &KnownProject,
     requested_mode: &str,
     access: StartAccess,
 ) -> Result<BotStartAccess, String> {
-    let Some(bot) = bot else {
+    if bots.is_empty() {
         return Ok(BotStartAccess::Granted {
             mode: requested_mode.to_owned(),
             session_grant: None,
         });
+    }
+    let once_pair = match &access {
+        StartAccess::Once { bots, mode } => {
+            Some((bots.as_slice(), PermissionRank::parse(Some(mode))))
+        }
+        StartAccess::CheckOrPrompt | StartAccess::RequireGrant => None,
     };
-    if let StartAccess::Once(chosen) = access {
-        let mode =
-            tiechui_runtime::clamp_child_permission_mode(Some(requested_mode), Some(&chosen));
-        let bots = vec![BotAccessBot {
-            id: bot.id.clone(),
-            name: bot.name.clone(),
-        }];
-        return Ok(BotStartAccess::Granted {
-            session_grant: Some((bots, mode.clone())),
-            mode,
-        });
-    }
-    if let Some(grant_mode) =
-        super::bot_grants::project_grant(server, &bot.id, &project.path).await?
-    {
-        let mode =
-            tiechui_runtime::clamp_child_permission_mode(Some(requested_mode), Some(&grant_mode));
+    let check = check_bots_grants(server, bots, &project.path, None, None, once_pair).await?;
+    let requested_rank = PermissionRank::parse(Some(requested_mode));
+    let capped_rank = check
+        .lowest_grant
+        .map_or(requested_rank, |grant| requested_rank.min(grant));
+    if check.missing.is_empty() {
+        let mode = capped_rank.as_str().to_owned();
+        let session_grant = match access {
+            StartAccess::Once { bots, .. } => Some((bots, mode.clone())),
+            _ => None,
+        };
         return Ok(BotStartAccess::Granted {
             mode,
-            session_grant: None,
+            session_grant,
         });
     }
-    if matches!(access, StartAccess::RequireGrant) {
+    if !matches!(access, StartAccess::CheckOrPrompt) {
         return Err(format!(
-            "bot '{}' has no grant for project '{}'",
-            bot.name, project.name
+            "bot {} has no grant for project '{}'",
+            format_missing_bots(&check.missing),
+            project.name
         ));
     }
     let subject = params
@@ -596,14 +713,11 @@ async fn resolve_bot_start_access(
         .or_else(|| compact_preview(&params.prompt))
         .unwrap_or_default();
     Ok(BotStartAccess::Missing(Box::new(BotAccessSpec {
-        bots: vec![BotAccessBot {
-            id: bot.id.clone(),
-            name: bot.name.clone(),
-        }],
+        bots: check.missing,
         project: project.clone(),
         caller: caller.clone(),
         subject,
-        modes: modes_up_to(requested_mode),
+        modes: modes_up_to(capped_rank.as_str()),
         action: PendingAccessAction::Start(params.clone()),
     })))
 }
@@ -619,12 +733,12 @@ pub(super) async fn run_start_with_access(
     if params.base_branch.is_some() && !want_worktree {
         return Err("'base_branch' requires 'worktree: true'".into());
     }
-    let (project, bot_and_default) =
+    let (project, bots_and_default) =
         prepare_start(&server, &caller, params.project.as_deref(), want_worktree).await?;
     let mut start_cfg = resolve_start_config(
         &server,
         &caller_live,
-        bot_and_default.as_ref(),
+        bots_and_default.as_ref(),
         &params,
         want_worktree,
     )?;
@@ -633,12 +747,14 @@ pub(super) async fn run_start_with_access(
         .orchestration
         .limiter
         .reserve(&server, &caller.session_id, None)?;
-    let bot = bot_and_default.as_ref().map(|(bot, _)| bot);
+    let bots = bots_and_default
+        .as_ref()
+        .map_or(&[][..], |(bots, _)| bots.all.as_slice());
     let session_grant = match resolve_bot_start_access(
         &server,
         &caller,
         &params,
-        bot,
+        bots,
         &project,
         &start_cfg.mode,
         access,
@@ -672,6 +788,91 @@ pub(super) async fn run_start_with_access(
     .await
 }
 
+struct WorkerLaunch {
+    cwd: PathBuf,
+    runtime: String,
+    config: SessionConfigParams,
+    origin_bot_id: Option<String>,
+    title: Option<String>,
+    prompt: String,
+    preview_source: String,
+    project_name: String,
+    project_path: String,
+    branch: Option<String>,
+    started_bot_id: Option<String>,
+    result_bot: Option<String>,
+    session_grant: Option<(Vec<BotAccessBot>, String)>,
+}
+
+async fn spawn_and_record_worker(
+    server: &Arc<Server>,
+    caller: &SessionCaller,
+    slot: &DispatchReservation,
+    launch: WorkerLaunch,
+) -> Result<SessionStartResult, String> {
+    let requested_model = launch.config.model.clone();
+    let caller_tid = ThreadId(caller.session_id.clone());
+    let origin = SessionOrigin {
+        session_id: caller.session_id.clone(),
+        bot_id: launch.origin_bot_id,
+    };
+    let requester = NoticeRequester {
+        session_id: caller_tid.clone(),
+        bot_id: origin.bot_id.clone(),
+    };
+    let (worker_thread, worker_live) = start_headless_worker(
+        server,
+        &launch.runtime,
+        launch.cwd.clone(),
+        launch.config,
+        Some(origin),
+    )
+    .await?;
+    slot.link_target(&worker_thread);
+    send_first_or_rollback(
+        server,
+        &worker_thread,
+        &worker_live,
+        launch.title.clone(),
+        launch.prompt,
+        requester,
+        launch.session_grant,
+    )
+    .await?;
+    let model = core_model_id(&worker_live.runtime, lock(&worker_live.projection).core())
+        .or(requested_model);
+    let title_text = launch
+        .title
+        .clone()
+        .or_else(|| compact_preview(&launch.preview_source))
+        .unwrap_or_default();
+    record_caller_started(
+        server,
+        &caller_tid,
+        &worker_thread,
+        StartedRecord {
+            title: title_text,
+            project: launch.project_name.clone(),
+            project_path: launch.project_path,
+            runtime: launch.runtime.clone(),
+            branch: launch.branch.clone(),
+            bot_id: launch.started_bot_id,
+        },
+    );
+    server.notify("sessions/changed", Value::Null);
+    server.arm_headless_idle_close(&worker_thread, &worker_live);
+    Ok(SessionStartResult {
+        session_id: worker_thread.0,
+        title: launch.title,
+        bot: launch.result_bot,
+        project: launch.project_name,
+        cwd: launch.cwd.display().to_string(),
+        runtime: launch.runtime,
+        model,
+        branch: launch.branch,
+    })
+}
+
 async fn launch_worker(
     server: &Arc<Server>,
     caller: &SessionCaller,
@@ -681,7 +882,6 @@ async fn launch_worker(
     start_cfg: StartConfig,
     session_grant: Option<(Vec<BotAccessBot>, String)>,
 ) -> Result<AccessOutcome<SessionStartResult>, String> {
-    let requested_model = start_cfg.params.model.clone();
     let (cwd, branch, created_wt_path) = create_optional_worktree(
         server,
         caller,
@@ -690,40 +890,23 @@ async fn launch_worker(
         params.base_branch.clone(),
     )
     .await?;
-    let caller_tid = ThreadId(caller.session_id.clone());
-    let origin = SessionOrigin {
-        session_id: caller.session_id.clone(),
-        bot_id: caller.bot_id().map(str::to_owned),
+    let launch = WorkerLaunch {
+        cwd: cwd.clone(),
+        runtime: start_cfg.runtime,
+        config: start_cfg.params,
+        origin_bot_id: caller.bot_id().map(str::to_owned),
+        title: params.title,
+        preview_source: params.prompt.clone(),
+        prompt: params.prompt,
+        project_name: project.name,
+        project_path: project.raw_path,
+        branch,
+        started_bot_id: None,
+        result_bot: None,
+        session_grant,
     };
-    let requester = NoticeRequester {
-        session_id: caller_tid.clone(),
-        bot_id: origin.bot_id.clone(),
-    };
-    let started = async {
-        let (tid, live) = start_headless_worker(
-            server,
-            &start_cfg.runtime,
-            cwd.clone(),
-            start_cfg.params,
-            Some(origin),
-        )
-        .await?;
-        slot.link_target(&tid);
-        send_first_or_rollback(
-            server,
-            &tid,
-            &live,
-            params.title.clone(),
-            params.prompt.clone(),
-            requester,
-            session_grant,
-        )
-        .await?;
-        Ok::<_, String>((tid, live))
-    }
-    .await;
-    let (worker_thread, worker_live) = match started {
-        Ok(pair) => pair,
+    match spawn_and_record_worker(server, caller, &slot, launch).await {
+        Ok(result) => Ok(AccessOutcome::Done(result, cwd)),
         Err(err) => {
             #[cfg(feature = "workspace")]
             if let Some(path) = created_wt_path.as_deref() {
@@ -731,33 +914,9 @@ async fn launch_worker(
             }
             #[cfg(not(feature = "workspace"))]
             let _ = &created_wt_path;
-            return Err(err);
+            Err(err)
         }
-    };
-    let model = core_model_id(&worker_live.runtime, lock(&worker_live.projection).core())
-        .or(requested_model);
-    record_caller_started(
-        server,
-        &caller_tid,
-        &worker_thread,
-        &params,
-        &project,
-        &start_cfg.runtime,
-        branch.as_deref(),
-    );
-    server.notify("sessions/changed", Value::Null);
-    server.arm_headless_idle_close(&worker_thread, &worker_live);
-    drop(slot);
-    let result = SessionStartResult {
-        session_id: worker_thread.0,
-        title: params.title,
-        project: project.name,
-        cwd: cwd.display().to_string(),
-        runtime: start_cfg.runtime,
-        model,
-        branch,
-    };
-    Ok(AccessOutcome::Done(result, cwd))
+    }
 }
 
 async fn prepare_start(
@@ -765,13 +924,13 @@ async fn prepare_start(
     caller: &SessionCaller,
     project_query: Option<&str>,
     want_worktree: bool,
-) -> Result<(KnownProject, Option<(BotRecord, &'static str)>), String> {
+) -> Result<(KnownProject, Option<(CallerBots, &'static str)>), String> {
     let home = server.home.clone();
     let caller_owned = caller.clone();
     let query = project_query.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let bot_and_default = load_caller_bot(&home, caller_owned.bot_id())?
-            .map(|bot| (bot, host_default_permission_mode(&home)));
+        let bots_and_default = load_caller_bots(&home, &caller_owned)?
+            .map(|bots| (bots, host_default_permission_mode(&home)));
         let projects = collect_known_projects(&home, Some(&caller_owned));
         let project =
             resolve_target_project(projects, query.as_deref(), caller_owned.bot_id().is_some())?;
@@ -781,7 +940,7 @@ async fn prepare_start(
                 project.name, project.raw_path
             ));
         }
-        Ok((project, bot_and_default))
+        Ok((project, bots_and_default))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -822,33 +981,168 @@ fn resolve_target_project(
     }
 }
 
+struct StartedRecord {
+    title: String,
+    project: String,
+    project_path: String,
+    runtime: String,
+    branch: Option<String>,
+    bot_id: Option<String>,
+}
+
 fn record_caller_started(
     server: &Server,
     caller_tid: &ThreadId,
     worker_thread: &ThreadId,
-    params: &SessionStartParams,
-    project: &KnownProject,
-    runtime: &str,
-    branch: Option<&str>,
+    record: StartedRecord,
 ) {
     let Ok(caller_live) = server.live(caller_tid) else {
         return;
     };
-    let title = params
-        .title
-        .clone()
-        .or_else(|| compact_preview(&params.prompt))
-        .unwrap_or_default();
     caller_live.inbox.record_started(SessionStarted {
         id: ItemId(tiechui_session::new_id()),
         session_id: worker_thread.clone(),
-        title,
-        runtime: runtime.to_owned(),
-        project: project.name.clone(),
-        project_path: project.raw_path.clone(),
-        branch: branch.map(str::to_owned),
-        bot_id: None,
+        title: record.title,
+        runtime: record.runtime,
+        project: record.project,
+        project_path: record.project_path,
+        branch: record.branch,
+        bot_id: record.bot_id,
     });
+}
+
+struct PreparedHandoff {
+    caller_bot: BotRecord,
+    target_bot: BotRecord,
+    host_default: &'static str,
+}
+
+fn resolve_handoff_target(
+    bots: &[BotRecord],
+    caller_bot: &BotRecord,
+    query: &str,
+) -> Result<BotRecord, String> {
+    let matched = if let Some(by_id) = bots.iter().find(|b| b.id == query) {
+        by_id.clone()
+    } else {
+        let query_lower = query.to_lowercase();
+        let hits: Vec<&BotRecord> = bots
+            .iter()
+            .filter(|b| b.name.to_lowercase() == query_lower)
+            .collect();
+        match hits.as_slice() {
+            [single] => (*single).clone(),
+            [] => return Err(format!("bot '{query}' not found")),
+            _ => {
+                return Err(format!(
+                    "bot name '{query}' is ambiguous; pass its bot id from session_targets"
+                ));
+            }
+        }
+    };
+    if matched.id == caller_bot.id {
+        return Err(format!(
+            "cannot hand off to the same bot '{}' ({})",
+            matched.name, matched.id
+        ));
+    }
+    if matched.paused {
+        return Err(format!(
+            "bot '{}' ({}) is paused and cannot receive handoffs",
+            matched.name, matched.id
+        ));
+    }
+    Ok(matched)
+}
+
+async fn prepare_handoff(
+    server: &Server,
+    bot_id: String,
+    query: &str,
+) -> Result<PreparedHandoff, String> {
+    let home = server.home.clone();
+    let query = query.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let (bots, caller_bot) = load_known_bot(&home, &bot_id)?;
+        let target_bot = resolve_handoff_target(&bots, &caller_bot, &query)?;
+        let host_default = host_default_permission_mode(&home);
+        Ok(PreparedHandoff {
+            caller_bot,
+            target_bot,
+            host_default,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(super) async fn exec_handoff(
+    server: &Arc<Server>,
+    caller: &SessionCaller,
+    params: HandoffToBotParams,
+) -> Result<String, String> {
+    let caller_bot_id = match &caller.kind {
+        CallerKind::Bot { bot_id } => bot_id.clone(),
+        CallerKind::Handoff { .. } => return Err(HANDOFF_REFUSAL.to_owned()),
+        CallerKind::Dispatched => return Err(DISPATCHED_REFUSAL.to_owned()),
+        CallerKind::Ordinary => return Err(ORDINARY_HANDOFF_REFUSAL.to_owned()),
+    };
+    let caller_tid = ThreadId(caller.session_id.clone());
+    let caller_live = server.live(&caller_tid).map_err(|e| e.message)?;
+    let server = Arc::clone(server);
+    let caller = caller.clone();
+    let result = tokio::spawn(async move {
+        run_handoff(server, caller, caller_bot_id, caller_live, params).await
+    })
+    .await
+    .map_err(|e| format!("handoff_to_bot task failed: {e}"))??;
+    to_compact_json(&result)
+}
+
+async fn run_handoff(
+    server: Arc<Server>,
+    caller: SessionCaller,
+    caller_bot_id: String,
+    caller_live: Arc<Live>,
+    params: HandoffToBotParams,
+) -> Result<SessionStartResult, String> {
+    let PreparedHandoff {
+        caller_bot,
+        target_bot,
+        host_default,
+    } = prepare_handoff(&server, caller_bot_id, &params.bot).await?;
+    let caller_mode = caller_live.permission_mode();
+    let target_default = target_bot
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host_default);
+    let mode =
+        tiechui_runtime::clamp_child_permission_mode(Some(&caller_mode), Some(target_default));
+    let (runtime, config) = DispatchDefaults::from_bot(&target_bot).into_config(&server, mode)?;
+    let slot = server
+        .orchestration
+        .limiter
+        .reserve(&server, &caller.session_id, None)?;
+    let prompt = format!("[来自 Bot {} 的交接]\n{}", caller_bot.name, params.task);
+    let cwd = target_bot.path.clone();
+    let launch = WorkerLaunch {
+        project_path: cwd.display().to_string(),
+        cwd,
+        runtime,
+        config,
+        origin_bot_id: Some(caller_bot.id),
+        title: params.title,
+        prompt,
+        preview_source: params.task,
+        project_name: target_bot.name.clone(),
+        branch: None,
+        started_bot_id: Some(target_bot.id),
+        result_bot: Some(target_bot.name),
+        session_grant: None,
+    };
+    spawn_and_record_worker(&server, &caller, &slot, launch).await
 }
 
 pub(super) async fn exec_send(
@@ -978,7 +1272,7 @@ struct ValidatedSend {
     dispatched_by_caller: bool,
     wants_notice: bool,
     prefix: String,
-    grant_bot: Option<BotRecord>,
+    grant_bots: Vec<BotRecord>,
 }
 
 pub(super) async fn prepare_send(
@@ -1015,9 +1309,16 @@ pub(super) async fn prepare_send(
             None
         }
     };
-    if let Some(bot) = validated.grant_bot.clone()
-        && let Some(waiting) =
-            check_bot_control_grant(server, caller, bot, &validated, action, access).await?
+    if !validated.grant_bots.is_empty()
+        && let Some(waiting) = check_bot_control_grant(
+            server,
+            caller,
+            &validated.grant_bots,
+            &validated,
+            action,
+            access,
+        )
+        .await?
     {
         return Ok(SendPreparation::Waiting(waiting));
     }
@@ -1032,7 +1333,7 @@ pub(super) async fn prepare_send(
 
 struct ValidateSendInput {
     caller: SessionCaller,
-    caller_bot: Option<BotRecord>,
+    caller_bots: Option<CallerBots>,
     caller_mode: String,
     target_id: String,
     target_live: Option<TargetLiveSnap>,
@@ -1069,13 +1370,14 @@ async fn run_validate_send(
     let target_id = target_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let cancel = CancellationToken::new();
-        let caller_bot = load_caller_bot(&home, caller_owned.bot_id())?;
-        let prefix = build_send_prefix(caller_bot.as_ref(), &caller_path, caller_first_user);
+        let caller_bots = load_caller_bots(&home, &caller_owned)?;
+        let active_bot = caller_bots.as_ref().map(|b| &b.active);
+        let prefix = build_send_prefix(active_bot, &caller_path, caller_first_user);
         validate_send_target_sync(
             &home,
             ValidateSendInput {
                 caller: caller_owned,
-                caller_bot,
+                caller_bots,
                 caller_mode,
                 target_id,
                 target_live,
@@ -1127,10 +1429,6 @@ async fn check_switch_preconditions(
         .map_err(|e| e.message)
 }
 
-fn grant_covers(grant: Option<&str>, target: PermissionRank) -> bool {
-    grant.is_some_and(|mode| PermissionRank::parse(Some(mode)) >= target)
-}
-
 fn resolve_target_project_for_cwd(home: &Path, target_cwd: &Path) -> KnownProject {
     let root = resolve_project_root(home, target_cwd);
     let key = canonical_key(&root);
@@ -1149,7 +1447,7 @@ fn resolve_target_project_for_cwd(home: &Path, target_cwd: &Path) -> KnownProjec
 async fn check_bot_control_grant(
     server: &Arc<Server>,
     caller: &SessionCaller,
-    bot: BotRecord,
+    bots: &[BotRecord],
     validated: &ValidatedSend,
     action: ControlAction,
     access: ControlAccess,
@@ -1159,19 +1457,23 @@ async fn check_bot_control_grant(
     let project = tokio::task::spawn_blocking(move || resolve_target_project_for_cwd(&home, &cwd))
         .await
         .map_err(|e| e.to_string())?;
-    let target_id = action.session_id();
-    let proj_grant = super::bot_grants::project_grant(server, &bot.id, &project.path).await?;
-    let sess_grant = super::bot_grants::session_grant(server, &bot.id, target_id).await?;
     let target_rank = PermissionRank::parse(Some(&validated.target_mode));
-    if grant_covers(sess_grant.as_deref(), target_rank)
-        || grant_covers(proj_grant.as_deref(), target_rank)
-    {
+    let check = check_bots_grants(
+        server,
+        bots,
+        &project.path,
+        Some(action.session_id()),
+        Some(target_rank),
+        None,
+    )
+    .await?;
+    if check.missing.is_empty() {
         return Ok(None);
     }
     if matches!(access, ControlAccess::RequireGrant) {
         return Err(format!(
-            "bot '{}' lacks '{}' grant for project '{}'",
-            bot.name,
+            "bot {} lacks '{}' grant for project '{}'",
+            format_missing_bots(&check.missing),
             target_rank.as_str(),
             project.name
         ));
@@ -1181,10 +1483,7 @@ async fn check_bot_control_grant(
         ControlAction::SwitchRuntime(_) => validated.target_title.clone(),
     };
     let spec = BotAccessSpec {
-        bots: vec![BotAccessBot {
-            id: bot.id,
-            name: bot.name,
-        }],
+        bots: check.missing,
         project,
         caller: caller.clone(),
         subject,
@@ -1241,10 +1540,17 @@ pub(super) fn check_control_origin(
 
 fn classify_bot_control_target(
     home: &Path,
+    is_handoff: bool,
     bot: &BotRecord,
     target_cwd: &Path,
     origin: Option<&SessionOrigin>,
 ) -> Result<bool, String> {
+    if is_handoff {
+        if is_under_bots_root(home, target_cwd) || is_path_within(target_cwd, &bot.path) {
+            return Err(HANDOFF_BOT_HOME_REFUSAL.to_owned());
+        }
+        return Ok(true);
+    }
     if is_path_within(target_cwd, &bot.path) {
         return Ok(false);
     }
@@ -1257,16 +1563,18 @@ fn classify_bot_control_target(
     Ok(true)
 }
 
-fn resolve_grant_bot(
+fn resolve_grant_bots(
     home: &Path,
-    caller_bot: Option<BotRecord>,
+    caller_bots: Option<CallerBots>,
+    is_handoff: bool,
     target_cwd: &Path,
     origin: Option<&SessionOrigin>,
-) -> Result<Option<BotRecord>, String> {
-    let Some(bot) = caller_bot else {
-        return Ok(None);
+) -> Result<Vec<BotRecord>, String> {
+    let Some(bots) = caller_bots else {
+        return Ok(Vec::new());
     };
-    Ok(classify_bot_control_target(home, &bot, target_cwd, origin)?.then_some(bot))
+    let need = classify_bot_control_target(home, is_handoff, &bots.active, target_cwd, origin)?;
+    Ok(if need { bots.all } else { Vec::new() })
 }
 
 fn switch_target_title(
@@ -1295,7 +1603,13 @@ fn validate_send_target_sync(
     )?;
     let dispatched_by_caller =
         check_control_origin(&input.caller, target.origin.as_ref(), &input.target_id)?;
-    let grant_bot = resolve_grant_bot(home, input.caller_bot, &target.cwd, target.origin.as_ref())?;
+    let grant_bots = resolve_grant_bots(
+        home,
+        input.caller_bots,
+        input.caller.is_handoff(),
+        &target.cwd,
+        target.origin.as_ref(),
+    )?;
     let meta = tiechui_session::meta(&target.path).map_err(|e| e.to_string())?;
     if meta.archived_at.is_some() {
         return Err(format!("session {} is archived", input.target_id));
@@ -1319,7 +1633,7 @@ fn validate_send_target_sync(
         dispatched_by_caller,
         wants_notice,
         prefix: input.prefix,
-        grant_bot,
+        grant_bots,
     })
 }
 
