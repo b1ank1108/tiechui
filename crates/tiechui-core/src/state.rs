@@ -154,6 +154,10 @@ impl SessionProjection {
         self.latest.contains_key("retry")
     }
 
+    pub fn has_queue_state(&self) -> bool {
+        self.latest.contains_key("queue")
+    }
+
     pub fn model(&self) -> Option<&ModelInfo> {
         match &self.latest.get("session")?.event {
             EventKind::SessionUpdated { model, .. } => Some(model),

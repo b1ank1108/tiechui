@@ -3774,7 +3774,9 @@ impl SessionActor {
         };
         let guard = self.pending_notice_guard.take();
         self.emit_then(EventKind::TurnStarted { turn: turn.clone() }, move || {
-            drop(guard);
+            if let Some(guard) = guard {
+                guard.mark_started();
+            }
         });
         self.turn = Some(turn);
     }

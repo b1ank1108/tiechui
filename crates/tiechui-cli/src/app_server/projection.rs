@@ -599,6 +599,14 @@ pub(super) fn has_active_subagent(core: &SessionProjection) -> bool {
     })
 }
 
+pub(super) fn has_pending_subagent_notifications(core: &SessionProjection) -> bool {
+    core.extension_data(tiechui_protocol::SUBAGENTS_EVENT)
+        .and_then(|data| {
+            serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone()).ok()
+        })
+        .is_some_and(|view| view.pending_notifications > 0)
+}
+
 pub(super) fn build_read_tool_output_result(
     call_id: ItemId,
     output: Value,

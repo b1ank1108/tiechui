@@ -23,9 +23,11 @@ use super::bot_sessions::{
 use super::delivery::{Delivered, DeliveryReport};
 use super::orchestration::{
     KnownProject, SessionOrchestrationHub, canonical_key, collect_known_projects,
-    first_user_in_core, is_git_repo, list_known_bots, paths_same, to_compact_json,
+    first_user_in_core, is_dispatched_by, is_git_repo, list_known_bots, paths_same,
+    to_compact_json, worktree_owner_bot_id,
 };
-use super::{AttachHolder, Live, Server, SessionConfigParams, builtin_mcp, delivery, lock};
+use super::orchestration_notices::{NoticeRequester, send_tracked};
+use super::{AttachHolder, Live, Server, SessionConfigParams, builtin_mcp, lock};
 use crate::session_tools::{SessionCaller, SessionStartParams};
 
 pub(super) const MAX_ACTIVE_DISPATCHED: usize = 8;
@@ -348,6 +350,7 @@ pub(super) async fn send_first_or_rollback(
     live: &Arc<Live>,
     title: Option<String>,
     prompt: String,
+    requester: NoticeRequester,
 ) -> Result<DeliveryReport, String> {
     let res = async {
         if let Some(title) = title {
@@ -359,7 +362,7 @@ pub(super) async fn send_first_or_rollback(
             .await
             .map_err(|e| e.to_string())??;
         }
-        delivery::send_text(server, live, prompt, false).await
+        send_tracked(server, thread_id, live, prompt, false, Some(requester)).await
     }
     .await;
     if res.is_err() {
@@ -390,8 +393,11 @@ struct SessionSendResult {
     pending: Option<bool>,
 }
 
-fn load_caller_bot(home: &Path, caller: &SessionCaller) -> Result<Option<BotRecord>, String> {
-    let Some(bot_id) = caller.bot_id() else {
+pub(super) fn load_caller_bot(
+    home: &Path,
+    bot_id: Option<&str>,
+) -> Result<Option<BotRecord>, String> {
+    let Some(bot_id) = bot_id else {
         return Ok(None);
     };
     if !super::bots::bots_enabled_for_home(home) {
@@ -475,6 +481,10 @@ async fn run_start_detached(
         session_id: caller.session_id.clone(),
         bot_id: caller.bot_id().map(str::to_owned),
     };
+    let requester = NoticeRequester {
+        session_id: caller_tid.clone(),
+        bot_id: origin.bot_id.clone(),
+    };
     let started = async {
         let (tid, live) =
             start_headless_worker(&server, &runtime, cwd.clone(), config, Some(origin)).await?;
@@ -485,6 +495,7 @@ async fn run_start_detached(
             &live,
             params.title.clone(),
             params.prompt.clone(),
+            requester,
         )
         .await?;
         Ok::<_, String>((tid, live))
@@ -537,7 +548,7 @@ async fn prepare_start(
     let caller_owned = caller.clone();
     let query = project_query.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        let bot_and_default = load_caller_bot(&home, &caller_owned)?
+        let bot_and_default = load_caller_bot(&home, caller_owned.bot_id())?
             .map(|bot| (bot, host_default_permission_mode(&home)));
         let projects = collect_known_projects(&home, Some(&caller_owned));
         let project =
@@ -630,17 +641,23 @@ pub(super) async fn exec_send(
         return Err(format!("refusing to send to current session {target_id}"));
     }
     let target_tid = ThreadId(target_id.to_owned());
-    let (target_path, dispatched_by_caller, prefix) =
-        prepare_send(server, caller, &caller_live, &target_tid).await?;
-    let text = format!("{prefix}\n{message}");
+    let prepared = prepare_send(server, caller, &caller_live, &target_tid).await?;
+    let text = format!("{}\n{message}", prepared.prefix);
     let server_owned = Arc::clone(server);
-    let limit_caller = dispatched_by_caller.then(|| caller.session_id.clone());
+    let limit_caller = prepared
+        .dispatched_by_caller
+        .then(|| caller.session_id.clone());
+    let requester = prepared.wants_notice.then(|| NoticeRequester {
+        session_id: caller_tid,
+        bot_id: caller.bot_id().map(str::to_owned),
+    });
     let report = tokio::spawn(async move {
         run_send_detached(
             server_owned,
             limit_caller,
+            requester,
             target_tid,
-            target_path,
+            prepared.target_path,
             text,
             interrupt,
         )
@@ -658,6 +675,7 @@ pub(super) async fn exec_send(
 async fn run_send_detached(
     server: Arc<Server>,
     limit_caller: Option<String>,
+    requester: Option<NoticeRequester>,
     target_tid: ThreadId,
     target_path: PathBuf,
     text: String,
@@ -674,7 +692,7 @@ async fn run_send_detached(
         .transpose()?;
     let (live, opened_by_us) =
         ensure_target_open_at_path(&server, &target_tid, target_path).await?;
-    let res = delivery::send_text(&server, &live, text, interrupt).await;
+    let res = send_tracked(&server, &target_tid, &live, text, interrupt, requester).await;
     if opened_by_us {
         server.arm_headless_idle_close(&target_tid, &live);
     }
@@ -683,12 +701,19 @@ async fn run_send_detached(
     Ok(report)
 }
 
+struct PreparedSend {
+    target_path: PathBuf,
+    dispatched_by_caller: bool,
+    wants_notice: bool,
+    prefix: String,
+}
+
 async fn prepare_send(
     server: &Server,
     caller: &SessionCaller,
     caller_live: &Live,
     target_tid: &ThreadId,
-) -> Result<(PathBuf, bool, String), String> {
+) -> Result<PreparedSend, String> {
     let caller_mode = caller_live.permission_mode();
     let caller_path = caller_live.path.clone();
     let caller_first_user = caller
@@ -699,6 +724,7 @@ async fn prepare_send(
     let target_live = server.live(target_tid).ok().map(|live| {
         (
             live.path.clone(),
+            live.cwd.clone(),
             live.origin.clone(),
             live.permission_mode(),
         )
@@ -708,7 +734,7 @@ async fn prepare_send(
     let target_id = target_tid.0.clone();
     tokio::task::spawn_blocking(move || {
         let cancel = CancellationToken::new();
-        let prefix = match load_caller_bot(&home, &caller_owned)? {
+        let prefix = match load_caller_bot(&home, caller_owned.bot_id())? {
             Some(bot) => format!("[来自 Bot {}]", bot.name),
             None => {
                 let meta_title = tiechui_session::meta(&caller_path)
@@ -719,15 +745,15 @@ async fn prepare_send(
                 format!("[来自会话「{title}」]")
             }
         };
-        let (target_path, dispatched_by_caller) = validate_send_target_sync(
+        validate_send_target_sync(
             &home,
             &caller_owned,
             &caller_mode,
             &target_id,
             target_live,
+            prefix,
             &cancel,
-        )?;
-        Ok((target_path, dispatched_by_caller, prefix))
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -736,18 +762,16 @@ async fn prepare_send(
 fn load_send_target_sync(
     home: &Path,
     target_id: &str,
-    target_live: Option<(PathBuf, Option<SessionOrigin>, String)>,
+    target_live: Option<(PathBuf, PathBuf, Option<SessionOrigin>, String)>,
     cancel: &CancellationToken,
-) -> Result<(PathBuf, Option<SessionOrigin>, String), String> {
+) -> Result<(PathBuf, PathBuf, Option<SessionOrigin>, String), String> {
     if let Some(live) = target_live {
         return Ok(live);
     }
     let path = find_session_file_sync(home, target_id, cancel)?;
-    let origin = tiechui_session::read_header(&path)
-        .map_err(|e| e.to_string())?
-        .origin;
+    let header = tiechui_session::read_header(&path).map_err(|e| e.to_string())?;
     let mode = closed_target_permission_mode_at_path(home, &path, cancel)?.to_owned();
-    Ok((path, origin, mode))
+    Ok((path, header.cwd, header.origin, mode))
 }
 
 fn validate_send_target_sync(
@@ -755,10 +779,11 @@ fn validate_send_target_sync(
     caller: &SessionCaller,
     caller_mode: &str,
     target_id: &str,
-    target_live: Option<(PathBuf, Option<SessionOrigin>, String)>,
+    target_live: Option<(PathBuf, PathBuf, Option<SessionOrigin>, String)>,
+    prefix: String,
     cancel: &CancellationToken,
-) -> Result<(PathBuf, bool), String> {
-    let (target_path, origin, target_mode) =
+) -> Result<PreparedSend, String> {
+    let (target_path, target_cwd, origin, target_mode) =
         load_send_target_sync(home, target_id, target_live, cancel)?;
     let dispatched_by_caller = origin
         .as_ref()
@@ -773,7 +798,16 @@ fn validate_send_target_sync(
         return Err(format!("session {target_id} is archived"));
     }
     check_send_permission_mode(target_id, Some(caller_mode), &target_mode)?;
-    Ok((target_path, dispatched_by_caller))
+    let wants_notice = is_dispatched_by(caller, origin.as_ref())
+        || caller
+            .bot_id()
+            .is_some_and(|bid| worktree_owner_bot_id(home, &target_cwd).as_deref() == Some(bid));
+    Ok(PreparedSend {
+        target_path,
+        dispatched_by_caller,
+        wants_notice,
+        prefix,
+    })
 }
 
 #[cfg(test)]

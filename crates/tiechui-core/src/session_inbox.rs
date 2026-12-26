@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tiechui_protocol::{Item, ItemId, NotificationItem, SESSION_STARTED_KIND, SessionStarted};
 use tiechui_session::EntryKind;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 const SESSION_NOTICE_DELAY: Duration = Duration::from_millis(500);
@@ -18,9 +18,14 @@ pub struct SessionNotice {
     pub item: NotificationItem,
 }
 
+struct PendingNotice {
+    notice: SessionNotice,
+    started: oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct InboxState {
-    notices: Vec<SessionNotice>,
+    notices: Vec<PendingNotice>,
     first_notice_at: Option<Instant>,
     in_flight: usize,
     started: VecDeque<SessionStarted>,
@@ -58,6 +63,15 @@ pub struct SessionInboxReceiver {
 /// Keeps `SessionInbox::has_pending()` true until the notice turn has emitted `TurnStarted`.
 pub struct NoticeInFlight {
     shared: Arc<Shared>,
+    started: Vec<oneshot::Sender<()>>,
+}
+
+impl NoticeInFlight {
+    pub fn mark_started(mut self) {
+        for tx in self.started.drain(..) {
+            let _ = tx.send(());
+        }
+    }
 }
 
 impl Drop for NoticeInFlight {
@@ -97,15 +111,20 @@ impl SessionInbox {
         Self::channel().0
     }
 
-    pub fn push_notice(&self, notice: SessionNotice) {
+    pub fn push_notice(&self, notice: SessionNotice) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
         let mut state = self.shared.lock();
         if state.closed {
-            return;
+            return rx;
         }
-        state.notices.push(notice);
+        state.notices.push(PendingNotice {
+            notice,
+            started: tx,
+        });
         state.first_notice_at.get_or_insert_with(Instant::now);
         drop(state);
         self.shared.notice_notify.notify_waiters();
+        rx
     }
 
     pub fn record_started(&self, started: SessionStarted) {
@@ -173,13 +192,20 @@ impl SessionInboxReceiver {
         if !due {
             return None;
         }
-        let notices = std::mem::take(&mut state.notices);
+        let pending = std::mem::take(&mut state.notices);
         state.first_notice_at = None;
         state.in_flight += 1;
+        let mut notices = Vec::with_capacity(pending.len());
+        let mut started = Vec::with_capacity(pending.len());
+        for entry in pending {
+            notices.push(entry.notice);
+            started.push(entry.started);
+        }
         Some((
             notices,
             NoticeInFlight {
                 shared: Arc::clone(&self.shared),
+                started,
             },
         ))
     }

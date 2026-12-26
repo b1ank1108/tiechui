@@ -1791,7 +1791,11 @@ impl Session {
             false,
             self.model_ref.clone(),
             input.target.runtime_options.clone(),
-            move || drop(notice_guard),
+            move || {
+                if let Some(guard) = notice_guard {
+                    guard.mark_started();
+                }
+            },
         );
         match &mut starting.kind {
             StartKind::Direct => {

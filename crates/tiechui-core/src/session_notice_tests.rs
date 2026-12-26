@@ -186,9 +186,11 @@ async fn session_notice_batches_three_notices_has_pending_and_reopen_equality() 
     ];
     let inbox = h.handle.inbox.clone();
     assert!(!inbox.has_pending());
-    for notice in &notices {
-        inbox.push_notice(notice.clone());
-    }
+    let receipts: Vec<_> = notices
+        .iter()
+        .cloned()
+        .map(|n| inbox.push_notice(n))
+        .collect();
     assert!(inbox.has_pending());
     assert_no_request_for(&mut h, Duration::from_millis(200)).await;
     assert!(inbox.has_pending());
@@ -205,6 +207,9 @@ async fn session_notice_batches_three_notices_has_pending_and_reopen_equality() 
         "gap between has_pending and Running"
     );
     assert!(!inbox.has_pending());
+    for rx in receipts {
+        assert!(rx.await.is_ok(), "started notice turn must resolve receipt");
+    }
 
     let req = h.request().await;
     let last_user = req
@@ -252,12 +257,22 @@ async fn session_notice_batches_three_notices_has_pending_and_reopen_equality() 
     assert_eq!(reopened[2].status, TurnStatus::Failed);
     assert_eq!(reopened[3].status, TurnStatus::Completed);
 
-    inbox.push_notice(sample_notice(
+    let closed_rx = inbox.push_notice(sample_notice(
         "after",
         "ignored",
         NotificationOutcome::Completed,
     ));
     assert!(!inbox.has_pending());
+    assert!(closed_rx.await.is_err());
+
+    let (drop_inbox, drop_rx) = SessionInbox::channel();
+    let pending_rx = drop_inbox.push_notice(sample_notice(
+        "dropped",
+        "lost on close",
+        NotificationOutcome::Completed,
+    ));
+    drop(drop_rx);
+    assert!(pending_rx.await.is_err());
 }
 
 async fn start_gated_with_queued(scripts: Vec<Script>) -> (Harness, oneshot::Sender<()>) {

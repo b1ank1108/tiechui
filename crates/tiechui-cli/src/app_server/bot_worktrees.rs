@@ -17,8 +17,7 @@ use tiechui_protocol::{
     BotWorktreeApproveParams, BotWorktreeApproveResult, BotWorktreeItem, BotWorktreeListResult,
     BotWorktreeReleaseParams, BotWorktreeReleaseResult, BotWorktreeSendParams,
     BotWorktreeSendResult, BotWorktreeStartParams, BotWorktreeStartResult, BotWorktreeStopParams,
-    BotWorktreeStopResult, DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item,
-    KnownItem, Op, ThreadId, Turn, TurnStatus,
+    BotWorktreeStopResult, DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Op, ThreadId,
 };
 #[cfg(feature = "workspace")]
 use tiechui_session::Summary;
@@ -36,6 +35,8 @@ use super::orchestration_dispatch::{
     DispatchDefaults, create_dispatch_worktree_sync, rollback_created_worktree,
     send_first_or_rollback, start_headless_worker,
 };
+#[cfg(feature = "workspace")]
+use super::orchestration_notices::{NoticeRequester, send_tracked};
 #[cfg(feature = "workspace")]
 use super::{Live, failure, internal, invalid, lock, parse, value};
 use super::{Reply, Server};
@@ -355,11 +356,15 @@ async fn exec_worktree_start(
     let (project, worktree) = resolve_and_create_bot_worktree(
         server,
         caller_bot.id.clone(),
-        coord_id,
+        coord_id.clone(),
         params.project,
         params.base_branch,
     )
     .await?;
+    let requester = NoticeRequester {
+        session_id: coord_id,
+        bot_id: Some(caller_bot.id.clone()),
+    };
     let started = async {
         let (tid, live) = start_headless_worker(
             server,
@@ -369,18 +374,19 @@ async fn exec_worktree_start(
             None,
         )
         .await?;
-        send_first_or_rollback(server, &tid, &live, None, prompt).await?;
-        Ok::<_, String>(tid)
+        send_first_or_rollback(server, &tid, &live, None, prompt, requester).await?;
+        Ok::<_, String>((tid, live))
     }
     .await;
-    let worker_thread = match started {
-        Ok(tid) => tid,
+    let (worker_thread, worker_live) = match started {
+        Ok(pair) => pair,
         Err(err) => {
             rollback_created_worktree(&server.home, &worktree.path).await;
             return Err(err);
         }
     };
     server.notify("sessions/changed", Value::Null);
+    server.arm_headless_idle_close(&worker_thread, &worker_live);
     serde_json::to_value(BotWorktreeStartResult {
         session_id: worker_thread,
         project_name: project.name,
@@ -641,9 +647,25 @@ async fn exec_worktree_send(
         );
     }
 
-    let (live, _) = ensure_target_open(server, &target_thread).await?;
+    let (live, opened_by_us) = ensure_target_open(server, &target_thread).await?;
     let prefixed = format!("[来自 Bot {}]\n{trimmed}", caller_bot.name);
-    let report = super::delivery::send_text(server, &live, prefixed, false).await?;
+    let requester = NoticeRequester {
+        session_id: ThreadId(caller_id.to_owned()),
+        bot_id: Some(caller_bot.id.clone()),
+    };
+    let res = send_tracked(
+        server,
+        &target_thread,
+        &live,
+        prefixed,
+        false,
+        Some(requester),
+    )
+    .await;
+    if opened_by_us {
+        server.arm_headless_idle_close(&target_thread, &live);
+    }
+    let report = res?;
     server.notify("sessions/changed", Value::Null);
     serde_json::to_value(BotWorktreeSendResult {
         session_id: target_thread,
@@ -677,6 +699,10 @@ async fn exec_worktree_stop(
             target_thread.0
         )
     })?;
+    server
+        .orchestration
+        .notices
+        .cancel_for_caller(&target_thread, &ThreadId(caller_id.to_owned()));
     let submitted = server
         .submit(
             &target_thread,
@@ -803,58 +829,29 @@ pub(super) fn on_session_event(
         return;
     };
     server.notify("sessions/changed", Value::Null);
-    match event_kind {
-        EventKind::ApprovalRequested {
-            turn_id,
-            approval_id,
-            request,
-        } => {
-            if turn_id.as_ref().is_some_and(|id| id.0.starts_with("side-")) {
-                return;
+    if let EventKind::ApprovalRequested {
+        turn_id,
+        approval_id,
+        request,
+    } = event_kind
+    {
+        if turn_id.as_ref().is_some_and(|id| id.0.starts_with("side-")) {
+            return;
+        }
+        let srv = server.clone();
+        let worker_id = thread.clone();
+        let aid = approval_id.clone();
+        let req = request.clone();
+        tokio::spawn(async move {
+            let message = format_waiting_wakeup(&srv.home, &wt, &worker_id, &aid, &req);
+            if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, message).await {
+                eprintln!(
+                    "chui: failed to deliver waiting wakeup from {}: {err}",
+                    worker_id.0
+                );
             }
-            let srv = server.clone();
-            let worker_id = thread.clone();
-            let aid = approval_id.clone();
-            let req = request.clone();
-            tokio::spawn(async move {
-                let message = format_waiting_wakeup(&srv.home, &wt, &worker_id, &aid, &req);
-                if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, message).await {
-                    eprintln!(
-                        "chui: failed to deliver waiting wakeup from {}: {err}",
-                        worker_id.0
-                    );
-                }
-            });
-        }
-        EventKind::TurnCompleted { turn } => {
-            let full_turn = extract_folded_turn(live, turn);
-            let srv = server.clone();
-            let worker_id = thread.clone();
-            tokio::spawn(async move {
-                let message = format_completed_wakeup(&srv.home, &wt, &worker_id, &full_turn);
-                if let Err(err) = deliver_wakeup_to_bot(&srv, &wt, &owner_bot_id, message).await {
-                    eprintln!(
-                        "chui: failed to deliver completion wakeup from {}: {err}",
-                        worker_id.0
-                    );
-                }
-                srv.close_if_unheld_idle(&worker_id).await;
-            });
-        }
-        _ => {}
+        });
     }
-}
-
-#[cfg(feature = "workspace")]
-fn extract_folded_turn(live: &Live, raw_turn: &Turn) -> Turn {
-    let events = lock(&live.projection).snapshot();
-    let folded = fold_snapshot_events(&events);
-    folded
-        .turns
-        .into_iter()
-        .rev()
-        .find(|t| t.id == raw_turn.id)
-        .unwrap_or_else(|| raw_turn.clone())
 }
 
 #[cfg(feature = "workspace")]
@@ -878,41 +875,6 @@ fn resolve_worktree_project_label(home: &Path, wt: &SessionWorktree) -> String {
         return root_str;
     }
     wt.path.clone()
-}
-
-#[cfg(feature = "workspace")]
-fn format_completed_wakeup(
-    home: &Path,
-    wt: &SessionWorktree,
-    worker_id: &ThreadId,
-    turn: &Turn,
-) -> String {
-    let (status_key, status_zh) = match turn.status {
-        TurnStatus::Completed => ("completed", "已完成"),
-        TurnStatus::Failed => ("failed", "执行失败"),
-        TurnStatus::Interrupted => ("interrupted", "已中断"),
-        TurnStatus::InProgress => ("in_progress", "运行中"),
-    };
-    let project_label = resolve_worktree_project_label(home, wt);
-    let summary = summarize_completed_turn(turn);
-    format!(
-        "<bot_worktree_notification event=\"turn_completed\" status=\"{status_key}\" session_id=\"{}\" branch=\"{}\" worktree_path=\"{}\">\n后台 Worktree 工作会话回合{status_zh}，请汇总处理结果并向用户汇报：\n- 工作会话 ID：{}\n- 所属项目：{project_label}\n- Worktree 分支：{}（基准：{}，路径：{}）\n- 回合状态：{status_zh}\n- 结果摘要：{summary}\n</bot_worktree_notification>",
-        worker_id.0, wt.branch, wt.path, worker_id.0, wt.branch, wt.base_branch, wt.path
-    )
-}
-
-#[cfg(feature = "workspace")]
-fn summarize_completed_turn(turn: &Turn) -> String {
-    let assistant = turn.items.iter().rev().find_map(|item| match item {
-        Item::Known(KnownItem::AssistantMessage { text, .. }) => compact_preview(text),
-        _ => None,
-    });
-    match (assistant, turn.error.as_deref().and_then(compact_preview)) {
-        (Some(reply), Some(err)) => format!("{reply}（错误：{err}）"),
-        (Some(reply), None) => reply,
-        (None, Some(err)) => format!("错误：{err}"),
-        (None, None) => "（无文本输出，可按需调用 bot_session_read 查看详细步骤）".into(),
-    }
 }
 
 #[cfg(feature = "workspace")]
@@ -1006,6 +968,36 @@ async fn deliver_wakeup_to_bot(
 }
 
 #[cfg(feature = "workspace")]
+pub(super) async fn fallback_to_bot_main_chat(
+    server: &Arc<Server>,
+    bot: &BotRecord,
+    target_cwd: &Path,
+) -> Result<ThreadId, String> {
+    let main_id = super::bots::ensure_bot_main_chat(server, bot).await?;
+    let (home, bid, wt_cwd, mid) = (
+        server.home.clone(),
+        bot.id.clone(),
+        target_cwd.to_path_buf(),
+        main_id.clone(),
+    );
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(wt) = tiechui_workspace::session_worktree(&home, &wt_cwd)
+            && wt.owner_bot_id.as_deref() == Some(bid.as_str())
+            && wt.coordinator_session_id.as_ref() != Some(&mid)
+            && let Err(err) =
+                tiechui_workspace::update_worktree_coordinator(&home, Path::new(&wt.path), mid)
+        {
+            eprintln!(
+                "chui: failed to repoint worktree {} to main chat: {}",
+                wt.path, err.0
+            );
+        }
+    })
+    .await;
+    Ok(main_id)
+}
+
+#[cfg(feature = "workspace")]
 async fn resolve_wakeup_target(
     server: &Arc<Server>,
     bot: &BotRecord,
@@ -1016,24 +1008,11 @@ async fn resolve_wakeup_target(
     {
         return Ok((coord_id.clone(), false));
     }
-    let main_id = super::bots::ensure_bot_main_chat(server, bot).await?;
+    let main_id = fallback_to_bot_main_chat(server, bot, Path::new(&wt.path)).await?;
     let had_other_coord = wt
         .coordinator_session_id
         .as_ref()
         .is_some_and(|c| c != &main_id);
-    let home = server.home.clone();
-    let wt_path = wt.path.clone();
-    let next_coord = main_id.clone();
-    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
-        tiechui_workspace::update_worktree_coordinator(&home, Path::new(&wt_path), next_coord)
-    })
-    .await
-    {
-        eprintln!(
-            "chui: failed to repoint orphan worktree {} to main chat: {}",
-            wt.path, err.0
-        );
-    }
     Ok((main_id, had_other_coord))
 }
 

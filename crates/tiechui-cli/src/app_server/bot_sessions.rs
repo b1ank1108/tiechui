@@ -1411,7 +1411,7 @@ async fn exec_send(
     ensure_bot_send_permitted(server, caller_mode, &target_thread).await?;
     let prefixed = format!("[来自 Bot {bot_name}]\n{trimmed}");
     let (live, _) = ensure_target_open(server, &target_thread).await?;
-    let report = super::delivery::send_text(server, &live, prefixed, false).await?;
+    let report = super::delivery::send_text(server, &live, prefixed.into(), false).await?;
     serde_json::to_value(BotSessionSendResult {
         session_id: target_id.to_owned(),
         delivery: report.delivered.as_str().into(),

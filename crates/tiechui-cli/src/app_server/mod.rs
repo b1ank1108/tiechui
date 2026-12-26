@@ -26,6 +26,7 @@ mod media;
 mod multi_client_tests;
 mod orchestration;
 mod orchestration_dispatch;
+mod orchestration_notices;
 mod projection;
 mod prompts;
 mod providers;
@@ -2901,32 +2902,6 @@ impl Server {
         }
     }
 
-    #[cfg(feature = "workspace")]
-    pub(super) async fn close_if_unheld_idle(self: &Arc<Self>, thread: &ThreadId) {
-        let closing = {
-            let mut opening = lock(&self.opening);
-            let mut sessions = lock(&self.sessions);
-            let Some(live) = sessions.get(thread).cloned() else {
-                return;
-            };
-            if opening.contains_key(&live.path)
-                || is_session_busy_or_waiting(&live)
-                || !lock(&live.clients).has_no_holders()
-            {
-                return;
-            }
-            let path = live.path.clone();
-            self.reserve_removed_session(&mut opening, &mut sessions, thread, path)
-        };
-        if let Some((_reservation, live)) = closing {
-            if let Some(waiter) = &live.end_snapshots {
-                waiter.wait().await;
-            }
-            shutdown_live(live).await;
-            self.notify("sessions/changed", Value::Null);
-        }
-    }
-
     pub(super) fn arm_headless_idle_close(self: &Arc<Self>, thread: &ThreadId, live: &Arc<Live>) {
         let armed = {
             let mut clients = lock(&live.clients);
@@ -3887,6 +3862,11 @@ impl Server {
         live: &Arc<Live>,
         error: Option<String>,
     ) {
+        let outcome = if error.is_some() {
+            tiechui_protocol::NotificationOutcome::Failed
+        } else {
+            tiechui_protocol::NotificationOutcome::Stopped
+        };
         live.revoke_bot_credential();
         self.bot_sessions.unregister_session_context(&thread);
         let dropped = {
@@ -3899,7 +3879,7 @@ impl Server {
                 let line = notification_line(
                     "session/closed",
                     SessionClosed {
-                        thread_id: thread,
+                        thread_id: thread.clone(),
                         error: error.clone(),
                     },
                 );
@@ -3915,6 +3895,9 @@ impl Server {
         };
         if let Some(dropped) = dropped {
             self.remove_clients(dropped);
+        }
+        if !live.shutdown.is_cancelled() {
+            orchestration_notices::on_session_terminated(self, &thread, live, outcome);
         }
         live.applied.notify_waiters();
         self.touch();
@@ -3980,6 +3963,7 @@ impl Server {
         let Some(live) = self.live(thread).ok() else {
             return;
         };
+        let may_idle = may_become_idle_event(&event_kind);
         let dropped_clients = {
             let mut proj = lock(&live.projection);
             let event = Event {
@@ -3995,6 +3979,9 @@ impl Server {
         self.remove_clients(dropped_clients);
         live.applied.notify_waiters();
         self.touch();
+        if may_idle {
+            self.finish_forwarded_event(thread, &live, false, true);
+        }
     }
 
     fn forward_event(
@@ -4059,8 +4046,11 @@ impl Server {
         settled: bool,
         may_idle: bool,
     ) {
-        if may_idle && self.try_close_idle_pending(thread, live) {
-            return;
+        if may_idle {
+            orchestration_notices::check_target(self, thread, live);
+            if self.try_close_idle_pending(thread, live) {
+                return;
+            }
         }
         if settled {
             self.settle(thread, live);
@@ -5017,7 +5007,7 @@ impl Server {
     }
 
     async fn close_for_client(
-        &self,
+        self: &Arc<Self>,
         client_id: u64,
         inbound_seq: u64,
         thread: &ThreadId,
@@ -5032,7 +5022,13 @@ impl Server {
                     if let Some(waiter) = &live.end_snapshots {
                         waiter.wait().await;
                     }
-                    shutdown_live(live).await;
+                    shutdown_live(live.clone()).await;
+                    orchestration_notices::on_session_terminated(
+                        self,
+                        thread,
+                        &live,
+                        tiechui_protocol::NotificationOutcome::Stopped,
+                    );
                     return;
                 }
                 CloseClientStep::Sync(live) => {
@@ -5298,7 +5294,7 @@ impl Server {
 
     async fn await_idle_refresh(self: &Arc<Self>) {
         for (thread, live) in self.mark_open_sessions_stale() {
-            if !lock(&live.projection).busy() && live.stale.swap(false, Ordering::SeqCst) {
+            if !is_reload_busy(&live) && live.stale.swap(false, Ordering::SeqCst) {
                 self.reload_or_close(thread).await;
             }
         }
@@ -5317,7 +5313,7 @@ impl Server {
     /// Reloads a stale session, unless that would cut off a turn, an approval, a compaction
     /// or queued input; it is tried again as each ends.
     fn settle(self: &Arc<Self>, thread: &ThreadId, live: &Live) {
-        if lock(&live.projection).busy() || !live.stale.swap(false, Ordering::SeqCst) {
+        if is_reload_busy(live) || !live.stale.swap(false, Ordering::SeqCst) {
             return;
         }
         let server = self.clone();
@@ -5573,7 +5569,12 @@ impl Server {
                 .values()
                 .map(|live| live.path.clone())
                 .collect();
-            match blocking(move |cancel| auto_archive::archive_before(&home, &open, cancel)).await {
+            let pending_ids = self.orchestration.notices.pending_recipient_ids();
+            match blocking(move |cancel| {
+                auto_archive::archive_before(&home, &open, &pending_ids, cancel)
+            })
+            .await
+            {
                 Ok(archived) => {
                     for path in archived {
                         self.notify(
@@ -5647,8 +5648,13 @@ impl Server {
                 worktree_removed: false,
             });
         }
-        if let Some((thread, _)) = self.by_path(&entry) {
-            self.force_close(&thread).await;
+        let live_target = self.by_path(&entry);
+        let deleted_id = match &live_target {
+            Some((thread, _)) => Some(thread.clone()),
+            None => self.tracked_closed_thread_id(&path).await,
+        };
+        if let Some((thread, _)) = &live_target {
+            self.force_close(thread).await;
         }
         #[cfg(feature = "workspace")]
         let (moved, worktree, worktree_removed) = self.execute_session_trash(path, plan).await?;
@@ -5659,6 +5665,11 @@ impl Server {
             let moved = blocking(move |cancel| move_session_to_trash(&home, &path, cancel)).await?;
             (moved, None, false)
         };
+        orchestration_notices::on_user_delete(
+            self,
+            deleted_id.as_ref(),
+            live_target.as_ref().map(|(_, live)| live.as_ref()),
+        );
         let reply = value(TrashResult {
             path: moved.display().to_string(),
             trashed: true,
@@ -5668,6 +5679,18 @@ impl Server {
         })?;
         self.notify("sessions/changed", Value::Null);
         Ok(reply)
+    }
+
+    async fn tracked_closed_thread_id(&self, path: &Path) -> Option<ThreadId> {
+        if !self.orchestration.notices.has_tracked() {
+            return None;
+        }
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || tiechui_session::read_header(&path).ok())
+            .await
+            .ok()
+            .flatten()
+            .map(|header| ThreadId(header.id))
     }
 
     #[cfg(feature = "workspace")]
@@ -6012,19 +6035,26 @@ enum SwitchTarget {
     Branch,
 }
 
+fn is_reload_busy(live: &Live) -> bool {
+    live.inbox.has_pending()
+        || lock(&live.projection).busy()
+        || live.state.read_projection(SessionProjection::busy)
+}
+
 fn is_session_busy_or_waiting(live: &Live) -> bool {
-    if live.has_background_work() {
+    if live.has_background_work() || live.inbox.has_pending() {
         return true;
     }
-    let projection = lock(&live.projection);
-    if projection.busy() || projection.has_active_subagent() {
-        return true;
-    }
-    live.state
-        .read_projection(|core| core.busy() || projection::has_active_subagent(core))
+    let core_busy = |core: &SessionProjection| {
+        core.busy()
+            || projection::has_active_subagent(core)
+            || projection::has_pending_subagent_notifications(core)
+    };
+    core_busy(lock(&live.projection).core()) || live.state.read_projection(core_busy)
 }
 
 fn check_switch_safety(live: &Live, target: SwitchTarget) -> Result<(), &'static str> {
+    let inbox_pending = live.inbox.has_pending();
     let projection = lock(&live.projection);
     let (core_approval, core_state, core_side_busy, core_busy) =
         live.state.read_projection(|core| {
@@ -6044,13 +6074,16 @@ fn check_switch_safety(live: &Live, target: SwitchTarget) -> Result<(), &'static
     if projection.has_active_subagent() || live.has_background_work() {
         return Err("后台子代理仍在运行");
     }
+    if inbox_pending {
+        return Err("当前会话忙");
+    }
     if matches!(target, SwitchTarget::Runtime) {
         if projection.side_busy() || core_side_busy {
             return Err("旁路对话运行中");
         }
-        if projection.busy() || core_busy {
-            return Err("当前会话忙");
-        }
+        return (!(projection.busy() || core_busy))
+            .then_some(())
+            .ok_or("当前会话忙");
     }
     Ok(())
 }

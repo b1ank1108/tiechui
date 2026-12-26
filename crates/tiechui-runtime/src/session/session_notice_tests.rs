@@ -188,7 +188,11 @@ async fn session_notice_batches_three_notices_has_pending_and_reopen_equality() 
     ];
     let inbox = h.inbox.clone();
     assert!(!inbox.has_pending());
-    notices.iter().cloned().for_each(|n| inbox.push_notice(n));
+    let receipts: Vec<_> = notices
+        .iter()
+        .cloned()
+        .map(|n| inbox.push_notice(n))
+        .collect();
     assert!(inbox.has_pending());
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(h.calls().len(), 1);
@@ -216,6 +220,9 @@ async fn session_notice_batches_three_notices_has_pending_and_reopen_equality() 
     stop_probe.cancel();
     assert!(!gap_probe.await.unwrap());
     assert!(!inbox.has_pending());
+    for rx in receipts {
+        assert!(rx.await.is_ok(), "started notice turn must resolve receipt");
+    }
 
     let live_turn = finish_backend_turn(&mut h, "processed three").await;
     assert_eq!(
@@ -244,12 +251,13 @@ async fn session_notice_batches_three_notices_has_pending_and_reopen_equality() 
 
     let path = h.path.clone();
     let _keep = stop_harness(h).await;
-    inbox.push_notice(ext_notice(
+    let closed_rx = inbox.push_notice(ext_notice(
         "after",
         "ignored",
         NotificationOutcome::Completed,
     ));
     assert!(!inbox.has_pending());
+    assert!(closed_rx.await.is_err());
 
     for reopened in reopen_both(&path).await {
         assert_eq!(reopened.len(), 3);

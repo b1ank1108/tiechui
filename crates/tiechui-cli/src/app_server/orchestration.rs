@@ -20,7 +20,7 @@ use super::bot_sessions::{
     fold_snapshot_events, live_state_name, resolve_display_title, summarize_item, turn_status_name,
     user_content_text,
 };
-use super::{Live, Server, builtin_mcp, lock, orchestration_dispatch};
+use super::{Live, Server, builtin_mcp, lock, orchestration_dispatch, orchestration_notices};
 use crate::session_tools::{CallerKind, SessionAction, SessionCaller, SessionToolHost};
 
 const KB: usize = 1024;
@@ -33,6 +33,7 @@ const CHUNK_TEXT_MAX_BYTES: usize = 20 * KB;
 pub(super) struct SessionOrchestrationHub {
     server: Weak<Server>,
     pub(super) limiter: orchestration_dispatch::DispatchLimiter,
+    pub(super) notices: orchestration_notices::NoticeTracker,
 }
 
 impl SessionOrchestrationHub {
@@ -40,6 +41,7 @@ impl SessionOrchestrationHub {
         Arc::new(Self {
             server,
             limiter: orchestration_dispatch::DispatchLimiter::default(),
+            notices: orchestration_notices::NoticeTracker::default(),
         })
     }
 }
@@ -352,12 +354,12 @@ fn resolve_project_root(_home: &Path, cwd: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "workspace")]
-fn worktree_owner_bot_id(home: &Path, cwd: &Path) -> Option<String> {
+pub(super) fn worktree_owner_bot_id(home: &Path, cwd: &Path) -> Option<String> {
     tiechui_workspace::session_worktree(home, cwd).and_then(|wt| wt.owner_bot_id)
 }
 
 #[cfg(not(feature = "workspace"))]
-fn worktree_owner_bot_id(_home: &Path, _cwd: &Path) -> Option<String> {
+pub(super) fn worktree_owner_bot_id(_home: &Path, _cwd: &Path) -> Option<String> {
     None
 }
 
@@ -777,7 +779,7 @@ fn resolve_session_location(
     }
 }
 
-fn is_dispatched_by(caller: &SessionCaller, origin: Option<&SessionOrigin>) -> bool {
+pub(super) fn is_dispatched_by(caller: &SessionCaller, origin: Option<&SessionOrigin>) -> bool {
     let Some(origin) = origin else {
         return false;
     };

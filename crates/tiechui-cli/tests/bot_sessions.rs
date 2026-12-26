@@ -1382,11 +1382,28 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     else {
         unreachable!();
     };
+    let add1_bg = add1_wakeup
+        .items
+        .iter()
+        .find_map(tiechui_protocol::BackgroundNotification::from_item)
+        .unwrap_or_else(|| {
+            panic!("expected session notice item in coordinator turn: {add1_wakeup:?}")
+        });
+    assert_eq!(add1_bg.notifications.len(), 1);
+    assert_eq!(
+        add1_bg.notifications[0].source,
+        tiechui_protocol::NotificationSource::Session
+    );
+    assert_eq!(add1_bg.notifications[0].task_id, start1.session_id.0);
+    assert_eq!(
+        add1_bg.notifications[0].outcome,
+        tiechui_protocol::NotificationOutcome::Completed
+    );
     let add1_wakeup_dump = format!("{:?}", add1_wakeup.items);
     assert!(
-        add1_wakeup_dump.contains("worker-1-completed-summary")
+        !add1_wakeup_dump.contains("worker-1-completed-summary")
             && add1_wakeup_dump.contains("coord-summarized-worker-1"),
-        "expected completion wakeup in coordinator session:\n{add1_wakeup_dump}"
+        "expected completion wakeup in coordinator session without worker output:\n{add1_wakeup_dump}"
     );
 
     let add2_snap: Snapshot = serde_json::from_value(
@@ -1457,6 +1474,9 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     client
         .ok("session/trash", json!({ "path": &add2_path }))
         .await;
+    client
+        .ok("session/open", json!({ "path": &reset_res.session.path }))
+        .await;
 
     std::fs::write(wt2_dir.join(".orphan-release"), "go").unwrap();
     let EventKind::TurnCompleted {
@@ -1468,12 +1488,28 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     else {
         unreachable!();
     };
+    let fallback_bg = main_fallback_turn
+        .items
+        .iter()
+        .find_map(tiechui_protocol::BackgroundNotification::from_item)
+        .unwrap_or_else(|| {
+            panic!("expected session notice item on main chat fallback: {main_fallback_turn:?}")
+        });
+    assert_eq!(fallback_bg.notifications.len(), 1);
+    assert_eq!(
+        fallback_bg.notifications[0].source,
+        tiechui_protocol::NotificationSource::Session
+    );
+    assert_eq!(fallback_bg.notifications[0].task_id, worker2_id);
+    assert_eq!(
+        fallback_bg.notifications[0].outcome,
+        tiechui_protocol::NotificationOutcome::Completed
+    );
     let fallback_dump = format!("{:?}", main_fallback_turn.items);
     assert!(
-        fallback_dump.contains("回退至主对话")
-            && fallback_dump.contains("worker-2-orphan-completed")
+        !fallback_dump.contains("worker-2-orphan-completed")
             && fallback_dump.contains("main-chat-summarized-orphan-worker-2"),
-        "expected fallback wakeup on main chat:\n{fallback_dump}"
+        "expected fallback wakeup on main chat without worker output:\n{fallback_dump}"
     );
 
     let main_cred = home

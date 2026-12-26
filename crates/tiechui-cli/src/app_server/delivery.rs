@@ -80,10 +80,50 @@ impl Drop for TrackGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClientIdLocation {
+    Completed,
+    Active,
+    Queued,
+    Absent,
+}
+
+pub(super) struct SendPayload {
+    pub(super) text: String,
+    pub(super) client_id: String,
+}
+
+impl From<String> for SendPayload {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            client_id: format!("send-{}", tiechui_session::new_id()),
+        }
+    }
+}
+
+impl From<&str> for SendPayload {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+pub(super) fn locate_client_id(core: &SessionProjection, client_id: &str) -> ClientIdLocation {
+    if classify_in_completed(core.completed_turns(), client_id, None).is_some() {
+        ClientIdLocation::Completed
+    } else if classify_in_active(core.open_turn_events(), client_id, None).is_some() {
+        ClientIdLocation::Active
+    } else if classify_in_queue(core.queue_state(), client_id) != Placement::NotFound {
+        ClientIdLocation::Queued
+    } else {
+        ClientIdLocation::Absent
+    }
+}
+
 pub(super) async fn send_text(
     server: &Arc<Server>,
     live: &Arc<Live>,
-    text: String,
+    payload: SendPayload,
     interrupt: bool,
 ) -> Result<DeliveryReport, String> {
     let wait = tiechui_runtime::overridable(STEER_WAIT_DEFAULT, STEER_WAIT_ENV);
@@ -92,7 +132,7 @@ pub(super) async fn send_text(
         let server = Arc::clone(server);
         let live = Arc::clone(live);
         return tokio::spawn(async move {
-            send_after_interrupt(&server, &live, epoch, turn_id, was_paused, text, wait).await
+            send_after_interrupt(&server, &live, epoch, turn_id, was_paused, payload, wait).await
         })
         .await
         .map_err(|err| format!("interrupt delivery task failed: {err}"))?;
@@ -109,7 +149,7 @@ pub(super) async fn send_text(
         interrupted_turn: false,
         wait,
     };
-    submit_and_observe(server, live, text, &params).await
+    submit_and_observe(server, live, payload, &params).await
 }
 
 fn choose_delivery(live: &Live, active_before: Option<&TurnId>) -> InputDelivery {
@@ -144,7 +184,7 @@ async fn send_after_interrupt(
     epoch: SessionEpoch,
     turn_id: TurnId,
     was_paused: bool,
-    text: String,
+    payload: SendPayload,
     wait: Duration,
 ) -> Result<DeliveryReport, String> {
     let mut paused_by_us = false;
@@ -155,7 +195,7 @@ async fn send_after_interrupt(
             .map_err(|err| err.message)?;
         paused_by_us = true;
     }
-    let result = interrupt_and_send(server, live, epoch, turn_id, text, wait).await;
+    let result = interrupt_and_send(server, live, epoch, turn_id, payload, wait).await;
     if paused_by_us {
         restore_queue_pause(server, live, epoch).await;
     }
@@ -167,7 +207,7 @@ async fn interrupt_and_send(
     live: &Arc<Live>,
     epoch: SessionEpoch,
     turn_id: TurnId,
-    text: String,
+    payload: SendPayload,
     wait: Duration,
 ) -> Result<DeliveryReport, String> {
     server
@@ -190,7 +230,7 @@ async fn interrupt_and_send(
         interrupted_turn: true,
         wait,
     };
-    submit_and_observe(server, live, text, &params).await
+    submit_and_observe(server, live, payload, &params).await
 }
 
 async fn restore_queue_pause(server: &Server, live: &Arc<Live>, epoch: SessionEpoch) {
@@ -248,10 +288,10 @@ struct ObserveContext<'a> {
 async fn submit_and_observe(
     server: &Server,
     live: &Arc<Live>,
-    text: String,
+    payload: SendPayload,
     params: &DispatchParams<'_>,
 ) -> Result<DeliveryReport, String> {
-    let client_id = format!("send-{}", tiechui_session::new_id());
+    let SendPayload { text, client_id } = payload;
     let op = Op::UserInput {
         content: vec![InputContent::Text { text }],
         delivery: params.delivery,
@@ -522,7 +562,7 @@ fn classify_in_queue(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::fs;
     use std::path::Path;
@@ -657,7 +697,11 @@ mod tests {
     }
 
     #[cfg(feature = "fake-runtime")]
-    async fn allow_next_approval(server: &Server, tid: &ThreadId, live: &Live) {
+    pub(in crate::app_server) async fn allow_next_approval(
+        server: &Server,
+        tid: &ThreadId,
+        live: &Live,
+    ) {
         wait_projection(live, |p| p.has_pending_approval())
             .await
             .unwrap();
@@ -708,7 +752,11 @@ mod tests {
             .unwrap();
     }
 
-    async fn submit_follow_up(server: &Server, thread: &ThreadId, text: &str) {
+    pub(in crate::app_server) async fn submit_follow_up(
+        server: &Server,
+        thread: &ThreadId,
+        text: &str,
+    ) {
         server
             .submit(
                 thread,
@@ -723,7 +771,7 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
-    fn setup_bin_env(root: &Path, home: &Path) -> (PathBuf, PathBuf) {
+    pub(in crate::app_server) fn setup_bin_env(root: &Path, home: &Path) -> (PathBuf, PathBuf) {
         let (proj, bin) = (root.join("proj"), root.join("bin"));
         fs::create_dir_all(&proj).unwrap();
         fs::create_dir_all(&bin).unwrap();
@@ -732,7 +780,7 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
-    fn server_with_bin(home: &Path, bin: &Path) -> Arc<Server> {
+    pub(in crate::app_server) fn server_with_bin(home: &Path, bin: &Path) -> Arc<Server> {
         let search = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
         Server::with_runtimes(
             home.to_path_buf(),
@@ -1121,22 +1169,29 @@ mod tests {
         server.shutdown_all().await;
     }
 
-    enum NativeAction {
+    pub(in crate::app_server) enum NativeAction {
         Text(&'static str),
+        Fail(&'static str),
         WaitAndText(Arc<Notify>, Arc<Notify>, &'static str),
         WaitAndFail(Arc<Notify>, Arc<Notify>, &'static str),
         HoldUntilRelease(Arc<Notify>, Arc<Notify>),
     }
 
-    struct InMemoryProvider {
+    pub(in crate::app_server) struct InMemoryProvider {
         actions: Mutex<VecDeque<NativeAction>>,
+        prompts: Mutex<Vec<String>>,
     }
 
     impl InMemoryProvider {
-        fn new(actions: Vec<NativeAction>) -> Arc<Self> {
+        pub(in crate::app_server) fn new(actions: Vec<NativeAction>) -> Arc<Self> {
             Arc::new(Self {
                 actions: Mutex::new(VecDeque::from(actions)),
+                prompts: Mutex::default(),
             })
+        }
+
+        pub(in crate::app_server) fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().unwrap().clone()
         }
     }
 
@@ -1157,9 +1212,13 @@ mod tests {
 
         async fn stream(
             &self,
-            _request: ModelRequest,
+            request: ModelRequest,
             cancel: CancellationToken,
         ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(format!("{:?}", request.messages.last()));
             let action = self
                 .actions
                 .lock()
@@ -1168,6 +1227,9 @@ mod tests {
                 .unwrap_or(NativeAction::Text("ok"));
             let events = match action {
                 NativeAction::Text(text) => text_stream_events(text),
+                NativeAction::Fail(msg) => {
+                    return Err(ProviderError::new(ErrorKind::InvalidRequest, msg));
+                }
                 NativeAction::WaitAndText(entered, release, text) => {
                     wait_gate_or_cancel(&entered, &release, &cancel).await?;
                     text_stream_events(text)
@@ -1214,13 +1276,23 @@ mod tests {
         ]
     }
 
-    async fn attach_in_memory_native(
+    pub(in crate::app_server) async fn attach_in_memory_native(
         server: &Arc<Server>,
         home: &Path,
         cwd: &Path,
         provider: Arc<InMemoryProvider>,
+        origin: Option<tiechui_session::SessionOrigin>,
+        background_work: Option<tiechui_runtime::BackgroundWork>,
     ) -> (ThreadId, Arc<Live>) {
-        let store = SessionStore::create(home, cwd, &CancellationToken::new()).unwrap();
+        let store = SessionStore::create_for_runtime(
+            home,
+            cwd,
+            None,
+            false,
+            origin.clone(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
         let id = store.header().id.clone();
         let path = store.path().to_path_buf();
         let shutdown = CancellationToken::new();
@@ -1251,13 +1323,13 @@ mod tests {
             id,
             cwd: cwd.to_path_buf(),
             path,
-            origin: None,
+            origin,
             runtime: DEFAULT_RUNTIME.into(),
             external_id: None,
             history: None,
             capabilities: RuntimeCapabilities::native(),
             end_snapshots: None,
-            background_work: None,
+            background_work,
             bot_lease: None,
             task_lease: None,
             mcp_lease: None,
@@ -1281,8 +1353,15 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
         let server = Server::new(home.clone());
-        let (tid, live) =
-            attach_in_memory_native(&server, &home, &cwd, InMemoryProvider::new(actions)).await;
+        let (tid, live) = attach_in_memory_native(
+            &server,
+            &home,
+            &cwd,
+            InMemoryProvider::new(actions),
+            None,
+            None,
+        )
+        .await;
         (dir, server, tid, live)
     }
 
