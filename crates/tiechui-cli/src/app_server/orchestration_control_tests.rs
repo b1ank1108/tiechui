@@ -515,7 +515,7 @@ async fn session_stop_cascade_idle_closed_approval_foreign_and_goal() {
     env.server.shutdown_all().await;
 }
 
-fn claude_init(id: &str) -> Vec<Value> {
+pub(in crate::app_server) fn claude_init(id: &str) -> Vec<Value> {
     vec![
         pj(r#"{"expect":{"type":"control_request","request":{"subtype":"initialize"}}}"#),
         pj(&format!(

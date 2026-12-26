@@ -29,9 +29,14 @@ use super::super::{
 #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
 use super::super::{
     bot_sessions::bot_permission_tests::{
-        codex_handshake_steps, codex_turn_done, codex_turn_start, install_fake_codex_script,
-        open_live_with_mode,
+        codex_handshake_steps, codex_turn_done, codex_turn_start, install_fake_claude_script,
+        install_fake_codex_script, open_live_with_mode,
     },
+    delivery::{
+        active_turn_id,
+        tests::{server_with_bin, setup_bin_env, submit_follow_up},
+    },
+    orchestration_control::tests::claude_init,
     wait_projection,
 };
 use super::*;
@@ -1011,4 +1016,234 @@ async fn assert_external_tools(s: &Server, thread: &ThreadId, dispatched: bool) 
     for name in hidden {
         assert_eq!(mcp.err(name, json!({})).await, DISPATCHED_REFUSAL, "{name}");
     }
+}
+
+#[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+const EXPECTED_SUBAGENT_REFUSAL: &str =
+    "Subagents cannot use session tools; ask the parent session to do it.";
+
+#[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+async fn assert_mcp_meta(
+    server: &Server,
+    token: &str,
+    name: &str,
+    args: Value,
+    meta: Option<Value>,
+    want_refused: bool,
+) {
+    let mut params = json!({"name": name, "arguments": args});
+    if let Some(m) = meta {
+        params["_meta"] = m;
+    }
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+    let (st, resp) = mcp_dispatch(&server.builtin_mcp, Some(token), req).await;
+    assert_eq!(st, StatusCode::OK);
+    let res = &resp["result"];
+    let is_err = res["isError"].as_bool().unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert_eq!(is_err, want_refused, "{name}: {text}");
+    if want_refused {
+        assert_eq!(text, EXPECTED_SUBAGENT_REFUSAL, "{name}");
+    }
+}
+
+#[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+#[tokio::test]
+async fn session_authority_codex_meta_refuses_subagent() {
+    let (_d, _h, proj, _b, server) = codex_env(&codex_handshake_steps("thr-codex-meta"), false);
+    let (tid, _) = open_live_with_mode(&server, Some("codex"), proj, "rules").await;
+    let tok = server.builtin_mcp.lease_token(&tid).unwrap();
+    let user_forked = json!({"x-codex-turn-metadata": {
+        "session_id": "s-root", "thread_id": "t-forked", "thread_source": "user"
+    }});
+    let subagent = json!({"x-codex-turn-metadata": {
+        "session_id": "s-root", "thread_id": "t-sub", "thread_source": "subagent"
+    }});
+    let cases = [
+        ("session_list", json!({}), Some(user_forked), false),
+        ("session_list", json!({}), None, false),
+        ("session_list", json!({}), Some(subagent.clone()), true),
+        (
+            "session_read",
+            json!({"session_id": &tid.0}),
+            Some(subagent.clone()),
+            true,
+        ),
+        (
+            "session_start",
+            json!({"prompt": "hi"}),
+            Some(subagent.clone()),
+            true,
+        ),
+        ("subagent_list", json!({}), Some(subagent), false),
+    ];
+    for (tool, args, meta, want_refused) in cases {
+        assert_mcp_meta(&server, &tok, tool, args, meta, want_refused).await;
+    }
+    server.shutdown_all().await;
+}
+
+#[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+fn claude_tool_frame(
+    msg_id: &str,
+    call_id: &str,
+    tool: &str,
+    subagent: Option<(&str, &str)>,
+) -> Value {
+    let mut frame = json!({
+        "type": "assistant",
+        "session_id": "fc",
+        "parent_tool_use_id": subagent.map(|(parent, _)| parent),
+        "message": {
+            "id": msg_id,
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": call_id, "name": tool, "input": {}}]
+        }
+    });
+    if let Some((_, agent)) = subagent {
+        frame["agent_id"] = json!(agent);
+    }
+    json!({"emit": frame})
+}
+
+#[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+fn open_turn_has_item(proj: &super::super::projection::Projection, id: &str) -> bool {
+    proj.core()
+        .open_turn_events()
+        .iter()
+        .any(|ev| match &ev.event {
+            EventKind::ItemCompleted { item, .. } | EventKind::ItemStarted { item, .. } => {
+                item.id().is_some_and(|it| it.0 == id)
+            }
+            _ => false,
+        })
+}
+
+#[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
+#[tokio::test]
+async fn session_authority_claude_tool_use_refuses_subagent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let home = root.join("home");
+    let (proj, bin) = setup_bin_env(root, &home);
+    let mut steps = claude_init("claude-fake");
+    steps.extend([
+        json!({"expect": {"type": "user"}}),
+        json!({"emit": {"type": "system", "subtype": "init", "model": "claude-fake", "session_id": "fc", "parent_tool_use_id": null}}),
+        claude_tool_frame(
+            "m-old",
+            "toolu_old_sub",
+            "mcp__tiechui__session_list",
+            Some(("tu-old-spawn", "ag-old")),
+        ),
+        json!({"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "ok", "terminal_reason": "completed", "session_id": "fc", "parent_tool_use_id": null}}),
+        json!({"expect": {"type": "user"}}),
+        claude_tool_frame("m-main", "toolu_main", "mcp__tiechui__session_list", None),
+        claude_tool_frame(
+            "m-sub",
+            "toolu_sub",
+            "mcp__tiechui__session_read",
+            Some(("tu-spawn", "ag-1")),
+        ),
+    ]);
+    install_fake_claude_script(root, &bin, &steps);
+    let server = server_with_bin(&home, &bin);
+
+    let (tid, live) = open_live_with_mode(&server, Some("claude"), proj.clone(), "rules").await;
+    submit_follow_up(&server, &tid, "turn 1").await;
+    wait_projection(&live, |p| {
+        !p.core().completed_turns().is_empty() && p.state() == LiveState::Idle
+    })
+    .await
+    .unwrap();
+    submit_follow_up(&server, &tid, "turn 2").await;
+    wait_projection(&live, |p| {
+        open_turn_has_item(p, "toolu_main") && open_turn_has_item(p, "ag-1:toolu_sub")
+    })
+    .await
+    .unwrap();
+
+    let tok = server.builtin_mcp.lease_token(&tid).unwrap();
+    let claude_meta = |id: &str| Some(json!({"claudecode/toolUseId": id}));
+    assert_mcp_meta(
+        &server,
+        &tok,
+        "session_list",
+        json!({}),
+        claude_meta("toolu_main"),
+        false,
+    )
+    .await;
+    assert_mcp_meta(
+        &server,
+        &tok,
+        "session_read",
+        json!({"session_id": &tid.0}),
+        claude_meta("toolu_sub"),
+        true,
+    )
+    .await;
+
+    let turn_id = active_turn_id(lock(&live.projection).core())
+        .cloned()
+        .unwrap();
+    let mut late = std::pin::pin!(assert_mcp_meta(
+        &server,
+        &tok,
+        "session_list",
+        json!({}),
+        claude_meta("toolu_late"),
+        true,
+    ));
+    assert!(futures::poll!(late.as_mut()).is_pending());
+    let late_item = SubagentItem {
+        id: ItemId("ag-1:toolu_late".into()),
+        parent_call_id: ItemId("tu-spawn".into()),
+        agent_id: "ag-1".into(),
+        item: KnownItem::ToolCall {
+            id: ItemId("ag-1:toolu_late".into()),
+            name: "session_list".into(),
+            arguments: json!({}),
+        },
+    }
+    .into_item();
+    server.emit_synthetic_event(
+        &tid,
+        EventKind::ItemCompleted {
+            turn_id,
+            item: late_item,
+        },
+    );
+    late.await;
+
+    tokio::time::pause();
+    for id in ["toolu_missing", "toolu_old_sub"] {
+        let started = tokio::time::Instant::now();
+        assert_mcp_meta(
+            &server,
+            &tok,
+            "session_list",
+            json!({}),
+            claude_meta(id),
+            false,
+        )
+        .await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "{id}"
+        );
+    }
+    tokio::time::resume();
+
+    let (closed_mcp, _lease) = lease_mcp(&server, "unopened-claude", &proj);
+    assert_mcp_meta(
+        &server,
+        closed_mcp.token(),
+        "session_list",
+        json!({}),
+        claude_meta("toolu_closed"),
+        false,
+    )
+    .await;
+    server.shutdown_all().await;
 }

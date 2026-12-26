@@ -405,4 +405,4 @@ async fn run_switch(
 
 #[cfg(test)]
 #[path = "orchestration_control_tests.rs"]
-mod tests;
+pub(super) mod tests;

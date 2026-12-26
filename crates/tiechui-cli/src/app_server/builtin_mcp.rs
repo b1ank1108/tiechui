@@ -19,9 +19,9 @@ use tiechui_module_api::Tool;
 use tiechui_module_subagents::child_session_path;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
-    DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op, RuntimeOptions,
-    SUBAGENTS_EVENT, SessionEpoch, SubagentsView, Submission, SubmissionId, ThinkingLevel,
-    ThreadId, TokenUsage,
+    DEFAULT_RUNTIME, Event, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,
+    RuntimeOptions, SUBAGENTS_EVENT, SessionEpoch, SubagentItem, SubagentsView, Submission,
+    SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
 };
 use tiechui_runtime::{
     BuiltinMcpConfig, McpPlanRequest, Open as ExternalOpen, clamp_child_permission_mode,
@@ -33,7 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Server, lock};
 use crate::loopback::{constant_time_eq, generate_secret_token};
-use crate::session_tools::{CallerKind, DISPATCHED_REFUSAL, SessionCaller, SessionToolHost as _};
+use crate::session_tools::{
+    CallerKind, DISPATCHED_REFUSAL, SUBAGENT_REFUSAL, SessionCaller, SessionToolHost as _,
+};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
 
@@ -43,6 +45,7 @@ const MAX_PARALLEL_TASKS: usize = 8;
 const MAX_CONCURRENT_TASKS: usize = 8;
 const PREVIEW_BYTES: usize = 50 * 1024;
 const STREAM_BROADCAST_INTERVAL: Duration = Duration::from_millis(100);
+const CLAUDE_TOOL_USE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn now_ms_i64() -> i64 {
     SystemTime::now()
@@ -895,6 +898,7 @@ impl BuiltinMcpHub {
         lease: &ActiveMcpLease,
         name: &str,
         arguments: Value,
+        meta: Option<&Value>,
     ) -> Result<ToolReply, String> {
         match name {
             "set_plan" => Self::tool_set_plan(lease, &arguments).await,
@@ -914,7 +918,10 @@ impl BuiltinMcpHub {
             "task_get" => self.tool_task_get(lease, &arguments).await,
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
-            other => self.call_prefixed_tool(lease, other, &arguments).await,
+            other => {
+                self.call_prefixed_tool(lease, other, &arguments, meta)
+                    .await
+            }
         }
     }
 
@@ -923,9 +930,10 @@ impl BuiltinMcpHub {
         lease: &ActiveMcpLease,
         name: &str,
         arguments: &Value,
+        meta: Option<&Value>,
     ) -> Result<ToolReply, String> {
         if crate::session_tools::is_session_tool_name(name) {
-            return self.tool_session(lease, name, arguments).await;
+            return self.tool_session(lease, name, arguments, meta).await;
         }
         Err(format!("Unknown MCP tool '{name}'"))
     }
@@ -935,7 +943,10 @@ impl BuiltinMcpHub {
         lease: &ActiveMcpLease,
         name: &str,
         arguments: &Value,
+        meta: Option<&Value>,
     ) -> Result<ToolReply, String> {
+        self.reject_external_subagent_session_call(lease, meta)
+            .await?;
         if crate::session_tools::is_hidden_for(lease.session_caller.access(), name) {
             return Err(DISPATCHED_REFUSAL.to_owned());
         }
@@ -953,6 +964,50 @@ impl BuiltinMcpHub {
         };
         let text = server.orchestration.execute(caller, action).await?;
         Ok(ToolReply::ok(text, None))
+    }
+
+    async fn reject_external_subagent_session_call(
+        &self,
+        lease: &ActiveMcpLease,
+        meta: Option<&Value>,
+    ) -> Result<(), String> {
+        let Some(meta) = meta else {
+            return Ok(());
+        };
+        let codex_source = meta
+            .get("x-codex-turn-metadata")
+            .and_then(|v| v.get("thread_source"))
+            .and_then(Value::as_str);
+        if codex_source == Some("subagent") {
+            return Err(SUBAGENT_REFUSAL.to_owned());
+        }
+        let Some(tool_use_id) = meta
+            .get("claudecode/toolUseId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(live) = self
+            .server
+            .upgrade()
+            .and_then(|server| server.live(&lease.thread_id).ok())
+        else {
+            return Ok(());
+        };
+        let mut owner = None;
+        let _ = tokio::time::timeout(
+            CLAUDE_TOOL_USE_WAIT_TIMEOUT,
+            super::wait_projection(&live, |proj| {
+                owner = claude_call_owner(proj.core().open_turn_events(), tool_use_id);
+                owner.is_some()
+            }),
+        )
+        .await;
+        if owner == Some(ClaudeCallOwner::Subagent) {
+            return Err(SUBAGENT_REFUSAL.to_owned());
+        }
+        Ok(())
     }
 
     async fn tool_set_plan(lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
@@ -3042,6 +3097,34 @@ async fn handle_mcp_post(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeCallOwner {
+    Session,
+    Subagent,
+}
+
+fn claude_call_owner(events: &[Event], tool_use_id: &str) -> Option<ClaudeCallOwner> {
+    events.iter().rev().find_map(|event| {
+        let (EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. }) =
+            &event.event
+        else {
+            return None;
+        };
+        if let Item::Known(KnownItem::ToolCall { id, .. }) = item {
+            return (id.0 == tool_use_id).then_some(ClaudeCallOwner::Session);
+        }
+        let sub = SubagentItem::from_item(item)?;
+        let KnownItem::ToolCall { id, .. } = sub.item else {
+            return None;
+        };
+        let matched =
+            id.0.strip_prefix(&sub.agent_id)
+                .and_then(|rest| rest.strip_prefix(':'))
+                == Some(tool_use_id);
+        matched.then_some(ClaudeCallOwner::Subagent)
+    })
+}
+
 async fn handle_rpc_item(
     hub: &Arc<BuiltinMcpHub>,
     lease: &ActiveMcpLease,
@@ -3078,7 +3161,10 @@ async fn handle_rpc_item(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match hub.call_tool(lease, tool_name, args).await {
+            match hub
+                .call_tool(lease, tool_name, args, params.get("_meta"))
+                .await
+            {
                 Ok(reply) => {
                     let mut out = json!({
                         "content": [{ "type": "text", "text": reply.text }],
@@ -4739,6 +4825,7 @@ pub(super) mod tests {
                     "task": "ping",
                     "background": false
                 }),
+                None,
             )
             .await
             .unwrap();
@@ -4762,6 +4849,7 @@ pub(super) mod tests {
                     "task": "ping",
                     "background": false
                 }),
+                None,
             )
             .await
             .unwrap();

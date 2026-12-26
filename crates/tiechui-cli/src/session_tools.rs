@@ -16,6 +16,8 @@ const INTERCEPTOR_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SESSION_TOOL_PREFIX: &str = "session_";
 pub(crate) const DISPATCHED_REFUSAL: &str =
     "This session was dispatched by another session and cannot dispatch or command sessions.";
+pub(crate) const SUBAGENT_REFUSAL: &str =
+    "Subagents cannot use session tools; ask the parent session to do it.";
 
 pub(crate) const DEFAULT_LIST_LIMIT: usize = 20;
 pub(crate) const MAX_LIST_LIMIT: usize = 50;
