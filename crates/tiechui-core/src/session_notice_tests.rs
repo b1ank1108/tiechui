@@ -30,6 +30,7 @@ fn sample_started(id: &str, branch: Option<&str>) -> SessionStarted {
         project: "tiechui".into(),
         project_path: "/tmp/tiechui".into(),
         branch: branch.map(str::to_owned),
+        bot_id: None,
     }
 }
 

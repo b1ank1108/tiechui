@@ -35,7 +35,13 @@ const MAIN_CHAT_TITLE: &str = "主对话";
 pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "bots/list" | "bots/create" | "bots/update" | "bots/reset_home" | "bots/delete"
+        "bots/list"
+            | "bots/create"
+            | "bots/update"
+            | "bots/reset_home"
+            | "bots/delete"
+            | "bots/grants_list"
+            | "bots/grants_set"
     )
 }
 
@@ -52,6 +58,8 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
         "bots/update" => update(server, params).await,
         "bots/reset_home" => reset_home(server, params).await,
         "bots/delete" => delete(server, params).await,
+        "bots/grants_list" => super::bot_grants::list(server, params).await,
+        "bots/grants_set" => super::bot_grants::set(server, params).await,
         _ => Err(failure(-32601, format!("unknown method {method}"))),
     }
 }
@@ -80,7 +88,7 @@ pub(super) fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
 }
 
 #[cfg(feature = "workspace")]
-async fn run_bot_op<T: Send + 'static>(
+pub(super) async fn run_bot_op<T: Send + 'static>(
     server: &Server,
     work: impl FnOnce(&tiechui_workspace::BotRegistry) -> tiechui_workspace::BotResult<T>
     + Send

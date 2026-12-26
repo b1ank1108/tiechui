@@ -635,6 +635,7 @@ fn record_caller_started(
         project: project.name.clone(),
         project_path: project.raw_path.clone(),
         branch: branch.map(str::to_owned),
+        bot_id: None,
     });
 }
 

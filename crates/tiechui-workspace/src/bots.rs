@@ -301,6 +301,10 @@ impl BotRegistry {
         }
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     fn remember(&self, records: &[BotRecord]) {
         let mut guard = lock(&self.known_dirs);
         for item in records {
@@ -371,6 +375,7 @@ impl BotRegistry {
         let created = with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
             let existing = list_bots(&self.home)?;
             ensure_unique_name(&existing, &name, None)?;
+            crate::bot_grants::init_bot_grants_locked(&self.home, &existing)?;
             let record = build_new_bot_record(&root, &existing, name, permission_mode, params);
             self.init_bot_with_projects(description.as_deref(), &record, chui_exe)?;
             Ok(record)
@@ -458,6 +463,12 @@ impl BotRegistry {
             } else {
                 remove_file_if_present(&dir.join(BOT_JSON_FILENAME))?;
             }
+            if let Err(err) = crate::bot_grants::delete_bot_grants_locked(&self.home, bot_id) {
+                eprintln!(
+                    "chui: failed to remove grants for deleted bot {bot_id}: {}",
+                    err.message
+                );
+            }
             Ok(dir)
         })?;
         lock(&self.known_dirs).remove(bot_id);
@@ -498,7 +509,7 @@ pub(crate) fn ensure_bots_root(home: &Path) -> BotResult<PathBuf> {
     Ok(root)
 }
 
-fn existing_bots_root(home: &Path, bot_id: &str) -> BotResult<PathBuf> {
+pub(crate) fn existing_bots_root(home: &Path, bot_id: &str) -> BotResult<PathBuf> {
     let root = bots_root(home)?;
     if !root.is_dir() {
         return Err(BotError::invalid(format!("bot {bot_id} does not exist")));
@@ -520,7 +531,7 @@ fn validate_opt_mode(raw: Option<&str>) -> BotResult<Option<String>> {
     let Some(trimmed) = clean_opt_str(raw) else {
         return Ok(None);
     };
-    if matches!(trimmed.as_str(), "rules" | "auto" | "yolo") {
+    if crate::bot_grants::is_valid_permission_mode(&trimmed) {
         Ok(Some(trimmed))
     } else {
         Err(BotError::invalid(format!(

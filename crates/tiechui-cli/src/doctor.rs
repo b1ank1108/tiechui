@@ -283,6 +283,32 @@ fn check_bot_projects(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn check_bot_grants(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    mode(path, 0o600, findings)?;
+    #[cfg(feature = "workspace")]
+    {
+        tiechui_workspace::validate_bot_grants_file(path)?;
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let value = json(path)?;
+        if value["version"] != 1 || !value["projects"].is_array() || !value["sessions"].is_array() {
+            return Err("invalid bots/grants.json schema".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_bots_file(path: &Path, relative: &Path, findings: &mut Vec<String>) -> Option<Result<()>> {
+    if relative == Path::new("bots/projects.json") {
+        Some(check_bot_projects(path, findings))
+    } else if relative == Path::new("bots/grants.json") {
+        Some(check_bot_grants(path, findings))
+    } else {
+        None
+    }
+}
+
 fn check_project_tasks_file(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     mode(path, 0o600, findings)?;
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -593,8 +619,8 @@ fn walk(
     if relative == Path::new("worktrees/registry.json") {
         return check_worktree_registry(path, findings);
     }
-    if relative == Path::new("bots/projects.json") {
-        return check_bot_projects(path, findings);
+    if let Some(result) = check_bots_file(path, relative, findings) {
+        return result;
     }
     if relative.parent() == Some(Path::new("tasks")) {
         return check_project_tasks_file(path, findings);

@@ -877,6 +877,88 @@ fn doctor_reports_mixed_strict_error_with_field_path_and_fallback_diagnostics() 
     );
 }
 
+#[test]
+fn doctor_bot_grants_checks_mode_and_schema() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let debug = root.path().join("target/debug");
+    fs::create_dir_all(&debug).unwrap();
+    let binary = debug.join("chui");
+    fs::hard_link(env!("CARGO_BIN_EXE_chui"), &binary).unwrap();
+    let profile = root.path().join("profile");
+    let bots = profile.join("bots");
+    make_dir_0700(&profile);
+    make_dir_0700(&bots);
+
+    let grants_file = bots.join("grants.json");
+    let valid = serde_json::to_string(&json!({
+        "version": 1,
+        "projects": [{"bot_id": "bot-1", "project_path": "/tmp/demo", "permission_mode": "auto"}],
+        "sessions": [{"bot_id": "bot-1", "session_id": "sess-1", "permission_mode": "rules"}]
+    }))
+    .unwrap();
+    fs::write(&grants_file, &valid).unwrap();
+    fs::set_permissions(&grants_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (code, ok_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(0), "{ok_out}");
+    assert!(ok_out.contains("Doctor: OK"), "{ok_out}");
+
+    fs::set_permissions(&grants_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, bad_mode) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{bad_mode}");
+    assert!(
+        bad_mode.contains("grants.json: expected permissions 0600"),
+        "{bad_mode}"
+    );
+
+    fs::set_permissions(&grants_file, fs::Permissions::from_mode(0o600)).unwrap();
+    for (label, raw) in [
+        (
+            "unknown version",
+            r#"{"version":2,"projects":[],"sessions":[]}"#,
+        ),
+        (
+            "broken schema",
+            r#"{"version":1,"projects":"bad","sessions":[]}"#,
+        ),
+        #[cfg(feature = "workspace")]
+        (
+            "unknown project mode",
+            r#"{"version":1,"projects":[{"bot_id":"b1","project_path":"/tmp/p","permission_mode":"readonly"}],"sessions":[]}"#,
+        ),
+        #[cfg(feature = "workspace")]
+        (
+            "relative project path",
+            r#"{"version":1,"projects":[{"bot_id":"b1","project_path":"rel/p","permission_mode":"auto"}],"sessions":[]}"#,
+        ),
+        #[cfg(feature = "workspace")]
+        (
+            "unknown session mode",
+            r#"{"version":1,"projects":[],"sessions":[{"bot_id":"b1","session_id":"s1","permission_mode":"bogus"}]}"#,
+        ),
+        ("invalid json", "{broken"),
+    ] {
+        fs::write(&grants_file, raw).unwrap();
+        let (code, out) = run_doctor_profile(&binary, &profile);
+        assert_eq!(code, Some(2), "case {label} should fail: {out}");
+        assert!(out.contains("grants.json"), "case {label}: {out}");
+        assert_eq!(fs::read_to_string(&grants_file).unwrap(), raw);
+    }
+
+    let external = root.path().join("external-grants.json");
+    fs::write(&external, &valid).unwrap();
+    fs::remove_file(&grants_file).unwrap();
+    symlink(&external, &grants_file).unwrap();
+    let (code, link_out) = run_doctor_profile(&binary, &profile);
+    assert_eq!(code, Some(2), "{link_out}");
+    assert!(
+        link_out.contains("grants.json: symlink is not checked"),
+        "{link_out}"
+    );
+}
+
 fn walk(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, u32)> {
     let mut result = vec![];
     for entry in fs::read_dir(path).unwrap() {

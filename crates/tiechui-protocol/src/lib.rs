@@ -13,6 +13,7 @@ mod rewind;
 pub use btw::*;
 pub use rewind::*;
 pub mod app;
+pub mod bot_grants;
 pub mod bot_worktree;
 pub mod project_tasks;
 pub use project_tasks::*;
@@ -21,6 +22,7 @@ pub mod rpc;
 mod runtime;
 pub mod usage;
 pub mod workspace;
+pub use bot_grants::*;
 pub use bot_worktree::*;
 pub use context::*;
 pub use runtime::*;
@@ -223,6 +225,15 @@ pub enum ApprovalRequest {
     },
     Questions {
         questions: Vec<Question>,
+    },
+    /// A Bot action lacking a grant for the target project or session.
+    BotAccess {
+        bots: Vec<BotAccessBot>,
+        action: BotAccessAction,
+        project: String,
+        project_path: String,
+        subject: String,
+        modes: Vec<String>,
     },
 }
 

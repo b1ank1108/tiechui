@@ -44,20 +44,18 @@ pub fn sync_bot_projects(
     })
 }
 
-fn read_bot_projects_value(path: &Path) -> BotResult<Option<Value>> {
+pub(crate) fn read_bot_json_value(path: &Path, label: &str) -> BotResult<Option<Value>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(BotError::internal(format!("{label}: {err}"))),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(BotError::invalid(
-            "bots/projects.json must be a regular file",
-        ));
+        return Err(BotError::invalid(format!("{label} must be a regular file")));
     }
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(path).map_err(|err| BotError::internal(format!("{label}: {err}")))?;
     let root: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| BotError::invalid("invalid bots/projects.json schema"))?;
+        .map_err(|_| BotError::invalid(format!("invalid {label} schema")))?;
     Ok(Some(root))
 }
 
@@ -76,7 +74,7 @@ pub fn load_bot_open_projects(home: &Path) -> BotResult<Vec<BotProjectEntry>> {
 
 fn load_bot_projects_field(home: &Path, prefer_open: bool) -> BotResult<Vec<BotProjectEntry>> {
     let path = bot_projects_file_path(home)?;
-    let Some(root) = read_bot_projects_value(&path)? else {
+    let Some(root) = read_bot_json_value(&path, "bots/projects.json")? else {
         return Ok(Vec::new());
     };
     if root.get("version").and_then(Value::as_u64) != Some(BOT_PROJECTS_VERSION) {

@@ -3,6 +3,8 @@
 
 mod agents;
 mod auto_archive;
+#[cfg(feature = "workspace")]
+mod bot_grants;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
@@ -1635,6 +1637,8 @@ impl Server {
                 checkout_gate: tokio::sync::RwLock::new(()),
             }
         });
+        #[cfg(feature = "workspace")]
+        init_startup_bot_grants(&server.home);
         server.spawn_retention_sweep();
         server.spawn_replay_prune();
         #[cfg(feature = "workspace")]
@@ -6156,6 +6160,29 @@ fn is_symlink_path(path: &Path) -> Result<bool, String> {
     }
 }
 
+#[cfg(feature = "workspace")]
+fn init_startup_bot_grants(home: &Path) {
+    if std::fs::symlink_metadata(home.join("bots")).is_err() {
+        return;
+    }
+    if let Err(error) = tiechui_workspace::init_bot_grants(home) {
+        eprintln!("chui app-server: bot grants: {}", error.message);
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn cleanup_session_grants(home: &Path, path: &Path, session_identity: &Option<(String, PathBuf)>) {
+    if let Some((session_id, _)) = session_identity
+        && let Err(error) = tiechui_workspace::delete_session_grants(home, session_id)
+    {
+        eprintln!(
+            "chui app-server: failed to clean up bot grants for {}: {}",
+            path.display(),
+            error.message
+        );
+    }
+}
+
 fn move_session_to_trash(
     home: &Path,
     path: &Path,
@@ -6199,6 +6226,8 @@ fn move_session_to_trash(
             path.display()
         );
     }
+    #[cfg(feature = "workspace")]
+    cleanup_session_grants(home, path, &session_identity);
     #[cfg(feature = "workspace")]
     if let Some((session_id, repo_root)) = checkpoint_target {
         let env = workspace::git_env(home);

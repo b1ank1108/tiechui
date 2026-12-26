@@ -870,3 +870,390 @@ fn hot_sync_fragment_escapes_closing_tags_in_all_settings_fields() {
         "expected escaped closing tags in body:\n{fragment}"
     );
 }
+
+#[test]
+fn bot_grants_crud_matching_validation_and_mode_0600() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let repo = temp.path().join("repo");
+    let sub = repo.join("sub");
+    let sibling = temp.path().join("repo-2");
+    let moved = temp.path().join("moved-project");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+
+    assert_eq!(
+        tiechui_workspace::list_bot_project_grants(&home, "bot-missing").unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, "bot-missing", &repo).unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, "bot-missing", "s1").unwrap(),
+        None
+    );
+
+    let registry = BotRegistry::new(home.clone());
+    let bot_a = registry
+        .create(
+            &BotCreateParams {
+                name: "Bot A".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    let bot_b = registry
+        .create(
+            &BotCreateParams {
+                name: "Bot B".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+
+    let grants =
+        tiechui_workspace::set_bot_project_grant(&home, &bot_a.id, &repo, Some("rules")).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].permission_mode, "rules");
+
+    let grants_path = tiechui_workspace::bot_grants_file_path(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&grants_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let replaced =
+        tiechui_workspace::set_bot_project_grant(&home, &bot_a.id, &repo.join("."), Some("yolo"))
+            .unwrap();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].permission_mode, "yolo");
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, &bot_a.id, &repo).unwrap(),
+        Some("yolo".into())
+    );
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, &bot_a.id, &sub).unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, &bot_a.id, &sibling).unwrap(),
+        None
+    );
+
+    #[cfg(unix)]
+    {
+        let alias = temp.path().join("repo-alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        assert_eq!(
+            tiechui_workspace::bot_project_grant(&home, &bot_a.id, &alias).unwrap(),
+            Some("yolo".into())
+        );
+        let updated_via_alias =
+            tiechui_workspace::set_bot_project_grant(&home, &bot_a.id, &alias, Some("auto"))
+                .unwrap();
+        assert_eq!(updated_via_alias.len(), 1);
+        assert_eq!(
+            tiechui_workspace::bot_project_grant(&home, &bot_a.id, &repo).unwrap(),
+            Some("auto".into())
+        );
+    }
+
+    let with_moved =
+        tiechui_workspace::set_bot_project_grant(&home, &bot_a.id, &moved, Some("rules")).unwrap();
+    assert_eq!(with_moved.len(), 2);
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, &bot_a.id, &moved).unwrap(),
+        Some("rules".into())
+    );
+    let after_del_moved =
+        tiechui_workspace::set_bot_project_grant(&home, &bot_a.id, &moved, None).unwrap();
+    assert_eq!(after_del_moved.len(), 1);
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, &bot_a.id, &moved).unwrap(),
+        None
+    );
+
+    for (bid, path, mode) in [
+        ("bot-unknown", repo.as_path(), Some("auto")),
+        (bot_a.id.as_str(), repo.as_path(), Some("readonly")),
+        (bot_a.id.as_str(), repo.as_path(), Some("")),
+        (bot_a.id.as_str(), Path::new("relative/dir"), Some("auto")),
+        (bot_a.id.as_str(), &home.join("bots"), Some("auto")),
+        (bot_a.id.as_str(), &bot_a.path, Some("auto")),
+    ] {
+        let err = tiechui_workspace::set_bot_project_grant(&home, bid, path, mode).unwrap_err();
+        assert_eq!(err.kind, BotErrorKind::InvalidInput, "{err}");
+    }
+
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", "rules").unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", "yolo").unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_b.id, "sess-1", "auto").unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-2", "auto").unwrap();
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot_a.id, "sess-1").unwrap(),
+        Some("yolo".into())
+    );
+    tiechui_workspace::delete_session_grants(&home, "sess-1").unwrap();
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot_a.id, "sess-1").unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot_b.id, "sess-1").unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot_a.id, "sess-2").unwrap(),
+        Some("auto".into())
+    );
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&home, &bot_a.id, &repo).unwrap(),
+        Some("auto".into())
+    );
+}
+
+#[test]
+fn bot_grants_invalid_file_is_refused_and_left_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let registry = BotRegistry::new(home.clone());
+    let bot = registry
+        .create(
+            &BotCreateParams {
+                name: "Guard Bot".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    let grants_path = tiechui_workspace::bot_grants_file_path(&home).unwrap();
+
+    for (label, raw) in [
+        (
+            "unknown version",
+            r#"{"version":2,"projects":[],"sessions":[]}"#,
+        ),
+        (
+            "broken schema",
+            r#"{"version":1,"projects":"bad","sessions":[]}"#,
+        ),
+        (
+            "unknown project mode",
+            r#"{"version":1,"projects":[{"bot_id":"b","project_path":"/tmp/p","permission_mode":"readonly"}],"sessions":[]}"#,
+        ),
+        (
+            "unknown session mode",
+            r#"{"version":1,"projects":[],"sessions":[{"bot_id":"b","session_id":"s","permission_mode":"bogus"}]}"#,
+        ),
+        ("invalid json", "{broken"),
+    ] {
+        fs::write(&grants_path, raw).unwrap();
+        for err in [
+            tiechui_workspace::list_bot_project_grants(&home, &bot.id).unwrap_err(),
+            tiechui_workspace::bot_project_grant(&home, &bot.id, &repo).unwrap_err(),
+            tiechui_workspace::bot_session_grant(&home, &bot.id, "s1").unwrap_err(),
+            tiechui_workspace::set_bot_project_grant(&home, &bot.id, &repo, Some("auto"))
+                .unwrap_err(),
+            tiechui_workspace::set_bot_project_grant(&home, &bot.id, &repo, None).unwrap_err(),
+            tiechui_workspace::set_bot_session_grant(&home, &bot.id, "s1", "auto").unwrap_err(),
+            tiechui_workspace::delete_session_grants(&home, "s1").unwrap_err(),
+        ] {
+            assert!(
+                err.message.contains("bots/grants.json"),
+                "{label}: missing filename in error: {}",
+                err.message
+            );
+        }
+        assert_eq!(fs::read_to_string(&grants_path).unwrap(), raw, "{label}");
+    }
+
+    #[cfg(unix)]
+    {
+        let external = temp.path().join("external.json");
+        fs::write(&external, r#"{"version":1,"projects":[],"sessions":[]}"#).unwrap();
+        for target in [&external, &temp.path().join("dangling.json")] {
+            let _ = fs::remove_file(&grants_path);
+            std::os::unix::fs::symlink(target, &grants_path).unwrap();
+            let read_err = tiechui_workspace::bot_project_grant(&home, &bot.id, &repo).unwrap_err();
+            let write_err =
+                tiechui_workspace::set_bot_project_grant(&home, &bot.id, &repo, Some("auto"))
+                    .unwrap_err();
+            assert!(read_err.message.contains("bots/grants.json"), "{read_err}");
+            assert!(
+                write_err.message.contains("bots/grants.json"),
+                "{write_err}"
+            );
+            assert!(
+                fs::symlink_metadata(&grants_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+}
+
+#[test]
+fn bot_grants_first_generation_old_bots_new_bot_and_bot_deletion() {
+    let temp = tempfile::tempdir().unwrap();
+    let chui_exe = temp.path().join("bin/chui");
+    let env = std::collections::BTreeMap::new();
+
+    let empty_home = temp.path().join("empty-home");
+    tiechui_workspace::init_bot_grants(&empty_home).unwrap();
+    let empty_raw: Value = serde_json::from_slice(
+        &fs::read(tiechui_workspace::bot_grants_file_path(&empty_home).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        empty_raw,
+        json!({"version": 1, "projects": [], "sessions": []})
+    );
+
+    let git_repo = temp.path().join("git-repo");
+    let plain_dir = temp.path().join("plain-dir");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::create_dir_all(&plain_dir).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&git_repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let open_entries = [
+        tiechui_protocol::BotProjectEntry {
+            id: "p-git".into(),
+            name: "Git Repo".into(),
+            path: git_repo.display().to_string(),
+        },
+        tiechui_protocol::BotProjectEntry {
+            id: "p-plain".into(),
+            name: "Plain Dir".into(),
+            path: plain_dir.display().to_string(),
+        },
+    ];
+
+    let upgrade_home = temp.path().join("upgrade-home");
+    let upgrade_reg = BotRegistry::new(upgrade_home.clone());
+    tiechui_workspace::sync_bot_projects(&upgrade_home, &open_entries, &env).unwrap();
+    let old_a = upgrade_reg
+        .create(
+            &BotCreateParams {
+                name: "Old A".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    let old_b = upgrade_reg
+        .create(
+            &BotCreateParams {
+                name: "Old B".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    let upgrade_grants = tiechui_workspace::bot_grants_file_path(&upgrade_home).unwrap();
+    fs::remove_file(&upgrade_grants).unwrap();
+
+    tiechui_workspace::init_bot_grants(&upgrade_home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&upgrade_grants).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+    for bot in [&old_a, &old_b] {
+        for dir in [&git_repo, &plain_dir] {
+            assert_eq!(
+                tiechui_workspace::bot_project_grant(&upgrade_home, &bot.id, dir).unwrap(),
+                Some("auto".into())
+            );
+        }
+    }
+    tiechui_workspace::set_bot_project_grant(&upgrade_home, &old_a.id, &git_repo, Some("rules"))
+        .unwrap();
+    tiechui_workspace::init_bot_grants(&upgrade_home).unwrap();
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&upgrade_home, &old_a.id, &git_repo).unwrap(),
+        Some("rules".into())
+    );
+
+    tiechui_workspace::set_bot_session_grant(&upgrade_home, &old_a.id, "s-a", "auto").unwrap();
+    tiechui_workspace::set_bot_session_grant(&upgrade_home, &old_b.id, "s-b", "yolo").unwrap();
+    upgrade_reg.finish_delete(&old_a.id, false).unwrap();
+    assert_eq!(
+        tiechui_workspace::list_bot_project_grants(&upgrade_home, &old_a.id).unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&upgrade_home, &old_a.id, "s-a").unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_project_grant(&upgrade_home, &old_b.id, &git_repo).unwrap(),
+        Some("auto".into())
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&upgrade_home, &old_b.id, "s-b").unwrap(),
+        Some("yolo".into())
+    );
+
+    upgrade_reg.finish_delete(&old_b.id, true).unwrap();
+    assert_eq!(
+        tiechui_workspace::list_bot_project_grants(&upgrade_home, &old_b.id).unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&upgrade_home, &old_b.id, "s-b").unwrap(),
+        None
+    );
+
+    let bot_c = upgrade_reg
+        .create(
+            &BotCreateParams {
+                name: "Old C".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    fs::write(&upgrade_grants, "{corrupt").unwrap();
+    upgrade_reg.finish_delete(&bot_c.id, true).unwrap();
+    assert_eq!(fs::read_to_string(&upgrade_grants).unwrap(), "{corrupt");
+
+    let fresh_home = temp.path().join("fresh-home");
+    tiechui_workspace::sync_bot_projects(&fresh_home, &open_entries, &env).unwrap();
+    let fresh_reg = BotRegistry::new(fresh_home.clone());
+    let newcomer = fresh_reg
+        .create(
+            &BotCreateParams {
+                name: "Newcomer".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert_eq!(
+        tiechui_workspace::list_bot_project_grants(&fresh_home, &newcomer.id).unwrap(),
+        vec![]
+    );
+    tiechui_workspace::init_bot_grants(&fresh_home).unwrap();
+    assert_eq!(
+        tiechui_workspace::list_bot_project_grants(&fresh_home, &newcomer.id).unwrap(),
+        vec![]
+    );
+}
