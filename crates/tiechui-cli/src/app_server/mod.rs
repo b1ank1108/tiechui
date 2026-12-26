@@ -25,6 +25,7 @@ mod media;
 #[cfg(test)]
 mod multi_client_tests;
 mod orchestration;
+mod orchestration_dispatch;
 mod projection;
 mod prompts;
 mod providers;
@@ -684,11 +685,13 @@ struct Live {
     visuals: Option<tiechui_session::SessionVisuals>,
     path: PathBuf,
     cwd: PathBuf,
+    origin: Option<tiechui_session::SessionOrigin>,
     runtime: String,
     external_id: Option<String>,
     history: Option<SessionHistory>,
     capabilities: RuntimeCapabilities,
     submissions: mpsc::Sender<Box<Submission>>,
+    inbox: tiechui_core::SessionInbox,
     shutdown: CancellationToken,
     state: Arc<SessionState>,
     projection: Arc<Mutex<Projection>>,
@@ -711,6 +714,14 @@ struct Live {
 }
 
 impl Live {
+    fn permission_mode(&self) -> String {
+        lock(&self.projection)
+            .extension_data(tiechui_protocol::PERMISSION_MODE_EVENT)
+            .and_then(Value::as_str)
+            .unwrap_or("rules")
+            .to_owned()
+    }
+
     fn held_by(&self, client_id: u64) -> bool {
         !self.shutdown.is_cancelled() && lock(&self.clients).holders.contains(&client_id)
     }
@@ -812,11 +823,13 @@ impl Live {
             visuals: None,
             path,
             cwd,
+            origin: None,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             external_id: None,
             history: None,
             capabilities: RuntimeCapabilities::native(),
             submissions,
+            inbox: tiechui_core::SessionInbox::empty(),
             shutdown: CancellationToken::new(),
             state,
             projection,
@@ -844,6 +857,7 @@ struct Attached {
     id: String,
     cwd: PathBuf,
     path: PathBuf,
+    origin: Option<tiechui_session::SessionOrigin>,
     runtime: String,
     external_id: Option<String>,
     history: Option<SessionHistory>,
@@ -2543,14 +2557,7 @@ impl Server {
     }
 
     pub(super) fn live_permission_mode(&self, thread: &ThreadId) -> Option<String> {
-        let live = self.live(thread).ok()?;
-        let proj = lock(&live.projection);
-        Some(
-            proj.extension_data(tiechui_protocol::PERMISSION_MODE_EVENT)
-                .and_then(Value::as_str)
-                .unwrap_or("rules")
-                .to_owned(),
-        )
+        Some(self.live(thread).ok()?.permission_mode())
     }
 
     fn live_with_epoch(&self, thread: &ThreadId) -> Result<(Arc<Live>, SessionEpoch), rpc::Error> {
@@ -2917,6 +2924,21 @@ impl Server {
             }
             shutdown_live(live).await;
             self.notify("sessions/changed", Value::Null);
+        }
+    }
+
+    pub(super) fn arm_headless_idle_close(self: &Arc<Self>, thread: &ThreadId, live: &Arc<Live>) {
+        let armed = {
+            let mut clients = lock(&live.clients);
+            if clients.has_no_holders() {
+                clients.close_pending = true;
+                true
+            } else {
+                false
+            }
+        };
+        if armed {
+            self.try_close_idle_pending(thread, live);
         }
     }
 
@@ -3333,6 +3355,7 @@ impl Server {
             id,
             cwd,
             path,
+            origin,
             bot_lease,
             mcp_hot,
             subagents,
@@ -3344,6 +3367,7 @@ impl Server {
             id,
             cwd,
             path,
+            origin,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             external_id: None,
             history: None,
@@ -3447,25 +3471,25 @@ impl Server {
         open: ExternalOpen,
         params: SessionConfigParams,
         epoch: SessionEpoch,
-    ) -> Result<(SessionConfig, bool), StartError> {
+    ) -> Result<(SessionConfig, Option<tiechui_session::SessionOrigin>), StartError> {
         let home = self.home.clone();
         let trust_open = open.clone();
         let cancel = self.shutdown.clone();
-        let (project_trust, has_origin) = tokio::select! {
+        let (project_trust, origin) = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
             res = tokio::task::spawn_blocking(move || {
-                let (cwd, has_origin) = match &trust_open {
-                    ExternalOpen::New { cwd, origin, .. } => (cwd.clone(), origin.is_some()),
-                    ExternalOpen::Subagent { cwd, .. } => (cwd.clone(), false),
+                let (cwd, origin) = match &trust_open {
+                    ExternalOpen::New { cwd, origin, .. } => (cwd.clone(), origin.clone()),
+                    ExternalOpen::Subagent { cwd, .. } => (cwd.clone(), None),
                     ExternalOpen::Path(path) | ExternalOpen::From { path, .. } => {
                         let header = tiechui_session::read_header(path)
                             .map_err(|e| e.to_string())?;
-                        (header.cwd, header.origin.is_some())
+                        (header.cwd, header.origin)
                     }
                 };
                 let trust = crate::trust::project_trust(&home, &cwd, &cancel)?;
-                Ok::<_, String>((trust, has_origin))
+                Ok::<_, String>((trust, origin))
             }) => res
                 .map_err(|e| StartError::Rpc(internal(e)))?
                 .map_err(|e| StartError::Rpc(internal(e)))?,
@@ -3479,7 +3503,7 @@ impl Server {
         config.model = params.model;
         config.runtime_options = params.runtime_options;
         config.mode = params.mode;
-        Ok((config, has_origin))
+        Ok((config, origin))
     }
 
     async fn start_external(
@@ -3517,12 +3541,12 @@ impl Server {
             .map_err(|e| StartError::Rpc(internal(e)))?;
         let shutdown = CancellationToken::new();
         let abandoned = shutdown.clone().drop_guard();
-        let (mut config, has_origin) = self
+        let (mut config, origin) = self
             .prepare_external_config(runtime, open, params, epoch)
             .await?;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
-        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, has_origin);
+        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, origin.is_some());
         let opened = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
@@ -3540,6 +3564,7 @@ impl Server {
             id: opened.id,
             cwd: opened.cwd,
             path: opened.path,
+            origin,
             runtime: runtime.to_owned(),
             external_id: Some(opened.external_id),
             history: Some(opened.history),
@@ -3656,6 +3681,7 @@ impl Server {
             id,
             cwd,
             path,
+            origin,
             runtime,
             external_id,
             history,
@@ -3687,11 +3713,13 @@ impl Server {
             visuals,
             path,
             cwd,
+            origin,
             runtime,
             external_id,
             history,
             capabilities,
             submissions: handle.submissions,
+            inbox: handle.inbox,
             shutdown,
             state: handle.state,
             projection,
@@ -6964,11 +6992,13 @@ pub(super) mod tests {
             visuals: None,
             path: PathBuf::new(),
             cwd: PathBuf::new(),
+            origin: None,
             runtime: "stub".into(),
             external_id: None,
             history: None,
             capabilities,
             submissions,
+            inbox: tiechui_core::SessionInbox::empty(),
             shutdown: CancellationToken::new(),
             state: SessionState::empty(),
             projection: Default::default(),

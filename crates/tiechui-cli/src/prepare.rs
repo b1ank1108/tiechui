@@ -1274,6 +1274,7 @@ fn finalize_session(
     let tui = env.loaded.config.tui.clone();
     let path = session.store.path().to_owned();
     let id = session.store.header().id.clone();
+    let origin = session.store.header().origin.clone();
     let retry_config = &env.loaded.config.retry;
     let handle = SessionActor::spawn(
         session.store,
@@ -1308,6 +1309,7 @@ fn finalize_session(
         tui,
         cwd: session.given,
         path,
+        origin,
         bot_lease,
         subagents,
     })

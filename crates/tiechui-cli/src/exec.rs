@@ -197,6 +197,7 @@ pub(crate) struct Prepared {
     /// The working directory as given.
     pub cwd: PathBuf,
     pub path: PathBuf,
+    pub origin: Option<tiechui_session::SessionOrigin>,
     pub bot_lease: Option<std::sync::Arc<dyn crate::bot::BotCredentialHandle>>,
     pub subagents: Option<tiechui_module_subagents::SubagentsHandle>,
 }

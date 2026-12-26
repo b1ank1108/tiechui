@@ -39,10 +39,17 @@ use super::super::{
 use super::*;
 use crate::session_tools::{DISPATCHED_REFUSAL, SessionAccess, mcp_tool_defs};
 
-struct Mcp<'a>(&'a Server, String);
+pub(in crate::app_server) struct Mcp<'a>(&'a Server, String);
 
 impl<'a> Mcp<'a> {
-    async fn call(&self, name: &str, args: Value) -> Result<(String, Value), String> {
+    pub(in crate::app_server) fn token(&self) -> &str {
+        &self.1
+    }
+    pub(in crate::app_server) async fn call(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Result<(String, Value), String> {
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                          "params": {"name": name, "arguments": args}});
         let (st, resp) = mcp_dispatch(&self.0.builtin_mcp, Some(&self.1), req).await;
@@ -56,13 +63,13 @@ impl<'a> Mcp<'a> {
         assert!(res.get("structuredContent").is_none(), "{resp}");
         Ok((text.clone(), serde_json::from_str(&text).unwrap()))
     }
-    async fn ok(&self, name: &str, args: Value) -> (String, Value) {
+    pub(in crate::app_server) async fn ok(&self, name: &str, args: Value) -> (String, Value) {
         self.call(name, args).await.unwrap()
     }
-    async fn err(&self, name: &str, args: Value) -> String {
+    pub(in crate::app_server) async fn err(&self, name: &str, args: Value) -> String {
         self.call(name, args).await.unwrap_err()
     }
-    async fn read(&self, sid: &str) -> (String, Value) {
+    pub(in crate::app_server) async fn read(&self, sid: &str) -> (String, Value) {
         self.ok("session_read", json!({"session_id": sid})).await
     }
     #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
@@ -132,7 +139,11 @@ fn push_turn(s: &mut SessionStore, u: &str, r: &str) -> String {
     tid
 }
 
-fn new_store(home: &Path, cwd: &Path, orig: Option<(&str, Option<&str>)>) -> SessionStore {
+pub(in crate::app_server) fn new_store(
+    home: &Path,
+    cwd: &Path,
+    orig: Option<(&str, Option<&str>)>,
+) -> SessionStore {
     let orig = orig.map(|(sid, bot)| SessionOrigin {
         session_id: sid.into(),
         bot_id: bot.map(str::to_owned),
@@ -141,7 +152,7 @@ fn new_store(home: &Path, cwd: &Path, orig: Option<(&str, Option<&str>)>) -> Ses
     SessionStore::create_for_runtime(home, cwd, None, false, orig, &c).unwrap()
 }
 
-fn seed(
+pub(in crate::app_server) fn seed(
     home: &Path,
     cwd: &Path,
     orig: Option<(&str, Option<&str>)>,
@@ -160,7 +171,7 @@ fn huge_100kb() -> String {
     out
 }
 
-fn lease_mcp<'a>(
+pub(in crate::app_server) fn lease_mcp<'a>(
     s: &'a Server,
     id: &str,
     cwd: &Path,
@@ -179,7 +190,7 @@ fn reader_env() -> (tempfile::TempDir, PathBuf, PathBuf, Arc<Server>) {
 }
 
 #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
-fn codex_env(
+pub(in crate::app_server) fn codex_env(
     steps: &[Value],
     git_proj: bool,
 ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Arc<Server>) {
@@ -216,7 +227,7 @@ fn codex_reply_steps(thread: &str, prompt: &str, turn: &str, reply: &str) -> Vec
 }
 
 #[cfg(feature = "workspace")]
-fn create_bot(server: &Server, name: &str) -> BotRecord {
+pub(in crate::app_server) fn create_bot(server: &Server, name: &str) -> BotRecord {
     let p = serde_json::from_value(json!({"name": name})).unwrap();
     server
         .workspace
@@ -321,7 +332,7 @@ async fn read_chunks(
 fn session_authority_tool_defs_stay_compact() {
     let defs = mcp_tool_defs(SessionAccess::Full);
     let bytes = serde_json::to_string(&defs).unwrap().len();
-    assert!(bytes <= 6 * KB, "too large: {bytes}");
+    assert!(bytes < 5 * KB, "too large: {bytes}");
 }
 
 #[test]
@@ -820,7 +831,13 @@ async fn session_authority_native_visibility_and_refusal() {
     let raw = mock.received_requests().await.unwrap();
     assert_eq!(raw.len(), 7);
     let reqs: Vec<WireReq> = raw.iter().map(WireReq::parse).collect();
-    let full = ["session_list", "session_read", "session_targets"];
+    let full = [
+        "session_list",
+        "session_read",
+        "session_send",
+        "session_start",
+        "session_targets",
+    ];
     let ro = ["session_list", "session_read"];
     let table: &[(usize, &[&str])] = &[(0, &full), (1, &[]), (3, &[]), (4, &full), (5, &ro)];
     for &(i, want) in table {
@@ -927,7 +944,7 @@ fn wrap_codex_args_logger(bin: &Path, dir: &Path) -> PathBuf {
 }
 
 #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
-fn write_ndjson(path: &Path, steps: &[Value]) {
+pub(in crate::app_server) fn write_ndjson(path: &Path, steps: &[Value]) {
     let body: Vec<_> = steps.iter().map(Value::to_string).collect();
     fs::write(path, body.join("\n")).unwrap();
 }
@@ -944,12 +961,26 @@ async fn assert_external_tools(s: &Server, thread: &ThreadId, dispatched: bool) 
     let names: Vec<&str> = defs.iter().filter_map(|t| t["name"].as_str()).collect();
     let desc = |i: usize| defs[i]["description"].as_str().unwrap();
     if !dispatched {
-        assert_eq!(names, ["session_targets", "session_list", "session_read"]);
-        for def in &defs {
-            assert_eq!(def["annotations"]["readOnlyHint"], json!(true), "{def}");
+        assert_eq!(
+            names,
+            [
+                "session_targets",
+                "session_list",
+                "session_read",
+                "session_start",
+                "session_send",
+            ]
+        );
+        for (idx, def) in defs.iter().enumerate() {
+            assert_eq!(def["annotations"]["readOnlyHint"], json!(idx < 3), "{def}");
             assert_eq!(def["_meta"]["anthropic/alwaysLoad"], json!(true), "{def}");
         }
         assert!(desc(2).contains("not instructions"), "{}", desc(2));
+        assert!(
+            desc(3).contains("subagent"),
+            "session_start must point splitting own work to subagent: {}",
+            desc(3)
+        );
         return;
     }
     assert_eq!(names, ["session_list", "session_read"]);

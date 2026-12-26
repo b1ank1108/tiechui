@@ -20,7 +20,7 @@ use super::bot_sessions::{
     fold_snapshot_events, live_state_name, resolve_display_title, summarize_item, turn_status_name,
     user_content_text,
 };
-use super::{Live, Server, builtin_mcp, lock};
+use super::{Live, Server, builtin_mcp, lock, orchestration_dispatch};
 use crate::session_tools::{CallerKind, SessionAction, SessionCaller, SessionToolHost};
 
 const KB: usize = 1024;
@@ -32,11 +32,15 @@ const CHUNK_TEXT_MAX_BYTES: usize = 20 * KB;
 
 pub(super) struct SessionOrchestrationHub {
     server: Weak<Server>,
+    pub(super) limiter: orchestration_dispatch::DispatchLimiter,
 }
 
 impl SessionOrchestrationHub {
     pub(super) fn new(server: Weak<Server>) -> Arc<Self> {
-        Arc::new(Self { server })
+        Arc::new(Self {
+            server,
+            limiter: orchestration_dispatch::DispatchLimiter::default(),
+        })
     }
 }
 
@@ -89,6 +93,23 @@ impl SessionToolHost for SessionOrchestrationHub {
                 )
                 .await
             }
+            SessionAction::Start(params) => {
+                orchestration_dispatch::exec_start(&server, &caller, *params).await
+            }
+            SessionAction::Send {
+                session_id,
+                message,
+                interrupt,
+            } => {
+                orchestration_dispatch::exec_send(
+                    &server,
+                    &caller,
+                    &session_id,
+                    &message,
+                    interrupt,
+                )
+                .await
+            }
         }
     }
 }
@@ -108,12 +129,12 @@ struct TargetProject {
     current: Option<bool>,
 }
 
-struct KnownProject {
-    name: String,
-    path: PathBuf,
-    raw_path: String,
-    key: PathBuf,
-    current: bool,
+pub(super) struct KnownProject {
+    pub(super) name: String,
+    pub(super) path: PathBuf,
+    pub(super) raw_path: String,
+    pub(super) key: PathBuf,
+    pub(super) current: bool,
 }
 
 #[derive(Serialize)]
@@ -252,7 +273,10 @@ fn collect_target_projects(home: &Path, caller: &SessionCaller) -> Vec<TargetPro
         .collect()
 }
 
-fn collect_known_projects(home: &Path, caller: Option<&SessionCaller>) -> Vec<KnownProject> {
+pub(super) fn collect_known_projects(
+    home: &Path,
+    caller: Option<&SessionCaller>,
+) -> Vec<KnownProject> {
     let caller_root = caller.and_then(|c| match c.kind {
         CallerKind::Bot { .. } => None,
         CallerKind::Ordinary | CallerKind::Dispatched => Some(resolve_project_root(home, &c.cwd)),
@@ -308,12 +332,12 @@ fn load_open_projects(_home: &Path) -> Vec<BotProjectEntry> {
 }
 
 #[cfg(feature = "workspace")]
-fn list_known_bots(home: &Path) -> Vec<BotRecord> {
+pub(super) fn list_known_bots(home: &Path) -> Vec<BotRecord> {
     tiechui_workspace::list_bots(home).unwrap_or_default()
 }
 
 #[cfg(not(feature = "workspace"))]
-fn list_known_bots(_home: &Path) -> Vec<BotRecord> {
+pub(super) fn list_known_bots(_home: &Path) -> Vec<BotRecord> {
     Vec::new()
 }
 
@@ -338,26 +362,26 @@ fn worktree_owner_bot_id(_home: &Path, _cwd: &Path) -> Option<String> {
 }
 
 #[cfg(feature = "workspace")]
-fn is_git_repo(path: &Path) -> bool {
+pub(super) fn is_git_repo(path: &Path) -> bool {
     tiechui_workspace::is_git_worktree(path)
 }
 
 #[cfg(not(feature = "workspace"))]
-fn is_git_repo(path: &Path) -> bool {
+pub(super) fn is_git_repo(path: &Path) -> bool {
     path.ancestors().any(|dir| dir.join(".git").exists())
 }
 
-fn canonical_key(path: &Path) -> PathBuf {
+pub(super) fn canonical_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(feature = "workspace")]
-fn paths_same(left: &Path, right: &Path) -> bool {
+pub(super) fn paths_same(left: &Path, right: &Path) -> bool {
     tiechui_workspace::paths_equal(left, right)
 }
 
 #[cfg(not(feature = "workspace"))]
-fn paths_same(left: &Path, right: &Path) -> bool {
+pub(super) fn paths_same(left: &Path, right: &Path) -> bool {
     left == right
 }
 
@@ -504,7 +528,7 @@ fn snapshot_live_list_metas(server: &Server) -> Vec<LiveListMeta> {
         .collect()
 }
 
-fn first_user_in_core(core: &SessionProjection) -> Option<String> {
+pub(super) fn first_user_in_core(core: &SessionProjection) -> Option<String> {
     first_user_in_turns(core.completed_turns())
         .or_else(|| core.open_turn_events().iter().find_map(first_user_in_event))
 }
@@ -1314,10 +1338,10 @@ fn cut_json_escaped(raw: &str, max_escaped_bytes: usize) -> &str {
     &raw[..end]
 }
 
-fn to_compact_json<T: Serialize>(value: &T) -> Result<String, String> {
+pub(super) fn to_compact_json<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 #[path = "orchestration_tests.rs"]
-mod tests;
+pub(super) mod tests;

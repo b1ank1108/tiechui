@@ -1251,6 +1251,7 @@ mod tests {
             id,
             cwd: cwd.to_path_buf(),
             path,
+            origin: None,
             runtime: DEFAULT_RUNTIME.into(),
             external_id: None,
             history: None,

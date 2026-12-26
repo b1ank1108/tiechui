@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
-    ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem,
+    ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem, ModelInfo,
     PLAN_EVENT, QueueError, QueuedInput, RuntimeOptions, SessionEpoch, SessionPlanView,
-    SubmissionId, TokenUsage, Turn, TurnId,
+    SubmissionId, ThinkingLevel, TokenUsage, Turn, TurnId,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -152,6 +152,20 @@ impl SessionProjection {
 
     pub fn has_retry_event(&self) -> bool {
         self.latest.contains_key("retry")
+    }
+
+    pub fn model(&self) -> Option<&ModelInfo> {
+        match &self.latest.get("session")?.event {
+            EventKind::SessionUpdated { model, .. } => Some(model),
+            _ => None,
+        }
+    }
+
+    pub fn thinking(&self) -> Option<ThinkingLevel> {
+        match &self.latest.get("session")?.event {
+            EventKind::SessionUpdated { thinking, .. } => *thinking,
+            _ => None,
+        }
     }
 
     pub fn runtime_options(&self) -> Option<&RuntimeOptions> {

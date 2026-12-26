@@ -32,6 +32,11 @@ use super::bot_sessions::{
     host_default_permission_mode, live_state_name, resolve_display_title, snapshot_open_sessions,
 };
 #[cfg(feature = "workspace")]
+use super::orchestration_dispatch::{
+    DispatchDefaults, create_dispatch_worktree_sync, rollback_created_worktree,
+    send_first_or_rollback, start_headless_worker,
+};
+#[cfg(feature = "workspace")]
 use super::{Live, failure, internal, invalid, lock, parse, value};
 use super::{Reply, Server};
 use crate::bot::BotSessionAction;
@@ -296,6 +301,31 @@ pub(super) async fn dispatch_action(
 }
 
 #[cfg(feature = "workspace")]
+async fn resolve_and_create_bot_worktree(
+    server: &Server,
+    bot_id: String,
+    coord_id: ThreadId,
+    project_query: String,
+    base_branch: Option<String>,
+) -> Result<(tiechui_protocol::BotProjectEntry, WorktreeEntry), String> {
+    let home = server.home.clone();
+    tokio::task::spawn_blocking(move || {
+        let env = super::workspace::git_env(&home);
+        let proj = tiechui_workspace::resolve_registered_bot_project(&home, &project_query, &env)
+            .map_err(|e| e.message)?;
+        let wt = create_dispatch_worktree_sync(
+            &home,
+            Path::new(&proj.path),
+            base_branch,
+            Some((&bot_id, &coord_id)),
+        )?;
+        Ok((proj, wt))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(feature = "workspace")]
 async fn exec_worktree_start(
     server: &Arc<Server>,
     caller_id: &str,
@@ -308,43 +338,42 @@ async fn exec_worktree_start(
     }
     let coord_id = ThreadId(caller_id.to_owned());
     let caller_mode = server.live_permission_mode(&coord_id);
-    let (runtime, config) =
-        resolve_dispatch_defaults(server, caller_bot, caller_mode.as_deref(), &params)?;
     let home = server.home.clone();
-    let bot_id = caller_bot.id.clone();
-    let project_query = params.project.clone();
-    let base_branch = params.base_branch.clone();
-    let (project, worktree) = tokio::task::spawn_blocking(move || {
-        let env = super::workspace::git_env(&home);
-        let proj = tiechui_workspace::resolve_registered_bot_project(&home, &project_query, &env)
-            .map_err(|e| e.message)?;
-        let wt = tiechui_workspace::create_bot_worktree_with_options(
-            &home,
-            Path::new(&proj.path),
-            tiechui_workspace::CreateWorktreeOptions {
-                base_branch,
-                carry_changes: false,
-                post_create_timeout: None,
-            },
-            &bot_id,
-            &coord_id,
-            &env,
-        )
-        .map_err(|e| e.0)?;
-        Ok::<_, String>((proj, wt))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let worker_thread = match launch_worker_session(
+    let host_default = tokio::task::spawn_blocking(move || host_default_permission_mode(&home))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mode =
+        tiechui_runtime::clamp_child_permission_mode(caller_mode.as_deref(), Some(host_default));
+    let mut defaults = DispatchDefaults::from_bot(caller_bot);
+    defaults.apply(
+        params.runtime.as_deref(),
+        params.model.as_deref(),
+        params.thinking,
+        params.runtime_options.as_ref(),
+    );
+    let (runtime, config) = defaults.into_config(server, mode)?;
+    let (project, worktree) = resolve_and_create_bot_worktree(
         server,
-        &runtime,
-        PathBuf::from(&worktree.path),
-        config,
-        prompt,
+        caller_bot.id.clone(),
+        coord_id,
+        params.project,
+        params.base_branch,
     )
-    .await
-    {
+    .await?;
+    let started = async {
+        let (tid, live) = start_headless_worker(
+            server,
+            &runtime,
+            PathBuf::from(&worktree.path),
+            config,
+            None,
+        )
+        .await?;
+        send_first_or_rollback(server, &tid, &live, None, prompt).await?;
+        Ok::<_, String>(tid)
+    }
+    .await;
+    let worker_thread = match started {
         Ok(tid) => tid,
         Err(err) => {
             rollback_created_worktree(&server.home, &worktree.path).await;
@@ -359,120 +388,6 @@ async fn exec_worktree_start(
         runtime,
     })
     .map_err(|e| e.to_string())
-}
-
-#[cfg(feature = "workspace")]
-async fn launch_worker_session(
-    server: &Arc<Server>,
-    runtime: &str,
-    cwd: PathBuf,
-    config: super::SessionConfigParams,
-    prompt: String,
-) -> Result<ThreadId, String> {
-    let ext_runtime = (runtime != DEFAULT_RUNTIME).then_some(runtime);
-    let (worker_thread, _) = server
-        .start_new(
-            ext_runtime,
-            cwd,
-            config,
-            false,
-            None,
-            super::AttachHolder::Headless,
-        )
-        .await
-        .map_err(|e| e.message)?;
-    if let Err(err) = server
-        .submit(
-            &worker_thread,
-            Op::UserInput {
-                content: vec![InputContent::Text { text: prompt }],
-                delivery: InputDelivery::FollowUp,
-                client_id: None,
-            },
-        )
-        .await
-    {
-        server.close_if_unheld_idle(&worker_thread).await;
-        return Err(err.message);
-    }
-    Ok(worker_thread)
-}
-
-#[cfg(feature = "workspace")]
-async fn rollback_created_worktree(home: &Path, wt_path: &str) {
-    let home = home.to_path_buf();
-    let path = PathBuf::from(wt_path);
-    let res = tokio::task::spawn_blocking(move || {
-        let env = super::workspace::git_env(&home);
-        tiechui_workspace::remove_worktree_with_env(&home, &path, true, &env)
-    })
-    .await;
-    if let Ok(Err(err)) = res {
-        eprintln!("chui: failed to roll back worktree {wt_path}: {}", err.0);
-    }
-}
-
-#[cfg(feature = "workspace")]
-fn resolve_dispatch_defaults(
-    server: &Server,
-    caller_bot: &BotRecord,
-    caller_mode: Option<&str>,
-    params: &BotWorktreeStartParams,
-) -> Result<(String, super::SessionConfigParams), String> {
-    let mut runtime = caller_bot.runtime.clone();
-    let mut model = caller_bot.model.clone();
-    let mut thinking = caller_bot.thinking;
-    let mut runtime_options = caller_bot.runtime_options.clone();
-    if let Some(next_runtime) = params
-        .runtime
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        tiechui_workspace::BotRegistry::switch_runtime_defaults(
-            &mut runtime,
-            &mut model,
-            &mut thinking,
-            &mut runtime_options,
-            next_runtime,
-        );
-    }
-    if let Some(next_model) = params
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        model = Some(next_model.to_owned());
-    }
-    if let Some(next_thinking) = params.thinking {
-        thinking = Some(next_thinking);
-    }
-    if let Some(patch) = params.runtime_options.as_ref() {
-        runtime_options = Some(match runtime_options {
-            Some(existing) => existing.with_patch(patch),
-            None => patch.clone(),
-        });
-    }
-    super::bots::validate_session_defaults(
-        server,
-        &runtime,
-        model.as_deref(),
-        thinking,
-        runtime_options.as_ref(),
-    )
-    .map_err(|e| e.message)?;
-    let host_default = host_default_permission_mode(&server.home);
-    let mode = tiechui_runtime::clamp_child_permission_mode(caller_mode, Some(host_default));
-    Ok((
-        runtime,
-        super::SessionConfigParams {
-            model,
-            thinking,
-            runtime_options,
-            mode: Some(mode),
-        },
-    ))
 }
 
 #[cfg(feature = "workspace")]
@@ -1294,9 +1209,9 @@ mod project_settings_tests {
 }
 
 #[cfg(test)]
-mod bot_permission_tests {
+pub(super) mod bot_permission_tests {
     #[cfg(all(unix, feature = "workspace"))]
-    mod inner {
+    pub(in crate::app_server) mod inner {
         use serde_json::json;
         use tiechui_protocol::{BotProjectEntry, PERMISSION_MODE_EVENT};
         #[cfg(feature = "fake-runtime")]
@@ -1311,7 +1226,7 @@ mod bot_permission_tests {
         };
         use super::super::*;
 
-        fn init_repo_and_project(home: &Path, repo: &Path) {
+        pub(in crate::app_server) fn init_repo_and_project(home: &Path, repo: &Path) {
             std::fs::create_dir_all(repo).unwrap();
             for args in [
                 &["init", "-q"][..],
@@ -1349,7 +1264,7 @@ mod bot_permission_tests {
         }
 
         #[cfg(feature = "fake-runtime")]
-        fn install_fake_codex(dir: &Path, bin: &Path) -> PathBuf {
+        pub(in crate::app_server) fn install_fake_codex(dir: &Path, bin: &Path) -> PathBuf {
             let mut steps = codex_handshake_steps("thr-bot-perm");
             steps.extend([
                 json!({"expect": {"method": "turn/start"}}),
@@ -1372,10 +1287,10 @@ mod bot_permission_tests {
         fn assert_claude_wire_mode(expected: &str, claude_log: &Path) {
             let launches = crate::trust::mock_claude::read_launches(claude_log);
             let argv = launches.last().unwrap()["argv"].as_array().unwrap();
-            let flag = if expected == "yolo" {
-                "bypassPermissions"
-            } else {
-                "manual"
+            let flag = match expected {
+                "yolo" => "bypassPermissions",
+                "auto" => "auto",
+                _ => "manual",
             };
             assert!(
                 argv.windows(2)
@@ -1391,10 +1306,10 @@ mod bot_permission_tests {
                 .filter(|entry| entry["method"] == "thread/start")
                 .collect();
             let params = &starts.last().unwrap()["params"];
-            let (approval, sandbox) = if expected == "yolo" {
-                ("never", "danger-full-access")
-            } else {
-                ("untrusted", "read-only")
+            let (approval, sandbox) = match expected {
+                "yolo" => ("never", "danger-full-access"),
+                "auto" => ("on-request", "workspace-write"),
+                _ => ("untrusted", "read-only"),
             };
             assert_eq!(params["approvalPolicy"], approval, "{params}");
             assert_eq!(params["sandbox"], sandbox, "{params}");
@@ -1419,7 +1334,7 @@ mod bot_permission_tests {
         }
 
         #[cfg(feature = "fake-runtime")]
-        fn assert_runtime_wire_mode(
+        pub(in crate::app_server) fn assert_runtime_wire_mode(
             runtime: &str,
             expected: &str,
             claude_log: &Path,
@@ -1447,7 +1362,10 @@ mod bot_permission_tests {
         }
 
         #[cfg(feature = "fake-runtime")]
-        async fn read_worker_mode(server: &Server, worker_id: &ThreadId) -> String {
+        pub(in crate::app_server) async fn read_worker_mode(
+            server: &Server,
+            worker_id: &ThreadId,
+        ) -> String {
             if let Ok(live) = server.live(worker_id) {
                 let _ = super::super::super::wait_projection(&live, |p| {
                     p.extension_data(PERMISSION_MODE_EVENT).is_some()

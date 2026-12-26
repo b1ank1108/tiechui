@@ -561,7 +561,7 @@ fn execute_action_sync(
             let target =
                 caller_scope.resolve_single_target(store, scope, project_path.as_deref())?;
             if target.scope.is_bot_related() && !super::bots::bots_enabled_for_home(home) {
-                return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
+                return Err(super::bots::BOTS_DISABLED_ERR.to_owned());
             }
             let linked_sessions = target
                 .auto_link
@@ -600,7 +600,7 @@ fn execute_action_sync(
             let target =
                 caller_scope.resolve_single_target(store, scope, project_path.as_deref())?;
             if target.scope.is_bot_related() && !super::bots::bots_enabled_for_home(home) {
-                return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
+                return Err(super::bots::BOTS_DISABLED_ERR.to_owned());
             }
             let mutation = store
                 .update(&ProjectTaskUpdateParams {

@@ -9,6 +9,7 @@ use tiechui_module_api::{
     ToolInterceptor, ToolOutput, async_trait,
     model::{ToolCall, ToolSpec},
 };
+use tiechui_protocol::{RuntimeOptions, ThinkingLevel};
 
 const INTERCEPTOR_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,6 +75,29 @@ pub(crate) enum SessionToolKind {
     Targets,
     List,
     Read,
+    Start,
+    Send,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct SessionStartParams {
+    pub prompt: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<bool>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub runtime_options: Option<RuntimeOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +117,12 @@ pub(crate) enum SessionAction {
         before: Option<String>,
         turn_id: Option<String>,
         offset: Option<usize>,
+    },
+    Start(Box<SessionStartParams>),
+    Send {
+        session_id: String,
+        message: String,
+        interrupt: bool,
     },
 }
 
@@ -129,6 +159,22 @@ pub(crate) const SESSION_TOOL_DEFS: &[SessionToolDef] = &[
         read_only: true,
         dispatched_visible: true,
         schema: read_schema,
+    },
+    SessionToolDef {
+        kind: SessionToolKind::Start,
+        name: "session_start",
+        description: "Dispatch a new session and return immediately. Use only when the user clearly asks for another session; use subagent for splitting your own work.",
+        read_only: false,
+        dispatched_visible: false,
+        schema: start_schema,
+    },
+    SessionToolDef {
+        kind: SessionToolKind::Send,
+        name: "session_send",
+        description: "Send a message to a session and report where it landed (sent, steered, queued, or interrupted).",
+        read_only: false,
+        dispatched_visible: false,
+        schema: send_schema,
     },
 ];
 
@@ -202,6 +248,70 @@ fn read_schema() -> Value {
     })
 }
 
+fn start_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["prompt"],
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "description": "Initial prompt for the new session."
+            },
+            "project": {
+                "type": "string",
+                "description": "Project name or path from session_targets (optional for ordinary sessions, required for Bots)."
+            },
+            "title": {
+                "type": "string",
+                "description": "Explicit session title (disables automatic title)."
+            },
+            "worktree": {
+                "type": "boolean",
+                "description": "Create a git worktree (default false; true for Bots)."
+            },
+            "base_branch": {
+                "type": "string",
+                "description": "Base branch for the new worktree (requires worktree: true)."
+            },
+            "runtime": {
+                "type": "string",
+                "description": "Target runtime id from session_targets."
+            },
+            "model": {
+                "type": "string",
+                "description": "Model id from session_targets."
+            },
+            "thinking": {
+                "type": "string",
+                "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "description": "Thinking level (native chui runtime)."
+            },
+            "runtime_options": RuntimeOptions::tool_schema()
+        }
+    })
+}
+
+fn send_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["session_id", "message"],
+        "properties": {
+            "session_id": {
+                "type": "string",
+                "description": "Target session id."
+            },
+            "message": {
+                "type": "string",
+                "description": "Message to send."
+            },
+            "interrupt": {
+                "type": "boolean",
+                "description": "Interrupt an active turn before sending (default false)."
+            }
+        }
+    })
+}
+
 #[derive(Deserialize)]
 struct TargetsArgs {
     #[serde(default)]
@@ -233,6 +343,14 @@ struct ReadArgs {
     offset: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct SendArgs {
+    session_id: String,
+    message: String,
+    #[serde(default)]
+    interrupt: Option<bool>,
+}
+
 pub(crate) fn is_session_tool_name(name: &str) -> bool {
     name.starts_with(SESSION_TOOL_PREFIX)
 }
@@ -260,16 +378,13 @@ pub(crate) fn tool_description(def: &SessionToolDef, access: SessionAccess) -> S
 pub(crate) fn mcp_tool_defs(access: SessionAccess) -> Vec<Value> {
     visible_defs(access)
         .map(|def| {
-            let mut obj = json!({
+            json!({
                 "name": def.name,
                 "description": tool_description(def, access),
                 "inputSchema": (def.schema)(),
+                "annotations": { "readOnlyHint": def.read_only },
                 "_meta": { "anthropic/alwaysLoad": true },
-            });
-            if def.read_only {
-                obj["annotations"] = json!({ "readOnlyHint": true });
-            }
-            obj
+            })
         })
         .collect()
 }
@@ -286,6 +401,8 @@ fn parse_action_for_kind(kind: SessionToolKind, args: &Value) -> Result<SessionA
         SessionToolKind::Targets => parse_targets_action(args),
         SessionToolKind::List => parse_list_action(args),
         SessionToolKind::Read => parse_read_action(args),
+        SessionToolKind::Start => parse_start_action(args),
+        SessionToolKind::Send => parse_send_action(args),
     }
 }
 
@@ -322,6 +439,33 @@ fn parse_read_action(args: &Value) -> Result<SessionAction, String> {
         before,
         turn_id,
         offset: parsed.offset,
+    })
+}
+
+fn parse_start_action(args: &Value) -> Result<SessionAction, String> {
+    let mut params: SessionStartParams =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    params.prompt = trim_required(params.prompt, "prompt")?;
+    for (field, name) in [
+        (&mut params.project, "project"),
+        (&mut params.title, "title"),
+        (&mut params.base_branch, "base_branch"),
+        (&mut params.runtime, "runtime"),
+        (&mut params.model, "model"),
+    ] {
+        *field = trim_non_empty(field.take(), name)?;
+    }
+    params.runtime_options = params.runtime_options.filter(|opts| !opts.is_empty());
+    Ok(SessionAction::Start(Box::new(params)))
+}
+
+fn parse_send_action(args: &Value) -> Result<SessionAction, String> {
+    let parsed: SendArgs =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    Ok(SessionAction::Send {
+        session_id: trim_required(parsed.session_id, "session_id")?,
+        message: trim_required(parsed.message, "message")?,
+        interrupt: parsed.interrupt.unwrap_or(false),
     })
 }
 

@@ -396,7 +396,7 @@ impl BotSessionHost for BotSessionHub {
         if action_requires_bots_enabled(&action)
             && !super::bots::bots_enabled_for_home(&server.home)
         {
-            return Err("当前主机已停用 Bot，请在「设置 → Bots」重新开启。".into());
+            return Err(super::bots::BOTS_DISABLED_ERR.to_owned());
         }
         server.touch();
         let caller_bot = resolve_bot(&server.home, &cwd).ok_or_else(|| {
@@ -1338,13 +1338,12 @@ pub(super) fn host_default_permission_mode(home: &Path) -> &'static str {
     }
 }
 
-fn closed_target_permission_mode(
+pub(super) fn closed_target_permission_mode_at_path(
     home: &Path,
-    session_id: &str,
+    path: &Path,
     cancel: &CancellationToken,
 ) -> Result<&'static str, String> {
-    let path = find_session_file_sync(home, session_id, cancel)?;
-    let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
+    let store = SessionStore::open_read_only(path, cancel).map_err(|e| e.to_string())?;
     if let Some(mode) = tiechui_session::stored_permission_mode(&store) {
         return Ok(mode);
     }
@@ -1357,35 +1356,44 @@ fn closed_target_permission_mode(
     })
 }
 
+pub(super) fn check_send_permission_mode(
+    target_id: &str,
+    caller_mode: Option<&str>,
+    target_mode: &str,
+) -> Result<(), String> {
+    let caller_rank = PermissionRank::parse(caller_mode);
+    let target_rank = PermissionRank::parse(Some(target_mode));
+    if target_rank > caller_rank {
+        return Err(format!(
+            "refusing to send to session {target_id} with higher permission mode ({}) from current session ({})",
+            target_rank.as_str(),
+            caller_rank.as_str(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn ensure_bot_send_permitted(
     server: &Server,
     caller_mode: Option<&str>,
     target_thread: &ThreadId,
 ) -> Result<(), String> {
-    let caller_rank = PermissionRank::parse(caller_mode);
     let target_mode = match server.live_permission_mode(target_thread) {
         Some(mode) => mode,
         None => {
             let home = server.home.clone();
             let id = target_thread.0.clone();
             tokio::task::spawn_blocking(move || {
-                closed_target_permission_mode(&home, &id, &CancellationToken::new())
+                let cancel = CancellationToken::new();
+                let path = find_session_file_sync(&home, &id, &cancel)?;
+                closed_target_permission_mode_at_path(&home, &path, &cancel)
             })
             .await
             .map_err(|e| e.to_string())??
             .to_owned()
         }
     };
-    let target_rank = PermissionRank::parse(Some(&target_mode));
-    if target_rank > caller_rank {
-        return Err(format!(
-            "refusing to send to session {} with higher permission mode ({}) from current bot session ({})",
-            target_thread.0,
-            target_rank.as_str(),
-            caller_rank.as_str(),
-        ));
-    }
-    Ok(())
+    check_send_permission_mode(&target_thread.0, caller_mode, &target_mode)
 }
 
 async fn exec_send(
@@ -1412,6 +1420,22 @@ async fn exec_send(
     .map_err(|e| e.to_string())
 }
 
+pub(super) async fn ensure_target_open_at_path(
+    server: &Arc<Server>,
+    target_thread: &ThreadId,
+    path: PathBuf,
+) -> Result<(Arc<Live>, bool), String> {
+    if let Ok(live) = server.live(target_thread) {
+        return Ok((live, false));
+    }
+    let live = server
+        .open_existing_headless(path)
+        .await
+        .map_err(|e| e.message)?;
+    server.notify("sessions/changed", Value::Null);
+    Ok((live, true))
+}
+
 pub(super) async fn ensure_target_open(
     server: &Arc<Server>,
     target_thread: &ThreadId,
@@ -1426,12 +1450,7 @@ pub(super) async fn ensure_target_open(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let live = server
-        .open_existing_headless(path)
-        .await
-        .map_err(|e| e.message)?;
-    server.notify("sessions/changed", Value::Null);
-    Ok((live, true))
+    ensure_target_open_at_path(server, target_thread, path).await
 }
 
 async fn exec_stop(server: &Server, target_id: &str) -> Result<Value, String> {
