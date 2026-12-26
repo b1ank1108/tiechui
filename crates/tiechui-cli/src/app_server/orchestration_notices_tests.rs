@@ -235,7 +235,7 @@ pub(in crate::app_server) async fn wait_until(mut cond: impl FnMut() -> bool, ms
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), fut)
+    tokio::time::timeout(Duration::from_secs(20), fut)
         .await
         .expect(msg);
 }

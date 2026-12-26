@@ -507,6 +507,7 @@ mod unix_dispatch_tests {
         );
 
         let bot = create_bot(s, "SenderBot");
+        grant_bot_project(&s.home, &bot.id, proj, "yolo");
         let (bt, _) = open_live_with_mode(s, None, bot.path.clone(), "rules").await;
         let (bm, _bl) = lease_mcp(s, &bt.0, &bot.path);
         let rb = send_ok(&bm, &at.0, "from-bot", false).await;

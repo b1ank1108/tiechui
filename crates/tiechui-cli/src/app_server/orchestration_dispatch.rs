@@ -10,30 +10,34 @@ use tiechui_protocol::app::{BotRecord, LiveState};
 #[cfg(feature = "workspace")]
 use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{
-    BotAccessBot, DEFAULT_RUNTIME, ItemId, RuntimeOptions, SessionStarted, ThinkingLevel, ThreadId,
+    BotAccessAction, BotAccessBot, DEFAULT_RUNTIME, ItemId, RuntimeOptions, SessionStarted,
+    ThinkingLevel, ThreadId,
 };
-use tiechui_session::SessionOrigin;
+use tiechui_runtime::PermissionRank;
+use tiechui_session::{SessionOrigin, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 use super::bot_sessions::{
-    check_send_permission_mode, closed_target_permission_mode_at_path, compact_preview,
-    ensure_target_open_at_path, find_session_file_sync, host_default_permission_mode,
-    resolve_display_title,
+    check_send_permission_mode, closed_target_permission_mode_from_store, compact_preview,
+    ensure_target_open_at_path, find_session_file_sync, first_user_in_turns,
+    host_default_permission_mode, resolve_display_title,
 };
 use super::delivery::{Delivered, DeliveryReport};
 use super::orchestration::{
-    KnownProject, SessionOrchestrationHub, canonical_key, collect_known_projects,
-    first_user_in_core, is_dispatched_by, is_git_repo, list_known_bots, paths_same,
-    to_compact_json, worktree_owner_bot_id,
+    KnownProject, SessionOrchestrationHub, canonical_key, collect_known_projects, dir_display_name,
+    first_user_in_core, is_dispatched_by, is_git_repo, is_path_within, is_under_bots_root,
+    list_known_bots, paths_same, resolve_project_root, worktree_owner_bot_id,
 };
 use super::orchestration_access::{
-    BotAccessSpec, PendingAccessAction, WaitingForUserResult, modes_up_to,
+    AccessOutcome, BotAccessSpec, PendingAccessAction, WaitingForUserResult, modes_up_to,
 };
 use super::orchestration_notices::{NoticeRequester, send_tracked};
 use super::{AttachHolder, Live, Server, SessionConfigParams, builtin_mcp, lock};
-use crate::session_tools::{SessionCaller, SessionStartParams};
+use crate::session_tools::{SessionCaller, SessionStartParams, SessionSwitchRuntimeParams};
 
 pub(super) const MAX_ACTIVE_DISPATCHED: usize = 8;
+const OTHER_BOT_HOME_REFUSAL: &str =
+    "cannot command a session in another Bot's home directory; use handoff_to_bot instead.";
 
 #[derive(Default)]
 pub(super) struct DispatchLimiter {
@@ -354,11 +358,11 @@ pub(super) async fn send_first_or_rollback(
     title: Option<String>,
     prompt: String,
     requester: NoticeRequester,
-    session_grant: Option<(String, String)>,
+    session_grant: Option<(Vec<BotAccessBot>, String)>,
 ) -> Result<DeliveryReport, String> {
     let res = async {
-        if let Some((bot_id, mode)) = session_grant {
-            super::bot_grants::set_session_grant(server, &bot_id, &thread_id.0, &mode).await?;
+        if let Some((bots, mode)) = session_grant {
+            super::bot_grants::set_session_grants(server, &bots, &thread_id.0, &mode).await?;
         }
         if let Some(title) = title {
             let path = live.path.clone();
@@ -408,17 +412,55 @@ pub(super) enum StartAccess {
     Once(String),
 }
 
-pub(super) enum StartOutcome {
-    Started(SessionStartResult, PathBuf),
-    Waiting(WaitingForUserResult),
-}
-
 #[derive(Serialize)]
-struct SessionSendResult {
+pub(super) struct SessionSendResult {
     session_id: String,
     delivered: Delivered,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ControlAccess {
+    CheckOrPrompt,
+    RequireGrant,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ControlAction {
+    Send {
+        session_id: String,
+        message: String,
+        interrupt: bool,
+    },
+    SwitchRuntime(SessionSwitchRuntimeParams),
+}
+
+impl ControlAction {
+    pub(super) fn kind(&self) -> BotAccessAction {
+        match self {
+            Self::Send { .. } => BotAccessAction::Send,
+            Self::SwitchRuntime(_) => BotAccessAction::SwitchRuntime,
+        }
+    }
+
+    pub(super) fn tool_name(&self) -> &'static str {
+        match self {
+            Self::Send { .. } => "session_send",
+            Self::SwitchRuntime(_) => "session_switch_runtime",
+        }
+    }
+
+    pub(super) fn session_id(&self) -> &str {
+        match self {
+            Self::Send { session_id, .. } => session_id.as_str(),
+            Self::SwitchRuntime(params) => params.session_id.as_str(),
+        }
+    }
+
+    fn is_send(&self) -> bool {
+        matches!(self, Self::Send { .. })
+    }
 }
 
 pub(super) fn load_caller_bot(
@@ -459,16 +501,14 @@ pub(super) async fn exec_start(
     })
     .await
     .map_err(|e| format!("session_start task failed: {e}"))??;
-    match outcome {
-        StartOutcome::Started(result, _) => to_compact_json(&result),
-        StartOutcome::Waiting(waiting) => to_compact_json(&waiting),
-    }
+    outcome.into_tool_json()
 }
 
 struct StartConfig {
     runtime: String,
     params: SessionConfigParams,
     mode: String,
+    want_worktree: bool,
 }
 
 fn resolve_start_config(
@@ -476,6 +516,7 @@ fn resolve_start_config(
     caller_live: &Live,
     bot_and_default: Option<&(BotRecord, &'static str)>,
     params: &SessionStartParams,
+    want_worktree: bool,
 ) -> Result<StartConfig, String> {
     let caller_mode = caller_live.permission_mode();
     let (mut defaults, host_default) = match bot_and_default {
@@ -494,13 +535,14 @@ fn resolve_start_config(
         runtime,
         params,
         mode,
+        want_worktree,
     })
 }
 
 enum BotStartAccess {
     Granted {
         mode: String,
-        session_grant: Option<(String, String)>,
+        session_grant: Option<(Vec<BotAccessBot>, String)>,
     },
     Missing(Box<BotAccessSpec>),
 }
@@ -523,8 +565,12 @@ async fn resolve_bot_start_access(
     if let StartAccess::Once(chosen) = access {
         let mode =
             tiechui_runtime::clamp_child_permission_mode(Some(requested_mode), Some(&chosen));
+        let bots = vec![BotAccessBot {
+            id: bot.id.clone(),
+            name: bot.name.clone(),
+        }];
         return Ok(BotStartAccess::Granted {
-            session_grant: Some((bot.id.clone(), mode.clone())),
+            session_grant: Some((bots, mode.clone())),
             mode,
         });
     }
@@ -568,15 +614,20 @@ pub(super) async fn run_start_with_access(
     caller_live: Arc<Live>,
     params: SessionStartParams,
     access: StartAccess,
-) -> Result<StartOutcome, String> {
+) -> Result<AccessOutcome<SessionStartResult>, String> {
     let want_worktree = params.worktree.unwrap_or_else(|| caller.bot_id().is_some());
     if params.base_branch.is_some() && !want_worktree {
         return Err("'base_branch' requires 'worktree: true'".into());
     }
     let (project, bot_and_default) =
         prepare_start(&server, &caller, params.project.as_deref(), want_worktree).await?;
-    let mut start_cfg =
-        resolve_start_config(&server, &caller_live, bot_and_default.as_ref(), &params)?;
+    let mut start_cfg = resolve_start_config(
+        &server,
+        &caller_live,
+        bot_and_default.as_ref(),
+        &params,
+        want_worktree,
+    )?;
     let caller_tid = ThreadId(caller.session_id.clone());
     let slot = server
         .orchestration
@@ -606,7 +657,7 @@ pub(super) async fn run_start_with_access(
                 .orchestration
                 .access
                 .raise_or_join(&server, &caller_tid, *spec)?;
-            return Ok(StartOutcome::Waiting(waiting));
+            return Ok(AccessOutcome::Waiting(waiting));
         }
     };
     launch_worker(
@@ -628,15 +679,14 @@ async fn launch_worker(
     project: KnownProject,
     slot: DispatchReservation,
     start_cfg: StartConfig,
-    session_grant: Option<(String, String)>,
-) -> Result<StartOutcome, String> {
-    let want_worktree = params.worktree.unwrap_or_else(|| caller.bot_id().is_some());
+    session_grant: Option<(Vec<BotAccessBot>, String)>,
+) -> Result<AccessOutcome<SessionStartResult>, String> {
     let requested_model = start_cfg.params.model.clone();
     let (cwd, branch, created_wt_path) = create_optional_worktree(
         server,
         caller,
         &project.path,
-        want_worktree,
+        start_cfg.want_worktree,
         params.base_branch.clone(),
     )
     .await?;
@@ -707,7 +757,7 @@ async fn launch_worker(
         model,
         branch,
     };
-    Ok(StartOutcome::Started(result, cwd))
+    Ok(AccessOutcome::Done(result, cwd))
 }
 
 async fn prepare_start(
@@ -813,29 +863,57 @@ pub(super) async fn exec_send(
     if target_id == caller.session_id {
         return Err(format!("refusing to send to current session {target_id}"));
     }
-    let target_tid = ThreadId(target_id.to_owned());
-    let prepared = prepare_send(server, caller, &caller_live, &target_tid).await?;
-    let text = format!("{}\n{message}", prepared.prefix);
     let server_owned = Arc::clone(server);
     let caller_owned = caller.clone();
-    let report = tokio::spawn(async move {
-        run_send_detached(
+    let target_owned = target_id.to_owned();
+    let message_owned = message.to_owned();
+    let outcome = tokio::spawn(async move {
+        run_send_with_access(
             server_owned,
             caller_owned,
-            prepared,
-            target_tid,
-            text,
+            caller_live,
+            target_owned,
+            message_owned,
             interrupt,
+            ControlAccess::CheckOrPrompt,
         )
         .await
     })
     .await
     .map_err(|e| format!("session_send task failed: {e}"))??;
-    to_compact_json(&SessionSendResult {
-        session_id: target_id.to_owned(),
-        delivered: report.delivered,
-        pending: report.pending.then_some(true),
-    })
+    outcome.into_tool_json()
+}
+
+pub(super) async fn run_send_with_access(
+    server: Arc<Server>,
+    caller: SessionCaller,
+    caller_live: Arc<Live>,
+    target_id: String,
+    message: String,
+    interrupt: bool,
+    access: ControlAccess,
+) -> Result<AccessOutcome<SessionSendResult>, String> {
+    let action = ControlAction::Send {
+        session_id: target_id.clone(),
+        message: message.clone(),
+        interrupt,
+    };
+    let prepared = match prepare_send(&server, &caller, &caller_live, action, access).await? {
+        SendPreparation::Ready(prepared) => prepared,
+        SendPreparation::Waiting(waiting) => return Ok(AccessOutcome::Waiting(waiting)),
+    };
+    let target_cwd = prepared.target_cwd.clone();
+    let text = format!("{}\n{message}", prepared.prefix);
+    let target_tid = ThreadId(target_id.clone());
+    let report = run_send_detached(server, caller, prepared, target_tid, text, interrupt).await?;
+    Ok(AccessOutcome::Done(
+        SessionSendResult {
+            session_id: target_id,
+            delivered: report.delivered,
+            pending: report.pending.then_some(true),
+        },
+        target_cwd,
+    ))
 }
 
 async fn run_send_detached(
@@ -846,15 +924,7 @@ async fn run_send_detached(
     text: String,
     interrupt: bool,
 ) -> Result<DeliveryReport, String> {
-    let _slot = prepared
-        .dispatched_by_caller
-        .then(|| {
-            server
-                .orchestration
-                .limiter
-                .reserve(&server, &caller.session_id, Some(&target_tid))
-        })
-        .transpose()?;
+    let _slot = prepared.slot;
     let requester = prepared.wants_notice.then(|| NoticeRequester {
         session_id: ThreadId(caller.session_id.clone()),
         bot_id: caller.bot_id().map(str::to_owned),
@@ -881,17 +951,103 @@ async fn run_send_detached(
 
 pub(super) struct PreparedSend {
     pub(super) target_path: PathBuf,
-    dispatched_by_caller: bool,
+    pub(super) target_cwd: PathBuf,
+    slot: Option<DispatchReservation>,
     wants_notice: bool,
     prefix: String,
 }
 
+pub(super) enum SendPreparation {
+    Ready(PreparedSend),
+    Waiting(WaitingForUserResult),
+}
+
+struct TargetLiveSnap {
+    path: PathBuf,
+    cwd: PathBuf,
+    origin: Option<SessionOrigin>,
+    mode: String,
+    first_user: Option<String>,
+}
+
+struct ValidatedSend {
+    target_path: PathBuf,
+    target_cwd: PathBuf,
+    target_mode: String,
+    target_title: String,
+    dispatched_by_caller: bool,
+    wants_notice: bool,
+    prefix: String,
+    grant_bot: Option<BotRecord>,
+}
+
 pub(super) async fn prepare_send(
+    server: &Arc<Server>,
+    caller: &SessionCaller,
+    caller_live: &Live,
+    action: ControlAction,
+    access: ControlAccess,
+) -> Result<SendPreparation, String> {
+    let target_tid = ThreadId(action.session_id().to_owned());
+    let is_send = action.is_send();
+    let target_live_arc = server.live(&target_tid).ok();
+    let validated = run_validate_send(
+        server,
+        caller,
+        caller_live,
+        &target_tid.0,
+        target_live_arc.as_deref(),
+        is_send,
+    )
+    .await?;
+    let slot = match &action {
+        ControlAction::Send { .. } => validated
+            .dispatched_by_caller
+            .then(|| {
+                server
+                    .orchestration
+                    .limiter
+                    .reserve(server, &caller.session_id, Some(&target_tid))
+            })
+            .transpose()?,
+        ControlAction::SwitchRuntime(params) => {
+            check_switch_preconditions(server, target_live_arc.as_deref(), params).await?;
+            None
+        }
+    };
+    if let Some(bot) = validated.grant_bot.clone()
+        && let Some(waiting) =
+            check_bot_control_grant(server, caller, bot, &validated, action, access).await?
+    {
+        return Ok(SendPreparation::Waiting(waiting));
+    }
+    Ok(SendPreparation::Ready(PreparedSend {
+        target_path: validated.target_path,
+        target_cwd: validated.target_cwd,
+        slot,
+        wants_notice: validated.wants_notice,
+        prefix: validated.prefix,
+    }))
+}
+
+struct ValidateSendInput {
+    caller: SessionCaller,
+    caller_bot: Option<BotRecord>,
+    caller_mode: String,
+    target_id: String,
+    target_live: Option<TargetLiveSnap>,
+    prefix: String,
+    is_send: bool,
+}
+
+async fn run_validate_send(
     server: &Server,
     caller: &SessionCaller,
     caller_live: &Live,
-    target_tid: &ThreadId,
-) -> Result<PreparedSend, String> {
+    target_id: &str,
+    target_live_arc: Option<&Live>,
+    is_send: bool,
+) -> Result<ValidatedSend, String> {
     let caller_mode = caller_live.permission_mode();
     let caller_path = caller_live.path.clone();
     let caller_first_user = caller
@@ -899,37 +1055,33 @@ pub(super) async fn prepare_send(
         .is_none()
         .then(|| first_user_in_core(lock(&caller_live.projection).core()))
         .flatten();
-    let target_live = server.live(target_tid).ok().map(|live| {
-        (
-            live.path.clone(),
-            live.cwd.clone(),
-            live.origin.clone(),
-            live.permission_mode(),
-        )
+    let target_live = target_live_arc.map(|live| TargetLiveSnap {
+        path: live.path.clone(),
+        cwd: live.cwd.clone(),
+        origin: live.origin.clone(),
+        mode: live.permission_mode(),
+        first_user: (!is_send)
+            .then(|| first_user_in_core(lock(&live.projection).core()))
+            .flatten(),
     });
     let home = server.home.clone();
     let caller_owned = caller.clone();
-    let target_id = target_tid.0.clone();
+    let target_id = target_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let cancel = CancellationToken::new();
-        let prefix = match load_caller_bot(&home, caller_owned.bot_id())? {
-            Some(bot) => format!("[来自 Bot {}]", bot.name),
-            None => {
-                let meta_title = tiechui_session::meta(&caller_path)
-                    .ok()
-                    .and_then(|meta| meta.title);
-                let title =
-                    resolve_display_title(meta_title.as_deref(), caller_first_user.as_deref());
-                format!("[来自会话「{title}」]")
-            }
-        };
+        let caller_bot = load_caller_bot(&home, caller_owned.bot_id())?;
+        let prefix = build_send_prefix(caller_bot.as_ref(), &caller_path, caller_first_user);
         validate_send_target_sync(
             &home,
-            &caller_owned,
-            &caller_mode,
-            &target_id,
-            target_live,
-            prefix,
+            ValidateSendInput {
+                caller: caller_owned,
+                caller_bot,
+                caller_mode,
+                target_id,
+                target_live,
+                prefix,
+                is_send,
+            },
             &cancel,
         )
     })
@@ -937,19 +1089,140 @@ pub(super) async fn prepare_send(
     .map_err(|e| e.to_string())?
 }
 
+fn build_send_prefix(
+    caller_bot: Option<&BotRecord>,
+    caller_path: &Path,
+    caller_first_user: Option<String>,
+) -> String {
+    match caller_bot {
+        Some(bot) => format!("[来自 Bot {}]", bot.name),
+        None => {
+            let meta_title = tiechui_session::meta(caller_path)
+                .ok()
+                .and_then(|meta| meta.title);
+            let title = resolve_display_title(meta_title.as_deref(), caller_first_user.as_deref());
+            format!("[来自会话「{title}」]")
+        }
+    }
+}
+
+async fn check_switch_preconditions(
+    server: &Server,
+    target_live: Option<&Live>,
+    params: &SessionSwitchRuntimeParams,
+) -> Result<(), String> {
+    if let Some(live) = target_live {
+        super::ensure_switch_runtime_ready(live).map_err(|e| e.message)?;
+    }
+    let target_rt = super::normalize_switch_target(&params.runtime);
+    let cfg = SessionConfigParams {
+        model: params.model.clone(),
+        thinking: params.thinking,
+        runtime_options: params.runtime_options.clone(),
+        mode: None,
+    };
+    server
+        .validate_switch_target(&target_rt, &cfg)
+        .await
+        .map_err(|e| e.message)
+}
+
+fn grant_covers(grant: Option<&str>, target: PermissionRank) -> bool {
+    grant.is_some_and(|mode| PermissionRank::parse(Some(mode)) >= target)
+}
+
+fn resolve_target_project_for_cwd(home: &Path, target_cwd: &Path) -> KnownProject {
+    let root = resolve_project_root(home, target_cwd);
+    let key = canonical_key(&root);
+    collect_known_projects(home, None)
+        .into_iter()
+        .find(|p| paths_same(&p.key, &key))
+        .unwrap_or_else(|| KnownProject {
+            name: dir_display_name(&root),
+            raw_path: root.display().to_string(),
+            path: root,
+            key,
+            current: false,
+        })
+}
+
+async fn check_bot_control_grant(
+    server: &Arc<Server>,
+    caller: &SessionCaller,
+    bot: BotRecord,
+    validated: &ValidatedSend,
+    action: ControlAction,
+    access: ControlAccess,
+) -> Result<Option<WaitingForUserResult>, String> {
+    let home = server.home.clone();
+    let cwd = validated.target_cwd.clone();
+    let project = tokio::task::spawn_blocking(move || resolve_target_project_for_cwd(&home, &cwd))
+        .await
+        .map_err(|e| e.to_string())?;
+    let target_id = action.session_id();
+    let proj_grant = super::bot_grants::project_grant(server, &bot.id, &project.path).await?;
+    let sess_grant = super::bot_grants::session_grant(server, &bot.id, target_id).await?;
+    let target_rank = PermissionRank::parse(Some(&validated.target_mode));
+    if grant_covers(sess_grant.as_deref(), target_rank)
+        || grant_covers(proj_grant.as_deref(), target_rank)
+    {
+        return Ok(None);
+    }
+    if matches!(access, ControlAccess::RequireGrant) {
+        return Err(format!(
+            "bot '{}' lacks '{}' grant for project '{}'",
+            bot.name,
+            target_rank.as_str(),
+            project.name
+        ));
+    }
+    let subject = match &action {
+        ControlAction::Send { message, .. } => compact_preview(message).unwrap_or_default(),
+        ControlAction::SwitchRuntime(_) => validated.target_title.clone(),
+    };
+    let spec = BotAccessSpec {
+        bots: vec![BotAccessBot {
+            id: bot.id,
+            name: bot.name,
+        }],
+        project,
+        caller: caller.clone(),
+        subject,
+        modes: vec![target_rank.as_str().to_owned()],
+        action: PendingAccessAction::Control(action),
+    };
+    let caller_tid = ThreadId(caller.session_id.clone());
+    let waiting = server
+        .orchestration
+        .access
+        .raise_or_join(server, &caller_tid, spec)?;
+    Ok(Some(waiting))
+}
+
 fn load_send_target_sync(
     home: &Path,
     target_id: &str,
-    target_live: Option<(PathBuf, PathBuf, Option<SessionOrigin>, String)>,
+    target_live: Option<TargetLiveSnap>,
+    need_first_user: bool,
     cancel: &CancellationToken,
-) -> Result<(PathBuf, PathBuf, Option<SessionOrigin>, String), String> {
+) -> Result<TargetLiveSnap, String> {
     if let Some(live) = target_live {
         return Ok(live);
     }
     let path = find_session_file_sync(home, target_id, cancel)?;
-    let header = tiechui_session::read_header(&path).map_err(|e| e.to_string())?;
-    let mode = closed_target_permission_mode_at_path(home, &path, cancel)?.to_owned();
-    Ok((path, header.cwd, header.origin, mode))
+    let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
+    let header = store.header();
+    let mode = closed_target_permission_mode_from_store(home, &store).to_owned();
+    let first_user = need_first_user
+        .then(|| first_user_in_turns(&tiechui_runtime::turns(&store)))
+        .flatten();
+    Ok(TargetLiveSnap {
+        path,
+        cwd: header.cwd.clone(),
+        origin: header.origin.clone(),
+        mode,
+        first_user,
+    })
 }
 
 pub(super) fn check_control_origin(
@@ -966,32 +1239,87 @@ pub(super) fn check_control_origin(
     Ok(dispatched_by_caller)
 }
 
+fn classify_bot_control_target(
+    home: &Path,
+    bot: &BotRecord,
+    target_cwd: &Path,
+    origin: Option<&SessionOrigin>,
+) -> Result<bool, String> {
+    if is_path_within(target_cwd, &bot.path) {
+        return Ok(false);
+    }
+    if is_under_bots_root(home, target_cwd) {
+        if origin.and_then(|o| o.bot_id.as_deref()) == Some(bot.id.as_str()) {
+            return Ok(false);
+        }
+        return Err(OTHER_BOT_HOME_REFUSAL.to_owned());
+    }
+    Ok(true)
+}
+
+fn resolve_grant_bot(
+    home: &Path,
+    caller_bot: Option<BotRecord>,
+    target_cwd: &Path,
+    origin: Option<&SessionOrigin>,
+) -> Result<Option<BotRecord>, String> {
+    let Some(bot) = caller_bot else {
+        return Ok(None);
+    };
+    Ok(classify_bot_control_target(home, &bot, target_cwd, origin)?.then_some(bot))
+}
+
+fn switch_target_title(
+    is_send: bool,
+    meta_title: Option<&str>,
+    first_user: Option<&str>,
+) -> String {
+    if is_send {
+        String::new()
+    } else {
+        resolve_display_title(meta_title, first_user)
+    }
+}
+
 fn validate_send_target_sync(
     home: &Path,
-    caller: &SessionCaller,
-    caller_mode: &str,
-    target_id: &str,
-    target_live: Option<(PathBuf, PathBuf, Option<SessionOrigin>, String)>,
-    prefix: String,
+    input: ValidateSendInput,
     cancel: &CancellationToken,
-) -> Result<PreparedSend, String> {
-    let (target_path, target_cwd, origin, target_mode) =
-        load_send_target_sync(home, target_id, target_live, cancel)?;
-    let dispatched_by_caller = check_control_origin(caller, origin.as_ref(), target_id)?;
-    let meta = tiechui_session::meta(&target_path).map_err(|e| e.to_string())?;
+) -> Result<ValidatedSend, String> {
+    let target = load_send_target_sync(
+        home,
+        &input.target_id,
+        input.target_live,
+        !input.is_send,
+        cancel,
+    )?;
+    let dispatched_by_caller =
+        check_control_origin(&input.caller, target.origin.as_ref(), &input.target_id)?;
+    let grant_bot = resolve_grant_bot(home, input.caller_bot, &target.cwd, target.origin.as_ref())?;
+    let meta = tiechui_session::meta(&target.path).map_err(|e| e.to_string())?;
     if meta.archived_at.is_some() {
-        return Err(format!("session {target_id} is archived"));
+        return Err(format!("session {} is archived", input.target_id));
     }
-    check_send_permission_mode(target_id, Some(caller_mode), &target_mode)?;
-    let wants_notice = is_dispatched_by(caller, origin.as_ref())
-        || caller
+    check_send_permission_mode(&input.target_id, Some(&input.caller_mode), &target.mode)?;
+    let target_title = switch_target_title(
+        input.is_send,
+        meta.title.as_deref(),
+        target.first_user.as_deref(),
+    );
+    let wants_notice = is_dispatched_by(&input.caller, target.origin.as_ref())
+        || input
+            .caller
             .bot_id()
-            .is_some_and(|bid| worktree_owner_bot_id(home, &target_cwd).as_deref() == Some(bid));
-    Ok(PreparedSend {
-        target_path,
+            .is_some_and(|bid| worktree_owner_bot_id(home, &target.cwd).as_deref() == Some(bid));
+    Ok(ValidatedSend {
+        target_path: target.path,
+        target_cwd: target.cwd,
+        target_mode: target.mode,
+        target_title,
         dispatched_by_caller,
         wants_notice,
-        prefix,
+        prefix: input.prefix,
+        grant_bot,
     })
 }
 

@@ -56,6 +56,20 @@ pub(super) async fn project_grant(
 }
 
 #[cfg(feature = "workspace")]
+pub(super) async fn session_grant(
+    server: &Server,
+    bot_id: &str,
+    session_id: &str,
+) -> Result<Option<String>, String> {
+    let (bot_id, session_id) = (bot_id.to_owned(), session_id.to_owned());
+    run_bot_op(server, move |bots| {
+        tiechui_workspace::bot_session_grant(bots.home(), &bot_id, &session_id)
+    })
+    .await
+    .map_err(|e| e.message)
+}
+
+#[cfg(feature = "workspace")]
 pub(super) async fn set_project_grants(
     server: &Server,
     bots: &[BotAccessBot],
@@ -76,16 +90,25 @@ pub(super) async fn set_project_grants(
 }
 
 #[cfg(feature = "workspace")]
-pub(super) async fn set_session_grant(
+pub(super) async fn set_session_grants(
     server: &Server,
-    bot_id: &str,
+    bots: &[BotAccessBot],
     session_id: &str,
     mode: &str,
 ) -> Result<(), String> {
     let _guard = server.bots_lock.lock().await;
-    let (bot_id, session_id, mode) = (bot_id.to_owned(), session_id.to_owned(), mode.to_owned());
-    run_bot_op(server, move |bots| {
-        tiechui_workspace::set_bot_session_grant(bots.home(), &bot_id, &session_id, &mode)
+    let bot_ids: Vec<String> = bots.iter().map(|b| b.id.clone()).collect();
+    let (session_id, mode) = (session_id.to_owned(), mode.to_owned());
+    run_bot_op(server, move |reg| {
+        for bot_id in bot_ids {
+            tiechui_workspace::set_bot_session_grant(
+                reg.home(),
+                &bot_id,
+                &session_id,
+                Some(&mode),
+            )?;
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.message)
@@ -93,6 +116,11 @@ pub(super) async fn set_session_grant(
 
 #[cfg(not(feature = "workspace"))]
 pub(super) async fn project_grant(_: &Server, _: &str, _: &Path) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(not(feature = "workspace"))]
+pub(super) async fn session_grant(_: &Server, _: &str, _: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
@@ -107,6 +135,11 @@ pub(super) async fn set_project_grants(
 }
 
 #[cfg(not(feature = "workspace"))]
-pub(super) async fn set_session_grant(_: &Server, _: &str, _: &str, _: &str) -> Result<(), String> {
-    Ok(())
+pub(super) async fn set_session_grants(
+    _: &Server,
+    _: &[BotAccessBot],
+    _: &str,
+    _: &str,
+) -> Result<(), String> {
+    Err("workspace feature is disabled".into())
 }

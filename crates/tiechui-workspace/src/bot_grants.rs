@@ -285,13 +285,12 @@ fn apply_project_grant_change(
     }
 }
 
-pub fn set_bot_project_grant(
+fn mutate_bot_grants<R>(
     home: &Path,
     bot_id: &str,
-    project_path: &Path,
     permission_mode: Option<&str>,
-) -> BotResult<Vec<BotGrant>> {
-    let normalized = normalize_project_path(home, project_path)?;
+    apply: impl FnOnce(&mut BotGrantsFile) -> (bool, R),
+) -> BotResult<R> {
     if let Some(mode) = permission_mode {
         validate_mode(mode, "")?;
     }
@@ -300,37 +299,62 @@ pub fn set_bot_project_grant(
         ensure_bot_exists(home, bot_id)?;
         let path = root.join(BOT_GRANTS_FILENAME);
         let mut file = read_grants_file(&path)?.unwrap_or_default();
-        if apply_project_grant_change(&mut file, bot_id, normalized, permission_mode) {
+        let (changed, result) = apply(&mut file);
+        if changed {
             write_grants_file(&path, &file)?;
         }
-        Ok(project_grants_for_bot(&file, bot_id))
+        Ok(result)
     })
+}
+
+pub fn set_bot_project_grant(
+    home: &Path,
+    bot_id: &str,
+    project_path: &Path,
+    permission_mode: Option<&str>,
+) -> BotResult<Vec<BotGrant>> {
+    let normalized = normalize_project_path(home, project_path)?;
+    mutate_bot_grants(home, bot_id, permission_mode, |file| {
+        let changed = apply_project_grant_change(file, bot_id, normalized, permission_mode);
+        (changed, project_grants_for_bot(file, bot_id))
+    })
+}
+
+fn apply_session_grant_change(
+    file: &mut BotGrantsFile,
+    bot_id: &str,
+    session_id: &str,
+    permission_mode: Option<&str>,
+) -> bool {
+    let before_len = file.sessions.len();
+    file.sessions
+        .retain(|entry| !(entry.bot_id == bot_id && entry.session_id == session_id));
+    match permission_mode {
+        Some(mode) => {
+            file.sessions.push(SessionGrantEntry {
+                bot_id: bot_id.to_owned(),
+                session_id: session_id.to_owned(),
+                permission_mode: mode.to_owned(),
+            });
+            true
+        }
+        None => file.sessions.len() != before_len,
+    }
 }
 
 pub fn set_bot_session_grant(
     home: &Path,
     bot_id: &str,
     session_id: &str,
-    permission_mode: &str,
+    permission_mode: Option<&str>,
 ) -> BotResult<()> {
     let session_id = session_id.trim();
     if session_id.is_empty() {
         return Err(BotError::invalid("session_id must not be empty"));
     }
-    validate_mode(permission_mode, "")?;
-    let root = existing_bots_root(home, bot_id)?;
-    with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
-        ensure_bot_exists(home, bot_id)?;
-        let path = root.join(BOT_GRANTS_FILENAME);
-        let mut file = read_grants_file(&path)?.unwrap_or_default();
-        file.sessions
-            .retain(|entry| !(entry.bot_id == bot_id && entry.session_id == session_id));
-        file.sessions.push(SessionGrantEntry {
-            bot_id: bot_id.to_owned(),
-            session_id: session_id.to_owned(),
-            permission_mode: permission_mode.to_owned(),
-        });
-        write_grants_file(&path, &file)
+    mutate_bot_grants(home, bot_id, permission_mode, |file| {
+        let changed = apply_session_grant_change(file, bot_id, session_id, permission_mode);
+        (changed, ())
     })
 }
 

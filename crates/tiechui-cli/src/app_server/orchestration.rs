@@ -409,13 +409,33 @@ pub(super) fn list_known_bots(_home: &Path) -> Vec<BotRecord> {
 }
 
 #[cfg(feature = "workspace")]
-fn resolve_project_root(home: &Path, cwd: &Path) -> PathBuf {
+pub(super) fn resolve_project_root(home: &Path, cwd: &Path) -> PathBuf {
     tiechui_workspace::worktree_project_root(home, cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 #[cfg(not(feature = "workspace"))]
-fn resolve_project_root(_home: &Path, cwd: &Path) -> PathBuf {
+pub(super) fn resolve_project_root(_home: &Path, cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn is_path_within(candidate: &Path, base: &Path) -> bool {
+    tiechui_workspace::is_path_within(candidate, base)
+}
+
+#[cfg(not(feature = "workspace"))]
+pub(super) fn is_path_within(candidate: &Path, base: &Path) -> bool {
+    candidate.starts_with(base)
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn is_under_bots_root(home: &Path, cwd: &Path) -> bool {
+    tiechui_workspace::is_under_bots_root(home, cwd)
+}
+
+#[cfg(not(feature = "workspace"))]
+pub(super) fn is_under_bots_root(_home: &Path, _cwd: &Path) -> bool {
+    false
 }
 
 #[cfg(feature = "workspace")]
@@ -452,7 +472,7 @@ pub(super) fn paths_same(left: &Path, right: &Path) -> bool {
     left == right
 }
 
-fn dir_display_name(path: &Path) -> String {
+pub(super) fn dir_display_name(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())

@@ -13,7 +13,10 @@ use tiechui_protocol::{
 use tiechui_runtime::PermissionRank;
 
 use super::orchestration::{KnownProject, paths_same, to_compact_json};
-use super::orchestration_dispatch::{StartAccess, StartOutcome, run_start_with_access};
+use super::orchestration_control::run_switch_with_access;
+use super::orchestration_dispatch::{
+    ControlAccess, ControlAction, StartAccess, run_send_with_access, run_start_with_access,
+};
 use super::orchestration_notices::{NoticeRequester, SessionHold, deliver_notice};
 use super::projection::Projection;
 use super::{Server, invalid, lock};
@@ -40,6 +43,27 @@ impl WaitingForUserResult {
     }
 }
 
+pub(super) enum AccessOutcome<T> {
+    Done(T, PathBuf),
+    Waiting(WaitingForUserResult),
+}
+
+impl<T: Serialize> AccessOutcome<T> {
+    pub(super) fn into_tool_json(self) -> Result<String, String> {
+        match self {
+            Self::Done(res, _) => to_compact_json(&res),
+            Self::Waiting(waiting) => to_compact_json(&waiting),
+        }
+    }
+
+    fn into_card_result(self) -> Result<(String, PathBuf), String> {
+        match self {
+            Self::Done(res, cwd) => Ok((to_compact_json(&res)?, cwd)),
+            Self::Waiting(_) => Err("access is still missing after authorization".into()),
+        }
+    }
+}
+
 pub(super) fn modes_up_to(mode: &str) -> Vec<String> {
     match PermissionRank::parse(Some(mode)) {
         PermissionRank::Rules => vec!["rules".into()],
@@ -51,20 +75,36 @@ pub(super) fn modes_up_to(mode: &str) -> Vec<String> {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum PendingAccessAction {
     Start(SessionStartParams),
+    Control(ControlAction),
 }
 
 impl PendingAccessAction {
     fn kind(&self) -> BotAccessAction {
         match self {
             Self::Start(_) => BotAccessAction::Start,
+            Self::Control(action) => action.kind(),
         }
     }
 
     fn tool_name(&self) -> &'static str {
         match self {
             Self::Start(_) => "session_start",
+            Self::Control(action) => action.tool_name(),
         }
     }
+
+    fn target_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Start(_) => None,
+            Self::Control(action) => Some(action.session_id()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GrantedScope<'a> {
+    Project(&'a Path),
+    Session(&'a str),
 }
 
 pub(super) struct BotAccessSpec {
@@ -271,7 +311,7 @@ impl AccessRegistry {
     fn take_satisfied(
         &self,
         granted_bots: &[BotAccessBot],
-        project_key: &Path,
+        scope: GrantedScope<'_>,
         granted_rank: PermissionRank,
     ) -> Vec<PendingAccessCard> {
         let mut map = lock(&self.cards);
@@ -279,7 +319,7 @@ impl AccessRegistry {
         for list in map.values_mut() {
             let mut idx = 0;
             while idx < list.len() {
-                if card_satisfied_by(&list[idx].spec, granted_bots, project_key, granted_rank) {
+                if card_satisfied_by(&list[idx].spec, granted_bots, scope, granted_rank) {
                     matched.push(list.remove(idx));
                 } else {
                     idx += 1;
@@ -331,10 +371,14 @@ fn parse_access_decision(
 fn card_satisfied_by(
     spec: &BotAccessSpec,
     granted_bots: &[BotAccessBot],
-    project_key: &Path,
+    scope: GrantedScope<'_>,
     granted_rank: PermissionRank,
 ) -> bool {
-    if !paths_same(&spec.project.key, project_key) {
+    let target_matches = match scope {
+        GrantedScope::Project(project_key) => paths_same(&spec.project.key, project_key),
+        GrantedScope::Session(session_id) => spec.action.target_session_id() == Some(session_id),
+    };
+    if !target_matches {
         return false;
     }
     let min_mode = spec.modes.first().map(String::as_str);
@@ -365,29 +409,48 @@ fn resolve_and_spawn(server: &Arc<Server>, card: PendingAccessCard, decision: Pa
 fn continue_satisfied_cards(
     server: &Arc<Server>,
     granted_bots: &[BotAccessBot],
-    project_key: &Path,
+    scope: GrantedScope<'_>,
     granted_mode: &str,
 ) {
     let rank = PermissionRank::parse(Some(granted_mode));
     for card in server
         .orchestration
         .access
-        .take_satisfied(granted_bots, project_key, rank)
+        .take_satisfied(granted_bots, scope, rank)
     {
         resolve_and_spawn(server, card, ParsedDecision::Allow(None));
     }
 }
 
-async fn run_allowed_card(
+async fn store_card_grant(
     server: &Arc<Server>,
     card: &PendingAccessCard,
     answer: Option<BotAccessAnswer>,
-) -> Result<(String, PathBuf), String> {
-    let access = match answer {
+) -> Result<StartAccess, String> {
+    match answer {
         Some(BotAccessAnswer {
             scope: BotAccessScope::Once,
             permission_mode,
-        }) => StartAccess::Once(permission_mode),
+        }) => {
+            if let Some(target_sid) = card.spec.action.target_session_id() {
+                super::bot_grants::set_session_grants(
+                    server,
+                    &card.spec.bots,
+                    target_sid,
+                    &permission_mode,
+                )
+                .await?;
+                continue_satisfied_cards(
+                    server,
+                    &card.spec.bots,
+                    GrantedScope::Session(target_sid),
+                    &permission_mode,
+                );
+                Ok(StartAccess::RequireGrant)
+            } else {
+                Ok(StartAccess::Once(permission_mode))
+            }
+        }
         Some(BotAccessAnswer {
             scope: BotAccessScope::Project,
             permission_mode,
@@ -402,31 +465,58 @@ async fn run_allowed_card(
             continue_satisfied_cards(
                 server,
                 &card.spec.bots,
-                &card.spec.project.key,
+                GrantedScope::Project(&card.spec.project.key),
                 &permission_mode,
             );
-            StartAccess::RequireGrant
+            Ok(StartAccess::RequireGrant)
         }
-        None => StartAccess::RequireGrant,
-    };
+        None => Ok(StartAccess::RequireGrant),
+    }
+}
+
+async fn run_allowed_card(
+    server: &Arc<Server>,
+    card: &PendingAccessCard,
+    answer: Option<BotAccessAnswer>,
+) -> Result<(String, PathBuf), String> {
+    let start_access = store_card_grant(server, card, answer).await?;
+    let caller_tid = ThreadId(card.spec.caller.session_id.clone());
+    let caller_live = server.live(&caller_tid).map_err(|e| e.message)?;
     match &card.spec.action {
-        PendingAccessAction::Start(params) => {
-            let caller_tid = ThreadId(card.spec.caller.session_id.clone());
-            let caller_live = server.live(&caller_tid).map_err(|e| e.message)?;
-            match run_start_with_access(
+        PendingAccessAction::Start(params) => run_start_with_access(
+            Arc::clone(server),
+            card.spec.caller.clone(),
+            caller_live,
+            params.clone(),
+            start_access,
+        )
+        .await?
+        .into_card_result(),
+        PendingAccessAction::Control(ControlAction::Send {
+            session_id,
+            message,
+            interrupt,
+        }) => run_send_with_access(
+            Arc::clone(server),
+            card.spec.caller.clone(),
+            caller_live,
+            session_id.clone(),
+            message.clone(),
+            *interrupt,
+            ControlAccess::RequireGrant,
+        )
+        .await?
+        .into_card_result(),
+        PendingAccessAction::Control(ControlAction::SwitchRuntime(params)) => {
+            run_switch_with_access(
                 Arc::clone(server),
                 card.spec.caller.clone(),
                 caller_live,
                 params.clone(),
-                access,
+                ControlAccess::RequireGrant,
             )
             .await?
-            {
-                StartOutcome::Started(res, cwd) => Ok((to_compact_json(&res)?, cwd)),
-                StartOutcome::Waiting(_) => {
-                    Err("access is still missing after authorization".into())
-                }
-            }
+            .into_card_result()
         }
     }
 }

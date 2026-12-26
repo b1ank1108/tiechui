@@ -13,8 +13,10 @@ use tokio_util::sync::CancellationToken;
 use super::bot_sessions::{ensure_target_open_at_path, find_session_file_sync};
 use super::delivery::{SendPayload, active_turn_id};
 use super::orchestration::to_compact_json;
+use super::orchestration_access::AccessOutcome;
 use super::orchestration_dispatch::{
-    check_control_origin, core_model_id, load_caller_bot, prepare_send,
+    ControlAccess, ControlAction, SendPreparation, check_control_origin, core_model_id,
+    load_caller_bot, prepare_send,
 };
 use super::projection::{Projection, active_runtime_subagent_ids, active_view_subagent_ids};
 use super::{Live, ReplaceKeeper, Server, SessionConfigParams, lock, wait_projection};
@@ -38,7 +40,7 @@ struct SessionStopResult {
 }
 
 #[derive(Serialize)]
-struct SwitchResult {
+pub(super) struct SwitchResult {
     session_id: String,
     runtime: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -358,17 +360,39 @@ pub(super) async fn exec_switch_runtime(
     params: SessionSwitchRuntimeParams,
 ) -> Result<String, String> {
     let (_, caller_live) = check_caller(server, caller, &params.session_id, "switch runtime of")?;
-    let tid = ThreadId(params.session_id.clone());
-    let prep = prepare_send(server, caller, &caller_live, &tid).await?;
-    let res = tokio::spawn(run_switch(
-        Arc::clone(server),
-        tid,
-        prep.target_path,
-        params,
-    ))
+    let server_owned = Arc::clone(server);
+    let caller_owned = caller.clone();
+    let outcome = tokio::spawn(async move {
+        run_switch_with_access(
+            server_owned,
+            caller_owned,
+            caller_live,
+            params,
+            ControlAccess::CheckOrPrompt,
+        )
+        .await
+    })
     .await
     .map_err(|e| format!("session_switch_runtime task failed: {e}"))??;
-    to_compact_json(&res)
+    outcome.into_tool_json()
+}
+
+pub(super) async fn run_switch_with_access(
+    server: Arc<Server>,
+    caller: SessionCaller,
+    caller_live: Arc<Live>,
+    params: SessionSwitchRuntimeParams,
+    access: ControlAccess,
+) -> Result<AccessOutcome<SwitchResult>, String> {
+    let tid = ThreadId(params.session_id.clone());
+    let action = ControlAction::SwitchRuntime(params.clone());
+    let prep = match prepare_send(&server, &caller, &caller_live, action, access).await? {
+        SendPreparation::Ready(prep) => prep,
+        SendPreparation::Waiting(waiting) => return Ok(AccessOutcome::Waiting(waiting)),
+    };
+    let target_cwd = prep.target_cwd;
+    let res = run_switch(server, tid, prep.target_path, params).await?;
+    Ok(AccessOutcome::Done(res, target_cwd))
 }
 
 async fn run_switch(

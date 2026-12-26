@@ -6,7 +6,7 @@
   },
   "crates/tiechui-cli/src/app_server/bot_worktrees.rs": {
     "adopt_worktree": [
-      17
+      16
     ]
   },
   "crates/tiechui-cli/src/app_server/bots.rs": {

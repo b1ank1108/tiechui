@@ -41,7 +41,7 @@ use super::super::{
         },
     },
     lock,
-    orchestration::tests::{Mcp, create_bot, lease_mcp, seed, write_ndjson},
+    orchestration::tests::{Mcp, create_bot, grant_bot_project, lease_mcp, seed, write_ndjson},
     orchestration_notices::tests::{
         ext_subagent_turn_event, notices_of, subagents_view_event, wait_until,
     },
@@ -160,6 +160,7 @@ impl Env {
         Arc<super::super::builtin_mcp::BuiltinMcpLease>,
     ) {
         let bot = create_bot(&self.server, name);
+        grant_bot_project(&self.home, &bot.id, &self.proj, "yolo");
         let (id, live) = open_live_with_mode(&self.server, None, bot.path.clone(), "rules").await;
         self.hold(&live);
         let (m, lease) = self.mcp(&id, &bot.path);
@@ -674,6 +675,7 @@ async fn session_stop_cascade_external_paused_queue_withdraw() {
 async fn session_permission_switch_runtime_table_and_lifecycle() {
     let env = Env::new(Some(&codex_handshake_steps("thr-sw")), None);
     let bot = create_bot(&env.server, "SwitchBot");
+    grant_bot_project(&env.home, &bot.id, &env.proj, "yolo");
     let modes = ["rules", "auto", "yolo"];
     for (ci, cm) in modes.iter().enumerate() {
         let (ord_id, _) = env.open(None, cm, false).await;

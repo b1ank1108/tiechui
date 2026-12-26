@@ -992,14 +992,24 @@ fn bot_grants_crud_matching_validation_and_mode_0600() {
         assert_eq!(err.kind, BotErrorKind::InvalidInput, "{err}");
     }
 
-    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", "rules").unwrap();
-    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", "yolo").unwrap();
-    tiechui_workspace::set_bot_session_grant(&home, &bot_b.id, "sess-1", "auto").unwrap();
-    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-2", "auto").unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", Some("rules")).unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", Some("yolo")).unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_b.id, "sess-1", Some("auto")).unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-2", Some("auto")).unwrap();
     assert_eq!(
         tiechui_workspace::bot_session_grant(&home, &bot_a.id, "sess-1").unwrap(),
         Some("yolo".into())
     );
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", None).unwrap();
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot_a.id, "sess-1").unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot_b.id, "sess-1").unwrap(),
+        Some("auto".into())
+    );
+    tiechui_workspace::set_bot_session_grant(&home, &bot_a.id, "sess-1", Some("yolo")).unwrap();
     tiechui_workspace::delete_session_grants(&home, "sess-1").unwrap();
     assert_eq!(
         tiechui_workspace::bot_session_grant(&home, &bot_a.id, "sess-1").unwrap(),
@@ -1065,7 +1075,9 @@ fn bot_grants_invalid_file_is_refused_and_left_unchanged() {
             tiechui_workspace::set_bot_project_grant(&home, &bot.id, &repo, Some("auto"))
                 .unwrap_err(),
             tiechui_workspace::set_bot_project_grant(&home, &bot.id, &repo, None).unwrap_err(),
-            tiechui_workspace::set_bot_session_grant(&home, &bot.id, "s1", "auto").unwrap_err(),
+            tiechui_workspace::set_bot_session_grant(&home, &bot.id, "s1", Some("auto"))
+                .unwrap_err(),
+            tiechui_workspace::set_bot_session_grant(&home, &bot.id, "s1", None).unwrap_err(),
             tiechui_workspace::delete_session_grants(&home, "s1").unwrap_err(),
         ] {
             assert!(
@@ -1192,8 +1204,10 @@ fn bot_grants_first_generation_old_bots_new_bot_and_bot_deletion() {
         Some("rules".into())
     );
 
-    tiechui_workspace::set_bot_session_grant(&upgrade_home, &old_a.id, "s-a", "auto").unwrap();
-    tiechui_workspace::set_bot_session_grant(&upgrade_home, &old_b.id, "s-b", "yolo").unwrap();
+    tiechui_workspace::set_bot_session_grant(&upgrade_home, &old_a.id, "s-a", Some("auto"))
+        .unwrap();
+    tiechui_workspace::set_bot_session_grant(&upgrade_home, &old_b.id, "s-b", Some("yolo"))
+        .unwrap();
     upgrade_reg.finish_delete(&old_a.id, false).unwrap();
     assert_eq!(
         tiechui_workspace::list_bot_project_grants(&upgrade_home, &old_a.id).unwrap(),

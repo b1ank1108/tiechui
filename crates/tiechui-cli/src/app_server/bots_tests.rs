@@ -1329,8 +1329,10 @@ async fn bot_grants_session_trash_cleans_session_grants_and_tolerates_corrupt_fi
         .call_ok("session/close", json!({ "thread_id": s2.thread_id }))
         .await;
 
-    tiechui_workspace::set_bot_session_grant(&home, &bot.id, &s1.thread_id.0, "auto").unwrap();
-    tiechui_workspace::set_bot_session_grant(&home, &bot.id, &s2.thread_id.0, "yolo").unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot.id, &s1.thread_id.0, Some("auto"))
+        .unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot.id, &s2.thread_id.0, Some("yolo"))
+        .unwrap();
 
     let trashed1: TrashResult = client
         .call_ok("session/trash", json!({ "path": s1.path }))
