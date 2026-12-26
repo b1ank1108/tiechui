@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tiechui_core::{SessionNotice, SessionProjection};
@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use super::bot_sessions::{ensure_target_open_at_path, find_session_file_sync};
 use super::delivery::{ClientIdLocation, DeliveryReport, SendPayload, locate_client_id};
 use super::orchestration::count_open_steps;
-use super::orchestration_dispatch::load_caller_bot;
+use super::orchestration_access::AccessRegistry;
+use super::orchestration_dispatch::{is_active_dispatched_child, load_caller_bot};
 use super::{Live, Server, delivery, lock, projection};
 
 const MAX_DELIVERY_ATTEMPTS: u8 = 6;
@@ -49,8 +50,12 @@ impl SessionHold {
 impl Drop for SessionHold {
     fn drop(&mut self) {
         drop(self.inbox.take());
-        self.server
-            .try_close_idle_pending(&self.thread_id, &self.live);
+        if self.live.is_handoff {
+            recheck_session(&self.server, &self.thread_id);
+        } else {
+            self.server
+                .try_close_idle_pending(&self.thread_id, &self.live);
+        }
     }
 }
 
@@ -58,6 +63,7 @@ struct TrackedRequest {
     client_id: String,
     requester: NoticeRequester,
     seen_in_queue: bool,
+    seen_completed: bool,
 }
 
 #[derive(Default)]
@@ -82,16 +88,61 @@ impl NoticeState {
             }
         }
     }
+
+    fn remove_target_matching(
+        &mut self,
+        target: &ThreadId,
+        mut remove: impl FnMut(&TrackedRequest) -> bool,
+    ) -> bool {
+        let mut removed = false;
+        self.retain_target(target, |req| {
+            if remove(req) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    fn has_tracked_requester(&self, requester_id: &ThreadId) -> bool {
+        self.targets.values().any(|target| {
+            target
+                .entries
+                .iter()
+                .any(|req| &req.requester.session_id == requester_id)
+        })
+    }
 }
 
-#[derive(Default)]
 pub(super) struct NoticeTracker {
+    server: Weak<Server>,
     state: Mutex<NoticeState>,
 }
 
 impl NoticeTracker {
+    pub(super) fn new(server: Weak<Server>) -> Self {
+        Self {
+            server,
+            state: Mutex::default(),
+        }
+    }
+
     pub(super) fn cancel_for_caller(&self, target: &ThreadId, caller: &ThreadId) {
-        lock(&self.state).retain_target(target, |r| &r.requester.session_id != caller);
+        let removed =
+            lock(&self.state).remove_target_matching(target, |r| &r.requester.session_id == caller);
+        if removed && let Some(server) = self.server.upgrade() {
+            recheck_session(&server, caller);
+        }
+    }
+
+    pub(super) fn recheck_origin(&self, child: &Live) {
+        if let Some(origin) = &child.origin
+            && let Some(server) = self.server.upgrade()
+        {
+            recheck_session(&server, &ThreadId(origin.session_id.clone()));
+        }
     }
 
     pub(super) fn has_tracked(&self) -> bool {
@@ -126,38 +177,67 @@ struct PendingGuard<'a> {
     tracker: &'a NoticeTracker,
     target: ThreadId,
     client_id: String,
+    requester: ThreadId,
     committed: bool,
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            lock(&self.tracker.state)
-                .retain_target(&self.target, |r| r.client_id != self.client_id);
+            let removed = lock(&self.tracker.state)
+                .remove_target_matching(&self.target, |r| r.client_id == self.client_id);
+            if removed && let Some(server) = self.tracker.server.upgrade() {
+                recheck_session(&server, &self.requester);
+            }
         }
     }
 }
 
-struct InFlightGuard<'a>(&'a NoticeTracker, ThreadId);
+struct InFlightGuard {
+    server: Arc<Server>,
+    recipient: ThreadId,
+}
 
-impl<'a> InFlightGuard<'a> {
-    fn new(tracker: &'a NoticeTracker, recipient: ThreadId) -> Self {
-        tracker.adjust_in_flight(&recipient, 1);
-        Self(tracker, recipient)
+impl InFlightGuard {
+    fn new(server: &Arc<Server>, recipient: ThreadId) -> Self {
+        server.orchestration.notices.adjust_in_flight(&recipient, 1);
+        Self {
+            server: Arc::clone(server),
+            recipient,
+        }
+    }
+
+    fn from_locked(server: &Arc<Server>, state: &mut NoticeState, recipient: ThreadId) -> Self {
+        *state.in_flight.entry(recipient.clone()).or_insert(0) += 1;
+        Self {
+            server: Arc::clone(server),
+            recipient,
+        }
     }
 
     fn retarget(&mut self, next: ThreadId) {
-        if self.1 != next {
-            self.0.adjust_in_flight(&self.1, -1);
-            self.0.adjust_in_flight(&next, 1);
-            self.1 = next;
+        if self.recipient != next {
+            let prev = std::mem::replace(&mut self.recipient, next);
+            self.server
+                .orchestration
+                .notices
+                .adjust_in_flight(&prev, -1);
+            self.server
+                .orchestration
+                .notices
+                .adjust_in_flight(&self.recipient, 1);
+            recheck_session(&self.server, &prev);
         }
     }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.adjust_in_flight(&self.1, -1);
+        self.server
+            .orchestration
+            .notices
+            .adjust_in_flight(&self.recipient, -1);
+        recheck_session(&self.server, &self.recipient);
     }
 }
 
@@ -173,10 +253,11 @@ pub(super) async fn send_tracked(
     let payload = SendPayload::for_caller(caller_id, text);
     let mut guard = requester.map(|requester| {
         let tracker = &server.orchestration.notices;
-        if interrupt {
-            tracker.cancel_for_caller(thread_id, &requester.session_id);
-        }
+        let requester_id = requester.session_id.clone();
         let mut state = lock(&tracker.state);
+        if interrupt {
+            state.retain_target(thread_id, |r| r.requester.session_id != requester_id);
+        }
         let target = state.targets.entry(thread_id.clone()).or_default();
         target.cwd.clone_from(&live.cwd);
         target.runtime.clone_from(&live.runtime);
@@ -184,11 +265,13 @@ pub(super) async fn send_tracked(
             client_id: payload.client_id.clone(),
             requester,
             seen_in_queue: false,
+            seen_completed: false,
         });
         PendingGuard {
             tracker,
             target: thread_id.clone(),
             client_id: payload.client_id.clone(),
+            requester: requester_id,
             committed: false,
         }
     });
@@ -213,6 +296,72 @@ fn is_at_rest(core: &SessionProjection) -> bool {
         && !projection::has_pending_subagent_notifications(core)
 }
 
+fn has_active_child_in(sessions: &HashMap<ThreadId, Arc<Live>>, caller_id: &str) -> bool {
+    sessions
+        .values()
+        .any(|live| is_active_dispatched_child(live, caller_id))
+}
+
+fn state_catching_up(core: &SessionProjection, live: &Live) -> bool {
+    live.state.read_projection(|state_core| {
+        state_core.has_queue_state()
+            && (!is_at_rest(state_core)
+                || core.completed_turns().len() < state_core.completed_turns().len())
+    })
+}
+
+fn is_handoff_waiting_locked(
+    has_active_child: bool,
+    state: &NoticeState,
+    thread: &ThreadId,
+    core: &SessionProjection,
+    live: &Live,
+    access: &AccessRegistry,
+) -> bool {
+    has_active_child
+        || state.has_tracked_requester(thread)
+        || state.in_flight.contains_key(thread)
+        || live.inbox.has_pending()
+        || access.has_pending(thread)
+        || (state.targets.contains_key(thread) && state_catching_up(core, live))
+}
+
+pub(super) fn is_handoff_waiting_with_sessions(
+    server: &Server,
+    thread: &ThreadId,
+    live: &Live,
+    sessions: &HashMap<ThreadId, Arc<Live>>,
+) -> bool {
+    if !live.is_handoff {
+        return false;
+    }
+    let has_active_child = has_active_child_in(sessions, &thread.0);
+    let state = lock(&server.orchestration.notices.state);
+    let proj = lock(&live.projection);
+    is_handoff_waiting_locked(
+        has_active_child,
+        &state,
+        thread,
+        proj.core(),
+        live,
+        &server.orchestration.access,
+    )
+}
+
+pub(super) fn recheck_session(server: &Arc<Server>, thread: &ThreadId) {
+    if server.shutdown.is_cancelled() {
+        return;
+    }
+    let Ok(live) = server.live(thread) else {
+        return;
+    };
+    if !live.is_handoff {
+        return;
+    }
+    check_target(server, thread, &live, None);
+    server.try_close_idle_pending(thread, &live);
+}
+
 fn open_steps(core: &SessionProjection) -> Option<u64> {
     count_open_steps(|v| core.visit_items(&mut |i| v(i)))
 }
@@ -227,11 +376,68 @@ fn last_completed_outcome(core: &SessionProjection) -> NotificationOutcome {
         })
 }
 
-pub(super) fn check_target(server: &Arc<Server>, thread: &ThreadId, live: &Live) {
+fn acquire_in_flight(
+    server: &Arc<Server>,
+    state: &mut NoticeState,
+    requesters: Vec<NoticeRequester>,
+    out: &mut Vec<(NoticeRequester, InFlightGuard)>,
+) {
+    let mut seen = HashSet::new();
+    for requester in requesters {
+        if seen.insert(requester.session_id.clone()) {
+            let guard = InFlightGuard::from_locked(server, state, requester.session_id.clone());
+            out.push((requester, guard));
+        }
+    }
+}
+
+fn retain_checked_request(
+    req: &mut TrackedRequest,
+    core: &SessionProjection,
+    at_rest: bool,
+    drop_absent: bool,
+    settled: &mut Vec<NoticeRequester>,
+    dropped: &mut Vec<ThreadId>,
+) -> bool {
+    let loc = if req.seen_completed {
+        ClientIdLocation::Completed
+    } else {
+        locate_client_id(core, &req.client_id)
+    };
+    match loc {
+        ClientIdLocation::Queued => {
+            req.seen_in_queue = true;
+            true
+        }
+        ClientIdLocation::Completed if at_rest => {
+            settled.push(req.requester.clone());
+            false
+        }
+        ClientIdLocation::Completed => {
+            req.seen_completed = true;
+            true
+        }
+        ClientIdLocation::Absent if req.seen_in_queue && drop_absent => {
+            dropped.push(req.requester.session_id.clone());
+            false
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn check_target(
+    server: &Arc<Server>,
+    thread: &ThreadId,
+    live: &Live,
+    outcome_override: Option<NotificationOutcome>,
+) {
     if server.shutdown.is_cancelled() {
         return;
     }
-    let mut settled = Vec::new();
+    let has_active_child =
+        live.is_handoff && has_active_child_in(&lock(&server.sessions), &thread.0);
+    let mut pending = Vec::new();
+    let mut dropped = Vec::new();
     let (outcome, steps) = {
         let mut state = lock(&server.orchestration.notices.state);
         let Some(target) = state.targets.get_mut(thread) else {
@@ -240,32 +446,38 @@ pub(super) fn check_target(server: &Arc<Server>, thread: &ThreadId, live: &Live)
         target.runtime.clone_from(&live.runtime);
         let proj = lock(&live.projection);
         let core = proj.core();
-        let at_rest = is_at_rest(core);
+        let at_rest = is_at_rest(core)
+            && !state_catching_up(core, live)
+            && (!live.is_handoff
+                || !is_handoff_waiting_locked(
+                    has_active_child,
+                    &state,
+                    thread,
+                    core,
+                    live,
+                    &server.orchestration.access,
+                ));
         let drop_absent = core.has_queue_state() && core.open_turn_events().is_empty();
-        state.retain_target(thread, |req| match locate_client_id(core, &req.client_id) {
-            ClientIdLocation::Queued => {
-                req.seen_in_queue = true;
-                true
-            }
-            ClientIdLocation::Completed if at_rest => {
-                settled.push(req.requester.clone());
-                false
-            }
-            ClientIdLocation::Absent => !(req.seen_in_queue && drop_absent),
-            _ => true,
+        let mut settled = Vec::new();
+        state.retain_target(thread, |req| {
+            retain_checked_request(req, core, at_rest, drop_absent, &mut settled, &mut dropped)
         });
+        acquire_in_flight(server, &mut state, settled, &mut pending);
         (
-            last_completed_outcome(core),
-            (!settled.is_empty()).then(|| open_steps(core)).flatten(),
+            outcome_override.unwrap_or_else(|| last_completed_outcome(core)),
+            (!pending.is_empty()).then(|| open_steps(core)).flatten(),
         )
     };
     emit_notice(
         server,
-        settled,
+        pending,
         (&thread.0, &live.cwd, &live.runtime),
         outcome,
         steps,
     );
+    for req_id in dropped {
+        recheck_session(server, &req_id);
+    }
 }
 
 pub(super) fn on_session_terminated(
@@ -277,7 +489,7 @@ pub(super) fn on_session_terminated(
     if server.shutdown.is_cancelled() {
         return;
     }
-    let mut requesters = Vec::new();
+    let mut pending = Vec::new();
     let steps = {
         let mut state = lock(&server.orchestration.notices.state);
         if !state.targets.contains_key(thread) {
@@ -285,21 +497,24 @@ pub(super) fn on_session_terminated(
         }
         let proj = lock(&live.projection);
         let core = proj.core();
+        let mut requesters = Vec::new();
         state.retain_target(thread, |req| {
-            let active = matches!(
-                locate_client_id(core, &req.client_id),
-                ClientIdLocation::Completed | ClientIdLocation::Active
-            );
+            let active = req.seen_completed
+                || matches!(
+                    locate_client_id(core, &req.client_id),
+                    ClientIdLocation::Completed | ClientIdLocation::Active
+                );
             if active {
                 requesters.push(req.requester.clone());
             }
             !active
         });
-        (!requesters.is_empty()).then(|| open_steps(core)).flatten()
+        acquire_in_flight(server, &mut state, requesters, &mut pending);
+        (!pending.is_empty()).then(|| open_steps(core)).flatten()
     };
     emit_notice(
         server,
-        requesters,
+        pending,
         (&thread.0, &live.cwd, &live.runtime),
         outcome,
         steps,
@@ -310,18 +525,22 @@ pub(super) fn on_user_delete(server: &Arc<Server>, thread: Option<&ThreadId>, li
     let Some(thread) = thread.filter(|_| !server.shutdown.is_cancelled()) else {
         return;
     };
-    let Some(target) = lock(&server.orchestration.notices.state)
-        .targets
-        .remove(thread)
-    else {
+    let mut pending = Vec::new();
+    let Some((cwd, runtime)) = ({
+        let mut state = lock(&server.orchestration.notices.state);
+        state.targets.remove(thread).map(|target| {
+            let requesters = target.entries.into_iter().map(|r| r.requester).collect();
+            acquire_in_flight(server, &mut state, requesters, &mut pending);
+            (target.cwd, target.runtime)
+        })
+    }) else {
         return;
     };
-    let requesters = target.entries.into_iter().map(|r| r.requester).collect();
     let steps = live.and_then(|l| open_steps(lock(&l.projection).core()));
     emit_notice(
         server,
-        requesters,
-        (&thread.0, &target.cwd, &target.runtime),
+        pending,
+        (&thread.0, &cwd, &runtime),
         NotificationOutcome::Stopped,
         steps,
     );
@@ -329,12 +548,12 @@ pub(super) fn on_user_delete(server: &Arc<Server>, thread: Option<&ThreadId>, li
 
 fn emit_notice(
     server: &Arc<Server>,
-    requesters: Vec<NoticeRequester>,
+    pending: Vec<(NoticeRequester, InFlightGuard)>,
     (session_id, cwd, runtime): (&str, &Path, &str),
     outcome: NotificationOutcome,
     open_steps: Option<u64>,
 ) {
-    if requesters.is_empty() {
+    if pending.is_empty() {
         return;
     }
     let status = match outcome {
@@ -361,13 +580,11 @@ fn emit_notice(
             timestamp: tiechui_session::now_ms(),
         },
     };
-    let mut seen = HashSet::new();
-    for requester in requesters {
-        if !seen.insert(requester.session_id.clone()) {
-            continue;
-        }
+    for (requester, guard) in pending {
         let (server, cwd, notice) = (Arc::clone(server), cwd.to_path_buf(), notice.clone());
-        tokio::spawn(async move { deliver_notice(server, cwd, requester, notice, None).await });
+        tokio::spawn(async move {
+            deliver_notice_with_guard(server, cwd, requester, notice, None, guard).await;
+        });
     }
 }
 
@@ -376,9 +593,20 @@ pub(super) async fn deliver_notice(
     target_cwd: PathBuf,
     requester: NoticeRequester,
     notice: SessionNotice,
-    mut hold: Option<SessionHold>,
+    hold: Option<SessionHold>,
 ) {
-    let mut guard = InFlightGuard::new(&server.orchestration.notices, requester.session_id.clone());
+    let guard = InFlightGuard::new(&server, requester.session_id.clone());
+    deliver_notice_with_guard(server, target_cwd, requester, notice, hold, guard).await;
+}
+
+async fn deliver_notice_with_guard(
+    server: Arc<Server>,
+    target_cwd: PathBuf,
+    requester: NoticeRequester,
+    notice: SessionNotice,
+    mut hold: Option<SessionHold>,
+    mut guard: InFlightGuard,
+) {
     let mut delay = tiechui_runtime::overridable(RETRY_DELAY_DEFAULT, RETRY_DELAY_ENV);
     for attempt in 1..=MAX_DELIVERY_ATTEMPTS {
         if server.shutdown.is_cancelled() {

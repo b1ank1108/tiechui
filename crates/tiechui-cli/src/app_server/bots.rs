@@ -23,9 +23,12 @@ use tiechui_session::{EntryKind, ModelRef, SessionStore, Summary};
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
 
-use super::{Reply, Server, invalid};
 #[cfg(feature = "workspace")]
-use super::{blocking, failure, internal, lock, move_session_to_trash, parse, value};
+use super::{
+    Live, blocking, failure, internal, lock, move_session_to_trash, orchestration_notices, parse,
+    value,
+};
+use super::{Reply, Server, invalid};
 
 pub(super) const BOTS_DISABLED_ERR: &str = "当前主机已停用 Bot，请在「设置 → Bots」重新开启。";
 
@@ -746,14 +749,15 @@ async fn delete(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
-async fn close_sessions_under(server: &Server, bot_dir: &Path) {
-    let matching: Vec<ThreadId> = lock(&server.sessions)
+async fn close_sessions_under(server: &Arc<Server>, bot_dir: &Path) {
+    let matching: Vec<(ThreadId, Arc<Live>)> = lock(&server.sessions)
         .iter()
         .filter(|(_, live)| tiechui_workspace::is_path_within(&live.cwd, bot_dir))
-        .map(|(thread, _)| thread.clone())
+        .map(|(thread, live)| (thread.clone(), Arc::clone(live)))
         .collect();
-    for thread in matching {
+    for (thread, live) in matching {
         server.force_close(&thread).await;
+        orchestration_notices::on_user_delete(server, Some(&thread), Some(live.as_ref()));
     }
 }
 

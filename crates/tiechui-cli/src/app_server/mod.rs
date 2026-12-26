@@ -690,6 +690,7 @@ struct Live {
     path: PathBuf,
     cwd: PathBuf,
     origin: Option<tiechui_session::SessionOrigin>,
+    is_handoff: bool,
     runtime: String,
     external_id: Option<String>,
     history: Option<SessionHistory>,
@@ -828,6 +829,7 @@ impl Live {
             path,
             cwd,
             origin: None,
+            is_handoff: false,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             external_id: None,
             history: None,
@@ -1714,6 +1716,7 @@ impl Server {
         } = self.detach_client_sessions(id);
         if let Some(rt) = self.runtime_handle() {
             for (live, reservation) in to_shutdown {
+                self.orchestration.notices.recheck_origin(&live);
                 rt.spawn(async move {
                     shutdown_live(live).await;
                     drop(reservation);
@@ -1742,7 +1745,7 @@ impl Server {
         let mut close_threads = Vec::new();
         let mut to_sync = Vec::new();
         for (thread, live) in sessions.iter() {
-            let busy = is_session_busy_or_waiting(live);
+            let busy = self.is_close_blocked(thread, live, &sessions);
             let (should_close, needs_sync) = lock(&live.clients).detach_disconnected(id, busy);
             if should_close {
                 close_threads.push((thread.clone(), live.clone()));
@@ -1783,7 +1786,7 @@ impl Server {
             .get(thread)
             .is_some_and(|cur| Arc::ptr_eq(cur, live))
             && !live.shutdown.is_cancelled()
-            && !is_session_busy_or_waiting(live)
+            && !self.is_close_blocked(thread, live, &sessions)
             && {
                 let clients = lock(&live.clients);
                 clients.has_no_holders() && clients.close_pending
@@ -1801,7 +1804,8 @@ impl Server {
                     let _ = rx.await;
                 }
                 Ok(Some((_reservation, removed))) => {
-                    shutdown_live(removed).await;
+                    shutdown_live(removed.clone()).await;
+                    self.orchestration.notices.recheck_origin(&removed);
                     return;
                 }
                 Ok(None) => return,
@@ -2680,7 +2684,8 @@ impl Server {
                     if let Some(waiter) = &live.end_snapshots {
                         waiter.wait().await;
                     }
-                    shutdown_live(live).await;
+                    shutdown_live(live.clone()).await;
+                    self.orchestration.notices.recheck_origin(&live);
                     if notify_bg {
                         self.notify_background_closed(lease.thread.clone());
                     }
@@ -2691,8 +2696,13 @@ impl Server {
         }
     }
 
-    fn detach_failed_lease_clients(client_id: u64, lease: &mut HolderLease) -> bool {
-        let busy = is_session_busy_or_waiting(&lease.live);
+    fn detach_failed_lease_clients(
+        &self,
+        client_id: u64,
+        lease: &mut HolderLease,
+        sessions: &HashMap<ThreadId, Arc<Live>>,
+    ) -> bool {
+        let busy = self.is_close_blocked(&lease.thread, &lease.live, sessions);
         let mut clients = lock(&lease.live.clients);
         if lease.pending {
             clients.end_open(client_id, lease.open_seq);
@@ -2726,7 +2736,7 @@ impl Server {
         if let Some(rx) = wait_if_path_reserved(&mut opening, &path) {
             return Err(rx);
         }
-        if !Self::detach_failed_lease_clients(client_id, lease) {
+        if !self.detach_failed_lease_clients(client_id, lease, &sessions) {
             return Ok(None);
         }
         Ok(self.reserve_removed_session(&mut opening, &mut sessions, &lease.thread, path))
@@ -3575,8 +3585,9 @@ impl Server {
         live: &Arc<Live>,
         carried: SessionClients,
         keeper: ReplaceKeeper,
+        sessions: &HashMap<ThreadId, Arc<Live>>,
     ) -> AttachOutcome {
-        let busy = is_session_busy_or_waiting(live);
+        let busy = self.is_close_blocked(thread, live, sessions);
         let connected = lock(&self.clients);
         let closes = lock(&self.client_closes);
         let mut clients = lock(&live.clients);
@@ -3644,7 +3655,7 @@ impl Server {
             AttachHolder::PendingOpen(req) => self.attach_client_open(thread, live, req, true),
             AttachHolder::Headless => AttachOutcome::Attached,
             AttachHolder::Replace { carried, keeper } => {
-                self.attach_replace_clients(thread, live, *carried, keeper)
+                self.attach_replace_clients(thread, live, *carried, keeper, &sessions)
             }
         };
         if matches!(outcome, AttachOutcome::Attached) {
@@ -3693,12 +3704,18 @@ impl Server {
         };
         lock(&projection).set_epoch(epoch);
         let (ready, started) = watch::channel(None);
+        let bot_id = self.bot_sessions.register_session_context(&thread, &cwd);
+        let is_handoff = matches!(
+            crate::session_tools::CallerKind::from_identity(origin.as_ref(), bot_id),
+            crate::session_tools::CallerKind::Handoff { .. }
+        );
         let live = Arc::new(Live {
             thread_id: thread.clone(),
             visuals,
             path,
             cwd,
             origin,
+            is_handoff,
             runtime,
             external_id,
             history,
@@ -3723,8 +3740,6 @@ impl Server {
             mcp_hot,
             subagents,
         });
-        self.bot_sessions
-            .register_session_context(&thread, &live.cwd);
         let pump = tokio::spawn(self.clone().pump(
             thread.clone(),
             handle.events,
@@ -3789,6 +3804,9 @@ impl Server {
                 return Err(StartError::ClientDisconnected);
             }
             AttachOutcome::Ended => {
+                if replacing {
+                    orchestration_notices::check_target(self, &thread, &live, None);
+                }
                 shutdown_live(live).await;
                 return Err(StartError::SessionEnded);
             }
@@ -3910,6 +3928,7 @@ impl Server {
             self.orchestration
                 .withdraw_access(&thread, Some(&live.projection));
             orchestration_notices::on_session_terminated(self, &thread, live, outcome);
+            self.orchestration.notices.recheck_origin(live);
         }
         live.applied.notify_waiters();
         self.touch();
@@ -4083,7 +4102,8 @@ impl Server {
         may_idle: bool,
     ) {
         if may_idle {
-            orchestration_notices::check_target(self, thread, live);
+            orchestration_notices::check_target(self, thread, live, None);
+            self.orchestration.notices.recheck_origin(live);
             if self.try_close_idle_pending(thread, live) {
                 return;
             }
@@ -4103,7 +4123,7 @@ impl Server {
         let same = sessions
             .get(thread)
             .is_some_and(|cur| Arc::ptr_eq(cur, live));
-        if !same || live.shutdown.is_cancelled() || is_session_busy_or_waiting(live) {
+        if !same || live.shutdown.is_cancelled() || self.is_close_blocked(thread, live, &sessions) {
             return IdlePendingAction::None;
         }
         let should_close = {
@@ -4177,6 +4197,7 @@ impl Server {
             }
             IdlePendingAction::CloseNow(live, reservation) => {
                 let thread_id = thread.clone();
+                self.orchestration.notices.recheck_origin(&live);
                 if let Some(rt) = self.runtime_handle() {
                     let server = self.clone();
                     rt.spawn(async move {
@@ -4501,6 +4522,7 @@ impl Server {
                         let _ = self.sync_input_state(thread, &live).await;
                     }
                     reservation.finish(PathOutcome::Opened(&live));
+                    orchestration_notices::recheck_session(self, thread);
                 }
                 return;
             }
@@ -4589,6 +4611,7 @@ impl Server {
         reservation.finish(PathOutcome::Opened(&reloaded));
         drop(close_guard);
         drop(guard);
+        orchestration_notices::recheck_session(self, thread);
         Ok(handoff)
     }
 
@@ -5055,7 +5078,7 @@ impl Server {
         if let Some(rx) = wait_if_path_reserved(&mut opening, &path) {
             return CloseClientStep::Wait(rx);
         }
-        let busy = keep_running && is_session_busy_or_waiting(&live);
+        let busy = keep_running && self.is_close_blocked(thread, &live, &sessions);
         let (should_close, needs_sync) =
             lock(&live.clients).close_client(client_id, inbound_seq, keep_running, busy);
         if should_close {
@@ -5095,6 +5118,7 @@ impl Server {
                         &live,
                         tiechui_protocol::NotificationOutcome::Stopped,
                     );
+                    self.orchestration.notices.recheck_origin(&live);
                     return;
                 }
                 CloseClientStep::Sync(live) => {
@@ -5127,7 +5151,8 @@ impl Server {
                 Ok(Some((_reservation, live))) => {
                     self.orchestration
                         .withdraw_access(thread, Some(&live.projection));
-                    shutdown_live(live).await;
+                    shutdown_live(live.clone()).await;
+                    self.orchestration.notices.recheck_origin(&live);
                     return;
                 }
                 Ok(None) => return,
@@ -5141,7 +5166,8 @@ impl Server {
         };
         self.orchestration
             .withdraw_access(thread, Some(&live.projection));
-        shutdown_live(live).await;
+        shutdown_live(live.clone()).await;
+        self.orchestration.notices.recheck_origin(&live);
     }
 
     /// Starts the session again from its file, so configuration and modules reload.
@@ -5267,6 +5293,7 @@ impl Server {
         reservation.finish(PathOutcome::Opened(&reloaded));
         drop(close_guard);
         drop(guard);
+        orchestration_notices::recheck_session(self, thread);
         if initiator.is_some_and(|req| !lock(&self.clients).contains_key(&req.client_id)) {
             return Err(ReloadError {
                 rpc: internal("client disconnected"),
@@ -5295,7 +5322,7 @@ impl Server {
             ReplaceKeeper::Client(ClientRequest { client_id, seq: 0 })
         });
         if matches!(
-            self.attach_replace_clients(thread, reloaded, carried, keeper),
+            self.attach_replace_clients(thread, reloaded, carried, keeper, &sessions),
             AttachOutcome::Ended
         ) {
             sessions.remove(thread);
@@ -6077,6 +6104,16 @@ impl Server {
         {
             Vec::new()
         }
+    }
+
+    fn is_close_blocked(
+        &self,
+        thread: &ThreadId,
+        live: &Live,
+        sessions: &HashMap<ThreadId, Arc<Live>>,
+    ) -> bool {
+        is_session_busy_or_waiting(live)
+            || orchestration_notices::is_handoff_waiting_with_sessions(self, thread, live, sessions)
     }
 
     async fn trust(&self, params: Value) -> Reply {
@@ -7122,6 +7159,7 @@ pub(super) mod tests {
             path: PathBuf::new(),
             cwd: PathBuf::new(),
             origin: None,
+            is_handoff: false,
             runtime: "stub".into(),
             external_id: None,
             history: None,

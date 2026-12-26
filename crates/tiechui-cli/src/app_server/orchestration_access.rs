@@ -17,7 +17,7 @@ use super::orchestration_control::run_switch_with_access;
 use super::orchestration_dispatch::{
     ControlAccess, ControlAction, StartAccess, run_send_with_access, run_start_with_access,
 };
-use super::orchestration_notices::{NoticeRequester, SessionHold, deliver_notice};
+use super::orchestration_notices::{NoticeRequester, SessionHold, check_target, deliver_notice};
 use super::projection::Projection;
 use super::{Server, invalid, lock};
 use crate::session_tools::{SessionCaller, SessionStartParams};
@@ -278,14 +278,27 @@ impl AccessRegistry {
         projection: Option<&Mutex<Projection>>,
     ) {
         let removed = lock(&self.cards).remove(thread_id).unwrap_or_default();
+        if removed.is_empty() {
+            return;
+        }
+        let live = projection
+            .is_none()
+            .then(|| server.live(thread_id).ok())
+            .flatten();
+        let Some(proj) = projection.or_else(|| live.as_ref().map(|l| l.projection.as_ref())) else {
+            return;
+        };
         for card in removed {
             let event = EventKind::ApprovalResolved {
                 approval_id: card.approval_id,
             };
-            match projection {
-                Some(proj) => server.emit_synthetic_event_if(thread_id, proj, event, |_| true),
-                None => server.emit_synthetic_event(thread_id, event),
-            }
+            server.emit_synthetic_event_if(thread_id, proj, event, |_| true);
+        }
+        if let Some(live) = live {
+            live.applied.notify_waiters();
+            check_target(server, thread_id, &live, Some(NotificationOutcome::Stopped));
+            server.orchestration.notices.recheck_origin(&live);
+            server.try_close_idle_pending(thread_id, &live);
         }
     }
 

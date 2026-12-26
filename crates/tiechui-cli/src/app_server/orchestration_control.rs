@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,28 +122,68 @@ async fn authorize_stop(
     Ok(live)
 }
 
+struct StopTarget {
+    tid: ThreadId,
+    live: Arc<Live>,
+    parent: Option<ThreadId>,
+}
+
+fn collect_direct_children(
+    sessions: &HashMap<ThreadId, Arc<Live>>,
+    parent: &ThreadId,
+    seen: &mut HashSet<ThreadId>,
+) -> Vec<StopTarget> {
+    let mut kids: Vec<_> = sessions
+        .iter()
+        .filter(|(tid, l)| {
+            !l.shutdown.is_cancelled()
+                && !seen.contains(*tid)
+                && l.origin.as_ref().is_some_and(|o| o.session_id == parent.0)
+        })
+        .map(|(t, l)| (t.clone(), Arc::clone(l)))
+        .collect();
+    kids.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    kids.into_iter()
+        .map(|(tid, live)| {
+            seen.insert(tid.clone());
+            StopTarget {
+                tid,
+                live,
+                parent: Some(parent.clone()),
+            }
+        })
+        .collect()
+}
+
 fn collect_targets(
     server: &Server,
     target: &ThreadId,
     live: Option<Arc<Live>>,
     cascade: bool,
-) -> Vec<(ThreadId, Arc<Live>, bool)> {
+) -> Vec<StopTarget> {
     let mut out: Vec<_> = live
         .filter(|l| !l.shutdown.is_cancelled())
-        .map(|l| (target.clone(), l, false))
+        .map(|l| StopTarget {
+            tid: target.clone(),
+            live: l,
+            parent: None,
+        })
         .into_iter()
         .collect();
-    if cascade {
-        let mut kids: Vec<_> = lock(&server.sessions)
-            .iter()
-            .filter(|(_, l)| {
-                !l.shutdown.is_cancelled()
-                    && l.origin.as_ref().is_some_and(|o| o.session_id == target.0)
-            })
-            .map(|(t, l)| (t.clone(), Arc::clone(l), true))
-            .collect();
-        kids.sort_by(|a, b| a.0.0.cmp(&b.0.0));
-        out.extend(kids);
+    if !cascade {
+        return out;
+    }
+    let mut seen = HashSet::from([target.clone()]);
+    let mut frontier = vec![target.clone()];
+    let sessions = lock(&server.sessions);
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for parent in &frontier {
+            let kids = collect_direct_children(&sessions, parent, &mut seen);
+            next.extend(kids.iter().map(|k| k.tid.clone()));
+            out.extend(kids);
+        }
+        frontier = next;
     }
     out
 }
@@ -152,25 +192,26 @@ async fn run_stop(
     server: Arc<Server>,
     caller: ThreadId,
     target: ThreadId,
-    targets: Vec<(ThreadId, Arc<Live>, bool)>,
+    targets: Vec<StopTarget>,
     cascade: bool,
 ) -> SessionStopResult {
     let notices = &server.orchestration.notices;
     notices.cancel_for_caller(&target, &caller);
     let mut withdrawn_messages = 0;
-    for (tid, live, is_child) in &targets {
-        let senders: &[&str] = if *is_child {
-            notices.cancel_for_caller(tid, &caller);
-            notices.cancel_for_caller(tid, &target);
-            &[&caller.0, &target.0]
-        } else {
-            &[&caller.0]
-        };
-        withdrawn_messages += withdraw_queued(&server, live, senders).await;
+    for item in &targets {
+        let mut senders = vec![caller.0.as_str()];
+        if let Some(parent) = &item.parent {
+            notices.cancel_for_caller(&item.tid, &caller);
+            notices.cancel_for_caller(&item.tid, parent);
+            if parent != &caller {
+                senders.push(parent.0.as_str());
+            }
+        }
+        withdrawn_messages += withdraw_queued(&server, &item.live, &senders).await;
     }
     let mut pending = Vec::new();
-    for (tid, live, _) in targets {
-        if let Some(p) = initiate_stop(&server, tid, live, cascade).await {
+    for item in targets {
+        if let Some(p) = initiate_stop(&server, item.tid, item.live, cascade).await {
             pending.push(p);
         }
     }

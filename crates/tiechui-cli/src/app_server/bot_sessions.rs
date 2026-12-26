@@ -142,10 +142,14 @@ impl BotSessionHub {
             .or_insert(current);
     }
 
-    pub(super) fn register_session_context(&self, thread_id: &ThreadId, cwd: &Path) {
-        if let Some(bot) = resolve_bot(&self.home, cwd) {
-            self.register_session_context_for_bot(thread_id, &bot.id);
-        }
+    pub(super) fn register_session_context(
+        &self,
+        thread_id: &ThreadId,
+        cwd: &Path,
+    ) -> Option<String> {
+        let bot = resolve_bot(&self.home, cwd)?;
+        self.register_session_context_for_bot(thread_id, &bot.id);
+        Some(bot.id)
     }
 
     pub(super) fn unregister_session_context(&self, thread_id: &ThreadId) {

@@ -119,20 +119,22 @@ impl DispatchLimiter {
     }
 }
 
+pub(super) fn is_active_dispatched_child(live: &Live, caller_id: &str) -> bool {
+    !live.shutdown.is_cancelled()
+        && live
+            .origin
+            .as_ref()
+            .is_some_and(|origin| origin.session_id == caller_id)
+        && matches!(
+            lock(&live.projection).state(),
+            LiveState::Running | LiveState::Waiting
+        )
+}
+
 fn active_dispatched_ids(server: &Server, caller_id: &str) -> HashSet<ThreadId> {
     lock(&server.sessions)
         .iter()
-        .filter(|(_, live)| {
-            !live.shutdown.is_cancelled()
-                && live
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin.session_id == caller_id)
-                && matches!(
-                    lock(&live.projection).state(),
-                    LiveState::Running | LiveState::Waiting
-                )
-        })
+        .filter(|(_, live)| is_active_dispatched_child(live, caller_id))
         .map(|(thread_id, _)| thread_id.clone())
         .collect()
 }

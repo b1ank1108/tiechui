@@ -3,30 +3,45 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tiechui_model::ToolCall as ModelToolCall;
 use tiechui_protocol::app::{BotCreateParams, BotRecord, BotUpdateParams, LiveState};
 use tiechui_protocol::{
-    ApprovalRequest, BotAccessAction, BotAccessBot, BotAccessScope, EventKind, Item, ItemId,
-    KnownItem, NotificationOutcome, SubagentItem, ThinkingLevel, ThreadId,
+    ApprovalDecision, ApprovalRequest, BotAccessAction, BotAccessBot, BotAccessScope, EventKind,
+    Item, ItemId, KnownItem, NotificationItem, NotificationOutcome, NotificationSource, Op,
+    SubagentItem, ThinkingLevel, ThreadId,
 };
 use tiechui_session::{SessionOrigin, SessionStore};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::super::{
-    Live, Server,
-    bot_sessions::{bot_permission_tests::open_live_with_mode, find_session_file_sync},
+    ClientRequest, Live, ReplaceKeeper, Server, SessionConfigParams,
+    bot_sessions::{
+        bot_permission_tests::{codex_handshake_steps, codex_turn_done, open_live_with_mode},
+        find_session_file_sync,
+    },
     bot_worktrees::bot_permission_tests::inner::read_worker_mode,
     builtin_mcp::tests::mcp_dispatch,
     delivery::{
         active_turn_id,
-        tests::{attach_in_memory_native_with, submit_follow_up},
+        tests::{
+            InMemoryProvider, NativeAction, allow_next_approval, attach_in_memory_native_with,
+            submit_follow_up,
+        },
     },
     lock,
-    orchestration::tests::{Mcp, create_bot, grant_bot_project, lease_mcp, lease_mcp_with_origin},
-    orchestration_notices::tests::wait_until,
+    orchestration::tests::{
+        Mcp, create_bot, grant_bot_project, lease_mcp, lease_mcp_with_origin, write_ndjson,
+    },
+    orchestration_control::tests::{claude_init, claude_turn},
+    orchestration_notices::{
+        NoticeRequester, send_tracked,
+        tests::{notices_of, wait_until},
+    },
     projection::Projection,
 };
 use super::tests::{
@@ -1151,4 +1166,905 @@ async fn bot_handoff_access_creates_session_claude() {
 #[tokio::test]
 async fn bot_handoff_access_creates_session_agy() {
     assert_handoff_creates_for_runtime("agy", "rules", "yolo", Some("auto"), "auto", true).await;
+}
+
+fn session_notices_in(turns: &[tiechui_protocol::Turn]) -> Vec<NotificationItem> {
+    notices_of(turns)
+        .into_iter()
+        .flat_map(|bg| bg.notifications)
+        .filter(|n| n.source == NotificationSource::Session)
+        .collect()
+}
+
+fn session_notices_of(live: &Live) -> Vec<NotificationItem> {
+    session_notices_in(lock(&live.projection).core().completed_turns())
+}
+
+fn persisted_session_notices(path: &Path) -> Vec<NotificationItem> {
+    let store = SessionStore::open_read_only(path, &CancellationToken::new()).unwrap();
+    session_notices_in(&tiechui_runtime::turns(&store))
+}
+
+fn first_holder_id(live: &Live) -> u64 {
+    lock(&live.clients).holders.iter().copied().next().unwrap()
+}
+
+fn persisted_turns_count(path: &Path) -> usize {
+    let store = SessionStore::open_read_only(path, &CancellationToken::new()).unwrap();
+    tiechui_runtime::turns(&store).len()
+}
+
+fn codex_turn_steps(thread: &str, turn: &str, approval_id: Option<i64>, text: &str) -> Vec<Value> {
+    let mut steps = vec![
+        json!({"expect": {"method": "turn/start"}}),
+        json!({"emit": {"id": "$id", "result": {"turn": {"id": turn, "items": [], "status": "inProgress"}}}}),
+        json!({"emit": {"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "items": [], "status": "inProgress"}}}}),
+    ];
+    if let Some(aid) = approval_id {
+        steps.extend([
+            json!({"emit": {"id": aid, "method": "item/commandExecution/requestApproval", "params": {"threadId": thread, "turnId": turn, "itemId": format!("c{aid}"), "command": "echo hold"}}}),
+            json!({"expect": {"id": aid, "result": {"decision": "accept"}}}),
+        ]);
+    }
+    steps.extend([
+        json!({"emit": {"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {"type": "agentMessage", "id": format!("am-{turn}"), "text": text}}}}),
+        codex_turn_done(thread, turn),
+    ]);
+    steps
+}
+
+fn write_gated_codex_child(root: &Path) {
+    let mut cs = codex_handshake_steps("thr-child");
+    cs.extend(codex_turn_steps("thr-child", "t1", Some(91), "child-done"));
+    write_ndjson(&root.join("codex.ndjson"), &cs);
+}
+
+fn claude_gated_first_turn(mid: &str, text: &str) -> Vec<Value> {
+    let mut s = claude_turn(mid, Some(text));
+    s.splice(
+        3..3,
+        [
+            json!({"emit": {"type": "control_request", "request_id": "cr-ho-1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo hold"}, "tool_use_id": "tu-ho-1"}}}),
+            json!({"expect": {"type": "control_response", "response": {"subtype": "success", "request_id": "cr-ho-1"}}}),
+        ],
+    );
+    s
+}
+
+fn agy_perm_step() -> Value {
+    json!({"permission": {
+        "toolCall": {"toolCallId": "tc-ho", "title": "hold"},
+        "options": [{"optionId": "allow_once", "name": "Allow", "kind": "allow_once"}]
+    }})
+}
+
+fn agy_text_step(text: &str) -> Value {
+    json!({"notify": {"params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}}})
+}
+
+fn configure_external_handoff_scripts(root: &Path, target_rt: &str) -> &'static str {
+    let child_rt = if target_rt == "codex" { "agy" } else { "codex" };
+    match target_rt {
+        "codex" => {
+            let mut s = codex_handshake_steps("thr-ho-b");
+            s.extend(codex_turn_steps("thr-ho-b", "t1", Some(71), "dispatched"));
+            s.extend(codex_turn_steps("thr-ho-b", "t2", None, "final-answer"));
+            write_ndjson(&root.join("codex.ndjson"), &s);
+            let agy_sc = json!({"cliVersion": "1.5.14", "turns": [
+                {"steps": [agy_perm_step(), agy_text_step("child-done")]}
+            ]});
+            fs::write(root.join("agy-scenario.json"), agy_sc.to_string()).unwrap();
+        }
+        "claude" => {
+            let mut s = claude_init("claude-fake");
+            s.extend(claude_gated_first_turn("m-ho-1", "dispatched"));
+            s.extend(claude_turn("m-ho-2", Some("final-answer")));
+            write_ndjson(&root.join("claude.ndjson"), &s);
+            write_gated_codex_child(root);
+        }
+        "agy" => {
+            let agy_sc = json!({"cliVersion": "1.5.14", "turns": [
+                {"steps": [agy_perm_step(), agy_text_step("dispatched")]},
+                {"steps": [agy_text_step("final-answer")]}
+            ]});
+            fs::write(root.join("agy-scenario.json"), agy_sc.to_string()).unwrap();
+            write_gated_codex_child(root);
+        }
+        other => panic!("unexpected external runtime {other}"),
+    }
+    child_rt
+}
+
+async fn assert_handoff_settled_once(
+    env: &AccessEnv,
+    a_live: &Live,
+    b_other: &Live,
+    b_tid: &ThreadId,
+    b_path: &Path,
+    want_rt: &str,
+    want_outcome: NotificationOutcome,
+) {
+    wait_until(
+        || {
+            session_notices_of(a_live).len() == 1
+                && lock(&a_live.projection).state() == LiveState::Idle
+        },
+        "A receives handoff completion notice",
+    )
+    .await;
+    wait_until(|| env.server.live(b_tid).is_err(), "B closes after finish").await;
+    let a_notices = session_notices_of(a_live);
+    assert_eq!(a_notices.len(), 1);
+    assert_eq!(a_notices[0].task_id, b_tid.0);
+    assert_eq!(a_notices[0].outcome, want_outcome);
+    assert_eq!(
+        a_notices[0]
+            .detail
+            .as_ref()
+            .and_then(|d| d.runtime.as_deref()),
+        Some(want_rt)
+    );
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(session_notices_of(a_live).len(), 1);
+    assert!(session_notices_of(b_other).is_empty());
+    assert!(b_path.is_file());
+}
+
+async fn assert_waits_then_finishes_child(
+    env: &AccessEnv,
+    (a_live, b_other): (&Live, &Live),
+    (b_tid, b_live): (&ThreadId, &Live),
+    (c_tid, c_live): (&ThreadId, &Live),
+    target_rt: &str,
+) {
+    wait_for(b_live, |p| {
+        p.core().completed_turns().len() == 1 && p.state() == LiveState::Idle
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        env.server.live(b_tid).is_ok(),
+        "{target_rt}: handoff B must stay open while child C is waiting"
+    );
+    assert!(
+        session_notices_of(a_live).is_empty(),
+        "{target_rt}: A must not get notice while child C is waiting"
+    );
+    assert!(session_notices_of(b_other).is_empty());
+
+    allow_next_approval(&env.server, c_tid, c_live).await;
+    assert_handoff_settled_once(
+        env,
+        a_live,
+        b_other,
+        b_tid,
+        &b_live.path,
+        target_rt,
+        NotificationOutcome::Completed,
+    )
+    .await;
+    let b_notices = persisted_session_notices(&b_live.path);
+    assert_eq!(b_notices.len(), 1);
+    assert_eq!(b_notices[0].task_id, c_tid.0);
+    assert_eq!(persisted_turns_count(&b_live.path), 2);
+}
+
+async fn assert_handoff_run_external(target_rt: &str) {
+    let env = AccessEnv::new("auto");
+    let child_rt = configure_external_handoff_scripts(&env.root, target_rt);
+    let bot_a = create_bot(&env.server, &format!("RunA-{target_rt}"));
+    let bot_b = create_bot_with(
+        &env.server,
+        BotCreateParams {
+            name: format!("RunB-{target_rt}"),
+            runtime: Some(target_rt.into()),
+            permission_mode: Some("auto".into()),
+            ..Default::default()
+        },
+    );
+    grant_bot_project(&env.home, &bot_a.id, &env.proj, "auto");
+    grant_bot_project(&env.home, &bot_b.id, &env.proj, "auto");
+
+    let (a_tid, a_live, _) = env.open_chui_bot(&bot_a, "auto", true).await;
+    let (_, b_other, _) = env.open_chui_bot(&bot_b, "auto", true).await;
+    let (mcp_a, _la) = lease_mcp(&env.server, &a_tid.0, &bot_a.path);
+
+    let ho = mcp_a
+        .ok(
+            "handoff_to_bot",
+            json!({"bot": &bot_b.name, "task": "run project work"}),
+        )
+        .await
+        .1;
+    let b_tid = ThreadId(ho["session_id"].as_str().unwrap().into());
+    let b_live = env.server.live(&b_tid).unwrap();
+
+    wait_for(&b_live, |p| p.has_pending_approval()).await;
+    let b_tok = env.server.builtin_mcp.lease_token(&b_tid).unwrap();
+    let mcp_b = Mcp::from_token(&env.server, b_tok);
+    let started = mcp_b
+        .ok(
+            "session_start",
+            json!({"project": "ProjA", "prompt": "child work", "runtime": child_rt, "worktree": false}),
+        )
+        .await
+        .1;
+    let c_tid = ThreadId(started["session_id"].as_str().unwrap().into());
+    let c_live = env.server.live(&c_tid).unwrap();
+    wait_for(&c_live, |p| p.has_pending_approval()).await;
+
+    allow_next_approval(&env.server, &b_tid, &b_live).await;
+    assert_waits_then_finishes_child(
+        &env,
+        (&a_live, &b_other),
+        (&b_tid, &b_live),
+        (&c_tid, &c_live),
+        target_rt,
+    )
+    .await;
+    env.server.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn bot_handoff_run_chui() {
+    let env = AccessEnv::new("auto");
+    write_gated_codex_child(&env.root);
+    let bot_a = create_bot(&env.server, "RunA-chui");
+    let bot_b = create_bot(&env.server, "RunB-chui");
+    grant_bot_project(&env.home, &bot_a.id, &env.proj, "auto");
+    grant_bot_project(&env.home, &bot_b.id, &env.proj, "auto");
+
+    let (a_tid, a_live, _) = env.open_chui_bot(&bot_a, "auto", true).await;
+    let (_, b_other, _) = env.open_chui_bot(&bot_b, "auto", true).await;
+
+    let actions = vec![
+        NativeAction::ToolCalls(vec![ModelToolCall {
+            id: "tc-start".into(),
+            name: "session_start".into(),
+            arguments: json!({"project": "ProjA", "prompt": "child work", "runtime": "codex", "worktree": false}),
+            opaque: None,
+        }]),
+        NativeAction::Text("dispatched child"),
+        NativeAction::Text("handoff final answer"),
+    ];
+    let (b_tid, b_live, _) =
+        start_native_handoff_for_case(&env, &a_tid, &bot_a, &bot_b, actions, false).await;
+
+    wait_until(|| !live_started(&b_live).is_empty(), "B starts C").await;
+    let c_tid = live_started(&b_live)[0].session_id.clone();
+    let c_live = env.server.live(&c_tid).unwrap();
+    wait_for(&c_live, |p| p.has_pending_approval()).await;
+
+    assert_waits_then_finishes_child(
+        &env,
+        (&a_live, &b_other),
+        (&b_tid, &b_live),
+        (&c_tid, &c_live),
+        "chui",
+    )
+    .await;
+    env.server.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn bot_handoff_run_codex() {
+    assert_handoff_run_external("codex").await;
+}
+
+#[tokio::test]
+async fn bot_handoff_run_claude() {
+    assert_handoff_run_external("claude").await;
+}
+
+#[tokio::test]
+async fn bot_handoff_run_agy() {
+    assert_handoff_run_external("agy").await;
+}
+
+#[derive(Clone, Copy)]
+enum HandoffFinishCase {
+    NoDispatch,
+    ChildStoppedByUser,
+    ChildDeletedByUser,
+    CardRefused,
+    CardWithdrawn,
+    BotStopsOwnChild,
+    LastTurnFailed,
+}
+
+async fn start_native_handoff_for_case(
+    env: &AccessEnv,
+    a_tid: &ThreadId,
+    bot_a: &BotRecord,
+    bot_b: &BotRecord,
+    actions: Vec<NativeAction>,
+    hold: bool,
+) -> (ThreadId, Arc<Live>, SessionOrigin) {
+    let origin = SessionOrigin {
+        session_id: a_tid.0.clone(),
+        bot_id: Some(bot_a.id.clone()),
+    };
+    let kind = CallerKind::Handoff {
+        bot_id: bot_b.id.clone(),
+        from_bot_id: bot_a.id.clone(),
+    };
+    let prov = InMemoryProvider::new(actions);
+    let (b_tid, b_live) = env
+        .open_native_with_caller(&bot_b.path, Some(origin.clone()), kind, prov, "auto", hold)
+        .await;
+    send_tracked(
+        &env.server,
+        &a_tid.0,
+        &b_tid,
+        &b_live,
+        "[来自 Bot A 的交接]\nwork".into(),
+        false,
+        Some(NoticeRequester {
+            session_id: a_tid.clone(),
+            bot_id: Some(bot_a.id.clone()),
+        }),
+    )
+    .await
+    .unwrap();
+    if !hold {
+        env.server.arm_headless_idle_close(&b_tid, &b_live);
+    }
+    (b_tid, b_live, origin)
+}
+
+async fn spawn_gated_child_for_handoff(
+    env: &AccessEnv,
+    b_tid: &ThreadId,
+    bot_b: &BotRecord,
+    b_origin: &SessionOrigin,
+) -> (ThreadId, Arc<Live>, Arc<Notify>) {
+    let (in_n, rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let c_prov = InMemoryProvider::new(vec![NativeAction::WaitAndText(
+        in_n.clone(),
+        rel.clone(),
+        "child-ok",
+    )]);
+    let c_orig = SessionOrigin {
+        session_id: b_tid.0.clone(),
+        bot_id: Some(bot_b.id.clone()),
+    };
+    let (c_tid, c_live) = attach_in_memory_native_with(
+        &env.server,
+        &env.home,
+        &env.proj,
+        c_prov,
+        Some(c_orig),
+        None,
+        |_, _| None,
+    )
+    .await;
+    let (mcp_b, _lb) = lease_mcp_with_origin(&env.server, &b_tid.0, &bot_b.path, Some(b_origin));
+    let res = mcp_b
+        .ok(
+            "session_send",
+            json!({"session_id": &c_tid.0, "message": "go"}),
+        )
+        .await
+        .1;
+    assert_eq!(res["delivered"], json!("sent"));
+    in_n.notified().await;
+    (c_tid, c_live, rel)
+}
+
+async fn run_finish_case(case: HandoffFinishCase) {
+    let env = AccessEnv::new("auto");
+    let bot_a = create_bot(&env.server, "FinA");
+    let bot_b = create_bot(&env.server, "FinB");
+    grant_bot_project(&env.home, &bot_a.id, &env.proj, "auto");
+    grant_bot_project(&env.home, &bot_b.id, &env.proj, "auto");
+
+    let (a_tid, a_live, _) = env.open_chui_bot(&bot_a, "auto", true).await;
+    let (_, b_other, _) = env.open_chui_bot(&bot_b, "auto", true).await;
+
+    let (b_in, b_rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (b_actions, want_outcome, want_b_turns) = finish_case_plan(case, &b_in, &b_rel);
+    let (b_tid, b_live, b_orig) =
+        start_native_handoff_for_case(&env, &a_tid, &bot_a, &bot_b, b_actions, false).await;
+    let b_path = b_live.path.clone();
+
+    drive_finish_case(
+        &env,
+        case,
+        (&b_tid, &b_live, &b_orig),
+        (&b_in, &b_rel),
+        &a_live,
+        &bot_b,
+    )
+    .await;
+    assert_handoff_settled_once(
+        &env,
+        &a_live,
+        &b_other,
+        &b_tid,
+        &b_path,
+        "chui",
+        want_outcome,
+    )
+    .await;
+    assert_eq!(persisted_turns_count(&b_path), want_b_turns);
+    env.server.shutdown_all().await;
+}
+
+fn finish_case_plan(
+    case: HandoffFinishCase,
+    b_in: &Arc<Notify>,
+    b_rel: &Arc<Notify>,
+) -> (Vec<NativeAction>, NotificationOutcome, usize) {
+    let wait_t1 = || NativeAction::WaitAndText(b_in.clone(), b_rel.clone(), "dispatched");
+    match case {
+        HandoffFinishCase::NoDispatch => (
+            vec![NativeAction::Text("direct answer")],
+            NotificationOutcome::Completed,
+            1,
+        ),
+        HandoffFinishCase::CardRefused | HandoffFinishCase::CardWithdrawn => {
+            let (outcome, turns) = if matches!(case, HandoffFinishCase::CardRefused) {
+                (NotificationOutcome::Completed, 2)
+            } else {
+                (NotificationOutcome::Stopped, 1)
+            };
+            (
+                vec![
+                    NativeAction::ToolCalls(vec![ModelToolCall {
+                        id: "tc-plain".into(),
+                        name: "session_start".into(),
+                        arguments: json!({"project": "Plain", "prompt": "need grant", "runtime": "agy", "worktree": false}),
+                        opaque: None,
+                    }]),
+                    NativeAction::Text("waiting for grant"),
+                    NativeAction::Text("after refusal"),
+                ],
+                outcome,
+                turns,
+            )
+        }
+        HandoffFinishCase::LastTurnFailed => (
+            vec![wait_t1(), NativeAction::Fail("turn-2-boom")],
+            NotificationOutcome::Failed,
+            2,
+        ),
+        HandoffFinishCase::ChildStoppedByUser | HandoffFinishCase::ChildDeletedByUser => (
+            vec![wait_t1(), NativeAction::Text("handled")],
+            NotificationOutcome::Completed,
+            2,
+        ),
+        HandoffFinishCase::BotStopsOwnChild => (vec![wait_t1()], NotificationOutcome::Completed, 1),
+    }
+}
+
+async fn drive_finish_case(
+    env: &AccessEnv,
+    case: HandoffFinishCase,
+    (b_tid, b_live, b_orig): (&ThreadId, &Live, &SessionOrigin),
+    (b_in, b_rel): (&Arc<Notify>, &Arc<Notify>),
+    a_live: &Live,
+    bot_b: &BotRecord,
+) {
+    match case {
+        HandoffFinishCase::NoDispatch => {}
+        HandoffFinishCase::CardRefused | HandoffFinishCase::CardWithdrawn => {
+            wait_for(b_live, |p| {
+                p.core().completed_turns().len() == 1 && p.has_pending_approval()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert!(env.server.live(b_tid).is_ok() && session_notices_of(a_live).is_empty());
+            if matches!(case, HandoffFinishCase::CardRefused) {
+                let aid = access_cards(b_live)[0].0.clone();
+                env.submit_answer(
+                    b_tid,
+                    &aid,
+                    ApprovalDecision::Deny {
+                        reason: Some("no".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            } else {
+                env.server.submit(b_tid, Op::InterruptIdle).await.unwrap();
+            }
+        }
+        _ => {
+            b_in.notified().await;
+            let (c_tid, c_live, c_rel) =
+                spawn_gated_child_for_handoff(env, b_tid, bot_b, b_orig).await;
+            b_rel.notify_one();
+            wait_for(b_live, |p| {
+                p.core().completed_turns().len() == 1 && p.state() == LiveState::Idle
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert!(env.server.live(b_tid).is_ok() && session_notices_of(a_live).is_empty());
+            finish_child_case(env, case, (b_tid, bot_b, b_orig), (&c_tid, &c_live, &c_rel)).await;
+        }
+    }
+}
+
+async fn finish_child_case(
+    env: &AccessEnv,
+    case: HandoffFinishCase,
+    (b_tid, bot_b, b_orig): (&ThreadId, &BotRecord, &SessionOrigin),
+    (c_tid, c_live, c_rel): (&ThreadId, &Live, &Notify),
+) {
+    match case {
+        HandoffFinishCase::ChildStoppedByUser => {
+            let turn_id = active_turn_id(lock(&c_live.projection).core())
+                .cloned()
+                .unwrap();
+            env.server
+                .submit(c_tid, Op::Interrupt { turn_id })
+                .await
+                .unwrap();
+        }
+        HandoffFinishCase::ChildDeletedByUser => {
+            let _ = env
+                .server
+                .trash(json!({"path": c_live.path.display().to_string()}))
+                .await
+                .unwrap();
+        }
+        HandoffFinishCase::BotStopsOwnChild => {
+            let (mcp_b, _lb) =
+                lease_mcp_with_origin(&env.server, &b_tid.0, &bot_b.path, Some(b_orig));
+            let stopped = mcp_b
+                .ok("session_stop", json!({"session_id": &c_tid.0}))
+                .await
+                .1;
+            assert_eq!(stopped["stopped"][0]["session_id"], json!(&c_tid.0));
+        }
+        HandoffFinishCase::LastTurnFailed => c_rel.notify_one(),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn bot_handoff_run_finish_ways_table() {
+    for case in [
+        HandoffFinishCase::NoDispatch,
+        HandoffFinishCase::ChildStoppedByUser,
+        HandoffFinishCase::ChildDeletedByUser,
+        HandoffFinishCase::CardRefused,
+        HandoffFinishCase::CardWithdrawn,
+        HandoffFinishCase::BotStopsOwnChild,
+        HandoffFinishCase::LastTurnFailed,
+    ] {
+        run_finish_case(case).await;
+    }
+}
+
+async fn start_waiting_handoff_with_child(
+    env: &AccessEnv,
+    a_tid: &ThreadId,
+    bot_a: &BotRecord,
+    bot_b: &BotRecord,
+    tail: Vec<NativeAction>,
+    hold: bool,
+) -> (
+    ThreadId,
+    Arc<Live>,
+    SessionOrigin,
+    ThreadId,
+    Arc<Live>,
+    Arc<Notify>,
+) {
+    let (b_in, b_rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut actions = vec![NativeAction::WaitAndText(b_in.clone(), b_rel.clone(), "t1")];
+    actions.extend(tail);
+    let (b_tid, b_live, b_orig) =
+        start_native_handoff_for_case(env, a_tid, bot_a, bot_b, actions, hold).await;
+    b_in.notified().await;
+    let (c_tid, c_live, c_rel) = spawn_gated_child_for_handoff(env, &b_tid, bot_b, &b_orig).await;
+    b_rel.notify_one();
+    wait_for(&b_live, |p| {
+        p.core().completed_turns().len() == 1 && p.state() == LiveState::Idle
+    })
+    .await;
+    (b_tid, b_live, b_orig, c_tid, c_live, c_rel)
+}
+
+async fn assert_keep_running_close_and_limit_while_waiting(
+    env: &AccessEnv,
+    a_tid: &ThreadId,
+    a_live: &Live,
+    bot_a: &BotRecord,
+    bot_b: &BotRecord,
+) {
+    let (_, b_other, _) = env.open_chui_bot(bot_b, "auto", true).await;
+    let (b_tid, b_live, b_orig, _, _, c_rel) = start_waiting_handoff_with_child(
+        env,
+        a_tid,
+        bot_a,
+        bot_b,
+        vec![NativeAction::Text("t2")],
+        true,
+    )
+    .await;
+    let b_path = b_live.path.clone();
+    let b_cid = first_holder_id(&b_live);
+
+    env.server.close_for_client(b_cid, 1, &b_tid, true).await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        env.server.live(&b_tid).is_ok(),
+        "closing Bot tab with keep_running=true must keep waiting handoff open"
+    );
+    assert!(session_notices_of(a_live).is_empty());
+
+    let (rels, active) = spawn_held_workers(env, &env.proj, b_orig.clone(), 7).await;
+    let (mcp_a, _la) = lease_mcp(&env.server, &a_tid.0, &bot_a.path);
+    let extra = mcp_a
+        .ok(
+            "session_start",
+            json!({"project": "ProjA", "prompt": "8th slot", "runtime": "agy", "worktree": false}),
+        )
+        .await
+        .1;
+    let extra_tid = ThreadId(extra["session_id"].as_str().unwrap().into());
+    for r in rels {
+        r.notify_one();
+    }
+    for tid in active {
+        env.server.force_close(&tid).await;
+    }
+    wait_until(|| env.server.live(&extra_tid).is_err(), "8th closes").await;
+    wait_until(|| session_notices_of(a_live).len() == 1, "8th notice").await;
+
+    c_rel.notify_one();
+    wait_until(
+        || session_notices_of(a_live).len() == 2 && env.server.live(&b_tid).is_err(),
+        "B finishes after keep_running close",
+    )
+    .await;
+    let b_notice = session_notices_of(a_live)
+        .into_iter()
+        .find(|n| n.task_id == b_tid.0)
+        .unwrap();
+    assert_eq!(b_notice.outcome, NotificationOutcome::Completed);
+    assert!(session_notices_of(&b_other).is_empty());
+    assert_eq!(persisted_turns_count(&b_path), 2);
+}
+
+async fn assert_close_and_delete_while_waiting_notify_stopped_once(
+    env: &AccessEnv,
+    a_tid: &ThreadId,
+    a_live: &Live,
+    bot_a: &BotRecord,
+    bot_b: &BotRecord,
+) {
+    let mut expected = session_notices_of(a_live).len();
+    for mode in ["close_child", "trash_child", "trash_card"] {
+        let (b_tid, b_live, child_rel) = if mode == "trash_card" {
+            let actions = vec![
+                NativeAction::ToolCalls(vec![ModelToolCall {
+                    id: "tc-c".into(),
+                    name: "session_start".into(),
+                    arguments: json!({"project": "Plain", "prompt": "card", "runtime": "agy", "worktree": false}),
+                    opaque: None,
+                }]),
+                NativeAction::Text("waiting card"),
+            ];
+            let (b_tid, b_live, _) =
+                start_native_handoff_for_case(env, a_tid, bot_a, bot_b, actions, true).await;
+            wait_for(&b_live, |p| {
+                p.core().completed_turns().len() == 1 && p.has_pending_approval()
+            })
+            .await;
+            (b_tid, b_live, None)
+        } else {
+            let (b_tid, b_live, _, _, _, rel) = start_waiting_handoff_with_child(
+                env,
+                a_tid,
+                bot_a,
+                bot_b,
+                vec![NativeAction::Text("t2")],
+                true,
+            )
+            .await;
+            (b_tid, b_live, Some(rel))
+        };
+        let b_cid = first_holder_id(&b_live);
+        if mode == "close_child" {
+            env.server.close_for_client(b_cid, 1, &b_tid, false).await;
+        } else {
+            let _ = env
+                .server
+                .trash(json!({"path": b_live.path.display().to_string()}))
+                .await
+                .unwrap();
+        }
+        expected += 1;
+        wait_until(
+            || session_notices_of(a_live).len() == expected,
+            "A receives stopped notice",
+        )
+        .await;
+        let last = session_notices_of(a_live).pop().unwrap();
+        assert_eq!(
+            (&*last.task_id, last.outcome),
+            (&*b_tid.0, NotificationOutcome::Stopped)
+        );
+        if let Some(rel) = child_rel {
+            rel.notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert_eq!(session_notices_of(a_live).len(), expected, "mode={mode}");
+    }
+}
+
+async fn assert_reload_and_switch_while_waiting(
+    env: &AccessEnv,
+    a_tid: &ThreadId,
+    a_live: &Live,
+    bot_a: &BotRecord,
+) {
+    let mut cx = codex_handshake_steps("thr-sw-ho");
+    cx.extend(codex_turn_steps(
+        "thr-sw-ho",
+        "t-sw",
+        None,
+        "switched-reply",
+    ));
+    write_ndjson(&env.root.join("codex.ndjson"), &cx);
+    let agy_sc = json!({"cliVersion": "1.5.14", "turns": [
+        {"steps": [agy_perm_step(), agy_text_step("agy-t1")]},
+        {"steps": [agy_text_step("unused")]}
+    ]});
+    fs::write(env.root.join("agy-scenario.json"), agy_sc.to_string()).unwrap();
+
+    let bot_sw = create_bot_with(
+        &env.server,
+        BotCreateParams {
+            name: "RecvSw".into(),
+            runtime: Some("agy".into()),
+            permission_mode: Some("auto".into()),
+            ..Default::default()
+        },
+    );
+    grant_bot_project(&env.home, &bot_sw.id, &env.proj, "auto");
+
+    let (mcp_a, _la) = lease_mcp(&env.server, &a_tid.0, &bot_a.path);
+    let ho = mcp_a
+        .ok(
+            "handoff_to_bot",
+            json!({"bot": &bot_sw.name, "task": "switch while waiting"}),
+        )
+        .await
+        .1;
+    let b_tid = ThreadId(ho["session_id"].as_str().unwrap().into());
+    let b_live = env.server.live(&b_tid).unwrap();
+    let b_orig = SessionOrigin {
+        session_id: a_tid.0.clone(),
+        bot_id: Some(bot_a.id.clone()),
+    };
+    wait_for(&b_live, |p| p.has_pending_approval()).await;
+    let (_, _, c_rel) = spawn_gated_child_for_handoff(env, &b_tid, &bot_sw, &b_orig).await;
+    allow_next_approval(&env.server, &b_tid, &b_live).await;
+    wait_for(&b_live, |p| {
+        p.core().completed_turns().len() == 1 && p.state() == LiveState::Idle
+    })
+    .await;
+
+    let before = session_notices_of(a_live).len();
+    let reloaded = env.server.reload_for(&b_tid, None).await.unwrap();
+    assert!(env.server.live(&b_tid).is_ok() && !Arc::ptr_eq(&reloaded, &b_live));
+    let cid = env.hold(&reloaded);
+    let req = ClientRequest {
+        client_id: cid,
+        seq: 1,
+    };
+    env.server
+        .switch_runtime(
+            Some(req),
+            ReplaceKeeper::Client(req),
+            &b_tid,
+            "codex".into(),
+            SessionConfigParams::default(),
+        )
+        .await
+        .unwrap();
+    env.server.close_for_client(cid, 2, &b_tid, true).await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        env.server.live(&b_tid).is_ok() && session_notices_of(a_live).len() == before,
+        "switched headless handoff B must stay open and not notify early"
+    );
+
+    c_rel.notify_one();
+    wait_until(
+        || session_notices_of(a_live).len() == before + 1 && env.server.live(&b_tid).is_err(),
+        "switched B notifies A and closes",
+    )
+    .await;
+    let last = session_notices_of(a_live).pop().unwrap();
+    assert_eq!(last.task_id, b_tid.0);
+    assert_eq!(last.outcome, NotificationOutcome::Completed);
+    assert_eq!(
+        last.detail.as_ref().and_then(|d| d.runtime.as_deref()),
+        Some("codex")
+    );
+}
+
+#[tokio::test]
+async fn bot_handoff_run_close_reload_switch_and_limit_while_waiting() {
+    let env = AccessEnv::new("auto");
+    let bot_a = create_bot(&env.server, "LifeA");
+    let bot_b = create_bot(&env.server, "LifeB");
+    grant_bot_project(&env.home, &bot_a.id, &env.proj, "auto");
+    grant_bot_project(&env.home, &bot_b.id, &env.proj, "auto");
+    let (a_tid, a_live, _) = env.open_chui_bot(&bot_a, "auto", true).await;
+
+    assert_keep_running_close_and_limit_while_waiting(&env, &a_tid, &a_live, &bot_a, &bot_b).await;
+    assert_close_and_delete_while_waiting_notify_stopped_once(
+        &env, &a_tid, &a_live, &bot_a, &bot_b,
+    )
+    .await;
+    assert_reload_and_switch_while_waiting(&env, &a_tid, &a_live, &bot_a).await;
+    env.server.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn bot_handoff_run_delete_receiving_bot_while_waiting() {
+    let env = AccessEnv::new("auto");
+    let bot_a = create_bot(&env.server, "DelSender");
+    grant_bot_project(&env.home, &bot_a.id, &env.proj, "auto");
+    let (a_tid, a_live, _) = env.open_chui_bot(&bot_a, "auto", true).await;
+
+    for (idx, (delete_folder, name)) in [(false, "DelRecvKeep"), (true, "DelRecvTrash")]
+        .into_iter()
+        .enumerate()
+    {
+        let bot_b = create_bot(&env.server, name);
+        grant_bot_project(&env.home, &bot_b.id, &env.proj, "auto");
+        let tail = vec![NativeAction::Text("t2")];
+        let (b_tid, _, _, c_tid, c_live, c_rel) =
+            start_waiting_handoff_with_child(&env, &a_tid, &bot_a, &bot_b, tail, false).await;
+        assert!(env.server.live(&b_tid).is_ok());
+
+        let req = json!({"bot_id": &bot_b.id, "delete_folder": delete_folder});
+        super::super::bots::handle(&env.server, "bots/delete", req)
+            .await
+            .unwrap();
+
+        assert!(env.server.live(&b_tid).is_err());
+        assert!(env.server.live(&c_tid).is_ok());
+        assert_eq!(lock(&c_live.projection).state(), LiveState::Running);
+
+        let want = idx + 1;
+        wait_until(
+            || session_notices_of(&a_live).len() == want,
+            "A receives stopped notice after bots/delete",
+        )
+        .await;
+        let got = session_notices_of(&a_live).pop().unwrap();
+        assert_eq!(got.task_id, b_tid.0);
+        assert_eq!(got.outcome, NotificationOutcome::Stopped);
+        assert!(env.server.live(&c_tid).is_ok());
+        assert_eq!(lock(&c_live.projection).state(), LiveState::Running);
+
+        c_rel.notify_one();
+        wait_for(&c_live, |p| {
+            !p.core().completed_turns().is_empty() && p.state() == LiveState::Idle
+        })
+        .await;
+        wait_until(
+            || !env.server.orchestration.notices.has_tracked(),
+            "NoticeTracker clears after child ends",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert_eq!(
+            session_notices_of(&a_live).len(),
+            want,
+            "delete_folder={delete_folder}"
+        );
+        assert!(env.server.live(&b_tid).is_err());
+        assert!(!env.server.orchestration.notices.has_tracked());
+        env.server.force_close(&c_tid).await;
+    }
+    env.server.shutdown_all().await;
 }

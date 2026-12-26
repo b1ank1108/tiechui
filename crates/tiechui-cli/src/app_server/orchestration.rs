@@ -45,9 +45,9 @@ pub(super) struct SessionOrchestrationHub {
 impl SessionOrchestrationHub {
     pub(super) fn new(server: Weak<Server>) -> Arc<Self> {
         Arc::new(Self {
-            server,
+            server: server.clone(),
             limiter: orchestration_dispatch::DispatchLimiter::default(),
-            notices: orchestration_notices::NoticeTracker::default(),
+            notices: orchestration_notices::NoticeTracker::new(server),
             access: orchestration_access::AccessRegistry::default(),
         })
     }
