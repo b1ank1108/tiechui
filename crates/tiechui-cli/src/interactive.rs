@@ -214,6 +214,7 @@ pub(crate) async fn run(args: &ArgMatches) -> i32 {
                     (Target::New | Target::Reload, _) => Open::New {
                         cwd,
                         inline_visuals: false,
+                        origin: None,
                     },
                 };
                 let (session, mut opened) = match open(
@@ -460,7 +461,7 @@ mod tests {
     fn seed_session(home: &Path, cwd: &Path, prompt: &str, runtime: Option<&str>) -> String {
         let cancel = CancellationToken::new();
         let mut store =
-            SessionStore::create_for_runtime(home, cwd, runtime, false, &cancel).unwrap();
+            SessionStore::create_for_runtime(home, cwd, runtime, false, None, &cancel).unwrap();
         store
             .append(
                 EntryKind::Message {

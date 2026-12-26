@@ -2246,60 +2246,46 @@ async fn default_rules_allow_every_subagent_tool_without_asking() {
 }
 
 #[tokio::test]
-async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval_unless_yolo() {
+async fn session_read_tools_are_safe_while_control_tools_require_approval_unless_yolo() {
     let f = Fixture::new(None);
-    assert_eq!(
-        f.call("bot_session_list", json!({})).await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(
-        f.call("bot_session_read", json!({"session_id": "s1", "limit": 5}))
-            .await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(
-        f.call("bot_worktree_list", json!({})).await,
-        BeforeToolCall::Allow
-    );
+    for (tool, args) in [
+        ("session_targets", json!({})),
+        ("session_list", json!({})),
+        ("session_read", json!({"session_id": "s1"})),
+    ] {
+        assert_eq!(f.call(tool, args).await, BeforeToolCall::Allow, "{tool}");
+    }
     assert_eq!(f.asks(), 0);
 
-    denied(
-        f.call(
-            "bot_worktree_start",
+    let control_calls = [
+        (
+            "session_start",
             json!({"project": "sample", "prompt": "check tests"}),
-        )
-        .await,
-    );
-    assert_eq!(f.asks(), 1);
-    denied(
-        f.call(
-            "bot_session_send",
+        ),
+        (
+            "session_send",
             json!({"session_id": "s1", "message": "use read-only"}),
-        )
-        .await,
-    );
-    assert_eq!(f.asks(), 2);
-    denied(
-        f.call("bot_session_stop", json!({"session_id": "s1"}))
-            .await,
-    );
-    assert_eq!(f.asks(), 3);
+        ),
+        ("session_stop", json!({"session_id": "s1"})),
+        (
+            "session_switch_runtime",
+            json!({"session_id": "s1", "runtime": "codex"}),
+        ),
+    ];
+    for (idx, (tool, args)) in control_calls.iter().enumerate() {
+        denied(f.call(tool, args.clone()).await);
+        assert_eq!(f.asks(), idx + 1, "{tool}");
+    }
 
     *f.prompter.decision.lock().unwrap() = Some(ApprovalDecision::AllowOnce);
-    assert_eq!(
-        f.call(
-            "bot_session_send",
-            json!({"session_id": "s1", "message": "use read-only"}),
-        )
-        .await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(
-        f.call("bot_session_stop", json!({"session_id": "s1"}))
-            .await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(f.asks(), 5);
+    for (tool, args) in &control_calls {
+        assert_eq!(
+            f.call(tool, args.clone()).await,
+            BeforeToolCall::Allow,
+            "{tool}"
+        );
+    }
+    assert_eq!(f.asks(), control_calls.len() * 2);
 
     let mut yolo = Fixture::new(None);
     let module = PermissionsModule::with_requester(
@@ -2309,19 +2295,13 @@ async fn bot_session_list_and_read_are_safe_while_send_and_stop_require_approval
     )
     .with_mode(PermissionMode::Yolo);
     yolo.registry = Registry::from_modules(&[&module], &ModuleConfig::default()).unwrap();
-    assert_eq!(
-        yolo.call(
-            "bot_session_send",
-            json!({"session_id": "s1", "message": "fast"}),
-        )
-        .await,
-        BeforeToolCall::Allow
-    );
-    assert_eq!(
-        yolo.call("bot_session_stop", json!({"session_id": "s1"}))
-            .await,
-        BeforeToolCall::Allow
-    );
+    for (tool, args) in &control_calls {
+        assert_eq!(
+            yolo.call(tool, args.clone()).await,
+            BeforeToolCall::Allow,
+            "{tool}"
+        );
+    }
     assert_eq!(yolo.asks(), 0);
 }
 

@@ -18,12 +18,12 @@ use tokio_util::sync::CancellationToken;
 pub use browse::{
     FileStamp, Part, Summary, list_in, parse_leading_pasted_envelope, preview, read_header,
     strip_pasted_text_envelopes, summaries, summaries_in, summaries_in_without_text,
-    summaries_without_text,
+    summaries_without_text, summary_without_text,
 };
 pub use entry::{
     Entry, EntryKind, FORMAT_VERSION, Header, ModelRef, PERMISSION_MODE_ENTRY,
-    RUNTIME_HANDOFF_ENTRY, RUNTIME_SWITCH_ENTRY, normalize_permission_mode, permission_mode_entry,
-    runtime_switch_entry, stored_permission_mode, stored_runtime,
+    RUNTIME_HANDOFF_ENTRY, RUNTIME_SWITCH_ENTRY, SessionOrigin, normalize_permission_mode,
+    permission_mode_entry, runtime_switch_entry, stored_permission_mode, stored_runtime,
 };
 pub use meta::{Meta, meta, save_meta, set_initial_title, trash, update_meta};
 pub use relocate::{SessionRelocateReport, relocate_sessions, rewrite_session_file_path};
@@ -186,15 +186,24 @@ impl SessionStore {
         cwd: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
-        Self::create_in(&session_dir(home, cwd)?, cwd, None, None, false, cancel)
+        Self::create_in(
+            &session_dir(home, cwd)?,
+            cwd,
+            None,
+            None,
+            false,
+            None,
+            cancel,
+        )
     }
 
-    /// Record the initial runtime (None for native) and the session's visual policy.
+    /// Record the initial runtime (None for native), visual policy, and dispatch origin.
     pub fn create_for_runtime(
         home: &Path,
         cwd: &Path,
         runtime: Option<&str>,
         inline_visuals: bool,
+        origin: Option<SessionOrigin>,
         cancel: &CancellationToken,
     ) -> Result<Self, SessionError> {
         Self::create_in(
@@ -203,6 +212,7 @@ impl SessionStore {
             None,
             runtime.map(str::to_owned),
             inline_visuals,
+            origin,
             cancel,
         )
     }
@@ -481,6 +491,7 @@ impl SessionStore {
             Some(self.path.clone()),
             self.header.runtime.clone(),
             self.header.inline_visuals,
+            None,
             cancel,
         )?;
         if let Err(error) = self.copy_entries_into(&mut fork, &path, cancel) {

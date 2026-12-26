@@ -402,3 +402,21 @@ fn clamp_searches_upward_before_downward_like_protocol() {
     none.thinking_levels = vec![];
     assert_eq!(clamp(ThinkingLevel::High, &none), ThinkingLevel::Off);
 }
+
+#[test]
+fn side_tool_excludes_all_session_orchestration_tools() {
+    for name in [
+        "session_targets",
+        "session_list",
+        "session_read",
+        "session_start",
+        "session_send",
+        "session_stop",
+        "session_switch_runtime",
+        "session_future",
+    ] {
+        assert!(!side_tool(name), "{name} must be excluded from side chat");
+    }
+    assert!(side_tool("read"));
+    assert!(side_tool("grep"));
+}

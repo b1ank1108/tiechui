@@ -6891,6 +6891,7 @@ async fn usage_snapshot_and_refresh_work_over_app_server_stdio() {
         parent_session: None,
         runtime: Some("claude".into()),
         inline_visuals: false,
+        origin: None,
     };
     let rt_entry = Entry {
         id: "rt1".into(),

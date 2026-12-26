@@ -13,6 +13,7 @@ mod loopback;
 mod mcp;
 mod plan;
 mod prepare;
+mod session_tools;
 mod setup;
 mod skills;
 mod subagents;

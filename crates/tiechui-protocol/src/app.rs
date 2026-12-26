@@ -184,6 +184,22 @@ pub struct SessionMarks {
     pub unread: bool,
 }
 
+/// Origin metadata for a dispatched session, with the originator's current display state.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionOriginView {
+    pub session_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub bot_id: Option<String>,
+    /// Originator's display title (its own title, else its first message); absent when deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
@@ -216,6 +232,10 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub marks: Option<SessionMarks>,
+    /// Origin metadata when this session was dispatched from another session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub origin: Option<SessionOriginView>,
 }
 
 /// Whether a `session/open` or `terminal/attach` reply is a full state transfer or an

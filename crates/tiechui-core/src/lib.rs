@@ -14,6 +14,7 @@ pub mod queue;
 mod replay;
 mod retry;
 mod runtime;
+mod session_inbox;
 mod state;
 mod stream;
 pub mod textgen;
@@ -28,6 +29,10 @@ pub use actors::{
 pub use interactions::{Inbox, Interactions};
 pub use notification_history::build_notification_turn;
 pub use retry::{BoundedRetry, RetryPolicy};
+pub use session_inbox::{
+    NoticeInFlight, SESSION_NOTICE_KIND, SessionInbox, SessionInboxReceiver, SessionNotice,
+    prepare_session_started, session_notice_entry, session_started_item,
+};
 pub use state::{
     EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,
     is_btw_settled,
@@ -99,6 +104,7 @@ pub struct SessionHandle {
     pub submissions: mpsc::Sender<Box<Submission>>,
     pub events: broadcast::Receiver<Event>,
     pub state: Arc<SessionState>,
+    pub inbox: SessionInbox,
     /// Dropping all submission senders or cancelling shutdown settles the active turn.
     pub task: JoinHandle<Result<(), String>>,
 }
@@ -190,6 +196,7 @@ pub struct SessionActor {
     session_context: Vec<String>,
     turn_context: Vec<String>,
     turn: Option<Turn>,
+    last_turn: Option<TurnId>,
     turn_anchor: Option<String>,
     notification_turn: Option<String>,
     submission: Option<SubmissionId>,
@@ -211,6 +218,8 @@ pub struct SessionActor {
     updates_tx: mpsc::UnboundedSender<ToolUpdate>,
     updates: mpsc::UnboundedReceiver<ToolUpdate>,
     inbox: Option<Inbox>,
+    session_inbox: SessionInboxReceiver,
+    pending_notice_guard: Option<NoticeInFlight>,
     prompts: interactions::Queue,
     commands_tx: mpsc::UnboundedSender<commands::Request>,
     commands_rx: mpsc::UnboundedReceiver<commands::Request>,
@@ -251,11 +260,13 @@ impl SessionActor {
         shutdown: CancellationToken,
     ) -> SessionHandle {
         let (actor, submissions, receiver, state) = Self::new(store, config, overrides, shutdown);
+        let inbox = actor.session_inbox.handle();
         let task = tokio::spawn(actor.run());
         SessionHandle {
             submissions,
             events: receiver,
             state,
+            inbox,
             task,
         }
     }
@@ -291,6 +302,7 @@ impl SessionActor {
     ) {
         let (submissions, ops) = mpsc::channel(64);
         let (events, receiver, state) = EventBus::new_with_receipts(1024);
+        let (_, session_inbox) = SessionInbox::channel();
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let registry = Arc::new(std::mem::take(&mut config.registry));
@@ -328,6 +340,7 @@ impl SessionActor {
             context: None,
             excluded: HashSet::new(),
             turn: None,
+            last_turn: None,
             turn_anchor: None,
             notification_turn: None,
             submission: None,
@@ -348,6 +361,8 @@ impl SessionActor {
             updates_tx,
             updates,
             inbox,
+            session_inbox,
+            pending_notice_guard: None,
             prompts: interactions::Queue::default(),
             commands_tx,
             commands_rx,
@@ -416,6 +431,10 @@ impl SessionActor {
     }
 
     fn emit(&self, event: EventKind) {
+        self.emit_then(event, || {});
+    }
+
+    fn emit_then(&self, event: EventKind, after_apply: impl FnOnce()) {
         let event = Event {
             submission_id: self.submission.clone(),
             thread_id: self.thread.clone(),
@@ -436,7 +455,7 @@ impl SessionActor {
                 observer.observe(&event);
             }
         }
-        self.events.emit(event);
+        self.events.emit_then(event, after_apply);
     }
 
     fn publish_thread(&mut self, replay: bool) {
@@ -455,6 +474,7 @@ impl SessionActor {
                 (vec![], vec![])
             }
         };
+        self.last_turn = turns.last().map(|turn| turn.id.clone());
         self.emit(EventKind::ThreadStarted {
             replay,
             thread: Thread {
@@ -671,6 +691,18 @@ impl SessionActor {
         turn.ended_at = Some(entry.timestamp);
     }
 
+    fn replay_session_started_entry(
+        entry: &tiechui_session::Entry,
+        data: &serde_json::Value,
+        turns: &mut [Turn],
+    ) {
+        if let Some(turn) = turns.last_mut()
+            && let Some(item) = session_inbox::session_started_item(&entry.id, data)
+        {
+            turn.items.push(item);
+        }
+    }
+
     fn replay_custom_entry(
         entry: &tiechui_session::Entry,
         kind: &str,
@@ -683,6 +715,9 @@ impl SessionActor {
                 if let Some(turn) = turns.last_mut() {
                     turn.items.push(plan_item(entry.id.clone(), data.clone()));
                 }
+            }
+            tiechui_protocol::SESSION_STARTED_KIND => {
+                Self::replay_session_started_entry(entry, data, turns);
             }
             tiechui_protocol::HANDOFF_KIND => {
                 Self::replay_handoff_entry(entry, data, turns, seen_entry_ids);
@@ -1093,6 +1128,7 @@ impl SessionActor {
         &mut self,
         resources_tick: &mut tokio::time::Interval,
     ) -> Result<IdleStep, String> {
+        let can_deliver_notice = self.can_deliver_session_notice();
         // Prompts first: a withdrawal sent before an answer is applied before it.
         tokio::select! {
             biased;
@@ -1108,10 +1144,18 @@ impl SessionActor {
                 self.command_request(request).await;
                 Ok(IdleStep::Continue)
             }
+            started = self.session_inbox.recv_started() => {
+                self.record_session_started(started).await?;
+                Ok(IdleStep::Continue)
+            }
             op = self.ops.recv() => Ok(match op {
                 Some(submission) => IdleStep::Submit(*submission),
                 None => IdleStep::Close,
             }),
+            _ = self.session_inbox.wait_notice_ready_when(can_deliver_notice) => {
+                self.deliver_session_notices().await?;
+                Ok(IdleStep::Continue)
+            }
             _ = resources_tick.tick() => {
                 self.publish_resources();
                 self.runtime(tiechui_module_api::RuntimeEvent::Tick).await?;
@@ -1686,6 +1730,9 @@ impl SessionActor {
                         if let Err(error) = self.busy(*op).await { self.cancel.cancel(); failure.get_or_insert(error); }
                     }
                     else { self.closing = true; self.cancel.cancel(); }
+                }
+                started = self.session_inbox.recv_started() => {
+                    self.handle_busy_session_started(started, &mut failure).await;
                 }
                 update = self.updates.recv() => { if let Some(update) = update { self.tool_update(update); } }
                 Some(request) = self.commands_rx.recv() => self.command_request(request).await,
@@ -3725,8 +3772,94 @@ impl SessionActor {
             error: None,
             model,
         };
+        let guard = self.pending_notice_guard.take();
+        self.emit_then(EventKind::TurnStarted { turn: turn.clone() }, move || {
+            if let Some(guard) = guard {
+                guard.mark_started();
+            }
+        });
+        self.turn = Some(turn);
+    }
+
+    async fn handle_busy_session_started(
+        &mut self,
+        started: SessionStarted,
+        failure: &mut Option<String>,
+    ) {
+        if let Err(error) = self.record_session_started(started).await {
+            self.cancel.cancel();
+            failure.get_or_insert(error);
+        }
+    }
+
+    async fn drain_session_started_best_effort(&mut self) {
+        while self.turn.is_some() {
+            let Some(started) = self.session_inbox.try_recv_started() else {
+                break;
+            };
+            if let Err(message) = self.record_session_started(started).await {
+                self.emit(EventKind::Error { message });
+            }
+        }
+    }
+
+    async fn record_session_started(&mut self, started: SessionStarted) -> Result<(), String> {
+        let (entry, item) = session_inbox::prepare_session_started(started)?;
+        if self.turn.is_some() {
+            self.append(entry).await?;
+            self.custom_item(item);
+            return Ok(());
+        }
+        self.record_standalone_session_started(entry, item).await
+    }
+
+    async fn record_standalone_session_started(
+        &mut self,
+        entry: EntryKind,
+        item: Item,
+    ) -> Result<(), String> {
+        let from = self
+            .last_turn
+            .clone()
+            .unwrap_or_else(|| TurnId(self.thread.0.clone()));
+        let turn_entry = self
+            .append(EntryKind::Custom {
+                kind: DERIVED_TURN_KIND.into(),
+                data: serde_json::json!({
+                    "derived_from": from,
+                    "reason": DerivedReason::Runtime,
+                }),
+            })
+            .await?;
+        self.append(entry).await?;
+        let marker = DerivedTurnMarker {
+            id: ItemId(format!("{turn_entry}-derived")),
+            derived_from: from,
+            reason: DerivedReason::Runtime,
+        }
+        .into_item();
+        let turn_id = TurnId(turn_entry.clone());
+        let turn = Turn {
+            id: turn_id.clone(),
+            status: TurnStatus::InProgress,
+            items: Vec::new(),
+            started_at: tiechui_session::now_ms(),
+            ended_at: None,
+            error: None,
+            model: model_display_id(&self.model),
+        };
         self.emit(EventKind::TurnStarted { turn: turn.clone() });
         self.turn = Some(turn);
+        self.custom_item(marker);
+        self.custom_item(item);
+        if let Some(mut turn) = self.turn.take() {
+            turn.status = TurnStatus::Completed;
+            turn.ended_at = Some(tiechui_session::now_ms());
+            self.record_turn_end_entry(turn_entry, &turn).await;
+            self.last_turn = Some(turn_id);
+            self.emit(EventKind::TurnCompleted { turn });
+        }
+        Ok(())
     }
 
     fn start_shell_tool_item(
@@ -3989,6 +4122,7 @@ impl SessionActor {
     }
 
     async fn complete(&mut self, status: TurnStatus) {
+        self.drain_session_started_best_effort().await;
         let retry = std::mem::take(&mut self.turn_is_retry);
         if let Some(mut turn) = self.turn.take() {
             let released = turn.model.is_some() && self.queue.release_reservations_except(None);
@@ -3998,6 +4132,12 @@ impl SessionActor {
             if status != TurnStatus::Failed {
                 turn.error = None;
             }
+            let recorded_id = self
+                .turn_anchor
+                .clone()
+                .map(TurnId)
+                .unwrap_or_else(|| turn.id.clone());
+            self.last_turn = Some(recorded_id);
             if let Some(anchor) = self.turn_anchor.take() {
                 self.record_turn_end_entry(anchor, &turn).await;
             }

@@ -728,7 +728,7 @@ fn render_agents_md(
     open_projects: &[BotProjectEntry],
 ) -> String {
     let exe = format_exe_for_shell(chui_exe);
-    let worktree_section = render_agents_worktree_section(&exe, projects);
+    let worktree_section = render_agents_worktree_section(projects);
     let tasks_section = render_agents_tasks_section(open_projects);
     let first_run_section = if record.first_run {
         "\n## 首次对话引导\n\n这是你创建后的首次主对话：不要罗列功能清单，用 1~2 句话简短问清主人想做的第一件事或直接完成一个小实事，随后提议把确认好的职责写入 `SOUL.md`。\n"
@@ -736,7 +736,7 @@ fn render_agents_md(
         ""
     };
     format!(
-        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n{first_run_section}\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。严禁直接覆写删除既有事实行（回合结束时被意外删掉的旧事实行会自动恢复）；如需显式遗忘过时事实，请调用 `bot_memory_forget` 工具或执行 `{exe} bot memory forget --fact \"<事实文本>\"`。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json`：由系统维护的受管文件，请勿手动编辑。\n\n## 同机会话查看与干预\n\n你可以通过以下命令查看或干预当前主机上的其他会话（需要具备当前 Bot 会话凭据）：\n\n- 列举同机会话：`{exe} bot session list`\n- 读取会话最近消息：`{exe} bot session read <session_id>`\n- 向会话发送或插话：`{exe} bot session send <session_id> \"<message>\"`\n- 中止运行中回合：`{exe} bot session stop <session_id>`\n\n不要对当前会话自身执行 `send` 或 `stop`。\n{worktree_section}{tasks_section}",
+        "# Bot：{name}\n\n你是常驻助手「{name}」，当前目录是你的专属主目录。\n{first_run_section}\n## 目录约定\n\n- `SOUL.md`：你的人格设定、角色职责、交流方式与边界。启动或执行任务前先阅读并遵守其中的约定；除非用户明确要求调整角色设定，否则不要擅自改写 `SOUL.md`。\n- `MEMORY.md`：跨会话长期记忆索引，按行记录关键事实与用户偏好（一行一条，保持精炼）。严禁直接覆写删除既有事实行（回合结束时被意外删掉的旧事实行会自动恢复）；如需显式遗忘过时事实，请调用 `bot_memory_forget` 工具或执行 `{exe} bot memory forget --fact \"<事实文本>\"`。\n- `memory/`：存放按主题拆分的详细笔记文件，并在 `MEMORY.md` 中保留相对路径索引。\n- `AGENTS.md` / `CLAUDE.md` / `bot.json`：由系统维护的受管文件，请勿手动编辑。\n{worktree_section}{tasks_section}",
         name = record.name
     )
 }

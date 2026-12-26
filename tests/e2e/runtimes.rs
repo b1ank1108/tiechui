@@ -2336,9 +2336,8 @@ async fn delayed_end_snapshot_emits_turn_completed_immediately_while_turn_change
 
 #[cfg(unix)]
 #[tokio::test]
-async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credentials_and_cleanup() {
+async fn external_fake_bot_memory_cli_enforces_credentials_and_cleanup() {
     use std::os::unix::fs::PermissionsExt;
-    use tiechui_protocol::ApprovalDecision;
     use tiechui_protocol::app::BotRecord;
 
     let fixture = Fixture::new();
@@ -2347,36 +2346,15 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
         .env("HOME", fixture.root.path())
         .env("TIECHUI_HOME", &fixture.home)
         .env_remove("CHUI_BOT_SESSION_FILE")
-        .args(["bot", "session", "list"])
+        .args(["bot", "memory", "forget", "--fact", "missing"])
         .output()
         .await
         .unwrap();
     assert!(!no_cred.status.success(), "expected non-Bot CLI to fail");
-    assert!(
-        !String::from_utf8_lossy(&no_cred.stderr).trim().is_empty(),
-        "expected stderr diagnostic when CHUI_BOT_SESSION_FILE is absent"
-    );
-
-    fixture.script(json!({
-        "steer": "accept",
-        "turns": [
-            { "steps": [{ "op": "hang" }] }
-        ]
-    }));
+    let no_cred_err = String::from_utf8_lossy(&no_cred.stderr);
+    assert!(no_cred_err.contains("chui bot memory"), "{no_cred_err}");
 
     let mut client = fixture.client().await;
-
-    let target = open_fake(&mut client, &fixture).await;
-    let target_id = target.thread_id.0.clone();
-    client
-        .ok(
-            "session/submit",
-            json!({ "thread_id": &target_id, "op": user_input("target working") }),
-        )
-        .await;
-    client
-        .until(|kind| matches!(kind, EventKind::TurnStarted { .. }))
-        .await;
 
     let bot: BotRecord = serde_json::from_value(
         client
@@ -2388,38 +2366,37 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
     )
     .unwrap();
     let agents_md = std::fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
-    assert!(agents_md.contains("bot session list"), "{agents_md}");
-    assert!(agents_md.contains("bot session read"), "{agents_md}");
-    assert!(agents_md.contains("bot session send"), "{agents_md}");
-    assert!(agents_md.contains("bot session stop"), "{agents_md}");
+    for needle in [
+        "session_start",
+        "session_list",
+        "session_read",
+        "session_send",
+        "session_stop",
+        "session_switch_runtime",
+        "bot memory forget --fact",
+    ] {
+        assert!(agents_md.contains(needle), "missing {needle}: {agents_md}");
+    }
+    let memory_path = bot.path.join("MEMORY.md");
+    std::fs::write(&memory_path, "# 长期记忆\n\n- 保留记录\n- 外部待遗忘\n").unwrap();
 
     let chui_bin = env!("CARGO_BIN_EXE_chui");
     let env_dump_path = fixture.root.path().join("bot-subproc-env.txt");
-    let list_out_path = fixture.root.path().join("bot-list.json");
-    let read_out_path = fixture.root.path().join("bot-read.json");
+    let forget_out_path = fixture.root.path().join("bot-forget.json");
 
-    let inspect_cmd = format!(
-        "env > '{}' && '{}' bot session list --json > '{}' && '{}' bot session read '{}' --limit 5 --json > '{}'",
+    let forget_cmd = format!(
+        "env > '{}' && '{}' bot memory forget --fact '外部待遗忘' --json > '{}'",
         env_dump_path.display(),
         chui_bin,
-        list_out_path.display(),
-        chui_bin,
-        target_id,
-        read_out_path.display()
-    );
-    let intervene_cmd = format!(
-        "'{}' bot session send '{}' '外部插话纠偏' && '{}' bot session stop '{}'",
-        chui_bin, target_id, chui_bin, target_id
+        forget_out_path.display(),
     );
 
     fixture.script(json!({
         "turns": [
             {
                 "steps": [
-                    { "op": "command", "command": inspect_cmd, "exec": true },
-                    { "op": "approval", "tool": "bash", "values": [&intervene_cmd] },
-                    { "op": "command", "command": intervene_cmd, "exec": true },
-                    { "op": "text", "text": "external intervention complete" }
+                    { "op": "command", "command": forget_cmd, "exec": true },
+                    { "op": "text", "text": "external memory updated" }
                 ]
             }
         ]
@@ -2448,52 +2425,17 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
     client
         .ok(
             "session/submit",
-            json!({ "thread_id": &bot_sess_id, "op": user_input("巡检并中断卡死会话") }),
+            json!({ "thread_id": &bot_sess_id, "op": user_input("遗忘旧记忆") }),
         )
         .await;
-    let approval_events = client
-        .until(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
-        .await;
-    let approval_id = approval_events
-        .iter()
-        .find_map(|ev| match &ev.event.event {
-            EventKind::ApprovalRequested { approval_id, .. } => Some(approval_id.clone()),
-            _ => None,
-        })
-        .unwrap();
-    client
-        .ok(
-            "session/submit",
-            json!({
-                "thread_id": &bot_sess_id,
-                "op": {
-                    "kind": "approval_response",
-                    "approval_id": approval_id,
-                    "decision": ApprovalDecision::AllowOnce
-                }
-            }),
-        )
-        .await;
-
-    let mut saw_target_interrupted = false;
-    let mut saw_bot_completed = false;
-    while !saw_target_interrupted || !saw_bot_completed {
-        let batch = client.until(is_completed).await;
-        for ev in batch {
-            if let EventKind::TurnCompleted { turn } = &ev.event.event {
-                if ev.event.thread_id.0 == target_id {
-                    assert_eq!(turn.status, TurnStatus::Interrupted);
-                    let turn_dump = format!("{:?}", turn.items);
-                    assert!(turn_dump.contains("[来自 Bot 外部巡检 Bot]"), "{turn_dump}");
-                    assert!(turn_dump.contains("外部插话纠偏"), "{turn_dump}");
-                    saw_target_interrupted = true;
-                } else if ev.event.thread_id.0 == bot_sess_id {
-                    assert_eq!(turn.status, TurnStatus::Completed);
-                    saw_bot_completed = true;
-                }
-            }
-        }
-    }
+    let batch = client.until(is_completed).await;
+    assert!(batch.iter().any(|ev| {
+        ev.event.thread_id.0 == bot_sess_id
+            && matches!(
+                &ev.event.event,
+                EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Completed
+            )
+    }));
 
     let env_dump = std::fs::read_to_string(&env_dump_path).unwrap();
     assert!(
@@ -2505,34 +2447,11 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
         "plaintext token leaked into subprocess env: {env_dump}"
     );
 
-    let list_json: Value =
-        serde_json::from_str(&std::fs::read_to_string(&list_out_path).unwrap()).unwrap();
-    assert!(
-        list_json["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["session_id"] == target_id),
-        "{list_json}"
-    );
-    let read_json: Value =
-        serde_json::from_str(&std::fs::read_to_string(&read_out_path).unwrap()).unwrap();
-    assert_eq!(read_json["session_id"], target_id);
-
-    let self_send = support::command()
-        .env("CHUI_BOT_SESSION_FILE", &cred_file)
-        .args(["bot", "session", "send", &bot_sess_id, "self"])
-        .output()
-        .await
-        .unwrap();
-    assert!(!self_send.status.success());
-    let self_stop = support::command()
-        .env("CHUI_BOT_SESSION_FILE", &cred_file)
-        .args(["bot", "session", "stop", &bot_sess_id])
-        .output()
-        .await
-        .unwrap();
-    assert!(!self_stop.status.success());
+    let forget_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&forget_out_path).unwrap()).unwrap();
+    assert_eq!(forget_json["removed"], json!(["- 外部待遗忘"]));
+    let mem_after = std::fs::read_to_string(&memory_path).unwrap();
+    assert!(mem_after.contains("保留记录") && !mem_after.contains("外部待遗忘"));
 
     client
         .ok("session/close", json!({ "thread_id": &bot_sess_id }))
@@ -2547,7 +2466,7 @@ async fn external_fake_bot_session_cli_commands_steer_interrupt_enforce_credenti
     std::fs::set_permissions(&replay_cred, std::fs::Permissions::from_mode(0o600)).unwrap();
     let replayed = support::command()
         .env("CHUI_BOT_SESSION_FILE", &replay_cred)
-        .args(["bot", "session", "list"])
+        .args(["bot", "memory", "forget", "--fact", "保留记录"])
         .output()
         .await
         .unwrap();

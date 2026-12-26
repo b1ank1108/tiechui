@@ -233,7 +233,7 @@ chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到�
 
 - `setup`、`doctor`、`trust`、`skills`、`hooks` 和 `mcp` 管理供应商、健康检查、项目信任、技能、hooks 以及 MCP 状态与 OAuth 登录。
 - `home relocate --from 旧目录 [--profile 目标目录] [--json]` 在迁移 `$TIECHUI_HOME` 后原子改写会话头、编码会话目录、Worktree 登记表与回退清单中的绝对路径。
-- `bot` 在活跃 Bot 会话中执行自主协作命令：`bot session list|read|send|stop`、`bot memory forget` 与 `bot worktree start|list|send|stop|approve`。
+- `bot` 在活跃 Bot 会话中管理持久记忆：`bot memory forget`。
 - `task` 在活跃会话中按项目或 Bot 范围查询、创建与更新统一任务（`list`、`show`、`add`、`update`）。
 - `app-server` 通过 stdio 或 Unix 域套接字（`--socket` / `--connect`）向桌面客户端提供 JSON-RPC 服务，涵盖工作区文件、Git（状态、diff、提交图、提交操作与暂停中的合并/变基/cherry-pick/revert 继续与中止）、GitHub PR/CI 追踪、终端、受管 Worktree、用量统计、外部 Runtime、Bot、统一任务与用户设置，TypeScript 契约生成在 [schema/app-server.ts](schema/app-server.ts)。见 [crates/tiechui-cli](crates/tiechui-cli/README.md)。
 
@@ -355,7 +355,7 @@ chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到�
   [crates/tiechui-runtime](crates/tiechui-runtime/README.md)
 - **内置 MCP 网关。**
   - `chui app-server` 启动本地 Streamable HTTP MCP 服务端（`127.0.0.1:0/mcp`），为每个打开的外部会话签发独立 Bearer Token，按驱动原生方式注入（Codex 经 `TIECHUI_MCP_TOKEN` 环境变量、Claude Code 经 `0600` 临时 `--mcp-config` 文件、agy 经 ACP `mcpServers`），不在命令行参数中携带令牌。
-  - 核心工具（`subagent*`、`set_plan`、`task_list`、`task_get`、`task_add`、`task_update`、`tool_search`）默认直接暴露；较重的 `bot_*` 工具在 Bot 会话中直接开放，其余会话通过 `tool_search` 按需发现。
+  - 直接暴露核心工具（`subagent*`、`set_plan`、`task_list`、`task_get`、`task_add`、`task_update`）以及 `session_*` 会话编排工具。
 
   [crates/tiechui-cli](crates/tiechui-cli/README.md)
 - **会话计划清单、内嵌可视化与消息队列。**
@@ -369,9 +369,11 @@ chui app-server --connect ~/.tiechui/run/app-server.sock  # 将 stdio 桥接到�
   - 用户级可选配置 `[claude] idle_compaction = true`（默认关闭）会在空闲的 1 小时缓存会话达到 200,000 token 时，于第 54 分钟尝试一次空闲 `/compact`。
 
   [examples/config.toml](examples/config.toml)
+- **会话编排。**
+  - 普通会话与 Bot 均可通过 `session_*` 工具在同机派发、查看、发消息、停止和切换其他会话的 Runtime，原生会话与内置 MCP 网关共用同一套工具，完成后自动送达通知。
 - **统一任务与 Bot。**
   - **统一任务**覆盖项目与 Bot 两种范围（状态 `todo | in_progress | in_review | done | canceled`，支持优先级、标签与步骤清单），通过 `chui task`、原生/MCP `task_*` 工具和 `app-server` RPC 读写，永久删除仅限客户端操作。
-  - **Bot** 在 `bot.json` 保存默认 Runtime、模型和选项（`thinking` 或 `runtime_options`），以 `MEMORY.md` 持久化记忆，并可通过 `chui bot worktree` 跨项目派发受管 Worktree 工作会话。
+  - **Bot** 在 `bot.json` 保存默认 Runtime、模型和选项（`thinking` 或 `runtime_options`），以 `MEMORY.md` 持久化记忆（`bot_memory_forget` / `chui bot memory forget`），通过 `session_start` 跨项目派发时默认新建受管 Worktree。
 
   [crates/tiechui-workspace](crates/tiechui-workspace/README.md) · [crates/tiechui-cli](crates/tiechui-cli/README.md)
 

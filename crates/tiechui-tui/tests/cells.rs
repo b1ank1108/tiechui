@@ -673,6 +673,38 @@ fn background_notifications_use_status_glyphs_and_english_outcomes() {
 }
 
 #[test]
+fn session_origin_notification_renders_with_session_id() {
+    use tiechui_protocol::{NotificationItem, NotificationOutcome, NotificationSource};
+
+    let theme = Theme::fixture(ColorLevel::TrueColor, false);
+    let make = |task_id: &str, name: Option<&str>, outcome| NotificationItem {
+        source: NotificationSource::Session,
+        task_id: task_id.into(),
+        name: name.map(str::to_owned),
+        outcome,
+        summary: String::new(),
+        detail: None,
+        timestamp: 0,
+    };
+    let cell = Cell::Notifications(vec![
+        make("sess-101", None, NotificationOutcome::Completed),
+        make(
+            "sess-102",
+            Some("ignored title"),
+            NotificationOutcome::Failed,
+        ),
+        make("sess-103", None, NotificationOutcome::Stopped),
+    ]);
+    let lines = cell.lines(80, &theme);
+    assert_eq!(lines[0].to_string(), "✓ sess-101 · completed");
+    assert_eq!(lines[0].spans[0].style, theme.success);
+    assert_eq!(lines[1].to_string(), "× sess-102 · failed");
+    assert_eq!(lines[1].spans[0].style, theme.error);
+    assert_eq!(lines[2].to_string(), "− sess-103 · stopped");
+    assert_eq!(lines[2].spans[0].style, theme.dim);
+}
+
+#[test]
 fn backgrounded_bash_shows_dedicated_rows_instead_of_model_prose() {
     let theme = Theme::fixture(ColorLevel::TrueColor, false);
     let prose = "The user moved this command to the background as sh1; it is still running. You will be told when it finishes; read output with shell_output and stop it with shell_stop.";

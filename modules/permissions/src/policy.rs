@@ -57,9 +57,9 @@ const SAFE_TOOLS: [&str; 34] = [
     "subagent_stop",
     "set_plan",
     "write_visual",
-    "bot_session_list",
-    "bot_session_read",
-    "bot_worktree_list",
+    "session_targets",
+    "session_list",
+    "session_read",
 ];
 const MCP_METADATA: [&str; 5] = [
     "mcp_status",

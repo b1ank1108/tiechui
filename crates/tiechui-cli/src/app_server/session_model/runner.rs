@@ -1393,6 +1393,7 @@ impl SessionTemplate {
                 &work_dir,
                 Some("fake"),
                 false,
+                None,
                 &cancel,
             )
             .expect("create template fake session");

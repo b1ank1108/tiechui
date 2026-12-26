@@ -360,10 +360,12 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
         .filter_map(|t| t["function"]["name"].as_str())
         .collect();
     assert!(
-        reg_tool_names
-            .iter()
-            .all(|name| !name.starts_with("bot_session_")),
+        reg_tool_names.iter().all(|name| !name.starts_with("bot_")),
         "regular project session leaked bot tools: {reg_tool_names:?}"
+    );
+    assert!(
+        reg_tool_names.contains(&"session_list") && reg_tool_names.contains(&"session_start"),
+        "regular project session missing session_* tools: {reg_tool_names:?}"
     );
 
     let running_snap: Snapshot = serde_json::from_value(
@@ -396,6 +398,11 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
             .await,
     )
     .unwrap();
+    std::fs::write(
+        bot.path.join("MEMORY.md"),
+        "# 长期记忆\n\n- 保留事实\n- 过时事实待删\n",
+    )
+    .unwrap();
 
     let bot_snap: Snapshot = serde_json::from_value(
         client
@@ -420,58 +427,61 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
         .and(path("/beta/v1/chat/completions"))
         .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
             sse_tool_calls(&[
-                ("b-list", "bot_session_list", json!({})),
+                ("b-list", "session_list", json!({})),
                 (
                     "b-read-live",
-                    "bot_session_read",
+                    "session_read",
                     json!({ "session_id": &running_id, "limit": 5 }),
                 ),
                 (
                     "b-read-disk",
-                    "bot_session_read",
+                    "session_read",
                     json!({ "session_id": &persisted_id, "limit": 5 }),
                 ),
             ]),
             sse_chat("listed-and-read"),
             sse_tool_calls(&[(
                 "b-send-deny",
-                "bot_session_send",
+                "session_send",
                 json!({ "session_id": &running_id, "message": "被拒绝的插话" }),
             )]),
             sse_tool_calls(&[(
                 "b-send-allow",
-                "bot_session_send",
+                "session_send",
                 json!({ "session_id": &running_id, "message": "改用只读查询" }),
             )]),
             sse_chat("steer-dispatched"),
             sse_tool_calls(&[
                 (
                     "b-wake",
-                    "bot_session_send",
+                    "session_send",
                     json!({ "session_id": &persisted_id, "message": "唤醒历史会话继续处理" }),
                 ),
                 (
                     "b-bash-cli",
                     "bash",
                     json!({
-                        "command": format!("'{}' bot session list --json", env!("CARGO_BIN_EXE_chui"))
+                        "command": format!(
+                            "'{}' bot memory forget --fact '过时事实待删' --json",
+                            env!("CARGO_BIN_EXE_chui")
+                        )
                     }),
                 ),
                 (
                     "b-self-send",
-                    "bot_session_send",
+                    "session_send",
                     json!({ "session_id": &bot_sess_id, "message": "自指消息" }),
                 ),
                 (
                     "b-self-stop",
-                    "bot_session_stop",
+                    "session_stop",
                     json!({ "session_id": &bot_sess_id }),
                 ),
             ]),
             sse_chat("woke-and-checked-self"),
             sse_tool_calls(&[(
                 "b-stop",
-                "bot_session_stop",
+                "session_stop",
                 json!({ "session_id": &running_id }),
             )]),
             sse_chat("stopped-running-session"),
@@ -513,13 +523,21 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
     };
     let (list_text, list_err) = find_result(&bot_t1, "b-list");
     assert!(!list_err, "{list_text}");
-    assert!(list_text.contains(&running_id), "{list_text}");
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    let sessions = list_json["sessions"].as_array().unwrap();
+    let running_item = sessions
+        .iter()
+        .find(|s| s["session_id"] == running_id)
+        .unwrap_or_else(|| panic!("missing running session in list: {list_text}"));
+    assert_eq!(running_item["state"], "running", "{running_item}");
     assert!(
-        list_text.contains("bash"),
-        "expected in-flight bash tool in list: {list_text}"
+        sessions.iter().any(|s| s["session_id"] == persisted_id),
+        "{list_text}"
     );
-    assert!(list_text.contains(&persisted_id), "{list_text}");
-    assert!(list_text.contains(&bot.id), "{list_text}");
+    assert!(
+        sessions.iter().any(|s| s["bot_id"] == bot.id),
+        "{list_text}"
+    );
 
     let (read_live_text, read_live_err) = find_result(&bot_t1, "b-read-live");
     assert!(
@@ -550,9 +568,9 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
         ..
     } = ask1
     else {
-        panic!("expected Permission approval for bot_session_send, got {ask1:?}");
+        panic!("expected Permission approval for session_send, got {ask1:?}");
     };
-    assert_eq!(tool1, "bot_session_send");
+    assert_eq!(tool1, "session_send");
     client
         .ok(
             "session/submit",
@@ -579,7 +597,7 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
     else {
         panic!("expected second Permission approval, got {ask2:?}");
     };
-    assert_eq!(tool2, "bot_session_send");
+    assert_eq!(tool2, "session_send");
     client
         .ok(
             "session/submit",
@@ -680,11 +698,16 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
     };
     let (wake_text, wake_err) = find_result(&bot_t3, "b-wake");
     assert!(!wake_err, "{wake_text}");
+    let wake_json: Value = serde_json::from_str(&wake_text).unwrap();
+    assert_eq!(wake_json["delivered"], "sent", "{wake_text}");
     let (bash_cli_text, bash_cli_err) = find_result(&bot_t3, "b-bash-cli");
     assert!(
-        !bash_cli_err && bash_cli_text.contains(&running_id),
+        !bash_cli_err && bash_cli_text.contains("过时事实待删"),
         "{bash_cli_text}"
     );
+    let mem_after = std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap();
+    assert!(mem_after.contains("保留事实"), "{mem_after}");
+    assert!(!mem_after.contains("过时事实待删"), "{mem_after}");
     let (self_send_text, self_send_err) = find_result(&bot_t3, "b-self-send");
     assert!(self_send_err, "self send must fail: {self_send_text}");
     let (self_stop_text, self_stop_err) = find_result(&bot_t3, "b-self-stop");
@@ -743,25 +766,12 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
 }
 
 #[tokio::test]
-async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_queues_into_agy_target() {
+async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_runs_bot_memory_forget() {
     let fixture = AgyFixture::new();
-    let gate_file = fixture.root.path().join("agy-turn-started");
     fixture.write_scenario(&json!({
         "cliVersion": "1.5.14",
         "sessionId": "agy-sess-1",
-        "useGlobalTurnCounter": true,
-        "turns": [
-            {
-                "touchFile": gate_file.display().to_string(),
-                "delayMs": 400,
-                "updates": [
-                    { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "agy-first-reply" } }
-                ]
-            },
-            {
-                "echoPrompt": true
-            }
-        ]
+        "turns": []
     }));
 
     let mut client = fixture.client();
@@ -774,6 +784,8 @@ async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_queues
             .await,
     )
     .unwrap();
+    let memory_path = bot.path.join("MEMORY.md");
+    std::fs::write(&memory_path, "# 长期记忆\n\n- 长期规则\n- 过时备注\n").unwrap();
 
     let agy_bot_snap: Snapshot = serde_json::from_value(
         client
@@ -833,15 +845,12 @@ async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_queues
         );
     }
 
-    let agy_proj_snap: Snapshot = serde_json::from_value(
-        client
-            .ok(
-                "session/open",
-                json!({ "cwd": fixture.cwd, "runtime": "agy" }),
-            )
-            .await,
-    )
-    .unwrap();
+    client
+        .ok(
+            "session/open",
+            json!({ "cwd": fixture.cwd, "runtime": "agy" }),
+        )
+        .await;
     let all_acp_spawns: Vec<_> = fixture
         .logs()
         .into_iter()
@@ -854,304 +863,45 @@ async fn agy_bot_session_preserves_credential_env_across_yolo_restart_and_queues
         .collect();
     assert_eq!(all_acp_spawns.len(), 3);
     assert!(all_acp_spawns[2]["env"]["CHUI_BOT_SESSION_FILE"].is_null());
-    let agy_proj_id = agy_proj_snap.thread_id.0.clone();
-    client
-        .ok(
-            "session/submit",
-            json!({ "thread_id": &agy_proj_id, "op": user_input("agy slow turn") }),
-        )
-        .await;
-    let _ = wait_thread_event(&mut client, &agy_proj_id, |ev| {
-        matches!(ev, EventKind::TurnStarted { .. })
-    })
-    .await;
 
-    let send_out = Command::new(env!("CARGO_BIN_EXE_chui"))
+    let forget_out = Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", fixture.root.path())
         .env("TIECHUI_HOME", &fixture.home)
         .env("CHUI_BOT_SESSION_FILE", &agy_bot_cred)
-        .args(["bot", "session", "send", &agy_proj_id, "排队补充说明"])
+        .args(["bot", "memory", "forget", "--fact", "过时备注", "--json"])
         .output()
         .await
         .unwrap();
     assert!(
-        send_out.status.success(),
-        "send failed: {}",
-        String::from_utf8_lossy(&send_out.stderr)
+        forget_out.status.success(),
+        "bot memory forget failed: {}",
+        String::from_utf8_lossy(&forget_out.stderr)
     );
+    let forget_json: Value = serde_json::from_slice(&forget_out.stdout).unwrap();
+    assert_eq!(forget_json["removed"], json!(["- 过时备注"]));
+    let mem_after = std::fs::read_to_string(&memory_path).unwrap();
+    assert!(mem_after.contains("长期规则"), "{mem_after}");
+    assert!(!mem_after.contains("过时备注"), "{mem_after}");
 
-    let _ = wait_thread_event(&mut client, &agy_proj_id, |ev| {
-        matches!(ev, EventKind::TurnCompleted { .. })
-    })
-    .await;
-    let EventKind::TurnCompleted { turn: queued_turn } =
-        wait_thread_event(&mut client, &agy_proj_id, |ev| {
-            matches!(ev, EventKind::TurnCompleted { .. })
-        })
+    let no_cred = Command::new(env!("CARGO_BIN_EXE_chui"))
+        .env("HOME", fixture.root.path())
+        .env("TIECHUI_HOME", &fixture.home)
+        .env_remove("CHUI_BOT_SESSION_FILE")
+        .args(["bot", "memory", "forget", "--fact", "长期规则"])
+        .output()
         .await
-    else {
-        unreachable!();
-    };
-    let queued_text = format!("{:?}", queued_turn.items);
+        .unwrap();
+    assert_eq!(no_cred.status.code(), Some(2));
     assert!(
-        queued_text.contains("[来自 Bot Agy 巡检员]"),
-        "{queued_text}"
+        String::from_utf8_lossy(&no_cred.stderr).contains("chui bot memory"),
+        "{}",
+        String::from_utf8_lossy(&no_cred.stderr)
     );
-    assert!(queued_text.contains("排队补充说明"), "{queued_text}");
 
     client
         .ok("session/close", json!({ "thread_id": &agy_bot_thread }))
         .await;
     assert!(!agy_bot_cred.exists());
-    let _ = client.finish().await;
-}
-
-#[tokio::test]
-async fn live_open_idle_session_preserves_completed_turns_clears_resolved_approvals_rejects_stop_and_sends_new_turn()
- {
-    let temp = TempDir::new().unwrap();
-    let home = temp.path().join("profile");
-    let proj_dir = temp.path().join("proj");
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    let note_path = proj_dir.join("note.txt");
-
-    let mock = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/alpha/v1/chat/completions"))
-        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
-            sse_tool_calls(&[(
-                "p-write-1",
-                "write",
-                json!({ "path": note_path, "content": "turn1-ok" }),
-            )]),
-            sse_chat("turn1-finished"),
-            sse_chat("turn2-finished"),
-        ]))))
-        .mount(&mock)
-        .await;
-
-    write_providers_and_config(&home, &mock.uri(), &mock.uri());
-    let mut client = spawn_app_server(temp.path(), &home, &proj_dir);
-    client
-        .ok("trust", json!({ "cwd": &proj_dir, "action": "allow" }))
-        .await;
-
-    let proj_snap: Snapshot = serde_json::from_value(
-        client
-            .ok(
-                "session/open",
-                json!({ "cwd": &proj_dir, "mode": "rules", "model": "alpha/m1" }),
-            )
-            .await,
-    )
-    .unwrap();
-    let proj_id = proj_snap.thread_id.0.clone();
-
-    client
-        .ok(
-            "session/submit",
-            json!({ "thread_id": &proj_id, "op": user_input("执行第一轮写入") }),
-        )
-        .await;
-    let ask = wait_thread_event(&mut client, &proj_id, |ev| {
-        matches!(ev, EventKind::ApprovalRequested { .. })
-    })
-    .await;
-    let EventKind::ApprovalRequested {
-        approval_id,
-        request: ApprovalRequest::Permission { tool, .. },
-        ..
-    } = ask
-    else {
-        panic!("expected write permission request, got {ask:?}");
-    };
-    assert_eq!(tool, "write");
-
-    client
-        .ok(
-            "session/submit",
-            json!({
-                "thread_id": &proj_id,
-                "op": {
-                    "kind": "approval_response",
-                    "approval_id": approval_id,
-                    "decision": ApprovalDecision::AllowOnce
-                }
-            }),
-        )
-        .await;
-    let _ = wait_thread_event(&mut client, &proj_id, |ev| {
-        matches!(ev, EventKind::ApprovalResolved { .. })
-    })
-    .await;
-    let EventKind::TurnCompleted { turn: proj_t1 } =
-        wait_thread_event(&mut client, &proj_id, |ev| {
-            matches!(ev, EventKind::TurnCompleted { .. })
-        })
-        .await
-    else {
-        unreachable!();
-    };
-    assert_eq!(proj_t1.status, TurnStatus::Completed);
-
-    let bot: BotRecord = serde_json::from_value(
-        client
-            .ok(
-                "bots/create",
-                json!({ "name": "巡检员", "description": "检查已打开空闲会话" }),
-            )
-            .await,
-    )
-    .unwrap();
-    let bot_snap: Snapshot = serde_json::from_value(
-        client
-            .ok(
-                "session/open",
-                json!({ "cwd": bot.path, "mode": "yolo", "model": "beta/m1" }),
-            )
-            .await,
-    )
-    .unwrap();
-    let bot_sess_id = bot_snap.thread_id.0.clone();
-
-    Mock::given(method("POST"))
-        .and(path("/beta/v1/chat/completions"))
-        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
-            sse_tool_calls(&[
-                (
-                    "r1",
-                    "bot_session_read",
-                    json!({ "session_id": &proj_id, "limit": 10 }),
-                ),
-                ("s1", "bot_session_stop", json!({ "session_id": &proj_id })),
-            ]),
-            sse_tool_calls(&[(
-                "m1",
-                "bot_session_send",
-                json!({ "session_id": &proj_id, "message": "继续执行第二轮检查" }),
-            )]),
-            sse_chat("inspected-and-sent"),
-            sse_tool_calls(&[(
-                "r2",
-                "bot_session_read",
-                json!({ "session_id": &proj_id, "limit": 10 }),
-            )]),
-            sse_chat("read-two-turns"),
-        ]))))
-        .mount(&mock)
-        .await;
-
-    client
-        .ok(
-            "session/submit",
-            json!({ "thread_id": &bot_sess_id, "op": user_input("读取并尝试中断与发送新回合") }),
-        )
-        .await;
-    let EventKind::TurnCompleted { turn: bot_t1 } =
-        wait_thread_event(&mut client, &bot_sess_id, |ev| {
-            matches!(ev, EventKind::TurnCompleted { .. })
-        })
-        .await
-    else {
-        unreachable!();
-    };
-    assert_eq!(bot_t1.status, TurnStatus::Completed);
-
-    let find_output = |turn: &tiechui_protocol::Turn, call_id: &str| -> (Value, bool) {
-        turn.items
-            .iter()
-            .find_map(|item| match item {
-                Item::Known(KnownItem::ToolResult {
-                    call_id: cid,
-                    output,
-                    is_error,
-                    ..
-                }) if cid.0 == call_id => Some((output.clone(), *is_error)),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing tool result for {call_id}"))
-    };
-
-    let (r1_out, r1_err) = find_output(&bot_t1, "r1");
-    assert!(!r1_err, "{}", tool_result_text(&r1_out));
-    let r1_json = &r1_out["structured_content"];
-    assert_eq!(r1_json["state"], "idle", "{r1_out}");
-    assert_eq!(r1_json["total_turns"], 1, "{r1_out}");
-    let r1_turns = r1_json["turns"].as_array().unwrap();
-    assert_eq!(r1_turns.len(), 1, "{r1_out}");
-    assert_eq!(r1_turns[0]["status"], "completed", "{r1_out}");
-    assert!(
-        r1_json["in_flight_tools"]
-            .as_array()
-            .is_none_or(Vec::is_empty),
-        "resolved approval leaked into in_flight_tools: {r1_out}"
-    );
-
-    let (s1_out, s1_err) = find_output(&bot_t1, "s1");
-    let s1_text = tool_result_text(&s1_out);
-    assert!(s1_err, "stop on idle session must fail: {s1_text}");
-    assert!(
-        s1_text.contains("no active turn"),
-        "unexpected stop error: {s1_text}"
-    );
-
-    let (m1_out, m1_err) = find_output(&bot_t1, "m1");
-    assert!(!m1_err, "{}", tool_result_text(&m1_out));
-    assert_eq!(
-        m1_out["structured_content"]["delivery"], "new_turn",
-        "{m1_out}"
-    );
-
-    let EventKind::TurnCompleted { turn: proj_t2 } =
-        wait_thread_event(&mut client, &proj_id, |ev| {
-            matches!(ev, EventKind::TurnCompleted { .. })
-        })
-        .await
-    else {
-        unreachable!();
-    };
-    assert_eq!(proj_t2.status, TurnStatus::Completed);
-
-    client
-        .ok(
-            "session/submit",
-            json!({ "thread_id": &bot_sess_id, "op": user_input("再次读取两轮历史") }),
-        )
-        .await;
-    let EventKind::TurnCompleted { turn: bot_t2 } =
-        wait_thread_event(&mut client, &bot_sess_id, |ev| {
-            matches!(ev, EventKind::TurnCompleted { .. })
-        })
-        .await
-    else {
-        unreachable!();
-    };
-    assert_eq!(bot_t2.status, TurnStatus::Completed);
-
-    let (r2_out, r2_err) = find_output(&bot_t2, "r2");
-    assert!(!r2_err, "{}", tool_result_text(&r2_out));
-    let r2_json = &r2_out["structured_content"];
-    assert_eq!(r2_json["state"], "idle", "{r2_out}");
-    assert_eq!(r2_json["total_turns"], 2, "{r2_out}");
-    let r2_turns = r2_json["turns"].as_array().unwrap();
-    assert_eq!(r2_turns.len(), 2, "{r2_out}");
-    assert_eq!(r2_turns[0]["status"], "completed", "{r2_out}");
-    assert_eq!(r2_turns[1]["status"], "completed", "{r2_out}");
-    assert!(
-        r2_turns[0].to_string().contains("turn1-finished"),
-        "{r2_out}"
-    );
-    assert!(
-        r2_turns[1].to_string().contains("turn2-finished"),
-        "{r2_out}"
-    );
-    assert!(
-        r2_json["in_flight_tools"]
-            .as_array()
-            .is_none_or(Vec::is_empty),
-        "{r2_out}"
-    );
-
     let _ = client.finish().await;
 }
 
@@ -1181,8 +931,8 @@ fn init_git_repo(dir: &Path) {
 }
 
 #[tokio::test]
-async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_to_main_blocks_cli_allow_and_releases_on_delete()
- {
+async fn bot_worktree_dispatch_defaults_hangs_under_bot_falls_back_to_main_and_releases_on_delete()
+{
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("profile");
     let biz_repo = temp.path().join("sample-biz");
@@ -1199,9 +949,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
             sse_chat("worker-1-completed-summary"),
             sse_tool_calls(&[("w2-bash", "bash", json!({ "command": orphan_cmd }))]),
             sse_chat("worker-2-orphan-completed"),
-            sse_tool_calls(&[("w3-bash-1", "bash", json!({ "command": "touch .w3-step1" }))]),
-            sse_tool_calls(&[("w3-bash-2", "bash", json!({ "command": "touch .w3-step2" }))]),
-            sse_chat("worker-3-finished-after-human-approval"),
         ]))))
         .mount(&mock)
         .await;
@@ -1212,15 +959,24 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
             sse_tool_calls(&[
                 (
                     "bad-unreg",
-                    "bot_worktree_start",
+                    "session_start",
                     json!({
                         "project": unreg_repo.display().to_string(),
                         "prompt": "should fail"
                     }),
                 ),
                 (
+                    "bad-model",
+                    "session_start",
+                    json!({
+                        "project": "sample-biz",
+                        "prompt": "测试启动失败回滚",
+                        "model": "missing-provider/nope"
+                    }),
+                ),
+                (
                     "good-start-1",
-                    "bot_worktree_start",
+                    "session_start",
                     json!({
                         "project": "sample-biz",
                         "prompt": "检查 README 并给出摘要",
@@ -1232,7 +988,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
             sse_chat("coord-summarized-worker-1"),
             sse_tool_calls(&[(
                 "good-start-2",
-                "bot_worktree_start",
+                "session_start",
                 json!({
                     "project": biz_repo.display().to_string(),
                     "prompt": "执行慢任务验证孤儿回退",
@@ -1240,11 +996,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
                 }),
             )]),
             sse_chat("dispatched-worker-2"),
-            sse_chat("bot-add-2-noted-waiting"),
             sse_chat("main-chat-summarized-orphan-worker-2"),
-            sse_chat("main-chat-saw-w3-waiting-1"),
-            sse_chat("main-chat-saw-w3-waiting-2"),
-            sse_chat("main-chat-summarized-worker-3"),
         ]))))
         .mount(&mock)
         .await;
@@ -1280,15 +1032,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     )
     .unwrap();
     assert!(reg_snap.worktree.is_none());
-    let no_cred_cli = Command::new(env!("CARGO_BIN_EXE_chui"))
-        .env("HOME", temp.path())
-        .env("TIECHUI_HOME", &home)
-        .env_remove("CHUI_BOT_SESSION_FILE")
-        .args(["bot", "worktree", "start", "sample-biz", "nope"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(no_cred_cli.status.code(), Some(2));
 
     let bot: BotRecord = serde_json::from_value(
         client
@@ -1354,23 +1097,36 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     };
     let (bad_out, bad_err) = find_tool(&add1_t1, "bad-unreg");
     assert!(bad_err, "unregistered repo must be rejected: {bad_out}");
+    let (bad_model_out, bad_model_err) = find_tool(&add1_t1, "bad-model");
+    assert!(bad_model_err, "unknown model must fail: {bad_model_out}");
     let (start1_out, start1_err) = find_tool(&add1_t1, "good-start-1");
     assert!(!start1_err, "{start1_out}");
-    let start1: tiechui_protocol::BotWorktreeStartResult =
-        serde_json::from_value(start1_out["structured_content"].clone()).unwrap();
+    let start1: Value = serde_json::from_str(&tool_result_text(&start1_out)).unwrap();
+    let worker1_id = start1["session_id"].as_str().unwrap().to_owned();
+    let wt1_path = start1["cwd"].as_str().unwrap().to_owned();
+    let wt1_branch = start1["branch"].as_str().unwrap().to_owned();
     assert!(
-        Path::new(&start1.worktree.path).starts_with(biz_repo.join(".tiechui/worktrees")),
-        "unexpected worktree path {}",
-        start1.worktree.path
+        Path::new(&wt1_path).starts_with(biz_repo.join(".tiechui/worktrees")),
+        "unexpected worktree path {wt1_path}"
     );
-    assert!(start1.worktree.branch.starts_with("tiechui/"));
+    assert!(wt1_branch.starts_with("tiechui/"), "{wt1_branch}");
+    let wts_after_start1: Vec<tiechui_protocol::workspace::WorktreeEntry> = serde_json::from_value(
+        client
+            .ok("worktree/list", json!({ "root": &biz_repo }))
+            .await,
+    )
+    .unwrap();
     assert_eq!(
-        start1.worktree.owner_bot_id.as_deref(),
+        wts_after_start1.len(),
+        1,
+        "failed bad-model launch must not leave an orphan worktree: {wts_after_start1:?}"
+    );
+    assert_eq!(
+        wts_after_start1[0].owner_bot_id.as_deref(),
         Some(bot.id.as_str())
     );
     assert_eq!(
-        start1
-            .worktree
+        wts_after_start1[0]
             .coordinator_session_id
             .as_ref()
             .map(|t| t.0.as_str()),
@@ -1385,11 +1141,28 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     else {
         unreachable!();
     };
+    let add1_bg = add1_wakeup
+        .items
+        .iter()
+        .find_map(tiechui_protocol::BackgroundNotification::from_item)
+        .unwrap_or_else(|| {
+            panic!("expected session notice item in coordinator turn: {add1_wakeup:?}")
+        });
+    assert_eq!(add1_bg.notifications.len(), 1);
+    assert_eq!(
+        add1_bg.notifications[0].source,
+        tiechui_protocol::NotificationSource::Session
+    );
+    assert_eq!(add1_bg.notifications[0].task_id, worker1_id);
+    assert_eq!(
+        add1_bg.notifications[0].outcome,
+        tiechui_protocol::NotificationOutcome::Completed
+    );
     let add1_wakeup_dump = format!("{:?}", add1_wakeup.items);
     assert!(
-        add1_wakeup_dump.contains("worker-1-completed-summary")
+        !add1_wakeup_dump.contains("worker-1-completed-summary")
             && add1_wakeup_dump.contains("coord-summarized-worker-1"),
-        "expected completion wakeup in coordinator session:\n{add1_wakeup_dump}"
+        "expected completion wakeup in coordinator session without worker output:\n{add1_wakeup_dump}"
     );
 
     let add2_snap: Snapshot = serde_json::from_value(
@@ -1420,9 +1193,9 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     };
     let (start2_out, start2_err) = find_tool(&add2_t1, "good-start-2");
     assert!(!start2_err, "{start2_out}");
-    let start2: tiechui_protocol::BotWorktreeStartResult =
-        serde_json::from_value(start2_out["structured_content"].clone()).unwrap();
-    let worker2_id = start2.session_id.0.clone();
+    let start2: Value = serde_json::from_str(&tool_result_text(&start2_out)).unwrap();
+    let worker2_id = start2["session_id"].as_str().unwrap().to_owned();
+    let wt2_path = start2["cwd"].as_str().unwrap().to_owned();
 
     let EventKind::ApprovalRequested {
         approval_id: w2_aid,
@@ -1434,10 +1207,6 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     else {
         unreachable!();
     };
-    let _ = wait_thread_event(&mut client, &add2_id, |ev| {
-        matches!(ev, EventKind::TurnCompleted { .. })
-    })
-    .await;
     client
         .ok(
             "session/submit",
@@ -1451,7 +1220,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
             }),
         )
         .await;
-    let wt2_dir = PathBuf::from(&start2.worktree.path);
+    let wt2_dir = PathBuf::from(&wt2_path);
     wait_file(&wt2_dir.join(".orphan-ready")).await;
 
     client
@@ -1459,6 +1228,9 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         .await;
     client
         .ok("session/trash", json!({ "path": &add2_path }))
+        .await;
+    client
+        .ok("session/open", json!({ "path": &reset_res.session.path }))
         .await;
 
     std::fs::write(wt2_dir.join(".orphan-release"), "go").unwrap();
@@ -1471,176 +1243,60 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     else {
         unreachable!();
     };
+    let fallback_bg = main_fallback_turn
+        .items
+        .iter()
+        .find_map(tiechui_protocol::BackgroundNotification::from_item)
+        .unwrap_or_else(|| {
+            panic!("expected session notice item on main chat fallback: {main_fallback_turn:?}")
+        });
+    assert_eq!(fallback_bg.notifications.len(), 1);
+    assert_eq!(
+        fallback_bg.notifications[0].source,
+        tiechui_protocol::NotificationSource::Session
+    );
+    assert_eq!(fallback_bg.notifications[0].task_id, worker2_id);
+    assert_eq!(
+        fallback_bg.notifications[0].outcome,
+        tiechui_protocol::NotificationOutcome::Completed
+    );
     let fallback_dump = format!("{:?}", main_fallback_turn.items);
     assert!(
-        fallback_dump.contains("回退至主对话")
-            && fallback_dump.contains("worker-2-orphan-completed")
+        !fallback_dump.contains("worker-2-orphan-completed")
             && fallback_dump.contains("main-chat-summarized-orphan-worker-2"),
-        "expected fallback wakeup on main chat:\n{fallback_dump}"
+        "expected fallback wakeup on main chat without worker output:\n{fallback_dump}"
     );
 
     let main_cred = home
         .join("run")
         .join(format!("bot-session-{main_chat_id}.json"));
     assert!(main_cred.is_file());
-
-    let bad_model_start = Command::new(env!("CARGO_BIN_EXE_chui"))
+    let mem_path = bot.path.join("MEMORY.md");
+    std::fs::write(&mem_path, "# 长期记忆\n\n- 长期规范\n- 旧记录\n").unwrap();
+    let forget_out = Command::new(env!("CARGO_BIN_EXE_chui"))
         .env("HOME", temp.path())
         .env("TIECHUI_HOME", &home)
         .env("CHUI_BOT_SESSION_FILE", &main_cred)
-        .args([
-            "bot",
-            "worktree",
-            "start",
-            "sample-biz",
-            "测试启动失败回滚",
-            "--model",
-            "missing-provider/nope",
-            "--json",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert!(!bad_model_start.status.success());
-    let wts_after_bad_start: Vec<tiechui_protocol::workspace::WorktreeEntry> =
-        serde_json::from_value(
-            client
-                .ok("worktree/list", json!({ "root": &biz_repo }))
-                .await,
-        )
-        .unwrap();
-    assert_eq!(
-        wts_after_bad_start.len(),
-        2,
-        "failed session launch must roll back created worktree: {wts_after_bad_start:?}"
-    );
-
-    let cli_start_out = Command::new(env!("CARGO_BIN_EXE_chui"))
-        .env("HOME", temp.path())
-        .env("TIECHUI_HOME", &home)
-        .env("CHUI_BOT_SESSION_FILE", &main_cred)
-        .args([
-            "bot",
-            "worktree",
-            "start",
-            "sample-biz",
-            "执行需要审批的命令",
-            "--model",
-            "alpha/m1",
-            "--json",
-        ])
+        .args(["bot", "memory", "forget", "--fact", "旧记录", "--json"])
         .output()
         .await
         .unwrap();
     assert!(
-        cli_start_out.status.success(),
-        "cli start failed: {}",
-        String::from_utf8_lossy(&cli_start_out.stderr)
+        forget_out.status.success(),
+        "cli memory forget failed: {}",
+        String::from_utf8_lossy(&forget_out.stderr)
     );
-    let start3: tiechui_protocol::BotWorktreeStartResult =
-        serde_json::from_slice(&cli_start_out.stdout).unwrap();
-    let worker3_id = start3.session_id.0.clone();
-
-    let EventKind::ApprovalRequested { .. } = wait_thread_event(&mut client, &worker3_id, |ev| {
-        matches!(ev, EventKind::ApprovalRequested { .. })
-    })
-    .await
-    else {
-        unreachable!();
-    };
-    let _ = wait_thread_event(&mut client, &main_chat_id, |ev| {
-        matches!(ev, EventKind::TurnCompleted { .. })
-    })
-    .await;
-
-    let cli_allow_out = Command::new(env!("CARGO_BIN_EXE_chui"))
-        .env("HOME", temp.path())
-        .env("TIECHUI_HOME", &home)
-        .env("CHUI_BOT_SESSION_FILE", &main_cred)
-        .args(["bot", "worktree", "approve", &worker3_id, "--allow"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(cli_allow_out.status.code(), Some(2));
-    let allow_stderr = String::from_utf8_lossy(&cli_allow_out.stderr);
-    assert!(
-        allow_stderr.contains("requires human confirmation in the desktop UI"),
-        "unexpected stderr: {allow_stderr}"
-    );
-
-    let cli_deny_out = Command::new(env!("CARGO_BIN_EXE_chui"))
-        .env("HOME", temp.path())
-        .env("TIECHUI_HOME", &home)
-        .env("CHUI_BOT_SESSION_FILE", &main_cred)
-        .args([
-            "bot",
-            "worktree",
-            "approve",
-            &worker3_id,
-            "--deny",
-            "请换用安全命令",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        cli_deny_out.status.success(),
-        "cli deny failed: {}",
-        String::from_utf8_lossy(&cli_deny_out.stderr)
-    );
-
-    let EventKind::ApprovalRequested {
-        approval_id: w3_aid2,
-        ..
-    } = wait_thread_event(&mut client, &worker3_id, |ev| {
-        matches!(ev, EventKind::ApprovalRequested { .. })
-    })
-    .await
-    else {
-        unreachable!();
-    };
-    let _ = wait_thread_event(&mut client, &main_chat_id, |ev| {
-        matches!(ev, EventKind::TurnCompleted { .. })
-    })
-    .await;
-    client
-        .ok(
-            "session/submit",
-            json!({
-                "thread_id": &worker3_id,
-                "op": {
-                    "kind": "approval_response",
-                    "approval_id": w3_aid2,
-                    "decision": ApprovalDecision::AllowOnce
-                }
-            }),
-        )
-        .await;
-    let EventKind::TurnCompleted { turn: w3_done } =
-        wait_thread_event(&mut client, &worker3_id, |ev| {
-            matches!(ev, EventKind::TurnCompleted { .. })
-        })
-        .await
-    else {
-        unreachable!();
-    };
-    assert_eq!(w3_done.status, TurnStatus::Completed);
-    let _ = wait_thread_event(&mut client, &main_chat_id, |ev| {
-        matches!(ev, EventKind::TurnCompleted { .. })
-    })
-    .await;
+    let mem_after = std::fs::read_to_string(&mem_path).unwrap();
+    assert!(mem_after.contains("长期规范") && !mem_after.contains("旧记录"));
 
     let rel_res: tiechui_protocol::BotWorktreeReleaseResult = serde_json::from_value(
         client
-            .ok(
-                "bots/worktree_release",
-                json!({ "path": &start1.worktree.path }),
-            )
+            .ok("bots/worktree_release", json!({ "path": &wt1_path }))
             .await,
     )
     .unwrap();
     assert!(rel_res.released);
-    assert!(Path::new(&start1.worktree.path).is_dir());
+    assert!(Path::new(&wt1_path).is_dir());
 
     client
         .ok(
@@ -1649,8 +1305,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         )
         .await;
     assert!(!bot.path.exists());
-    assert!(Path::new(&start2.worktree.path).is_dir());
-    assert!(Path::new(&start3.worktree.path).is_dir());
+    assert!(Path::new(&wt2_path).is_dir());
 
     let listed_sessions: Vec<tiechui_protocol::app::SessionSummary> =
         serde_json::from_value(client.ok("session/list", json!({ "cwd": &biz_repo })).await)
@@ -1659,7 +1314,7 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
         .iter()
         .filter_map(|s| s.worktree.as_ref())
         .collect();
-    assert_eq!(wt_sessions.len(), 3, "{listed_sessions:?}");
+    assert_eq!(wt_sessions.len(), 2, "{listed_sessions:?}");
     for wt in wt_sessions {
         assert_eq!(
             wt.owner_bot_id, None,
@@ -1685,13 +1340,27 @@ async fn bot_worktree_dispatch_enforces_boundaries_wakes_coordinator_falls_back_
     let cleanup_res: tiechui_protocol::workspace::WorktreeCleanupStatus =
         serde_json::from_value(client.ok("worktree/cleanup", json!({})).await).unwrap();
     assert!(
-        cleanup_res
-            .removed
-            .iter()
-            .any(|r| r.path == start1.worktree.path),
+        cleanup_res.removed.iter().any(|r| r.path == wt1_path),
         "completed unheld native Bot worktree must be eligible for idle cleanup: {cleanup_res:?}"
     );
 
     run_doctor_ok(temp.path(), &home);
     let _ = client.finish().await;
+}
+
+#[tokio::test]
+async fn bot_removed_subcommands_fail_as_unknown() {
+    for sub in ["session", "worktree"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_chui"))
+            .args(["bot", sub, "list"])
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("unrecognized subcommand"),
+            "expected unknown subcommand error for {sub}, status={:?}, stderr={stderr}",
+            out.status
+        );
+    }
 }

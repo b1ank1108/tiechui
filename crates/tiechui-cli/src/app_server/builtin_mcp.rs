@@ -19,9 +19,9 @@ use tiechui_module_api::Tool;
 use tiechui_module_subagents::child_session_path;
 use tiechui_protocol::{
     AgentDispatch, AgentState, AgentTask, ApprovalDecision, ApprovalId, ApprovalRequest,
-    DEFAULT_RUNTIME, EventKind, InputContent, InputDelivery, Item, KnownItem, Op, RuntimeOptions,
-    SUBAGENTS_EVENT, SessionEpoch, SubagentsView, Submission, SubmissionId, ThinkingLevel,
-    ThreadId, TokenUsage,
+    DEFAULT_RUNTIME, Event, EventKind, InputContent, InputDelivery, Item, KnownItem, Op,
+    RuntimeOptions, SUBAGENTS_EVENT, SessionEpoch, SubagentItem, SubagentsView, Submission,
+    SubmissionId, ThinkingLevel, ThreadId, TokenUsage,
 };
 use tiechui_runtime::{
     BuiltinMcpConfig, McpPlanRequest, Open as ExternalOpen, clamp_child_permission_mode,
@@ -32,8 +32,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{Server, lock};
-use crate::bot::{BotSessionAction, BotSessionHost as _};
 use crate::loopback::{constant_time_eq, generate_secret_token};
+use crate::session_tools::{
+    CallerKind, DISPATCHED_REFUSAL, SUBAGENT_REFUSAL, SessionCaller, SessionToolHost as _,
+};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
 
@@ -43,6 +45,7 @@ const MAX_PARALLEL_TASKS: usize = 8;
 const MAX_CONCURRENT_TASKS: usize = 8;
 const PREVIEW_BYTES: usize = 50 * 1024;
 const STREAM_BROADCAST_INTERVAL: Duration = Duration::from_millis(100);
+const CLAUDE_TOOL_USE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn now_ms_i64() -> i64 {
     SystemTime::now()
@@ -58,8 +61,7 @@ struct ActiveMcpLease {
     thread_id: ThreadId,
     cwd: PathBuf,
     runtime: String,
-    is_bot: bool,
-    unlocked_tools: HashSet<String>,
+    session_caller: CallerKind,
     write_visual: Option<Arc<WriteVisual>>,
     plans: mpsc::Sender<McpPlanRequest>,
 }
@@ -429,6 +431,7 @@ impl BuiltinMcpHub {
         thread_id: &str,
         cwd: &Path,
         runtime: &str,
+        has_origin: bool,
         visuals: Option<&tiechui_session::SessionVisuals>,
         plans: mpsc::Sender<McpPlanRequest>,
     ) -> Result<(BuiltinMcpConfig, Arc<BuiltinMcpLease>), String> {
@@ -437,9 +440,10 @@ impl BuiltinMcpHub {
         let token = generate_secret_token(lease_id)?;
         let tid = ThreadId(thread_id.to_owned());
         #[cfg(feature = "workspace")]
-        let is_bot = tiechui_workspace::bot_for_cwd(&self.home, cwd).is_some();
+        let bot_id = tiechui_workspace::bot_for_cwd(&self.home, cwd).map(|bot| bot.id);
         #[cfg(not(feature = "workspace"))]
-        let is_bot = false;
+        let bot_id: Option<String> = None;
+        let session_caller = CallerKind::from_identity(has_origin, bot_id);
         lock(&self.leases).insert(
             tid.clone(),
             ActiveMcpLease {
@@ -448,8 +452,7 @@ impl BuiltinMcpHub {
                 thread_id: tid.clone(),
                 cwd: cwd.to_path_buf(),
                 runtime: runtime.to_owned(),
-                is_bot,
-                unlocked_tools: HashSet::new(),
+                session_caller,
                 write_visual: visuals
                     .filter(|_| runtime == "codex")
                     .map(|v| Arc::new(WriteVisual::new(v.clone()))),
@@ -514,13 +517,11 @@ impl BuiltinMcpHub {
         matched
     }
 
-    fn unlock_tools(&self, thread_id: &ThreadId, names: &[String]) {
-        let mut leases = lock(&self.leases);
-        if let Some(lease) = leases.get_mut(thread_id) {
-            for name in names {
-                lease.unlocked_tools.insert(name.clone());
-            }
-        }
+    #[cfg(test)]
+    pub(super) fn lease_token(&self, thread_id: &ThreadId) -> Option<String> {
+        lock(&self.leases)
+            .get(thread_id)
+            .map(|lease| lease.token.clone())
     }
 
     pub(super) fn compaction_blocker(
@@ -897,6 +898,7 @@ impl BuiltinMcpHub {
         lease: &ActiveMcpLease,
         name: &str,
         arguments: Value,
+        meta: Option<&Value>,
     ) -> Result<ToolReply, String> {
         match name {
             "set_plan" => Self::tool_set_plan(lease, &arguments).await,
@@ -916,10 +918,96 @@ impl BuiltinMcpHub {
             "task_get" => self.tool_task_get(lease, &arguments).await,
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
-            "tool_search" => self.tool_search(lease, &arguments),
-            other if other.starts_with("bot_") => self.tool_bot(lease, other, &arguments).await,
-            other => Err(format!("Unknown MCP tool '{other}'")),
+            other => {
+                self.call_prefixed_tool(lease, other, &arguments, meta)
+                    .await
+            }
         }
+    }
+
+    async fn call_prefixed_tool(
+        &self,
+        lease: &ActiveMcpLease,
+        name: &str,
+        arguments: &Value,
+        meta: Option<&Value>,
+    ) -> Result<ToolReply, String> {
+        if crate::session_tools::is_session_tool_name(name) {
+            return self.tool_session(lease, name, arguments, meta).await;
+        }
+        Err(format!("Unknown MCP tool '{name}'"))
+    }
+
+    async fn tool_session(
+        &self,
+        lease: &ActiveMcpLease,
+        name: &str,
+        arguments: &Value,
+        meta: Option<&Value>,
+    ) -> Result<ToolReply, String> {
+        self.reject_external_subagent_session_call(lease, meta)
+            .await?;
+        if crate::session_tools::is_hidden_for(lease.session_caller.access(), name) {
+            return Err(DISPATCHED_REFUSAL.to_owned());
+        }
+        let Some(action) = crate::session_tools::parse_action(name, arguments)? else {
+            return Err(format!("Unknown MCP tool '{name}'"));
+        };
+        let server = self
+            .server
+            .upgrade()
+            .ok_or_else(|| "app-server is shutting down".to_owned())?;
+        let caller = SessionCaller {
+            session_id: lease.thread_id.0.clone(),
+            cwd: lease.cwd.clone(),
+            kind: lease.session_caller.clone(),
+        };
+        let text = server.orchestration.execute(caller, action).await?;
+        Ok(ToolReply::ok(text, None))
+    }
+
+    async fn reject_external_subagent_session_call(
+        &self,
+        lease: &ActiveMcpLease,
+        meta: Option<&Value>,
+    ) -> Result<(), String> {
+        let Some(meta) = meta else {
+            return Ok(());
+        };
+        let codex_source = meta
+            .get("x-codex-turn-metadata")
+            .and_then(|v| v.get("thread_source"))
+            .and_then(Value::as_str);
+        if codex_source == Some("subagent") {
+            return Err(SUBAGENT_REFUSAL.to_owned());
+        }
+        let Some(tool_use_id) = meta
+            .get("claudecode/toolUseId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(live) = self
+            .server
+            .upgrade()
+            .and_then(|server| server.live(&lease.thread_id).ok())
+        else {
+            return Ok(());
+        };
+        let mut owner = None;
+        let _ = tokio::time::timeout(
+            CLAUDE_TOOL_USE_WAIT_TIMEOUT,
+            super::wait_projection(&live, |proj| {
+                owner = claude_call_owner(proj.core().open_turn_events(), tool_use_id);
+                owner.is_some()
+            }),
+        )
+        .await;
+        if owner == Some(ClaudeCallOwner::Subagent) {
+            return Err(SUBAGENT_REFUSAL.to_owned());
+        }
+        Ok(())
     }
 
     async fn tool_set_plan(lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
@@ -933,47 +1021,6 @@ impl BuiltinMcpHub {
             .map_err(|_| "session closed")?;
         saved.await.map_err(|_| "session closed")??;
         Ok(result)
-    }
-
-    fn tool_search(&self, lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
-        let query = arguments["query"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let deferred = deferred_tool_defs();
-        let matched: Vec<Value> = deferred
-            .into_iter()
-            .filter(|def| {
-                if query.is_empty() {
-                    return true;
-                }
-                let name = def["name"].as_str().unwrap_or("").to_ascii_lowercase();
-                let desc = def["description"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                name.contains(&query) || desc.contains(&query)
-            })
-            .collect();
-        let names: Vec<String> = matched
-            .iter()
-            .filter_map(|def| def["name"].as_str().map(str::to_owned))
-            .collect();
-        self.unlock_tools(&lease.thread_id, &names);
-        let text = if names.is_empty() {
-            format!("No deferred tools matched query '{query}'.")
-        } else {
-            format!(
-                "Unlocked {} deferred tool(s): {}",
-                names.len(),
-                names.join(", ")
-            )
-        };
-        Ok(ToolReply::ok(
-            text,
-            Some(json!({ "tools": matched, "unlocked": names })),
-        ))
     }
 
     async fn tool_task_list(
@@ -1087,24 +1134,6 @@ impl BuiltinMcpHub {
         let result = server
             .task_sessions
             .execute(task_caller(lease), action)
-            .await?;
-        Ok(ToolReply::json(result))
-    }
-
-    async fn tool_bot(
-        &self,
-        lease: &ActiveMcpLease,
-        name: &str,
-        arguments: &Value,
-    ) -> Result<ToolReply, String> {
-        let server = self
-            .server
-            .upgrade()
-            .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let action = parse_bot_tool_action(name, arguments)?;
-        let result = server
-            .bot_sessions
-            .execute(&lease.thread_id.0, action)
             .await?;
         Ok(ToolReply::json(result))
     }
@@ -2394,7 +2423,7 @@ async fn send_child_input(
         .await;
 }
 
-fn format_model_label(model: &tiechui_protocol::ModelInfo) -> String {
+pub(super) fn format_model_label(model: &tiechui_protocol::ModelInfo) -> String {
     if model.provider.is_empty() {
         model.id.clone()
     } else {
@@ -2808,54 +2837,6 @@ fn parse_opt_json<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn parse_json_arg<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, String> {
-    serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())
-}
-
-fn parse_bot_session_action(
-    name: &str,
-    arguments: &Value,
-) -> Result<Option<BotSessionAction>, String> {
-    Ok(Some(match name {
-        "bot_session_list" => BotSessionAction::List,
-        "bot_session_read" => BotSessionAction::Read {
-            session_id: req_str(arguments, "session_id")?,
-            limit: arguments["limit"].as_u64().map(|n| n as usize),
-        },
-        "bot_session_send" => BotSessionAction::Send {
-            session_id: req_str(arguments, "session_id")?,
-            message: req_str(arguments, "message")?,
-        },
-        "bot_session_stop" => BotSessionAction::Stop {
-            session_id: req_str(arguments, "session_id")?,
-        },
-        _ => return Ok(None),
-    }))
-}
-
-fn parse_bot_worktree_action(
-    name: &str,
-    arguments: &Value,
-) -> Result<Option<BotSessionAction>, String> {
-    Ok(Some(match name {
-        "bot_worktree_list" => BotSessionAction::WorktreeList(parse_json_arg(arguments)?),
-        "bot_worktree_start" => BotSessionAction::WorktreeStart(parse_json_arg(arguments)?),
-        "bot_worktree_send" => BotSessionAction::WorktreeSend(parse_json_arg(arguments)?),
-        "bot_worktree_stop" => BotSessionAction::WorktreeStop(parse_json_arg(arguments)?),
-        _ => return Ok(None),
-    }))
-}
-
-fn parse_bot_tool_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
-    if let Some(action) = parse_bot_session_action(name, arguments)? {
-        return Ok(action);
-    }
-    if let Some(action) = parse_bot_worktree_action(name, arguments)? {
-        return Ok(action);
-    }
-    Err(format!("Unknown bot tool '{name}'"))
-}
-
 fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     if thread_id.is_empty()
         || thread_id.contains(['/', '\\', '\0'])
@@ -3043,84 +3024,14 @@ fn core_tool_defs() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "name": "tool_search",
-            "description": "Search and unlock deferred Tiechui tools (such as bot session and worktree tools) by keyword.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" }
-                }
-            }
-        }),
-    ]
-}
-
-fn deferred_tool_defs() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "bot_session_list",
-            "description": "List active and recent sessions across Tiechui bots.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_session_read",
-            "description": "Read recent turns from another bot session.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["session_id"],
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        }),
-        json!({
-            "name": "bot_session_send",
-            "description": "Send a message to another bot session.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["session_id", "message"],
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "message": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "bot_session_stop",
-            "description": "Stop another running bot session.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
-            }
-        }),
-        json!({
-            "name": "bot_worktree_list",
-            "description": "List bot-managed git worktrees.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_worktree_start",
-            "description": "Start a new bot worktree task.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_worktree_send",
-            "description": "Send a message to a running bot worktree session.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_worktree_stop",
-            "description": "Stop a running bot worktree session.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
     ]
 }
 
 fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
     let mut tools = core_tool_defs();
+    tools.extend(crate::session_tools::mcp_tool_defs(
+        lease.session_caller.access(),
+    ));
     if let Some(writer) = &lease.write_visual {
         let spec = writer.spec();
         tools.push(json!({
@@ -3128,15 +3039,6 @@ fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
             "description": spec.description,
             "inputSchema": spec.input_schema,
         }));
-    }
-    for def in deferred_tool_defs() {
-        let name = def["name"].as_str().unwrap_or("");
-        if !lease.is_bot && name.starts_with("bot_worktree_") {
-            continue;
-        }
-        if lease.is_bot || lease.unlocked_tools.contains(name) {
-            tools.push(def);
-        }
     }
     tools
 }
@@ -3195,6 +3097,34 @@ async fn handle_mcp_post(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeCallOwner {
+    Session,
+    Subagent,
+}
+
+fn claude_call_owner(events: &[Event], tool_use_id: &str) -> Option<ClaudeCallOwner> {
+    events.iter().rev().find_map(|event| {
+        let (EventKind::ItemStarted { item, .. } | EventKind::ItemCompleted { item, .. }) =
+            &event.event
+        else {
+            return None;
+        };
+        if let Item::Known(KnownItem::ToolCall { id, .. }) = item {
+            return (id.0 == tool_use_id).then_some(ClaudeCallOwner::Session);
+        }
+        let sub = SubagentItem::from_item(item)?;
+        let KnownItem::ToolCall { id, .. } = sub.item else {
+            return None;
+        };
+        let matched =
+            id.0.strip_prefix(&sub.agent_id)
+                .and_then(|rest| rest.strip_prefix(':'))
+                == Some(tool_use_id);
+        matched.then_some(ClaudeCallOwner::Subagent)
+    })
+}
+
 async fn handle_rpc_item(
     hub: &Arc<BuiltinMcpHub>,
     lease: &ActiveMcpLease,
@@ -3231,7 +3161,10 @@ async fn handle_rpc_item(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match hub.call_tool(lease, tool_name, args).await {
+            match hub
+                .call_tool(lease, tool_name, args, params.get("_meta"))
+                .await
+            {
                 Ok(reply) => {
                     let mut out = json!({
                         "content": [{ "type": "text", "text": reply.text }],
@@ -3304,6 +3237,33 @@ pub(super) mod tests {
     use super::*;
     use crate::app_server::Server;
 
+    pub(in crate::app_server) async fn mcp_dispatch(
+        hub: &Arc<BuiltinMcpHub>,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut headers = HeaderMap::new();
+        if let Some(tok) = token {
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+            );
+        }
+        let resp = handle_mcp_post(
+            State(Arc::clone(hub)),
+            headers,
+            axum::body::Bytes::from(body.to_string()),
+        )
+        .await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+        (status, json)
+    }
+
     pub(in crate::app_server) async fn mcp_post(
         url: &str,
         token: Option<&str>,
@@ -3329,7 +3289,7 @@ pub(super) mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-1", &cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease("thr-mcp-1", &cwd, "codex", false, None, mpsc::channel(1).0)
             .expect("issue lease");
 
         // Reject missing and wrong bearer tokens.
@@ -3364,22 +3324,21 @@ pub(super) mod tests {
         assert_eq!(status_init, StatusCode::OK);
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "tiechui");
 
-        // Tool Gateway (#7): non-bot session lists core tools and defers bot_* tools.
-        let (_, list_before) = mcp_post(
+        let (_, list_resp) = mcp_post(
             &cfg.url,
             Some(&cfg.bearer_token),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         )
         .await;
-        let names_before: Vec<&str> = list_before["result"]["tools"]
+        let names: Vec<&str> = list_resp["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(names_before.contains(&"subagent"));
-        assert!(names_before.contains(&"set_plan"));
-        let plan_schema = &list_before["result"]["tools"]
+        assert!(names.contains(&"subagent"));
+        assert!(names.contains(&"set_plan"));
+        let plan_schema = &list_resp["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
@@ -3390,29 +3349,14 @@ pub(super) mod tests {
             json!(["pending", "in_progress", "completed", "skipped", "failed"])
         );
         assert_eq!(plan_schema["active_form"]["type"], "string");
-        assert!(names_before.contains(&"task_list"));
-        assert!(!names_before.contains(&"task_delete"));
-        assert!(names_before.contains(&"tool_search"));
-        assert!(!names_before.contains(&"bot_session_list"));
-        assert!(!names_before.iter().any(|name| name.starts_with("room_")));
+        assert!(names.contains(&"task_list"));
+        assert!(!names.contains(&"task_delete"));
+        assert!(names.contains(&"session_list"));
+        assert!(names.contains(&"session_start"));
+        assert!(!names.contains(&"tool_search"));
+        assert!(!names.iter().any(|name| name.starts_with("bot_")));
+        assert!(!names.iter().any(|name| name.starts_with("room_")));
 
-        let (_, room_search) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 25,
-                "method": "tools/call",
-                "params": { "name": "tool_search", "arguments": { "query": "room" } }
-            }),
-        )
-        .await;
-        assert_eq!(
-            room_search["result"]["structuredContent"]["unlocked"],
-            json!([])
-        );
-
-        // tool_search unlocks deferred bot_* tools for this lease.
         let (_, search_resp) = mcp_post(
             &cfg.url,
             Some(&cfg.bearer_token),
@@ -3420,24 +3364,15 @@ pub(super) mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "tool_search", "arguments": { "query": "bot_session" } }
+                "params": { "name": "tool_search", "arguments": { "query": "session" } }
             }),
         )
         .await;
-        assert_eq!(search_resp["result"]["isError"], false);
-        let (_, list_after) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
-        )
-        .await;
-        let names_after: Vec<&str> = list_after["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(names_after.contains(&"bot_session_list"));
+        assert_eq!(search_resp["result"]["isError"], true);
+        assert_eq!(
+            search_resp["result"]["content"][0]["text"],
+            "Unknown MCP tool 'tool_search'"
+        );
 
         // Revoking lease immediately invalidates the bearer token.
         lease.revoke();
@@ -3460,7 +3395,7 @@ pub(super) mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-2", &cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease("thr-mcp-2", &cwd, "codex", false, None, mpsc::channel(1).0)
             .expect("issue lease");
         {
             let mut map = lock(&server.builtin_mcp.subagents);
@@ -3547,7 +3482,14 @@ pub(super) mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-tasks", &cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease(
+                "thr-mcp-tasks",
+                &cwd,
+                "codex",
+                false,
+                None,
+                mpsc::channel(1).0,
+            )
             .expect("issue lease");
 
         let call = async |name: &str, arguments: Value| {
@@ -3563,11 +3505,6 @@ pub(super) mod tests {
             assert_eq!(status, StatusCode::OK);
             reply["result"].clone()
         };
-        let search = call("tool_search", json!({"query": "task_delete"})).await;
-        assert_eq!(search["isError"], false);
-        assert_eq!(search["structuredContent"]["tools"], json!([]));
-        assert_eq!(search["structuredContent"]["unlocked"], json!([]));
-
         let added = call(
             "task_add",
             json!({"title": "Verify builtin MCP task", "priority": "high"}),
@@ -3605,7 +3542,7 @@ pub(super) mod tests {
         let tid = ThreadId("thr-mcp-3".into());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", false, None, mpsc::channel(1).0)
             .expect("issue lease");
 
         let cancel = CancellationToken::new();
@@ -3829,7 +3766,7 @@ pub(super) mod tests {
             let live = register_live_parent(&server, thread_id, &cwd, mode);
             let (cfg, lease) = server
                 .builtin_mcp
-                .issue_lease(thread_id, &cwd, "codex", None, mpsc::channel(1).0)
+                .issue_lease(thread_id, &cwd, "codex", false, None, mpsc::channel(1).0)
                 .expect("lease");
             Self {
                 _dir: dir,
@@ -4033,6 +3970,7 @@ pub(super) mod tests {
                 submissions: sub_tx,
                 events: ev_rx,
                 state: tiechui_core::SessionState::empty(),
+                inbox: tiechui_core::SessionInbox::empty(),
                 task,
             },
             ctid,
@@ -4142,7 +4080,7 @@ pub(super) mod tests {
         register_live_parent(&server2, &h.tid.0, &h.cwd, "yolo");
         let (cfg2, _lease2) = server2
             .builtin_mcp
-            .issue_lease(&h.tid.0, &h.cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease(&h.tid.0, &h.cwd, "codex", false, None, mpsc::channel(1).0)
             .expect("lease2");
         server2.builtin_mcp.hydrate_session(&h.tid).await;
 
@@ -4556,11 +4494,11 @@ pub(super) mod tests {
 
         let (_cfg1, lease1) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", false, None, mpsc::channel(1).0)
             .expect("lease1");
         let (cfg2, lease2) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", None, mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", false, None, mpsc::channel(1).0)
             .expect("lease2");
 
         let active_cancel = CancellationToken::new();
@@ -4871,8 +4809,7 @@ pub(super) mod tests {
             thread_id: ThreadId("thr-mcp-trust".into()),
             cwd: cwd.clone(),
             runtime: "claude".into(),
-            is_bot: false,
-            unlocked_tools: HashSet::new(),
+            session_caller: CallerKind::Ordinary,
             write_visual: None,
             plans: plans_tx,
         };
@@ -4888,6 +4825,7 @@ pub(super) mod tests {
                     "task": "ping",
                     "background": false
                 }),
+                None,
             )
             .await
             .unwrap();
@@ -4911,6 +4849,7 @@ pub(super) mod tests {
                     "task": "ping",
                     "background": false
                 }),
+                None,
             )
             .await
             .unwrap();

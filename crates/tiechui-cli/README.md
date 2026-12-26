@@ -54,8 +54,8 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 只更新执行模式。等 `session_updated` 确认当前值，拒绝原因由 `error` 返回。
 `Op::SwitchRuntime` 同步接受可选 `model`、`thinking`（仅原生）与 `runtime_options`
 （仅支持该能力的外部驱动），切换前按目标能力位校验，切换完成后的快照与首轮请求直接
-生效目标配置。Bot 的外部默认值同样使用 `runtime_options`，工作树派发接受 `--effort`
-和 `--service-tier`。原生会话使用 `thinking` 与 `set_thinking`。
+生效目标配置。Bot 的外部默认值同样使用 `runtime_options`，跨会话派发（`session_start` /
+`session_switch_runtime`）同样通过 `runtime_options` 传参。原生会话使用 `thinking` 与 `set_thinking`。
 
 启动外部会话与子代理时（新建、重开、重载、切换 Runtime、分叉、Bot 派发、内置 MCP
 子代理与原生会话派出的外部子代理，`yolo` 模式不例外），服务从共享的 `TrustStore`

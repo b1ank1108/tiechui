@@ -159,7 +159,8 @@ async fn verify_bot_turn_and_prompt_injection(
     );
     assert!(sys_prompt.contains("<bot_memory"), "{sys_prompt}");
     assert!(sys_prompt.contains("参考笔记"), "{sys_prompt}");
-    assert!(sys_prompt.contains("bot session list"), "{sys_prompt}");
+    assert!(sys_prompt.contains("session_start"), "{sys_prompt}");
+    assert!(sys_prompt.contains("session_read"), "{sys_prompt}");
 
     let listed: Vec<SessionSummary> = client
         .call_ok("session/list", json!({ "cwd": bot.path }))
@@ -1119,7 +1120,9 @@ async fn bots_p0_worktree_adopt() {
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
         .collect();
     assert!(
-        bodies.iter().any(|b| b.contains("补齐回归测试并修复 lint")),
+        bodies.iter().any(|b| b.contains("补齐回归测试并修复 lint")
+            && b.contains("session_read")
+            && b.contains("session_send")),
         "missing goal handoff request"
     );
     assert!(

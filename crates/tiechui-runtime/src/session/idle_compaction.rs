@@ -225,8 +225,14 @@ impl Session {
         self.pending_work()
     }
 
+    fn has_queued_or_pending(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.pending_steers.is_empty()
+            || self.session_inbox.has_pending()
+    }
+
     pub(super) fn pending_work(&self) -> Option<IdleCompactionSkip> {
-        if !self.queue.is_empty() || !self.pending_steers.is_empty() {
+        if self.has_queued_or_pending() {
             return Some(IdleCompactionSkip::Queued);
         }
         if !self.approvals.is_empty() {

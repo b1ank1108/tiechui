@@ -1,6 +1,26 @@
 use super::*;
 use tiechui_module_api::{BranchView, RuntimeEvent};
 
+fn session_notice_continuation(notices: Vec<SessionNotice>) -> tiechui_module_api::Continuation {
+    let mut blocks = Vec::with_capacity(notices.len());
+    let mut notifications = Vec::with_capacity(notices.len());
+    let mut ids = Vec::with_capacity(notices.len());
+    for notice in notices {
+        ids.push(notice.item.task_id.clone());
+        blocks.push(notice.text);
+        notifications.push(notice.item);
+    }
+    tiechui_module_api::Continuation {
+        kind: SESSION_NOTICE_KIND.into(),
+        generation: 0,
+        identity: ids.join(","),
+        text: String::new(),
+        blocks,
+        notifications,
+        visible: false,
+    }
+}
+
 fn read_parent_branch_entries(
     path: PathBuf,
     cancel: CancellationToken,
@@ -127,14 +147,21 @@ impl SessionActor {
     }
 
     pub(super) async fn run_turn(&mut self, submission: TurnRequest) -> Result<(), String> {
-        self.runtime(RuntimeEvent::Input {
-            continuation: self.automatic_input.clone(),
-            retry: matches!(submission, TurnRequest::Retry(_)),
-        })
-        .await?;
+        let input_event = self
+            .runtime(RuntimeEvent::Input {
+                continuation: self.automatic_input.clone(),
+                retry: matches!(submission, TurnRequest::Retry(_)),
+            })
+            .await;
+        if let Err(error) = input_event {
+            self.automatic_input = None;
+            self.pending_notice_guard = None;
+            return Err(error);
+        }
         self.settled = None;
         let result = self.run_turn_inner(submission).await;
         self.automatic_input = None;
+        self.pending_notice_guard = None;
         if let Some(status) = self.settled.take() {
             self.runtime(RuntimeEvent::Settled(status)).await?;
         }
@@ -145,16 +172,54 @@ impl SessionActor {
         Ok(())
     }
 
-    fn can_continue_idle(&self) -> bool {
-        !(self.input_blocked
-            || self.compacting
+    fn is_idle_for_work(&self) -> bool {
+        !(self.compacting
             || self.pending_compaction.is_some()
             || self.turn.is_some()
-            || self.prompts.head().is_some()
-            || !self.ops.is_empty()
-            || !self.queue.is_empty()
-            || self.navigation.is_some()
-            || self.shutdown.is_cancelled())
+            || self.prompts.head().is_some())
+    }
+
+    fn is_idle_for_control(&self) -> bool {
+        self.ops.is_empty()
+            && self.navigation.is_none()
+            && !self.closing
+            && !self.shutdown.is_cancelled()
+    }
+
+    fn can_continue_idle(&self) -> bool {
+        self.is_idle_for_work()
+            && self.is_idle_for_control()
+            && !self.input_blocked
+            && self.queue.is_empty()
+    }
+
+    pub(super) fn can_deliver_session_notice(&self) -> bool {
+        self.is_idle_for_work()
+            && self.is_idle_for_control()
+            && self.pending_shell.is_none()
+            && !self.queue.ready(&self.queue_target())
+    }
+
+    pub(super) async fn deliver_session_notices(&mut self) -> Result<(), String> {
+        let can = self.can_deliver_session_notice();
+        let Some((notices, guard)) = self.session_inbox.take_ready_notices_if(can) else {
+            return Ok(());
+        };
+        let next = session_notice_continuation(notices);
+        let content = next
+            .content_blocks()
+            .into_iter()
+            .map(|text| InputContent::Text { text })
+            .collect();
+        self.automatic_input = Some(next);
+        self.pending_notice_guard = Some(guard);
+        let input = queued_input(
+            SubmissionId(format!("internal-{}", self.sequence + 1)),
+            content,
+            None,
+            self.queue_target(),
+        );
+        self.run_turn(TurnRequest::Input(input.into())).await
     }
 
     fn accepts_continuation(

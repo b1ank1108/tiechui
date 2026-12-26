@@ -1,5 +1,5 @@
 //! Shared loopback credential, wire framing, and lease helpers for session-scoped
-//! CLI commands (`chui bot session`, `chui task`) and their app-server hubs.
+//! CLI commands (`chui bot memory`, `chui task`) and their app-server hubs.
 
 use std::collections::HashMap;
 use std::fs;

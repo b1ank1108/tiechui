@@ -138,6 +138,9 @@ fn entry_approx_bytes(path: &Path, summary: Option<&CachedSummary>) -> usize {
     base + summary.header.id.len()
         + summary.header.cwd.as_os_str().len()
         + summary.header.runtime.as_deref().map_or(0, str::len)
+        + summary.header.origin.as_ref().map_or(0, |origin| {
+            origin.session_id.len() + origin.bot_id.as_deref().map_or(0, str::len)
+        })
         + summary.switched_runtime.as_deref().map_or(0, str::len)
         + summary.first_message.len()
         + summary.text.as_deref().map_or(0, str::len)
@@ -281,6 +284,17 @@ pub fn summaries_without_text(
     cancel: &CancellationToken,
 ) -> Result<(Vec<Summary>, Vec<SessionError>), SessionError> {
     summaries_opts(home, cwd, cancel, false)
+}
+
+/// Summarize one `.jsonl` session file without concatenating full transcript search text.
+pub fn summary_without_text(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<Summary>, SessionError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| SessionError::new(path, error))?;
+    summary_cached(&canonical, cancel, false)
 }
 
 fn summaries_opts(
@@ -1043,6 +1057,7 @@ mod tests {
                 parent_session: None,
                 runtime: None,
                 inline_visuals: false,
+                origin: None,
             },
             modified: 2,
             first_message: "hello".into(),

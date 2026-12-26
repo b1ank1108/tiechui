@@ -7,10 +7,17 @@ use tokio_util::sync::CancellationToken;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn is_held_cheaply(summary: &Summary, home: &Path, open: &HashSet<PathBuf>, before: u64) -> bool {
+fn is_held_cheaply(
+    summary: &Summary,
+    home: &Path,
+    open: &HashSet<PathBuf>,
+    pending_ids: &HashSet<String>,
+    before: u64,
+) -> bool {
     summary.meta.archived_at.is_some()
         || summary.modified >= before
         || open.contains(&summary.path)
+        || pending_ids.contains(&summary.header.id)
         || summary.meta.pinned
         || summary.meta.unread
         || summary.meta.restored_at.is_some_and(|at| at >= before)
@@ -37,6 +44,7 @@ fn is_held_by_store(path: &Path, cancel: &CancellationToken) -> Result<bool, Str
 pub(super) fn archive_before(
     home: &Path,
     open: &[PathBuf],
+    pending_ids: &HashSet<String>,
     cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>, String> {
     let config = crate::setup::user_config(&home.join("config.toml"))?;
@@ -53,7 +61,7 @@ pub(super) fn archive_before(
         tiechui_session::summaries_without_text(home, None, cancel).map_err(|e| e.to_string())?;
     let mut archived = vec![];
     for summary in summaries {
-        if is_held_cheaply(&summary, home, &open, before)
+        if is_held_cheaply(&summary, home, &open, pending_ids, before)
             || is_held_by_store(&summary.path, cancel)?
         {
             continue;
@@ -70,7 +78,7 @@ pub(super) fn archive_before(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -120,7 +128,7 @@ mod tests {
         lines: &[Value],
     ) -> PathBuf {
         let cancel = CancellationToken::new();
-        let path = SessionStore::create_for_runtime(home, cwd, runtime, false, &cancel)
+        let path = SessionStore::create_for_runtime(home, cwd, runtime, false, None, &cancel)
             .unwrap()
             .path()
             .to_owned();
@@ -364,7 +372,7 @@ mod tests {
         let bad_queue_store = SessionStore::open_read_only(&unreadable_queue, &cancel).unwrap();
         assert!(InputQueue::restore(&bad_queue_store).is_err());
 
-        let archived = archive_before(&home, &[open_path], &cancel).unwrap();
+        let archived = archive_before(&home, &[open_path], &HashSet::new(), &cancel).unwrap();
         verify_hold_outcomes(&outcomes, &archived, &already_archived, &restored_expired);
     }
 
@@ -409,7 +417,7 @@ mod tests {
         let bot_old = create_old_session(&home, &bot_dir, &[]);
 
         let cancel = CancellationToken::new();
-        let archived = archive_before(&home, &[], &cancel).unwrap();
+        let archived = archive_before(&home, &[], &HashSet::new(), &cancel).unwrap();
         assert_eq!(archived, vec![canonical_session_path(&wt_old)]);
         assert!(meta(&wt_old).unwrap().archived_at.is_some());
         assert_eq!(meta(&bot_old).unwrap().archived_at, None);
@@ -651,7 +659,7 @@ mod tests {
 
     #[cfg(feature = "workspace")]
     #[tokio::test]
-    async fn auto_archive_bot_session_list_includes_marks() {
+    async fn auto_archive_bot_sessions_list_includes_marks() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();

@@ -58,17 +58,6 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotProjectEntry>();
         d.visit::<tiechui_protocol::BotSyncProjectsParams>();
         d.visit::<tiechui_protocol::BotSyncProjectsResult>();
-        d.visit::<tiechui_protocol::BotWorktreeStartParams>();
-        d.visit::<tiechui_protocol::BotWorktreeStartResult>();
-        d.visit::<tiechui_protocol::BotWorktreeListParams>();
-        d.visit::<tiechui_protocol::BotWorktreeItem>();
-        d.visit::<tiechui_protocol::BotWorktreeListResult>();
-        d.visit::<tiechui_protocol::BotWorktreeSendParams>();
-        d.visit::<tiechui_protocol::BotWorktreeSendResult>();
-        d.visit::<tiechui_protocol::BotWorktreeStopParams>();
-        d.visit::<tiechui_protocol::BotWorktreeStopResult>();
-        d.visit::<tiechui_protocol::BotWorktreeApproveParams>();
-        d.visit::<tiechui_protocol::BotWorktreeApproveResult>();
         d.visit::<tiechui_protocol::BotWorktreeReleaseParams>();
         d.visit::<tiechui_protocol::BotWorktreeReleaseResult>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptParams>();
@@ -97,6 +86,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::ProjectTasksChanged>();
         d.visit::<app::SessionWorktree>();
         d.visit::<app::SessionMarks>();
+        d.visit::<app::SessionOriginView>();
         d.visit::<app::SessionSummary>();
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
@@ -194,6 +184,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BackgroundNotification>();
         d.visit::<tiechui_protocol::HandoffStrategy>();
         d.visit::<tiechui_protocol::RuntimeHandoff>();
+        d.visit::<tiechui_protocol::SessionStarted>();
         d.visit::<workspace::RootParams>();
         d.visit::<workspace::FileParams>();
         d.visit::<workspace::FileTree>();

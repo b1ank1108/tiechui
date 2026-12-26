@@ -1832,6 +1832,7 @@ fn relocate_sessions_rewrites_parent_session_in_non_renamed_dir_and_handles_edge
         parent_session: Some(old_parent),
         runtime: None,
         inline_visuals: false,
+        origin: None,
     })
     .unwrap();
     fs::write(&child_path, &single_line).unwrap();
@@ -1921,6 +1922,7 @@ fn relocate_sessions_merges_into_existing_target_dir() {
             parent_session: None,
             runtime: None,
             inline_visuals: false,
+            origin: None,
         })
         .unwrap();
         bytes.push(b'\n');
@@ -1945,4 +1947,77 @@ fn relocate_sessions_merges_into_existing_target_dir() {
         read_header(&new_dir.join("s-old.jsonl")).unwrap().cwd,
         canonical_new_bot
     );
+}
+
+#[test]
+fn session_origin_header_persists_omits_when_absent_and_drops_on_fork() {
+    let fixture = Fixture::new();
+
+    let plain = fixture.create();
+    assert_eq!(plain.header().origin, None);
+    let plain_line = fs::read_to_string(plain.path()).unwrap();
+    let plain_json: serde_json::Value = serde_json::from_str(plain_line.trim()).unwrap();
+    assert!(plain_json.get("origin").is_none());
+
+    let cases = [
+        (
+            SessionOrigin {
+                session_id: "origin-plain".into(),
+                bot_id: None,
+            },
+            false,
+        ),
+        (
+            SessionOrigin {
+                session_id: "origin-bot".into(),
+                bot_id: Some("bot-1".into()),
+            },
+            true,
+        ),
+    ];
+    for (origin, expect_bot) in cases {
+        let mut store = SessionStore::create_for_runtime(
+            &fixture.home,
+            &fixture.cwd,
+            Some("codex"),
+            false,
+            Some(origin.clone()),
+            &fixture.cancel,
+        )
+        .unwrap();
+        assert_eq!(store.header().origin.as_ref(), Some(&origin));
+        let raw_header = fs::read_to_string(store.path()).unwrap();
+        let line1: serde_json::Value =
+            serde_json::from_str(raw_header.lines().next().unwrap()).unwrap();
+        assert_eq!(line1["origin"]["session_id"], origin.session_id);
+        assert_eq!(line1["origin"].get("bot_id").is_some(), expect_bot);
+
+        let entry_id = add(&mut store, "hello", &fixture.cancel);
+        store
+            .append(runtime_switch_entry("codex", "claude"), &fixture.cancel)
+            .unwrap();
+        let path = store.path().to_path_buf();
+        let forked = store.fork(&entry_id, &fixture.cancel).unwrap();
+        assert_eq!(forked.header().origin, None);
+        let fork_line = fs::read_to_string(forked.path()).unwrap();
+        let fork_json: serde_json::Value =
+            serde_json::from_str(fork_line.lines().next().unwrap()).unwrap();
+        assert!(fork_json.get("origin").is_none());
+        drop(forked);
+        drop(store);
+
+        let reopened = SessionStore::open_read_only(&path, &fixture.cancel).unwrap();
+        assert_eq!(reopened.header().origin.as_ref(), Some(&origin));
+        assert_eq!(stored_runtime(&reopened).as_deref(), Some("claude"));
+        assert_eq!(read_header(&path).unwrap().origin.as_ref(), Some(&origin));
+    }
+
+    let legacy: Header = serde_json::from_value(json!({
+        "format_version": FORMAT_VERSION,
+        "id": "legacy-1",
+        "cwd": "/tmp/legacy",
+        "created_at": 1
+    }))
+    .unwrap();
+    assert_eq!(legacy.origin, None);
 }

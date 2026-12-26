@@ -3117,6 +3117,9 @@ mod tool_search_tests;
 #[path = "queue_hold_tests.rs"]
 mod queue_hold_tests;
 
+#[path = "session_notice_tests.rs"]
+mod session_notice_tests;
+
 #[tokio::test]
 async fn interceptors_stream_one_off_requests_on_the_turn_model() {
     struct Review;

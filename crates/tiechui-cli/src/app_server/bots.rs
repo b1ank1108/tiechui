@@ -2,9 +2,7 @@
 use std::cmp::Reverse;
 #[cfg(feature = "workspace")]
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "workspace")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -17,18 +15,19 @@ use tiechui_protocol::app::{
     LiveState, SessionMarks, SessionSummary,
 };
 use tiechui_protocol::rpc;
+use tiechui_protocol::{DEFAULT_RUNTIME, RuntimeOptions, ThinkingLevel};
 #[cfg(feature = "workspace")]
-use tiechui_protocol::{
-    DEFAULT_RUNTIME, RuntimeOptions, ThinkingLevel, ThreadId, Turn, TurnStatus,
-};
+use tiechui_protocol::{ThreadId, Turn, TurnStatus};
 #[cfg(feature = "workspace")]
 use tiechui_session::{EntryKind, ModelRef, SessionStore, Summary};
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
 
-use super::{Reply, Server};
+use super::{Reply, Server, invalid};
 #[cfg(feature = "workspace")]
-use super::{blocking, failure, internal, invalid, lock, move_session_to_trash, parse, value};
+use super::{blocking, failure, internal, lock, move_session_to_trash, parse, value};
+
+pub(super) const BOTS_DISABLED_ERR: &str = "当前主机已停用 Bot，请在「设置 → Bots」重新开启。";
 
 #[cfg(feature = "workspace")]
 const MAIN_CHAT_TITLE: &str = "主对话";
@@ -57,7 +56,6 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
     }
 }
 
-#[cfg(feature = "workspace")]
 pub(super) fn bots_enabled_for_home(home: &Path) -> bool {
     crate::setup::user_config(&home.join("config.toml"))
         .map(|cfg| cfg.bots.enabled)
@@ -67,10 +65,7 @@ pub(super) fn bots_enabled_for_home(home: &Path) -> bool {
 #[cfg(feature = "workspace")]
 pub(super) fn require_bots_enabled(server: &Server) -> Result<(), rpc::Error> {
     if !bots_enabled_for_home(&server.home) {
-        return Err(failure(
-            BOTS_DISABLED_CODE,
-            "当前主机已停用 Bot，请在「设置 → Bots」重新开启。",
-        ));
+        return Err(failure(BOTS_DISABLED_CODE, BOTS_DISABLED_ERR));
     }
     Ok(())
 }
@@ -121,7 +116,6 @@ pub(super) fn resolve_chui_exe() -> PathBuf {
     exe
 }
 
-#[cfg(feature = "workspace")]
 pub(super) fn validate_session_defaults(
     server: &Server,
     runtime: &str,
@@ -527,6 +521,7 @@ async fn create_main_chat_session(
             &bot_dir,
             super::requested_runtime(Some(&runtime)),
             false,
+            None,
             cancel,
         )
         .map_err(|e| e.to_string())?;
@@ -560,6 +555,7 @@ async fn create_main_chat_session(
             capabilities: Some(tiechui_runtime::capabilities_of(&runtime)),
             runtime: Some(runtime),
             marks: Some(SessionMarks::default()),
+            origin: None,
         })
     })
     .await
@@ -851,6 +847,7 @@ fn collect_bot_summaries(
     };
     append_unspoken_sessions(&unspoken_ctx, live_sessions, &mut seen, &mut out);
     out.retain(|item| include_archived || item.archived_at.is_none());
+    super::fill_session_origins(home, &mut out, cancel);
     sort_bot_summaries(&mut out);
     Ok(out)
 }
@@ -918,6 +915,7 @@ fn summary_from_persisted(
             pinned: summary.meta.pinned,
             unread: summary.meta.unread,
         }),
+        origin: super::raw_origin_view(summary.header.origin),
     }
 }
 
@@ -955,6 +953,7 @@ fn summary_from_header_file(
             pinned: meta.pinned,
             unread: meta.unread,
         }),
+        origin: super::raw_origin_view(header.origin.clone()),
     })
 }
 

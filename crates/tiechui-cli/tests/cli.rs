@@ -441,6 +441,68 @@ async fn exec_exits_cleanly_on_stdout_broken_pipe() {
     );
 }
 
+#[tokio::test]
+async fn session_authority_exec_has_no_session_tools() {
+    use std::time::Duration;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("profile");
+    let cwd = temp.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let server = MockServer::start().await;
+    let reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(reply, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    std::fs::write(
+        home.join("providers.toml"),
+        format!(
+            "[fixture]\nwire = \"openai-completions\"\nbase_url = \"{}\"\napi_key_env = \"TC_CLI_EXEC_SESS_KEY\"\nmodels = [{{ id = \"model\", context_window = 200000, max_output = 4096 }}]\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"fixture/model\"\n").unwrap();
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_chui"))
+            .env_clear()
+            .envs(env_support::windows_env())
+            .env("HOME", temp.path())
+            .env("TIECHUI_HOME", &home)
+            .env("TC_CLI_EXEC_SESS_KEY", "fake-key")
+            .args(["exec", "hi", "--cwd"])
+            .arg(&cwd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let tool_names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"read"), "{tool_names:?}");
+    assert!(
+        tool_names.iter().all(|name| !name.starts_with("session_")),
+        "chui exec must not expose session_* tools: {tool_names:?}"
+    );
+}
+
 #[cfg(all(windows, target_env = "msvc"))]
 #[test]
 fn windows_msvc_binaries_reserve_eight_mib_for_the_main_stack() {

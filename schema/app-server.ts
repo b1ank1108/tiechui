@@ -136,47 +136,9 @@ export type BotWorktreeAdoptParams = { path: string, bot_id: string, goal?: stri
 
 export type BotWorktreeAdoptResult = { path: string, bot_id: string, coordinator_session_id?: ThreadId, adopted: boolean, notified: boolean, };
 
-export type BotWorktreeApproveParams = { 
-/**
- * Worktree session id, worktree name, or worktree path.
- */
-target: string, approval_id?: ApprovalId, decision: ApprovalDecision, };
-
-export type BotWorktreeApproveResult = { session_id: ThreadId, approval_id: ApprovalId, submission_id: SubmissionId, };
-
-export type BotWorktreeItem = { worktree: WorktreeEntry, project_name?: string, session_id?: ThreadId, title?: string, runtime?: string, state: string, pending_approval_id?: ApprovalId, modified: number, };
-
-export type BotWorktreeListParams = { bot_id?: string, project?: string, };
-
-export type BotWorktreeListResult = { worktrees: Array<BotWorktreeItem>, };
-
 export type BotWorktreeReleaseParams = { path: string, };
 
 export type BotWorktreeReleaseResult = { path: string, released: boolean, };
-
-export type BotWorktreeSendParams = { 
-/**
- * Worktree session id, worktree name, or worktree path.
- */
-target: string, message: string, };
-
-export type BotWorktreeSendResult = { session_id: ThreadId, worktree_path: string, delivery: string, submission_id: SubmissionId, };
-
-export type BotWorktreeStartParams = { 
-/**
- * Same-host registered Git project name, id, or absolute path.
- */
-project: string, prompt: string, base_branch?: string, runtime?: string, model?: string, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, };
-
-export type BotWorktreeStartResult = { session_id: ThreadId, project_name: string, worktree: WorktreeEntry, runtime: string, };
-
-export type BotWorktreeStopParams = { 
-/**
- * Worktree session id, worktree name, or worktree path.
- */
-target: string, };
-
-export type BotWorktreeStopResult = { session_id: ThreadId, turn_id: TurnId, submission_id: SubmissionId, };
 
 export type BotsChanged = { bots: Array<BotRecord>, bots_enabled?: boolean, };
 
@@ -659,7 +621,7 @@ export type MoveParams = { root: string, from: string, to: string, };
 
 export type Notification = { jsonrpc: Version, method: string, params?: Params, };
 
-export type NotificationDetail = { agent?: string, model?: string, dispatch_id?: string, command?: string, exit_code?: number, duration_ms?: number, turns?: number, usage?: TokenUsage, output_preview?: string, output_path?: string, diagnostic?: string, };
+export type NotificationDetail = { agent?: string, model?: string, dispatch_id?: string, command?: string, exit_code?: number, duration_ms?: number, turns?: number, usage?: TokenUsage, output_preview?: string, output_path?: string, diagnostic?: string, runtime?: string, open_steps?: number, };
 
 export type NotificationItem = { source: NotificationSource, task_id: string, name?: string, outcome: NotificationOutcome, summary: string, detail?: NotificationDetail, 
 /**
@@ -669,7 +631,7 @@ timestamp: number, };
 
 export type NotificationOutcome = "completed" | "failed" | "stopped";
 
-export type NotificationSource = "subagent" | "shell";
+export type NotificationSource = "subagent" | "shell" | "session";
 
 export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, 
 /**
@@ -1091,6 +1053,12 @@ defer_outputs?: boolean,
  */
 defer_images?: boolean, };
 
+export type SessionOriginView = { session_id: ThreadId, bot_id?: string, 
+/**
+ * Originator's display title (its own title, else its first message); absent when deleted.
+ */
+title?: string, archived: boolean, };
+
 export type SessionPlanView = { source: PlanSource, agent_id?: string, plan_id?: string, explanation?: string, steps: Array<PlanStep>, updated_at: number, };
 
 export type SessionResync = { thread_id: ThreadId, 
@@ -1110,6 +1078,8 @@ export type SessionRewindResult = { mode: RewindMode,
  * Present when the conversation was branched; `None` when patch conflicts aborted before branching.
  */
 submission_id?: SubmissionId | null, conflicts: Array<string>, commands: Array<string>, };
+
+export type SessionStarted = { id: ItemId, session_id: ThreadId, title: string, runtime: string, project: string, project_path: string, branch?: string, };
 
 export type SessionSummary = { thread_id: ThreadId, path: string, cwd: string, 
 /**
@@ -1143,7 +1113,11 @@ capabilities?: RuntimeCapabilities,
 /**
  * Client-owned marks persisted beside the session. Older servers omit it.
  */
-marks?: SessionMarks, };
+marks?: SessionMarks, 
+/**
+ * Origin metadata when this session was dispatched from another session.
+ */
+origin?: SessionOriginView, };
 
 export type SessionWorktree = { path: string, name: string, branch: string, base_branch: string, 
 /**

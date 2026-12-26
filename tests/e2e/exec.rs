@@ -583,6 +583,7 @@ async fn resume_rejects_external_runtime_sessions_in_exec_and_cli_without_modify
             &fixture.cwd,
             Some("codex"),
             false,
+            None,
             &cancel,
         )
         .unwrap();

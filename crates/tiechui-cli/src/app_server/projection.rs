@@ -1,7 +1,7 @@
 //! One session's state as its events leave it, so a client that connects late, or again,
 //! starts from a snapshot instead of the session's whole history.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -311,6 +311,10 @@ impl Projection {
         self.core.state()
     }
 
+    pub(super) fn core(&self) -> &SessionProjection {
+        &self.core
+    }
+
     /// Whether a turn, a side reply, an approval, a compaction or queued input is under way.
     pub fn busy(&self) -> bool {
         self.core.busy()
@@ -359,6 +363,12 @@ impl Projection {
 
     pub(super) fn untrack_submission(&mut self, id: &SubmissionId) -> Option<String> {
         self.tracked_submissions.remove(id)?.error
+    }
+
+    pub(super) fn tracked_submission_error(&self, id: &SubmissionId) -> Option<&str> {
+        self.tracked_submissions
+            .get(id)
+            .and_then(|tracked| tracked.error.as_deref())
     }
 
     pub(super) fn pending_approval_turn(
@@ -565,28 +575,60 @@ impl Projection {
     }
 }
 
-pub(super) fn has_active_subagent(core: &SessionProjection) -> bool {
-    if let Some(data) = core.extension_data(tiechui_protocol::SUBAGENTS_EVENT)
-        && let Ok(view) = serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone())
-        && view
-            .records
-            .iter()
-            .any(|record| record.tasks.iter().any(|task| task.state.active()))
-    {
-        return true;
+pub(super) fn active_view_subagent_ids(core: &SessionProjection) -> Vec<String> {
+    let Some(data) = core.extension_data(tiechui_protocol::SUBAGENTS_EVENT) else {
+        return Vec::new();
+    };
+    let Ok(view) = serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone()) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for record in view.records {
+        for task in record.tasks {
+            if task.state.active() && !task.id.is_empty() && seen.insert(task.id.clone()) {
+                ids.push(task.id);
+            }
+        }
     }
-    let mut external_states: HashMap<String, tiechui_protocol::SubagentState> = HashMap::new();
+    ids
+}
+
+pub(super) fn active_runtime_subagent_ids(core: &SessionProjection) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut states: HashMap<String, tiechui_protocol::SubagentState> = HashMap::new();
     core.visit_items(&mut |item| {
         if let Some(status) = tiechui_protocol::SubagentStatus::from_item(item) {
-            external_states.insert(status.agent_id, status.state);
+            if !states.contains_key(&status.agent_id) {
+                order.push(status.agent_id.clone());
+            }
+            states.insert(status.agent_id, status.state);
         }
     });
-    external_states.values().any(|state| {
-        matches!(
-            state,
-            tiechui_protocol::SubagentState::Running | tiechui_protocol::SubagentState::Waiting
-        )
-    })
+    order
+        .into_iter()
+        .filter(|id| {
+            matches!(
+                states.get(id),
+                Some(
+                    tiechui_protocol::SubagentState::Running
+                        | tiechui_protocol::SubagentState::Waiting
+                )
+            )
+        })
+        .collect()
+}
+
+pub(super) fn has_active_subagent(core: &SessionProjection) -> bool {
+    !active_view_subagent_ids(core).is_empty() || !active_runtime_subagent_ids(core).is_empty()
+}
+
+pub(super) fn has_pending_subagent_notifications(core: &SessionProjection) -> bool {
+    core.extension_data(tiechui_protocol::SUBAGENTS_EVENT)
+        .and_then(|data| {
+            serde_json::from_value::<tiechui_protocol::SubagentsView>(data.clone()).ok()
+        })
+        .is_some_and(|view| view.pending_notifications > 0)
 }
 
 pub(super) fn build_read_tool_output_result(
