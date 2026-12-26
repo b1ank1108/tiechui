@@ -1,16 +1,16 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use serde_json::Value;
 use tiechui_core::SessionProjection;
 use tiechui_protocol::app::{BotRecord, LiveState};
 use tiechui_protocol::{
-    BotProjectEntry, DEFAULT_RUNTIME, Event, EventKind, Item, KnownItem, ModelInfo,
-    NOTIFICATION_KIND, PLAN_EVENT, PlanStepStatus, RuntimeModelOptions, SessionPlanView,
-    ThinkingLevel, ThreadId, Turn, TurnId,
+    ApprovalDecision, ApprovalId, BotGrant, BotProjectEntry, DEFAULT_RUNTIME, Event, EventKind,
+    Item, KnownItem, ModelInfo, NOTIFICATION_KIND, PLAN_EVENT, PlanStepStatus, RuntimeModelOptions,
+    SessionPlanView, ThinkingLevel, ThreadId, Turn, TurnId, rpc,
 };
 use tiechui_session::{SessionOrigin, SessionStore, Summary};
 use tokio_util::sync::CancellationToken;
@@ -20,9 +20,10 @@ use super::bot_sessions::{
     fold_snapshot_events, live_state_name, resolve_display_title, summarize_item, turn_status_name,
     user_content_text,
 };
+use super::projection::Projection;
 use super::{
-    Live, Server, builtin_mcp, lock, orchestration_control, orchestration_dispatch,
-    orchestration_notices,
+    Live, Server, builtin_mcp, lock, orchestration_access, orchestration_control,
+    orchestration_dispatch, orchestration_notices,
 };
 use crate::session_tools::{CallerKind, SessionAction, SessionCaller, SessionToolHost};
 
@@ -37,6 +38,7 @@ pub(super) struct SessionOrchestrationHub {
     server: Weak<Server>,
     pub(super) limiter: orchestration_dispatch::DispatchLimiter,
     pub(super) notices: orchestration_notices::NoticeTracker,
+    pub(super) access: orchestration_access::AccessRegistry,
 }
 
 impl SessionOrchestrationHub {
@@ -45,7 +47,31 @@ impl SessionOrchestrationHub {
             server,
             limiter: orchestration_dispatch::DispatchLimiter::default(),
             notices: orchestration_notices::NoticeTracker::default(),
+            access: orchestration_access::AccessRegistry::default(),
         })
+    }
+
+    pub(super) fn try_answer_access(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &ApprovalId,
+        decision: &ApprovalDecision,
+    ) -> Result<bool, rpc::Error> {
+        let Some(server) = self.server.upgrade() else {
+            return Ok(false);
+        };
+        self.access
+            .try_answer(&server, thread_id, approval_id, decision)
+    }
+
+    pub(super) fn withdraw_access(
+        &self,
+        thread_id: &ThreadId,
+        projection: Option<&Mutex<Projection>>,
+    ) {
+        if let Some(server) = self.server.upgrade() {
+            self.access.withdraw_session(&server, thread_id, projection);
+        }
     }
 }
 
@@ -139,8 +165,11 @@ struct TargetProject {
     git: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct KnownProject {
     pub(super) name: String,
     pub(super) path: PathBuf,
@@ -274,13 +303,29 @@ fn compact_model_options(opts: RuntimeModelOptions) -> Option<TargetModelOptions
 }
 
 fn collect_target_projects(home: &Path, caller: &SessionCaller) -> Vec<TargetProject> {
+    let grants: Vec<(PathBuf, String)> = caller
+        .bot_id()
+        .map(|bot_id| {
+            load_bot_project_grants(home, bot_id)
+                .into_iter()
+                .map(|g| (canonical_key(Path::new(&g.project_path)), g.permission_mode))
+                .collect()
+        })
+        .unwrap_or_default();
     collect_known_projects(home, Some(caller))
         .into_iter()
-        .map(|entry| TargetProject {
-            name: entry.name,
-            path: entry.raw_path,
-            git: is_git_repo(&entry.path),
-            current: entry.current.then_some(true),
+        .map(|entry| {
+            let access = grants
+                .iter()
+                .find(|(key, _)| paths_same(key, &entry.key))
+                .map(|(_, mode)| mode.clone());
+            TargetProject {
+                name: entry.name,
+                path: entry.raw_path,
+                git: is_git_repo(&entry.path),
+                current: entry.current.then_some(true),
+                access,
+            }
         })
         .collect()
 }
@@ -331,6 +376,16 @@ fn push_synced_project(
         current,
     });
     current
+}
+
+#[cfg(feature = "workspace")]
+fn load_bot_project_grants(home: &Path, bot_id: &str) -> Vec<BotGrant> {
+    tiechui_workspace::list_bot_project_grants(home, bot_id).unwrap_or_default()
+}
+
+#[cfg(not(feature = "workspace"))]
+fn load_bot_project_grants(_home: &Path, _bot_id: &str) -> Vec<BotGrant> {
+    Vec::new()
 }
 
 #[cfg(feature = "workspace")]

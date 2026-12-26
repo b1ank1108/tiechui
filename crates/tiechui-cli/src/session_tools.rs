@@ -184,7 +184,7 @@ pub(crate) const SESSION_TOOL_DEFS: &[SessionToolDef] = &[
     SessionToolDef {
         kind: SessionToolKind::Start,
         name: "session_start",
-        description: "Dispatch a new session and return immediately. Use only when the user clearly asks for another session; use subagent for splitting your own work.",
+        description: "Dispatch a new session and return immediately (returns waiting_for_user if a Bot lacks a project grant; end your turn and await the notification). Use only when the user clearly asks for another session; use subagent for splitting your own work.",
         read_only: false,
         dispatched_visible: false,
         schema: start_schema,

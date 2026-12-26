@@ -10,7 +10,7 @@ use tiechui_protocol::app::{BotRecord, LiveState};
 #[cfg(feature = "workspace")]
 use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{
-    DEFAULT_RUNTIME, ItemId, RuntimeOptions, SessionStarted, ThinkingLevel, ThreadId,
+    BotAccessBot, DEFAULT_RUNTIME, ItemId, RuntimeOptions, SessionStarted, ThinkingLevel, ThreadId,
 };
 use tiechui_session::SessionOrigin;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +25,9 @@ use super::orchestration::{
     KnownProject, SessionOrchestrationHub, canonical_key, collect_known_projects,
     first_user_in_core, is_dispatched_by, is_git_repo, list_known_bots, paths_same,
     to_compact_json, worktree_owner_bot_id,
+};
+use super::orchestration_access::{
+    BotAccessSpec, PendingAccessAction, WaitingForUserResult, modes_up_to,
 };
 use super::orchestration_notices::{NoticeRequester, send_tracked};
 use super::{AttachHolder, Live, Server, SessionConfigParams, builtin_mcp, lock};
@@ -351,8 +354,12 @@ pub(super) async fn send_first_or_rollback(
     title: Option<String>,
     prompt: String,
     requester: NoticeRequester,
+    session_grant: Option<(String, String)>,
 ) -> Result<DeliveryReport, String> {
     let res = async {
+        if let Some((bot_id, mode)) = session_grant {
+            super::bot_grants::set_session_grant(server, &bot_id, &thread_id.0, &mode).await?;
+        }
         if let Some(title) = title {
             let path = live.path.clone();
             tokio::task::spawn_blocking(move || {
@@ -382,7 +389,7 @@ pub(super) async fn send_first_or_rollback(
 }
 
 #[derive(Serialize)]
-struct SessionStartResult {
+pub(super) struct SessionStartResult {
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
@@ -393,6 +400,17 @@ struct SessionStartResult {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<String>,
+}
+
+pub(super) enum StartAccess {
+    CheckOrPrompt,
+    RequireGrant,
+    Once(String),
+}
+
+pub(super) enum StartOutcome {
+    Started(SessionStartResult, PathBuf),
+    Waiting(WaitingForUserResult),
 }
 
 #[derive(Serialize)]
@@ -427,18 +445,30 @@ pub(super) async fn exec_start(
 ) -> Result<String, String> {
     let caller_tid = ThreadId(caller.session_id.clone());
     let caller_live = server.live(&caller_tid).map_err(|e| e.message)?;
-    let want_worktree = params.worktree.unwrap_or_else(|| caller.bot_id().is_some());
-    if params.base_branch.is_some() && !want_worktree {
-        return Err("'base_branch' requires 'worktree: true'".into());
-    }
     let server = Arc::clone(server);
     let caller = caller.clone();
-    let result = tokio::spawn(async move {
-        run_start_detached(server, caller, caller_live, params, want_worktree).await
+    let outcome = tokio::spawn(async move {
+        run_start_with_access(
+            server,
+            caller,
+            caller_live,
+            params,
+            StartAccess::CheckOrPrompt,
+        )
+        .await
     })
     .await
     .map_err(|e| format!("session_start task failed: {e}"))??;
-    to_compact_json(&result)
+    match outcome {
+        StartOutcome::Started(result, _) => to_compact_json(&result),
+        StartOutcome::Waiting(waiting) => to_compact_json(&waiting),
+    }
+}
+
+struct StartConfig {
+    runtime: String,
+    params: SessionConfigParams,
+    mode: String,
 }
 
 fn resolve_start_config(
@@ -446,7 +476,7 @@ fn resolve_start_config(
     caller_live: &Live,
     bot_and_default: Option<&(BotRecord, &'static str)>,
     params: &SessionStartParams,
-) -> Result<(String, SessionConfigParams), String> {
+) -> Result<StartConfig, String> {
     let caller_mode = caller_live.permission_mode();
     let (mut defaults, host_default) = match bot_and_default {
         Some((bot, host_default)) => (DispatchDefaults::from_bot(bot), Some(*host_default)),
@@ -459,34 +489,158 @@ fn resolve_start_config(
         params.runtime_options.as_ref(),
     );
     let mode = tiechui_runtime::clamp_child_permission_mode(Some(&caller_mode), host_default);
-    defaults.into_config(server, mode)
+    let (runtime, params) = defaults.into_config(server, mode.clone())?;
+    Ok(StartConfig {
+        runtime,
+        params,
+        mode,
+    })
 }
 
-async fn run_start_detached(
+enum BotStartAccess {
+    Granted {
+        mode: String,
+        session_grant: Option<(String, String)>,
+    },
+    Missing(Box<BotAccessSpec>),
+}
+
+async fn resolve_bot_start_access(
+    server: &Server,
+    caller: &SessionCaller,
+    params: &SessionStartParams,
+    bot: Option<&BotRecord>,
+    project: &KnownProject,
+    requested_mode: &str,
+    access: StartAccess,
+) -> Result<BotStartAccess, String> {
+    let Some(bot) = bot else {
+        return Ok(BotStartAccess::Granted {
+            mode: requested_mode.to_owned(),
+            session_grant: None,
+        });
+    };
+    if let StartAccess::Once(chosen) = access {
+        let mode =
+            tiechui_runtime::clamp_child_permission_mode(Some(requested_mode), Some(&chosen));
+        return Ok(BotStartAccess::Granted {
+            session_grant: Some((bot.id.clone(), mode.clone())),
+            mode,
+        });
+    }
+    if let Some(grant_mode) =
+        super::bot_grants::project_grant(server, &bot.id, &project.path).await?
+    {
+        let mode =
+            tiechui_runtime::clamp_child_permission_mode(Some(requested_mode), Some(&grant_mode));
+        return Ok(BotStartAccess::Granted {
+            mode,
+            session_grant: None,
+        });
+    }
+    if matches!(access, StartAccess::RequireGrant) {
+        return Err(format!(
+            "bot '{}' has no grant for project '{}'",
+            bot.name, project.name
+        ));
+    }
+    let subject = params
+        .title
+        .clone()
+        .or_else(|| compact_preview(&params.prompt))
+        .unwrap_or_default();
+    Ok(BotStartAccess::Missing(Box::new(BotAccessSpec {
+        bots: vec![BotAccessBot {
+            id: bot.id.clone(),
+            name: bot.name.clone(),
+        }],
+        project: project.clone(),
+        caller: caller.clone(),
+        subject,
+        modes: modes_up_to(requested_mode),
+        action: PendingAccessAction::Start(params.clone()),
+    })))
+}
+
+pub(super) async fn run_start_with_access(
     server: Arc<Server>,
     caller: SessionCaller,
     caller_live: Arc<Live>,
     params: SessionStartParams,
-    want_worktree: bool,
-) -> Result<SessionStartResult, String> {
+    access: StartAccess,
+) -> Result<StartOutcome, String> {
+    let want_worktree = params.worktree.unwrap_or_else(|| caller.bot_id().is_some());
+    if params.base_branch.is_some() && !want_worktree {
+        return Err("'base_branch' requires 'worktree: true'".into());
+    }
     let (project, bot_and_default) =
         prepare_start(&server, &caller, params.project.as_deref(), want_worktree).await?;
-    let (runtime, config) =
+    let mut start_cfg =
         resolve_start_config(&server, &caller_live, bot_and_default.as_ref(), &params)?;
     let caller_tid = ThreadId(caller.session_id.clone());
-    let requested_model = config.model.clone();
     let slot = server
         .orchestration
         .limiter
         .reserve(&server, &caller.session_id, None)?;
-    let (cwd, branch, created_wt_path) = create_optional_worktree(
+    let bot = bot_and_default.as_ref().map(|(bot, _)| bot);
+    let session_grant = match resolve_bot_start_access(
         &server,
         &caller,
+        &params,
+        bot,
+        &project,
+        &start_cfg.mode,
+        access,
+    )
+    .await?
+    {
+        BotStartAccess::Granted {
+            mode,
+            session_grant,
+        } => {
+            start_cfg.params.mode = Some(mode);
+            session_grant
+        }
+        BotStartAccess::Missing(spec) => {
+            let waiting = server
+                .orchestration
+                .access
+                .raise_or_join(&server, &caller_tid, *spec)?;
+            return Ok(StartOutcome::Waiting(waiting));
+        }
+    };
+    launch_worker(
+        &server,
+        &caller,
+        params,
+        project,
+        slot,
+        start_cfg,
+        session_grant,
+    )
+    .await
+}
+
+async fn launch_worker(
+    server: &Arc<Server>,
+    caller: &SessionCaller,
+    params: SessionStartParams,
+    project: KnownProject,
+    slot: DispatchReservation,
+    start_cfg: StartConfig,
+    session_grant: Option<(String, String)>,
+) -> Result<StartOutcome, String> {
+    let want_worktree = params.worktree.unwrap_or_else(|| caller.bot_id().is_some());
+    let requested_model = start_cfg.params.model.clone();
+    let (cwd, branch, created_wt_path) = create_optional_worktree(
+        server,
+        caller,
         &project.path,
         want_worktree,
         params.base_branch.clone(),
     )
     .await?;
+    let caller_tid = ThreadId(caller.session_id.clone());
     let origin = SessionOrigin {
         session_id: caller.session_id.clone(),
         bot_id: caller.bot_id().map(str::to_owned),
@@ -496,16 +650,23 @@ async fn run_start_detached(
         bot_id: origin.bot_id.clone(),
     };
     let started = async {
-        let (tid, live) =
-            start_headless_worker(&server, &runtime, cwd.clone(), config, Some(origin)).await?;
+        let (tid, live) = start_headless_worker(
+            server,
+            &start_cfg.runtime,
+            cwd.clone(),
+            start_cfg.params,
+            Some(origin),
+        )
+        .await?;
         slot.link_target(&tid);
         send_first_or_rollback(
-            &server,
+            server,
             &tid,
             &live,
             params.title.clone(),
             params.prompt.clone(),
             requester,
+            session_grant,
         )
         .await?;
         Ok::<_, String>((tid, live))
@@ -526,26 +687,27 @@ async fn run_start_detached(
     let model = core_model_id(&worker_live.runtime, lock(&worker_live.projection).core())
         .or(requested_model);
     record_caller_started(
-        &server,
+        server,
         &caller_tid,
         &worker_thread,
         &params,
         &project,
-        &runtime,
+        &start_cfg.runtime,
         branch.as_deref(),
     );
     server.notify("sessions/changed", Value::Null);
     server.arm_headless_idle_close(&worker_thread, &worker_live);
     drop(slot);
-    Ok(SessionStartResult {
+    let result = SessionStartResult {
         session_id: worker_thread.0,
         title: params.title,
         project: project.name,
         cwd: cwd.display().to_string(),
-        runtime,
+        runtime: start_cfg.runtime,
         model,
         branch,
-    })
+    };
+    Ok(StartOutcome::Started(result, cwd))
 }
 
 async fn prepare_start(

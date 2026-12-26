@@ -244,6 +244,16 @@ pub(in crate::app_server) fn create_bot(server: &Server, name: &str) -> BotRecor
 }
 
 #[cfg(feature = "workspace")]
+pub(in crate::app_server) fn grant_bot_project(
+    home: &Path,
+    bot_id: &str,
+    project: &Path,
+    mode: &str,
+) {
+    tiechui_workspace::set_bot_project_grant(home, bot_id, project, Some(mode)).unwrap();
+}
+
+#[cfg(feature = "workspace")]
 fn create_bot_wt(home: &Path, proj: &Path, bot_id: &str) -> PathBuf {
     use tiechui_workspace::create_bot_worktree_with_options as mk_wt;
     let (cid, env, opts) = (

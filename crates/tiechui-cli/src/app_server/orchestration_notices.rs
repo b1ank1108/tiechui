@@ -26,6 +26,34 @@ pub(super) struct NoticeRequester {
     pub(super) bot_id: Option<String>,
 }
 
+pub(super) struct SessionHold {
+    server: Arc<Server>,
+    thread_id: ThreadId,
+    live: Arc<Live>,
+    inbox: Option<tiechui_core::NoticeInFlight>,
+}
+
+impl SessionHold {
+    pub(super) fn acquire(server: &Arc<Server>, thread_id: &ThreadId) -> Option<Self> {
+        let live = server.live(thread_id).ok()?;
+        let inbox = live.inbox.hold();
+        Some(Self {
+            server: Arc::clone(server),
+            thread_id: thread_id.clone(),
+            live,
+            inbox: Some(inbox),
+        })
+    }
+}
+
+impl Drop for SessionHold {
+    fn drop(&mut self) {
+        drop(self.inbox.take());
+        self.server
+            .try_close_idle_pending(&self.thread_id, &self.live);
+    }
+}
+
 struct TrackedRequest {
     client_id: String,
     requester: NoticeRequester,
@@ -339,15 +367,16 @@ fn emit_notice(
             continue;
         }
         let (server, cwd, notice) = (Arc::clone(server), cwd.to_path_buf(), notice.clone());
-        tokio::spawn(async move { deliver_notice(server, cwd, requester, notice).await });
+        tokio::spawn(async move { deliver_notice(server, cwd, requester, notice, None).await });
     }
 }
 
-async fn deliver_notice(
+pub(super) async fn deliver_notice(
     server: Arc<Server>,
     target_cwd: PathBuf,
     requester: NoticeRequester,
     notice: SessionNotice,
+    mut hold: Option<SessionHold>,
 ) {
     let mut guard = InFlightGuard::new(&server.orchestration.notices, requester.session_id.clone());
     let mut delay = tiechui_runtime::overridable(RETRY_DELAY_DEFAULT, RETRY_DELAY_ENV);
@@ -362,6 +391,7 @@ async fn deliver_notice(
         let err = match ensure_target_open_at_path(&server, &id, path).await {
             Ok((live, _)) => {
                 let receipt = live.inbox.push_notice(notice.clone());
+                drop(hold.take());
                 server.arm_headless_idle_close(&id, &live);
                 let delivered = tokio::select! {
                     biased;
@@ -373,7 +403,10 @@ async fn deliver_notice(
                 }
                 "session closed before notice turn started".to_owned()
             }
-            Err(err) => err,
+            Err(err) => {
+                drop(hold.take());
+                err
+            }
         };
         if attempt == MAX_DELIVERY_ATTEMPTS {
             if !server.shutdown.is_cancelled() {

@@ -524,7 +524,7 @@ pub(in crate::app_server) fn claude_init(id: &str) -> Vec<Value> {
     ]
 }
 
-fn claude_turn(mid: &str, text: Option<&str>) -> Vec<Value> {
+pub(in crate::app_server) fn claude_turn(mid: &str, text: Option<&str>) -> Vec<Value> {
     let mut v = vec![
         pj(r#"{"expect":{"type":"user"}}"#),
         pj(&format!(

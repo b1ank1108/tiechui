@@ -1046,6 +1046,16 @@ async fn bot_worktree_dispatch_defaults_hangs_under_bot_falls_back_to_main_and_r
             .await,
     )
     .unwrap();
+    let _: Value = client
+        .ok(
+            "bots/grants_set",
+            json!({
+                "bot_id": &bot.id,
+                "project_path": biz_repo.display().to_string(),
+                "permission_mode": "yolo"
+            }),
+        )
+        .await;
     let reset_res: tiechui_protocol::app::BotResetHomeResult = serde_json::from_value(
         client
             .ok("bots/reset_home", json!({ "bot_id": &bot.id }))

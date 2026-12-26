@@ -35,7 +35,7 @@ use super::super::{
         server_with_bin, setup_bin_env, submit_follow_up,
     },
     is_reload_busy, is_session_busy_or_waiting, lock,
-    orchestration::tests::{Mcp, create_bot, lease_mcp, new_store},
+    orchestration::tests::{Mcp, create_bot, grant_bot_project, lease_mcp, new_store},
     tests::isolated_home_child_with,
     wait_projection,
 };
@@ -427,6 +427,7 @@ async fn verify_bot_fallback_and_pause() {
     let bots_reg = env.server.workspace.bots().unwrap();
     let exe = bots::resolve_chui_exe();
     let bot = create_bot(&env.server, "NoticeBot");
+    grant_bot_project(&env.home, &bot.id, &env.proj, "yolo");
     let update_bot = |p: Value| {
         bots_reg
             .update(&serde_json::from_value(p).unwrap(), &exe)

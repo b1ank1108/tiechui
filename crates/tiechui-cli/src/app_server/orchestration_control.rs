@@ -272,6 +272,7 @@ async fn initiate_stop(
         };
         let _ = server.submit(&p.tid, op).await;
     }
+    server.orchestration.withdraw_access(&p.tid, None);
     (p.turn.is_some() || !p.subagents.is_empty()).then_some(p)
 }
 
