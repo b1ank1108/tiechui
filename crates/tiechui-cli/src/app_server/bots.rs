@@ -23,9 +23,12 @@ use tiechui_session::{EntryKind, ModelRef, SessionStore, Summary};
 #[cfg(feature = "workspace")]
 use tokio_util::sync::CancellationToken;
 
-use super::{Reply, Server, invalid};
 #[cfg(feature = "workspace")]
-use super::{blocking, failure, internal, lock, move_session_to_trash, parse, value};
+use super::{
+    Live, blocking, failure, internal, lock, move_session_to_trash, orchestration_notices, parse,
+    value,
+};
+use super::{Reply, Server, invalid};
 
 pub(super) const BOTS_DISABLED_ERR: &str = "当前主机已停用 Bot，请在「设置 → Bots」重新开启。";
 
@@ -35,7 +38,13 @@ const MAIN_CHAT_TITLE: &str = "主对话";
 pub(super) fn handles(method: &str) -> bool {
     matches!(
         method,
-        "bots/list" | "bots/create" | "bots/update" | "bots/reset_home" | "bots/delete"
+        "bots/list"
+            | "bots/create"
+            | "bots/update"
+            | "bots/reset_home"
+            | "bots/delete"
+            | "bots/grants_list"
+            | "bots/grants_set"
     )
 }
 
@@ -52,6 +61,8 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
         "bots/update" => update(server, params).await,
         "bots/reset_home" => reset_home(server, params).await,
         "bots/delete" => delete(server, params).await,
+        "bots/grants_list" => super::bot_grants::list(server, params).await,
+        "bots/grants_set" => super::bot_grants::set(server, params).await,
         _ => Err(failure(-32601, format!("unknown method {method}"))),
     }
 }
@@ -80,7 +91,7 @@ pub(super) fn map_bot_err(error: tiechui_workspace::BotError) -> rpc::Error {
 }
 
 #[cfg(feature = "workspace")]
-async fn run_bot_op<T: Send + 'static>(
+pub(super) async fn run_bot_op<T: Send + 'static>(
     server: &Server,
     work: impl FnOnce(&tiechui_workspace::BotRegistry) -> tiechui_workspace::BotResult<T>
     + Send
@@ -738,14 +749,15 @@ async fn delete(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
-async fn close_sessions_under(server: &Server, bot_dir: &Path) {
-    let matching: Vec<ThreadId> = lock(&server.sessions)
+async fn close_sessions_under(server: &Arc<Server>, bot_dir: &Path) {
+    let matching: Vec<(ThreadId, Arc<Live>)> = lock(&server.sessions)
         .iter()
         .filter(|(_, live)| tiechui_workspace::is_path_within(&live.cwd, bot_dir))
-        .map(|(thread, _)| thread.clone())
+        .map(|(thread, live)| (thread.clone(), Arc::clone(live)))
         .collect();
-    for thread in matching {
+    for (thread, live) in matching {
         server.force_close(&thread).await;
+        orchestration_notices::on_user_delete(server, Some(&thread), Some(live.as_ref()));
     }
 }
 

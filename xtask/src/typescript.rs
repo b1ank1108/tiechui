@@ -62,6 +62,14 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<tiechui_protocol::BotWorktreeReleaseResult>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptParams>();
         d.visit::<tiechui_protocol::BotWorktreeAdoptResult>();
+        d.visit::<tiechui_protocol::BotGrant>();
+        d.visit::<tiechui_protocol::BotGrantsListParams>();
+        d.visit::<tiechui_protocol::BotGrantsSetParams>();
+        d.visit::<tiechui_protocol::BotGrantsResult>();
+        d.visit::<tiechui_protocol::BotAccessAction>();
+        d.visit::<tiechui_protocol::BotAccessBot>();
+        d.visit::<tiechui_protocol::BotAccessScope>();
+        d.visit::<tiechui_protocol::BotAccessAnswer>();
         d.visit::<tiechui_protocol::TaskScope>();
         d.visit::<tiechui_protocol::ProjectTaskStatus>();
         d.visit::<tiechui_protocol::ProjectTaskPriority>();

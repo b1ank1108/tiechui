@@ -33,9 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Server, lock};
 use crate::loopback::{constant_time_eq, generate_secret_token};
-use crate::session_tools::{
-    CallerKind, DISPATCHED_REFUSAL, SUBAGENT_REFUSAL, SessionCaller, SessionToolHost as _,
-};
+use crate::session_tools::{CallerKind, SUBAGENT_REFUSAL, SessionCaller, SessionToolHost as _};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
 use crate::visuals::WriteVisual;
 
@@ -431,7 +429,7 @@ impl BuiltinMcpHub {
         thread_id: &str,
         cwd: &Path,
         runtime: &str,
-        has_origin: bool,
+        origin: Option<&tiechui_session::SessionOrigin>,
         visuals: Option<&tiechui_session::SessionVisuals>,
         plans: mpsc::Sender<McpPlanRequest>,
     ) -> Result<(BuiltinMcpConfig, Arc<BuiltinMcpLease>), String> {
@@ -443,7 +441,7 @@ impl BuiltinMcpHub {
         let bot_id = tiechui_workspace::bot_for_cwd(&self.home, cwd).map(|bot| bot.id);
         #[cfg(not(feature = "workspace"))]
         let bot_id: Option<String> = None;
-        let session_caller = CallerKind::from_identity(has_origin, bot_id);
+        let session_caller = CallerKind::from_identity(origin, bot_id);
         lock(&self.leases).insert(
             tid.clone(),
             ActiveMcpLease {
@@ -947,8 +945,10 @@ impl BuiltinMcpHub {
     ) -> Result<ToolReply, String> {
         self.reject_external_subagent_session_call(lease, meta)
             .await?;
-        if crate::session_tools::is_hidden_for(lease.session_caller.access(), name) {
-            return Err(DISPATCHED_REFUSAL.to_owned());
+        if let Some(refusal) =
+            crate::session_tools::hidden_refusal(lease.session_caller.access(), name)
+        {
+            return Err(refusal.to_owned());
         }
         let Some(action) = crate::session_tools::parse_action(name, arguments)? else {
             return Err(format!("Unknown MCP tool '{name}'"));
@@ -3289,7 +3289,7 @@ pub(super) mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-1", &cwd, "codex", false, None, mpsc::channel(1).0)
+            .issue_lease("thr-mcp-1", &cwd, "codex", None, None, mpsc::channel(1).0)
             .expect("issue lease");
 
         // Reject missing and wrong bearer tokens.
@@ -3395,7 +3395,7 @@ pub(super) mod tests {
         let server = Server::new(dir.path().to_path_buf());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease("thr-mcp-2", &cwd, "codex", false, None, mpsc::channel(1).0)
+            .issue_lease("thr-mcp-2", &cwd, "codex", None, None, mpsc::channel(1).0)
             .expect("issue lease");
         {
             let mut map = lock(&server.builtin_mcp.subagents);
@@ -3486,7 +3486,7 @@ pub(super) mod tests {
                 "thr-mcp-tasks",
                 &cwd,
                 "codex",
-                false,
+                None,
                 None,
                 mpsc::channel(1).0,
             )
@@ -3542,7 +3542,7 @@ pub(super) mod tests {
         let tid = ThreadId("thr-mcp-3".into());
         let (cfg, _lease) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", false, None, mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", None, None, mpsc::channel(1).0)
             .expect("issue lease");
 
         let cancel = CancellationToken::new();
@@ -3766,7 +3766,7 @@ pub(super) mod tests {
             let live = register_live_parent(&server, thread_id, &cwd, mode);
             let (cfg, lease) = server
                 .builtin_mcp
-                .issue_lease(thread_id, &cwd, "codex", false, None, mpsc::channel(1).0)
+                .issue_lease(thread_id, &cwd, "codex", None, None, mpsc::channel(1).0)
                 .expect("lease");
             Self {
                 _dir: dir,
@@ -4080,7 +4080,7 @@ pub(super) mod tests {
         register_live_parent(&server2, &h.tid.0, &h.cwd, "yolo");
         let (cfg2, _lease2) = server2
             .builtin_mcp
-            .issue_lease(&h.tid.0, &h.cwd, "codex", false, None, mpsc::channel(1).0)
+            .issue_lease(&h.tid.0, &h.cwd, "codex", None, None, mpsc::channel(1).0)
             .expect("lease2");
         server2.builtin_mcp.hydrate_session(&h.tid).await;
 
@@ -4494,11 +4494,11 @@ pub(super) mod tests {
 
         let (_cfg1, lease1) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", false, None, mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", None, None, mpsc::channel(1).0)
             .expect("lease1");
         let (cfg2, lease2) = server
             .builtin_mcp
-            .issue_lease(&tid.0, &cwd, "codex", false, None, mpsc::channel(1).0)
+            .issue_lease(&tid.0, &cwd, "codex", None, None, mpsc::channel(1).0)
             .expect("lease2");
 
         let active_cancel = CancellationToken::new();

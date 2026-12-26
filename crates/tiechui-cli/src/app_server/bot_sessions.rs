@@ -142,10 +142,14 @@ impl BotSessionHub {
             .or_insert(current);
     }
 
-    pub(super) fn register_session_context(&self, thread_id: &ThreadId, cwd: &Path) {
-        if let Some(bot) = resolve_bot(&self.home, cwd) {
-            self.register_session_context_for_bot(thread_id, &bot.id);
-        }
+    pub(super) fn register_session_context(
+        &self,
+        thread_id: &ThreadId,
+        cwd: &Path,
+    ) -> Option<String> {
+        let bot = resolve_bot(&self.home, cwd)?;
+        self.register_session_context_for_bot(thread_id, &bot.id);
+        Some(bot.id)
     }
 
     pub(super) fn unregister_session_context(&self, thread_id: &ThreadId) {
@@ -835,22 +839,30 @@ pub(super) fn host_default_permission_mode(home: &Path) -> &'static str {
     }
 }
 
+pub(super) fn closed_target_permission_mode_from_store(
+    home: &Path,
+    store: &SessionStore,
+) -> &'static str {
+    if let Some(mode) = tiechui_session::stored_permission_mode(store) {
+        return mode;
+    }
+    let is_external = tiechui_session::stored_runtime(store)
+        .is_some_and(|rt| !rt.is_empty() && rt != DEFAULT_RUNTIME);
+    if is_external {
+        "rules"
+    } else {
+        host_default_permission_mode(home)
+    }
+}
+
+#[cfg(feature = "workspace")]
 pub(super) fn closed_target_permission_mode_at_path(
     home: &Path,
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<&'static str, String> {
     let store = SessionStore::open_read_only(path, cancel).map_err(|e| e.to_string())?;
-    if let Some(mode) = tiechui_session::stored_permission_mode(&store) {
-        return Ok(mode);
-    }
-    let is_external = tiechui_session::stored_runtime(&store)
-        .is_some_and(|rt| !rt.is_empty() && rt != DEFAULT_RUNTIME);
-    Ok(if is_external {
-        "rules"
-    } else {
-        host_default_permission_mode(home)
-    })
+    Ok(closed_target_permission_mode_from_store(home, &store))
 }
 
 pub(super) fn check_send_permission_mode(

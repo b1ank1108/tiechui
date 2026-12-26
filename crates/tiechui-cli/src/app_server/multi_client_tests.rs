@@ -66,6 +66,7 @@ fn make_live(
         path,
         cwd,
         origin: None,
+        is_handoff: false,
         runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
         external_id: None,
         history: None,

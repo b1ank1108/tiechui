@@ -45,7 +45,8 @@ impl Shared {
 
     fn has_pending(&self) -> bool {
         let state = self.lock();
-        !state.closed && (!state.notices.is_empty() || state.in_flight > 0)
+        !state.closed
+            && (!state.notices.is_empty() || !state.started.is_empty() || state.in_flight > 0)
     }
 }
 
@@ -135,6 +136,17 @@ impl SessionInbox {
         state.started.push_back(started);
         drop(state);
         self.shared.started_notify.notify_waiters();
+    }
+
+    pub fn hold(&self) -> NoticeInFlight {
+        let mut state = self.shared.lock();
+        if !state.closed {
+            state.in_flight += 1;
+        }
+        NoticeInFlight {
+            shared: Arc::clone(&self.shared),
+            started: Vec::new(),
+        }
     }
 
     pub fn has_pending(&self) -> bool {

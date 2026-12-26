@@ -1,5 +1,7 @@
 #[cfg(feature = "workspace")]
-use std::path::Path;
+use std::collections::HashSet;
+#[cfg(feature = "workspace")]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -9,7 +11,7 @@ use tiechui_protocol::app::{BotRecord, SessionWorktree};
 use tiechui_protocol::{
     BotProjectEntry, BotSyncProjectsParams, BotSyncProjectsResult, BotWorktreeAdoptParams,
     BotWorktreeAdoptResult, BotWorktreeReleaseParams, BotWorktreeReleaseResult, EventKind,
-    InputContent, InputDelivery, Op, ThreadId,
+    InputContent, InputDelivery, Op, ThreadId, rpc,
 };
 #[cfg(feature = "workspace")]
 use tiechui_session::Summary;
@@ -18,11 +20,11 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "workspace")]
 use super::bot_sessions::{
-    LiveSessionSnap, ensure_target_open, first_user_in_turns, live_state_name,
-    resolve_display_title, snapshot_open_sessions,
+    LiveSessionSnap, closed_target_permission_mode_at_path, ensure_target_open,
+    first_user_in_turns, live_state_name, resolve_display_title, snapshot_open_sessions,
 };
 #[cfg(feature = "workspace")]
-use super::{Live, failure, internal, invalid, parse, value};
+use super::{Live, failure, internal, invalid, lock, parse, value};
 use super::{Reply, Server};
 
 pub(super) fn handles(method: &str) -> bool {
@@ -69,16 +71,166 @@ async fn sync_projects(server: &Arc<Server>, params: Value) -> Reply {
 }
 
 #[cfg(feature = "workspace")]
+fn lookup_exact_worktree(home: &Path, wt_path: &Path) -> Result<SessionWorktree, rpc::Error> {
+    if !wt_path.is_absolute() {
+        return Err(invalid(format!(
+            "{} is not an absolute path",
+            wt_path.display()
+        )));
+    }
+    tiechui_workspace::session_worktree(home, wt_path)
+        .filter(|wt| tiechui_workspace::is_path_within(Path::new(&wt.path), wt_path))
+        .ok_or_else(|| invalid(format!("{} is not a managed worktree", wt_path.display())))
+}
+
+#[cfg(feature = "workspace")]
+fn snapshot_worktree_live_sessions(
+    server: &Server,
+    wt_path: &Path,
+) -> Vec<(String, PathBuf, String)> {
+    lock(&server.sessions)
+        .iter()
+        .filter(|(_, live)| {
+            !live.shutdown.is_cancelled() && tiechui_workspace::is_path_within(&live.cwd, wt_path)
+        })
+        .map(|(tid, live)| (tid.0.clone(), live.path.clone(), live.permission_mode()))
+        .collect()
+}
+
+#[cfg(feature = "workspace")]
+fn live_session_archived(path: &Path, persisted: Option<&Summary>) -> Result<bool, rpc::Error> {
+    match persisted {
+        Some(sum) => Ok(sum.meta.archived_at.is_some()),
+        None => Ok(tiechui_session::meta(path)
+            .map_err(internal)?
+            .archived_at
+            .is_some()),
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn persisted_session_mode(
+    home: &Path,
+    sum: &Summary,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, rpc::Error> {
+    if sum.meta.archived_at.is_some() {
+        return Ok(None);
+    }
+    closed_target_permission_mode_at_path(home, &sum.path, cancel)
+        .map(|mode| Some(mode.to_owned()))
+        .map_err(internal)
+}
+
+#[cfg(feature = "workspace")]
+fn collect_worktree_sessions_sync(
+    home: &Path,
+    wt_path: &Path,
+    live: &[(String, PathBuf, String)],
+) -> Result<Vec<(String, Option<String>)>, rpc::Error> {
+    let wt = lookup_exact_worktree(home, wt_path)?;
+    let wt_root = Path::new(&wt.path);
+    let cancel = CancellationToken::new();
+    let (summaries, _) =
+        tiechui_session::summaries_without_text(home, None, &cancel).map_err(internal)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (sid, path, mode) in live {
+        seen.insert(sid.clone());
+        let persisted = summaries.iter().find(|s| s.header.id == *sid);
+        let archived = live_session_archived(path, persisted)?;
+        out.push((sid.clone(), (!archived).then(|| mode.clone())));
+    }
+    for sum in &summaries {
+        if !tiechui_workspace::is_path_within(&sum.header.cwd, wt_root)
+            || !seen.insert(sum.header.id.clone())
+        {
+            continue;
+        }
+        let mode = persisted_session_mode(home, sum, &cancel)?;
+        out.push((sum.header.id.clone(), mode));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "workspace")]
+async fn collect_worktree_sessions(
+    server: &Server,
+    wt_path: &str,
+) -> Result<Vec<(String, Option<String>)>, rpc::Error> {
+    let live = snapshot_worktree_live_sessions(server, Path::new(wt_path));
+    let home = server.home.clone();
+    let path = PathBuf::from(wt_path);
+    tokio::task::spawn_blocking(move || collect_worktree_sessions_sync(&home, &path, &live))
+        .await
+        .map_err(internal)?
+}
+
+#[cfg(feature = "workspace")]
+fn sync_worktree_grants_sync(
+    home: &Path,
+    prev_owner: Option<&str>,
+    next_owner: Option<&str>,
+    sessions: &[(String, Option<String>)],
+) -> tiechui_workspace::BotResult<()> {
+    if let Some(owner) = next_owner {
+        for (sid, mode) in sessions {
+            if let Some(mode) = mode.as_deref() {
+                tiechui_workspace::set_bot_session_grant(home, owner, sid, Some(mode))?;
+            }
+        }
+    }
+    if let Some(prev) = prev_owner.filter(|p| Some(*p) != next_owner) {
+        for (sid, _) in sessions {
+            tiechui_workspace::set_bot_session_grant(home, prev, sid, None)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "workspace")]
+fn release_worktree_with_grants_sync(
+    home: &Path,
+    wt_path: &Path,
+    sessions: &[(String, Option<String>)],
+) -> Result<bool, rpc::Error> {
+    let wt = lookup_exact_worktree(home, wt_path)?;
+    if let Some(owner) = wt.owner_bot_id.as_deref() {
+        sync_worktree_grants_sync(home, Some(owner), None, sessions)
+            .map_err(super::bots::map_bot_err)?;
+    }
+    tiechui_workspace::release_worktree_bot_owner(home, wt_path).map_err(|e| invalid(e.0))
+}
+
+#[cfg(feature = "workspace")]
+fn adopt_worktree_with_grants_sync(
+    home: &Path,
+    wt_path: &Path,
+    owner_id: &str,
+    coord_id: Option<ThreadId>,
+    sessions: &[(String, Option<String>)],
+) -> Result<bool, rpc::Error> {
+    let wt = lookup_exact_worktree(home, wt_path)?;
+    sync_worktree_grants_sync(home, wt.owner_bot_id.as_deref(), Some(owner_id), sessions)
+        .map_err(super::bots::map_bot_err)?;
+    tiechui_workspace::adopt_worktree_bot_owner(home, wt_path, owner_id, coord_id)
+        .map_err(|e| invalid(e.0))
+}
+
+#[cfg(feature = "workspace")]
 async fn release_worktree(server: &Arc<Server>, params: Value) -> Reply {
     let params: BotWorktreeReleaseParams = parse(params)?;
-    let home = server.home.clone();
-    let path_str = params.path.clone();
-    let released = tokio::task::spawn_blocking(move || {
-        tiechui_workspace::release_worktree_bot_owner(&home, Path::new(&path_str))
-    })
-    .await
-    .map_err(internal)?
-    .map_err(|e| invalid(e.0))?;
+    let sessions = collect_worktree_sessions(server, &params.path).await?;
+    let released = {
+        let _guard = server.bots_lock.lock().await;
+        let home = server.home.clone();
+        let path_str = params.path.clone();
+        tokio::task::spawn_blocking(move || {
+            release_worktree_with_grants_sync(&home, Path::new(&path_str), &sessions)
+        })
+        .await
+        .map_err(internal)??
+    };
     if released {
         server.notify("sessions/changed", Value::Null);
     }
@@ -86,6 +238,24 @@ async fn release_worktree(server: &Arc<Server>, params: Value) -> Reply {
         path: params.path,
         released,
     })
+}
+
+#[cfg(feature = "workspace")]
+async fn apply_adopt_worktree(
+    server: &Server,
+    wt_path: &str,
+    owner_id: String,
+    coord_id: Option<ThreadId>,
+) -> Result<bool, rpc::Error> {
+    let sessions = collect_worktree_sessions(server, wt_path).await?;
+    let _guard = server.bots_lock.lock().await;
+    let home = server.home.clone();
+    let path = PathBuf::from(wt_path);
+    tokio::task::spawn_blocking(move || {
+        adopt_worktree_with_grants_sync(&home, &path, &owner_id, coord_id, &sessions)
+    })
+    .await
+    .map_err(internal)?
 }
 
 #[cfg(feature = "workspace")]
@@ -113,21 +283,8 @@ async fn adopt_worktree(server: &Arc<Server>, params: Value) -> Reply {
     } else {
         bot.chat_session_id.clone()
     };
-    let home = server.home.clone();
-    let wt_path_str = params.path.clone();
-    let owner_id = bot.id.clone();
-    let coord_for_reg = coord_id.clone();
-    let adopted = tokio::task::spawn_blocking(move || {
-        tiechui_workspace::adopt_worktree_bot_owner(
-            &home,
-            Path::new(&wt_path_str),
-            &owner_id,
-            coord_for_reg,
-        )
-    })
-    .await
-    .map_err(internal)?
-    .map_err(|e| invalid(e.0))?;
+    let adopted =
+        apply_adopt_worktree(server, &params.path, bot.id.clone(), coord_id.clone()).await?;
     if adopted {
         server.notify("sessions/changed", Value::Null);
     }
@@ -366,6 +523,8 @@ mod project_settings_tests {
     #[cfg(all(unix, feature = "workspace"))]
     use super::super::bot_sessions::bot_permission_tests::{open_live_with_mode, write_test_home};
     #[cfg(all(unix, feature = "workspace"))]
+    use super::super::orchestration::tests::grant_bot_project;
+    #[cfg(all(unix, feature = "workspace"))]
     use super::*;
     #[cfg(all(unix, feature = "workspace"))]
     use crate::session_tools::{
@@ -446,6 +605,7 @@ mod project_settings_tests {
                 Path::new("/usr/bin/true"),
             )
             .unwrap();
+        grant_bot_project(&home, &bot.id, &repo, "yolo");
         let (coord_id, _) = open_live_with_mode(&server, None, bot.path.clone(), "yolo").await;
         let dispatch = |prompt: &str| {
             let server = server.clone();

@@ -414,6 +414,7 @@ fn side_tool_excludes_all_session_orchestration_tools() {
         "session_stop",
         "session_switch_runtime",
         "session_future",
+        "handoff_to_bot",
     ] {
         assert!(!side_tool(name), "{name} must be excluded from side chat");
     }

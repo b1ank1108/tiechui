@@ -351,6 +351,7 @@ fn session_origin_protocol_types_round_trip() {
             project: "tiechui".into(),
             project_path: "/tmp/tiechui".into(),
             branch: branch.clone(),
+            bot_id: None,
         };
         let item = started.clone().into_item();
         let wire = serde_json::to_value(&item).unwrap();

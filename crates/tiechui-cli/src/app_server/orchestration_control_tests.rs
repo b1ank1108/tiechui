@@ -41,7 +41,7 @@ use super::super::{
         },
     },
     lock,
-    orchestration::tests::{Mcp, create_bot, lease_mcp, seed, write_ndjson},
+    orchestration::tests::{Mcp, create_bot, grant_bot_project, lease_mcp, seed, write_ndjson},
     orchestration_notices::tests::{
         ext_subagent_turn_event, notices_of, subagents_view_event, wait_until,
     },
@@ -160,6 +160,7 @@ impl Env {
         Arc<super::super::builtin_mcp::BuiltinMcpLease>,
     ) {
         let bot = create_bot(&self.server, name);
+        grant_bot_project(&self.home, &bot.id, &self.proj, "yolo");
         let (id, live) = open_live_with_mode(&self.server, None, bot.path.clone(), "rules").await;
         self.hold(&live);
         let (m, lease) = self.mcp(&id, &bot.path);
@@ -425,6 +426,209 @@ async fn session_stop_cascade_false_only_stops_turn() {
     env.server.shutdown_all().await;
 }
 
+fn sorted_stopped_ids(res: &Value) -> Vec<&str> {
+    let mut got: Vec<&str> = res["stopped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["session_id"].as_str().unwrap())
+        .collect();
+    got.sort();
+    got
+}
+
+#[tokio::test]
+async fn session_stop_cascade_three_levels_and_cascade_false() {
+    let env = Env::new(None, None);
+    let (_, _, zm, _lz) = env.bot_mcp("TopStopperBot").await;
+
+    let (top_in1, top_rel1) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (top_in2, top_rel2) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let top_prov = InMemoryProvider::new(vec![
+        NativeAction::WaitAndText(top_in1.clone(), top_rel1, "never-1"),
+        NativeAction::Text("top-user-1"),
+        NativeAction::WaitAndText(top_in2.clone(), top_rel2, "never-2"),
+        NativeAction::Text("top-user-2"),
+    ]);
+    let (top_id, top_live) = env.native(top_prov.clone(), None, true, |_, _| None).await;
+    let (mid_id, mid_live, mid_in) = env.spawn_gated(&top_id, true).await;
+    let (leaf_id, leaf_live, leaf_in) = env.spawn_gated(&mid_id, true).await;
+
+    let (top_m, _lt) = env.mcp(&top_id, &env.proj);
+    let (mid_m, _lm) = env.mcp(&mid_id, &env.proj);
+
+    send(&zm, &top_id.0, "top-run-1").await;
+    top_in1.notified().await;
+    send(&top_m, &mid_id.0, "mid-run").await;
+    mid_in.notified().await;
+    send(&mid_m, &leaf_id.0, "leaf-run").await;
+    leaf_in.notified().await;
+
+    assert_eq!(
+        send(&zm, &top_id.0, "q-from-z-1").await["delivered"],
+        json!("steered")
+    );
+    submit_follow_up(&env.server, &top_id, "user-top-1").await;
+    assert_eq!(
+        send(&top_m, &mid_id.0, "q-from-top").await["delivered"],
+        json!("steered")
+    );
+    submit_follow_up(&env.server, &mid_id, "user-mid").await;
+    assert_eq!(
+        send(&mid_m, &leaf_id.0, "q-from-mid").await["delivered"],
+        json!("steered")
+    );
+    submit_follow_up(&env.server, &leaf_id, "user-leaf").await;
+
+    let (_, res_no_cascade) = zm
+        .ok(
+            "session_stop",
+            json!({"session_id": &top_id.0, "cascade": false}),
+        )
+        .await;
+    assert_eq!(
+        res_no_cascade,
+        json!({"stopped": [{"session_id": &top_id.0, "turn": true, "subagents": []}], "withdrawn_messages": 1})
+    );
+    wait_for(&top_live, |p| {
+        p.core().completed_turns().len() >= 2 && p.state() == LiveState::Idle
+    })
+    .await;
+    assert_eq!(lock(&mid_live.projection).state(), LiveState::Running);
+    assert_eq!(lock(&leaf_live.projection).state(), LiveState::Running);
+    assert_eq!(lock(&mid_live.projection).core().queue_state().0.len(), 1);
+    assert_eq!(lock(&leaf_live.projection).core().queue_state().0.len(), 1);
+
+    send(&zm, &top_id.0, "top-run-2").await;
+    top_in2.notified().await;
+    assert_eq!(
+        send(&zm, &top_id.0, "q-from-z-2").await["delivered"],
+        json!("steered")
+    );
+    submit_follow_up(&env.server, &top_id, "user-top-2").await;
+
+    let res_cascade = stop(&zm, &top_id.0).await;
+    assert_eq!(res_cascade["withdrawn_messages"], json!(3));
+    assert!(res_cascade.get("still_running").is_none(), "{res_cascade}");
+    let mut exp = vec![top_id.0.as_str(), mid_id.0.as_str(), leaf_id.0.as_str()];
+    exp.sort();
+    assert_eq!(sorted_stopped_ids(&res_cascade), exp);
+
+    wait_for(&top_live, |p| {
+        p.core().completed_turns().len() >= 4 && p.state() == LiveState::Idle
+    })
+    .await;
+    wait_for(&mid_live, |p| {
+        p.core().completed_turns().len() >= 2 && p.state() == LiveState::Idle
+    })
+    .await;
+    wait_for(&leaf_live, |p| {
+        p.core().completed_turns().len() >= 2 && p.state() == LiveState::Idle
+    })
+    .await;
+    assert!(lock(&mid_live.projection).core().queue_state().0.is_empty());
+    assert!(
+        lock(&leaf_live.projection)
+            .core()
+            .queue_state()
+            .0
+            .is_empty()
+    );
+    let top_prompts = top_prov.prompts();
+    assert!(
+        top_prompts.iter().any(|p| p.contains("user-top-1"))
+            && top_prompts.iter().any(|p| p.contains("user-top-2"))
+            && top_prompts.iter().all(|p| !p.contains("q-from-z-")),
+        "{top_prompts:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(notices_of(lock(&top_live.projection).core().completed_turns()).is_empty());
+    assert!(notices_of(lock(&mid_live.projection).core().completed_turns()).is_empty());
+
+    assert_stop_cascade_closed_top_and_cards(&env, &zm).await;
+    env.server.shutdown_all().await;
+}
+
+async fn assert_stop_cascade_closed_top_and_cards(env: &Env, zm: &Mcp<'_>) {
+    let bot_a = create_bot(&env.server, "CardStopA");
+    let bot_b = create_bot(&env.server, "CardStopB");
+    let plain = env.root.join("plain-stop");
+    fs::create_dir_all(&plain).unwrap();
+    let synced: Vec<tiechui_protocol::BotProjectEntry> = serde_json::from_value(json!([
+        {"id": "p1", "name": "Proj", "path": &env.proj},
+        {"id": "p2", "name": "NoGrant", "path": &plain}
+    ]))
+    .unwrap();
+    tiechui_workspace::sync_bot_projects(&env.home, &synced, &std::collections::BTreeMap::new())
+        .unwrap();
+
+    let (top_closed, _) = env.seed(None, "done", "ok");
+    let top_tid = ThreadId(top_closed.clone());
+    let mid_orig = SessionOrigin {
+        session_id: top_closed.clone(),
+        bot_id: Some(bot_a.id.clone()),
+    };
+    let (mid_in, mid_rel) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (mid_id, mid_live) = attach_in_memory_native_with(
+        &env.server,
+        &env.home,
+        &bot_b.path,
+        InMemoryProvider::new(vec![NativeAction::WaitAndText(
+            mid_in.clone(),
+            mid_rel,
+            "never",
+        )]),
+        Some(mid_orig.clone()),
+        None,
+        |_, _| None,
+    )
+    .await;
+    env.hold(&mid_live);
+    let (leaf_id, leaf_live, leaf_in) = env.spawn_gated(&mid_id, true).await;
+
+    let (mid_m, _lm) = super::super::orchestration::tests::lease_mcp_with_origin(
+        &env.server,
+        &mid_id.0,
+        &bot_b.path,
+        Some(&mid_orig),
+    );
+    let card_res = mid_m
+        .ok(
+            "session_start",
+            json!({"project": "NoGrant", "prompt": "blocked", "runtime": "agy", "worktree": false}),
+        )
+        .await
+        .1;
+    assert_eq!(card_res["status"], json!("waiting_for_user"));
+    assert!(env.server.orchestration.access.has_pending(&mid_id));
+
+    submit_follow_up(&env.server, &mid_id, "mid-active").await;
+    mid_in.notified().await;
+    grant_bot_project(&env.home, &bot_a.id, &env.proj, "yolo");
+    grant_bot_project(&env.home, &bot_b.id, &env.proj, "yolo");
+    send(&mid_m, &leaf_id.0, "leaf-active").await;
+    leaf_in.notified().await;
+    assert_eq!(
+        send(&mid_m, &leaf_id.0, "leaf-q-from-mid").await["delivered"],
+        json!("steered")
+    );
+
+    let res = stop(zm, &top_tid.0).await;
+    assert_eq!(res["withdrawn_messages"], json!(1));
+    let mut exp = vec![mid_id.0.as_str(), leaf_id.0.as_str()];
+    exp.sort();
+    assert_eq!(sorted_stopped_ids(&res), exp);
+    assert!(!env.server.orchestration.access.has_pending(&mid_id));
+    assert!(!lock(&mid_live.projection).has_pending_approval());
+    assert!(
+        lock(&leaf_live.projection)
+            .core()
+            .queue_state()
+            .0
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn session_stop_cascade_idle_closed_approval_foreign_and_goal() {
     let env = Env::new(None, None);
@@ -524,7 +728,7 @@ pub(in crate::app_server) fn claude_init(id: &str) -> Vec<Value> {
     ]
 }
 
-fn claude_turn(mid: &str, text: Option<&str>) -> Vec<Value> {
+pub(in crate::app_server) fn claude_turn(mid: &str, text: Option<&str>) -> Vec<Value> {
     let mut v = vec![
         pj(r#"{"expect":{"type":"user"}}"#),
         pj(&format!(
@@ -674,6 +878,7 @@ async fn session_stop_cascade_external_paused_queue_withdraw() {
 async fn session_permission_switch_runtime_table_and_lifecycle() {
     let env = Env::new(Some(&codex_handshake_steps("thr-sw")), None);
     let bot = create_bot(&env.server, "SwitchBot");
+    grant_bot_project(&env.home, &bot.id, &env.proj, "yolo");
     let modes = ["rules", "auto", "yolo"];
     for (ci, cm) in modes.iter().enumerate() {
         let (ord_id, _) = env.open(None, cm, false).await;

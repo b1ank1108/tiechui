@@ -300,6 +300,51 @@
               }
             }
           }
+        },
+        {
+          "description": "A Bot action lacking a grant for the target project or session.",
+          "type": "object",
+          "required": [
+            "action",
+            "bots",
+            "kind",
+            "modes",
+            "project",
+            "project_path",
+            "subject"
+          ],
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/BotAccessAction"
+            },
+            "bots": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/BotAccessBot"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "bot_access"
+              ]
+            },
+            "modes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "project": {
+              "type": "string"
+            },
+            "project_path": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            }
+          }
         }
       ]
     },
@@ -319,6 +364,29 @@
           "items": {
             "$ref": "#/definitions/NotificationItem"
           }
+        }
+      }
+    },
+    "BotAccessAction": {
+      "type": "string",
+      "enum": [
+        "start",
+        "send",
+        "switch_runtime"
+      ]
+    },
+    "BotAccessBot": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
         }
       }
     },
@@ -2274,7 +2342,8 @@
       "enum": [
         "subagent",
         "shell",
-        "session"
+        "session",
+        "access"
       ]
     },
     "Op": {
@@ -3800,6 +3869,12 @@
         "title"
       ],
       "properties": {
+        "bot_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "branch": {
           "type": [
             "string",

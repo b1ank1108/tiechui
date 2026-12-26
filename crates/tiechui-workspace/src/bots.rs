@@ -301,6 +301,10 @@ impl BotRegistry {
         }
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     fn remember(&self, records: &[BotRecord]) {
         let mut guard = lock(&self.known_dirs);
         for item in records {
@@ -371,6 +375,7 @@ impl BotRegistry {
         let created = with_bot_file_lock(&root.join(BOTS_LOCK_FILENAME), || {
             let existing = list_bots(&self.home)?;
             ensure_unique_name(&existing, &name, None)?;
+            crate::bot_grants::init_bot_grants_locked(&self.home, &existing)?;
             let record = build_new_bot_record(&root, &existing, name, permission_mode, params);
             self.init_bot_with_projects(description.as_deref(), &record, chui_exe)?;
             Ok(record)
@@ -458,6 +463,12 @@ impl BotRegistry {
             } else {
                 remove_file_if_present(&dir.join(BOT_JSON_FILENAME))?;
             }
+            if let Err(err) = crate::bot_grants::delete_bot_grants_locked(&self.home, bot_id) {
+                eprintln!(
+                    "chui: failed to remove grants for deleted bot {bot_id}: {}",
+                    err.message
+                );
+            }
             Ok(dir)
         })?;
         lock(&self.known_dirs).remove(bot_id);
@@ -498,7 +509,7 @@ pub(crate) fn ensure_bots_root(home: &Path) -> BotResult<PathBuf> {
     Ok(root)
 }
 
-fn existing_bots_root(home: &Path, bot_id: &str) -> BotResult<PathBuf> {
+pub(crate) fn existing_bots_root(home: &Path, bot_id: &str) -> BotResult<PathBuf> {
     let root = bots_root(home)?;
     if !root.is_dir() {
         return Err(BotError::invalid(format!("bot {bot_id} does not exist")));
@@ -520,7 +531,7 @@ fn validate_opt_mode(raw: Option<&str>) -> BotResult<Option<String>> {
     let Some(trimmed) = clean_opt_str(raw) else {
         return Ok(None);
     };
-    if matches!(trimmed.as_str(), "rules" | "auto" | "yolo") {
+    if crate::bot_grants::is_valid_permission_mode(&trimmed) {
         Ok(Some(trimmed))
     } else {
         Err(BotError::invalid(format!(
@@ -731,7 +742,7 @@ fn render_agents_md(
     let worktree_section = render_agents_worktree_section(projects);
     let tasks_section = render_agents_tasks_section(open_projects);
     let first_run_section = if record.first_run {
-        "\n## 首次对话引导\n\n这是你创建后的首次主对话：不要罗列功能清单，用 1~2 句话简短问清主人想做的第一件事或直接完成一个小实事，随后提议把确认好的职责写入 `SOUL.md`。\n"
+        "\n## 首次对话引导\n\n本节仅适用于创建后的首次主对话；首条消息以 `[来自 Bot` 开头的是交接会话，请跳过本节直接执行任务。主对话中不要罗列功能清单，用 1~2 句话简短问清主人想做的第一件事或直接完成一个小实事，随后提议把确认好的职责写入 `SOUL.md`。\n"
     } else {
         ""
     };

@@ -398,6 +398,16 @@ async fn native_bot_tools_list_read_steer_with_approval_and_yolo_wake_persisted_
             .await,
     )
     .unwrap();
+    let _: Value = client
+        .ok(
+            "bots/grants_set",
+            json!({
+                "bot_id": &bot.id,
+                "project_path": proj_dir.display().to_string(),
+                "permission_mode": "yolo"
+            }),
+        )
+        .await;
     std::fs::write(
         bot.path.join("MEMORY.md"),
         "# 长期记忆\n\n- 保留事实\n- 过时事实待删\n",
@@ -1046,6 +1056,16 @@ async fn bot_worktree_dispatch_defaults_hangs_under_bot_falls_back_to_main_and_r
             .await,
     )
     .unwrap();
+    let _: Value = client
+        .ok(
+            "bots/grants_set",
+            json!({
+                "bot_id": &bot.id,
+                "project_path": biz_repo.display().to_string(),
+                "permission_mode": "yolo"
+            }),
+        )
+        .await;
     let reset_res: tiechui_protocol::app::BotResetHomeResult = serde_json::from_value(
         client
             .ok("bots/reset_home", json!({ "bot_id": &bot.id }))
@@ -1345,6 +1365,140 @@ async fn bot_worktree_dispatch_defaults_hangs_under_bot_falls_back_to_main_and_r
     );
 
     run_doctor_ok(temp.path(), &home);
+    let _ = client.finish().await;
+}
+
+#[tokio::test]
+async fn bot_worktree_adopt_allows_send_without_card() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("profile");
+    let repo = temp.path().join("adopt-repo");
+    init_git_repo(&repo);
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/alpha/v1/chat/completions"))
+        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
+            sse_chat("wt-initial-reply"),
+            sse_chat("wt-followup-from-bot"),
+        ]))))
+        .mount(&mock)
+        .await;
+
+    write_providers_and_config(&home, &mock.uri(), &mock.uri());
+    let mut client = spawn_app_server(temp.path(), &home, &repo);
+
+    let wt: tiechui_protocol::workspace::WorktreeEntry =
+        serde_json::from_value(client.ok("worktree/create", json!({ "root": &repo })).await)
+            .unwrap();
+    let wt_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": &wt.path, "mode": "rules", "model": "alpha/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let wt_sess_id = wt_snap.thread_id.0.clone();
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &wt_sess_id, "op": user_input("worktree 初始任务") }),
+        )
+        .await;
+    let _ = wait_thread_event(&mut client, &wt_sess_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await;
+
+    let bot: BotRecord = serde_json::from_value(
+        client
+            .ok(
+                "bots/create",
+                json!({
+                    "name": "接管助手",
+                    "model": "beta/m1",
+                    "permission_mode": "yolo"
+                }),
+            )
+            .await,
+    )
+    .unwrap();
+    let adopted: tiechui_protocol::BotWorktreeAdoptResult = serde_json::from_value(
+        client
+            .ok(
+                "bots/worktree_adopt",
+                json!({ "path": &wt.path, "bot_id": &bot.id, "notify": false }),
+            )
+            .await,
+    )
+    .unwrap();
+    assert!(adopted.adopted);
+
+    Mock::given(method("POST"))
+        .and(path("/beta/v1/chat/completions"))
+        .respond_with(SequenceSse(Mutex::new(VecDeque::from(vec![
+            sse_tool_calls(&[(
+                "adopt-send",
+                "session_send",
+                json!({ "session_id": &wt_sess_id, "message": "继续推进接管任务" }),
+            )]),
+            sse_chat("sent-without-card"),
+            sse_chat("acked-wt-completion"),
+        ]))))
+        .mount(&mock)
+        .await;
+
+    let bot_snap: Snapshot = serde_json::from_value(
+        client
+            .ok(
+                "session/open",
+                json!({ "cwd": &bot.path, "mode": "yolo", "model": "beta/m1" }),
+            )
+            .await,
+    )
+    .unwrap();
+    let bot_sess_id = bot_snap.thread_id.0.clone();
+    client
+        .ok(
+            "session/submit",
+            json!({ "thread_id": &bot_sess_id, "op": user_input("给接管的会话发消息") }),
+        )
+        .await;
+    let ev = wait_thread_event(&mut client, &bot_sess_id, |ev| {
+        matches!(
+            ev,
+            EventKind::ApprovalRequested { .. } | EventKind::TurnCompleted { .. }
+        )
+    })
+    .await;
+    let EventKind::TurnCompleted { turn } = ev else {
+        panic!("expected session_send after adopt without any approval card, got {ev:?}");
+    };
+    let send_out = turn
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Known(KnownItem::ToolResult {
+                call_id,
+                output,
+                is_error,
+                ..
+            }) if call_id.0 == "adopt-send" => {
+                assert!(!is_error, "{output}");
+                Some(tool_result_text(output))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let send_json: Value = serde_json::from_str(&send_out).unwrap();
+    assert_eq!(send_json["delivered"], "sent", "{send_out}");
+
+    let _ = wait_thread_event(&mut client, &wt_sess_id, |ev| {
+        matches!(ev, EventKind::TurnCompleted { .. })
+    })
+    .await;
     let _ = client.finish().await;
 }
 

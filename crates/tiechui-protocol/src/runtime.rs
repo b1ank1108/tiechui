@@ -508,6 +508,7 @@ pub enum NotificationSource {
     Subagent,
     Shell,
     Session,
+    Access,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -636,6 +637,9 @@ pub struct SessionStarted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub bot_id: Option<String>,
 }
 
 fn custom<T: Serialize>(kind: &str, payload: &T) -> crate::Item {

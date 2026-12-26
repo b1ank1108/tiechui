@@ -419,7 +419,8 @@ fn side_tool(name: &str) -> bool {
     !name.starts_with("session_")
         && !matches!(
             name,
-            "subagent"
+            "handoff_to_bot"
+                | "subagent"
                 | "create_worktree"
                 | "create_goal"
                 | "get_goal"

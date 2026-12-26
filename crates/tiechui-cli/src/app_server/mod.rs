@@ -3,6 +3,7 @@
 
 mod agents;
 mod auto_archive;
+mod bot_grants;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
@@ -25,6 +26,7 @@ mod media;
 #[cfg(test)]
 mod multi_client_tests;
 mod orchestration;
+mod orchestration_access;
 mod orchestration_control;
 mod orchestration_dispatch;
 mod orchestration_notices;
@@ -688,6 +690,7 @@ struct Live {
     path: PathBuf,
     cwd: PathBuf,
     origin: Option<tiechui_session::SessionOrigin>,
+    is_handoff: bool,
     runtime: String,
     external_id: Option<String>,
     history: Option<SessionHistory>,
@@ -826,6 +829,7 @@ impl Live {
             path,
             cwd,
             origin: None,
+            is_handoff: false,
             runtime: tiechui_protocol::DEFAULT_RUNTIME.into(),
             external_id: None,
             history: None,
@@ -1635,6 +1639,8 @@ impl Server {
                 checkout_gate: tokio::sync::RwLock::new(()),
             }
         });
+        #[cfg(feature = "workspace")]
+        init_startup_bot_grants(&server.home);
         server.spawn_retention_sweep();
         server.spawn_replay_prune();
         #[cfg(feature = "workspace")]
@@ -1710,6 +1716,7 @@ impl Server {
         } = self.detach_client_sessions(id);
         if let Some(rt) = self.runtime_handle() {
             for (live, reservation) in to_shutdown {
+                self.orchestration.notices.recheck_origin(&live);
                 rt.spawn(async move {
                     shutdown_live(live).await;
                     drop(reservation);
@@ -1738,7 +1745,7 @@ impl Server {
         let mut close_threads = Vec::new();
         let mut to_sync = Vec::new();
         for (thread, live) in sessions.iter() {
-            let busy = is_session_busy_or_waiting(live);
+            let busy = self.is_close_blocked(thread, live, &sessions);
             let (should_close, needs_sync) = lock(&live.clients).detach_disconnected(id, busy);
             if should_close {
                 close_threads.push((thread.clone(), live.clone()));
@@ -1779,7 +1786,7 @@ impl Server {
             .get(thread)
             .is_some_and(|cur| Arc::ptr_eq(cur, live))
             && !live.shutdown.is_cancelled()
-            && !is_session_busy_or_waiting(live)
+            && !self.is_close_blocked(thread, live, &sessions)
             && {
                 let clients = lock(&live.clients);
                 clients.has_no_holders() && clients.close_pending
@@ -1797,7 +1804,8 @@ impl Server {
                     let _ = rx.await;
                 }
                 Ok(Some((_reservation, removed))) => {
-                    shutdown_live(removed).await;
+                    shutdown_live(removed.clone()).await;
+                    self.orchestration.notices.recheck_origin(&removed);
                     return;
                 }
                 Ok(None) => return,
@@ -2676,7 +2684,8 @@ impl Server {
                     if let Some(waiter) = &live.end_snapshots {
                         waiter.wait().await;
                     }
-                    shutdown_live(live).await;
+                    shutdown_live(live.clone()).await;
+                    self.orchestration.notices.recheck_origin(&live);
                     if notify_bg {
                         self.notify_background_closed(lease.thread.clone());
                     }
@@ -2687,8 +2696,13 @@ impl Server {
         }
     }
 
-    fn detach_failed_lease_clients(client_id: u64, lease: &mut HolderLease) -> bool {
-        let busy = is_session_busy_or_waiting(&lease.live);
+    fn detach_failed_lease_clients(
+        &self,
+        client_id: u64,
+        lease: &mut HolderLease,
+        sessions: &HashMap<ThreadId, Arc<Live>>,
+    ) -> bool {
+        let busy = self.is_close_blocked(&lease.thread, &lease.live, sessions);
         let mut clients = lock(&lease.live.clients);
         if lease.pending {
             clients.end_open(client_id, lease.open_seq);
@@ -2722,7 +2736,7 @@ impl Server {
         if let Some(rx) = wait_if_path_reserved(&mut opening, &path) {
             return Err(rx);
         }
-        if !Self::detach_failed_lease_clients(client_id, lease) {
+        if !self.detach_failed_lease_clients(client_id, lease, &sessions) {
             return Ok(None);
         }
         Ok(self.reserve_removed_session(&mut opening, &mut sessions, &lease.thread, path))
@@ -3409,7 +3423,7 @@ impl Server {
         &self,
         config: &mut SessionConfig,
         runtime: &str,
-        has_origin: bool,
+        origin: Option<tiechui_session::SessionOrigin>,
     ) -> Arc<Mutex<Option<Arc<builtin_mcp::BuiltinMcpLease>>>> {
         let slot = Arc::new(Mutex::new(None));
         let hub = self.builtin_mcp.clone();
@@ -3418,7 +3432,7 @@ impl Server {
         config.mcp_hook = Some(tiechui_runtime::McpHook::new(
             move |id, cwd, visuals, plans| {
                 let (cfg, lease) =
-                    hub.issue_lease(id, cwd, &runtime_id, has_origin, visuals, plans)?;
+                    hub.issue_lease(id, cwd, &runtime_id, origin.as_ref(), visuals, plans)?;
                 *lock(&slot_ref) = Some(lease);
                 Ok(Some(cfg))
             },
@@ -3428,6 +3442,7 @@ impl Server {
 
     fn claude_idle_compaction_policy(&self) -> tiechui_runtime::IdleCompactionPolicy {
         let mcp = self.builtin_mcp.clone();
+        let orch = self.orchestration.clone();
         let path = self.home.join("config.toml");
         tiechui_runtime::IdleCompactionPolicy {
             enabled: self.claude_idle_compaction.subscribe(),
@@ -3436,7 +3451,11 @@ impl Server {
                 Ok(config) if !config.claude.idle_compaction => {
                     Some(tiechui_protocol::IdleCompactionSkip::Disabled)
                 }
-                Ok(_) => mcp.compaction_blocker(thread),
+                Ok(_) => mcp.compaction_blocker(thread).or_else(|| {
+                    orch.access
+                        .has_pending(thread)
+                        .then_some(tiechui_protocol::IdleCompactionSkip::PendingApproval)
+                }),
             }),
         }
     }
@@ -3522,7 +3541,7 @@ impl Server {
             .await?;
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
-        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, origin.is_some());
+        let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, origin.clone());
         let opened = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
@@ -3566,8 +3585,9 @@ impl Server {
         live: &Arc<Live>,
         carried: SessionClients,
         keeper: ReplaceKeeper,
+        sessions: &HashMap<ThreadId, Arc<Live>>,
     ) -> AttachOutcome {
-        let busy = is_session_busy_or_waiting(live);
+        let busy = self.is_close_blocked(thread, live, sessions);
         let connected = lock(&self.clients);
         let closes = lock(&self.client_closes);
         let mut clients = lock(&live.clients);
@@ -3635,7 +3655,7 @@ impl Server {
             AttachHolder::PendingOpen(req) => self.attach_client_open(thread, live, req, true),
             AttachHolder::Headless => AttachOutcome::Attached,
             AttachHolder::Replace { carried, keeper } => {
-                self.attach_replace_clients(thread, live, *carried, keeper)
+                self.attach_replace_clients(thread, live, *carried, keeper, &sessions)
             }
         };
         if matches!(outcome, AttachOutcome::Attached) {
@@ -3684,12 +3704,18 @@ impl Server {
         };
         lock(&projection).set_epoch(epoch);
         let (ready, started) = watch::channel(None);
+        let bot_id = self.bot_sessions.register_session_context(&thread, &cwd);
+        let is_handoff = matches!(
+            crate::session_tools::CallerKind::from_identity(origin.as_ref(), bot_id),
+            crate::session_tools::CallerKind::Handoff { .. }
+        );
         let live = Arc::new(Live {
             thread_id: thread.clone(),
             visuals,
             path,
             cwd,
             origin,
+            is_handoff,
             runtime,
             external_id,
             history,
@@ -3714,8 +3740,6 @@ impl Server {
             mcp_hot,
             subagents,
         });
-        self.bot_sessions
-            .register_session_context(&thread, &live.cwd);
         let pump = tokio::spawn(self.clone().pump(
             thread.clone(),
             handle.events,
@@ -3780,6 +3804,9 @@ impl Server {
                 return Err(StartError::ClientDisconnected);
             }
             AttachOutcome::Ended => {
+                if replacing {
+                    orchestration_notices::check_target(self, &thread, &live, None);
+                }
                 shutdown_live(live).await;
                 return Err(StartError::SessionEnded);
             }
@@ -3898,7 +3925,10 @@ impl Server {
             self.remove_clients(dropped);
         }
         if !live.shutdown.is_cancelled() {
+            self.orchestration
+                .withdraw_access(&thread, Some(&live.projection));
             orchestration_notices::on_session_terminated(self, &thread, live, outcome);
+            self.orchestration.notices.recheck_origin(live);
         }
         live.applied.notify_waiters();
         self.touch();
@@ -3923,7 +3953,9 @@ impl Server {
                 let hub = self.bot_sessions.clone();
                 let tid = thread.clone();
                 let _ = tokio::task::spawn_blocking(move || hub.finish_memory_turn(&tid)).await;
-                bots::maybe_complete_first_run(self, thread, &live.cwd, turn).await;
+                if live.origin.is_none() {
+                    bots::maybe_complete_first_run(self, thread, &live.cwd, turn).await;
+                }
             }
             _ => {}
         }
@@ -3955,18 +3987,26 @@ impl Server {
             dropped_clients
         };
         self.remove_clients(dropped_clients);
+        self.orchestration
+            .access
+            .reemit_for_projection(self, thread, &live.projection);
         live.applied.notify_waiters();
         self.touch();
         self.finish_forwarded_event(thread, live, true, true);
     }
 
-    pub(super) fn emit_synthetic_event(self: &Arc<Self>, thread: &ThreadId, event_kind: EventKind) {
-        let Some(live) = self.live(thread).ok() else {
-            return;
-        };
-        let may_idle = may_become_idle_event(&event_kind);
+    pub(super) fn emit_synthetic_event_if(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        projection: &Mutex<Projection>,
+        event_kind: EventKind,
+        should_emit: impl FnOnce(&Projection) -> bool,
+    ) {
         let dropped_clients = {
-            let mut proj = lock(&live.projection);
+            let mut proj = lock(projection);
+            if !should_emit(&proj) {
+                return;
+            }
             let event = Event {
                 submission_id: None,
                 thread_id: thread.clone(),
@@ -3978,8 +4018,16 @@ impl Server {
             self.enqueue_broadcast(&line)
         };
         self.remove_clients(dropped_clients);
-        live.applied.notify_waiters();
         self.touch();
+    }
+
+    pub(super) fn emit_synthetic_event(self: &Arc<Self>, thread: &ThreadId, event_kind: EventKind) {
+        let Some(live) = self.live(thread).ok() else {
+            return;
+        };
+        let may_idle = may_become_idle_event(&event_kind);
+        self.emit_synthetic_event_if(thread, &live.projection, event_kind, |_| true);
+        live.applied.notify_waiters();
         if may_idle {
             self.finish_forwarded_event(thread, &live, false, true);
         }
@@ -3992,6 +4040,7 @@ impl Server {
         ready: &watch::Sender<Option<SessionEpoch>>,
         event: Event,
     ) {
+        let is_thread_started = matches!(&event.event, EventKind::ThreadStarted { .. });
         let settled = is_settled_event(&event.event);
         let may_idle = may_become_idle_event(&event.event);
         #[cfg(feature = "workspace")]
@@ -4022,6 +4071,11 @@ impl Server {
             (dropped_clients, title_texts)
         };
         self.remove_clients(dropped_clients);
+        if is_thread_started {
+            self.orchestration
+                .access
+                .reemit_for_projection(self, thread, projection);
+        }
         if settled && let (Some(texts), Some(live)) = (title_texts, &active_live) {
             textgen::spawn_session_title(
                 self.clone(),
@@ -4048,7 +4102,8 @@ impl Server {
         may_idle: bool,
     ) {
         if may_idle {
-            orchestration_notices::check_target(self, thread, live);
+            orchestration_notices::check_target(self, thread, live, None);
+            self.orchestration.notices.recheck_origin(live);
             if self.try_close_idle_pending(thread, live) {
                 return;
             }
@@ -4068,7 +4123,7 @@ impl Server {
         let same = sessions
             .get(thread)
             .is_some_and(|cur| Arc::ptr_eq(cur, live));
-        if !same || live.shutdown.is_cancelled() || is_session_busy_or_waiting(live) {
+        if !same || live.shutdown.is_cancelled() || self.is_close_blocked(thread, live, &sessions) {
             return IdlePendingAction::None;
         }
         let should_close = {
@@ -4121,7 +4176,11 @@ impl Server {
         self.notify("sessions/changed", Value::Null);
     }
 
-    fn try_close_idle_pending(self: &Arc<Self>, thread: &ThreadId, live: &Arc<Live>) -> bool {
+    pub(super) fn try_close_idle_pending(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        live: &Arc<Live>,
+    ) -> bool {
         match self.take_idle_pending_session(thread, live) {
             IdlePendingAction::None => false,
             IdlePendingAction::WaitReleased(rx) => {
@@ -4138,6 +4197,7 @@ impl Server {
             }
             IdlePendingAction::CloseNow(live, reservation) => {
                 let thread_id = thread.clone();
+                self.orchestration.notices.recheck_origin(&live);
                 if let Some(rt) = self.runtime_handle() {
                     let server = self.clone();
                     rt.spawn(async move {
@@ -4462,6 +4522,7 @@ impl Server {
                         let _ = self.sync_input_state(thread, &live).await;
                     }
                     reservation.finish(PathOutcome::Opened(&live));
+                    orchestration_notices::recheck_session(self, thread);
                 }
                 return;
             }
@@ -4550,6 +4611,7 @@ impl Server {
         reservation.finish(PathOutcome::Opened(&reloaded));
         drop(close_guard);
         drop(guard);
+        orchestration_notices::recheck_session(self, thread);
         Ok(handoff)
     }
 
@@ -4724,31 +4786,55 @@ impl Server {
         }
     }
 
-    async fn submit(&self, thread: &ThreadId, op: Op) -> Result<SubmitResult, rpc::Error> {
+    fn try_intercept_submit(
+        &self,
+        thread: &ThreadId,
+        op: &Op,
+    ) -> Result<Option<SubmitResult>, rpc::Error> {
         if let Op::ApprovalResponse {
-            ref approval_id,
-            ref decision,
+            approval_id,
+            decision,
             ..
         } = op
-            && self
-                .builtin_mcp
-                .try_answer_approval(thread, approval_id, decision.clone())
         {
-            let id = self.next_submission_id();
-            return Ok(SubmitResult { submission_id: id });
+            let handled =
+                self.builtin_mcp
+                    .try_answer_approval(thread, approval_id, decision.clone())
+                    || self
+                        .orchestration
+                        .try_answer_access(thread, approval_id, decision)?;
+            if handled {
+                return Ok(Some(SubmitResult {
+                    submission_id: self.next_submission_id(),
+                }));
+            }
         }
-        if let Op::CommandInput { ref name, ref data } = op
+        if let Op::CommandInput { name, data } = op
             && name == "subagents"
             && self.builtin_mcp.try_stop_from_command(thread, data)
         {
-            let id = self.next_submission_id();
-            return Ok(SubmitResult { submission_id: id });
+            return Ok(Some(SubmitResult {
+                submission_id: self.next_submission_id(),
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn submit(&self, thread: &ThreadId, op: Op) -> Result<SubmitResult, rpc::Error> {
+        if let Some(result) = self.try_intercept_submit(thread, &op)? {
+            return Ok(result);
         }
         let (live, expected_epoch) = self.live_with_epoch(thread)?;
+        let is_interrupt = matches!(op, Op::Interrupt { .. } | Op::InterruptIdle);
         #[cfg(feature = "workspace")]
         let op = self.prepare_bot_submission(thread, &live, op).await?;
-        self.submit_with_normalizer(thread, live, expected_epoch, op, media::normalize_op)
-            .await
+        let res = self
+            .submit_with_normalizer(thread, live, expected_epoch, op, media::normalize_op)
+            .await;
+        if is_interrupt {
+            self.orchestration.withdraw_access(thread, None);
+        }
+        res
     }
 
     #[cfg(feature = "workspace")]
@@ -4992,7 +5078,7 @@ impl Server {
         if let Some(rx) = wait_if_path_reserved(&mut opening, &path) {
             return CloseClientStep::Wait(rx);
         }
-        let busy = keep_running && is_session_busy_or_waiting(&live);
+        let busy = keep_running && self.is_close_blocked(thread, &live, &sessions);
         let (should_close, needs_sync) =
             lock(&live.clients).close_client(client_id, inbound_seq, keep_running, busy);
         if should_close {
@@ -5023,6 +5109,8 @@ impl Server {
                     if let Some(waiter) = &live.end_snapshots {
                         waiter.wait().await;
                     }
+                    self.orchestration
+                        .withdraw_access(thread, Some(&live.projection));
                     shutdown_live(live.clone()).await;
                     orchestration_notices::on_session_terminated(
                         self,
@@ -5030,6 +5118,7 @@ impl Server {
                         &live,
                         tiechui_protocol::NotificationOutcome::Stopped,
                     );
+                    self.orchestration.notices.recheck_origin(&live);
                     return;
                 }
                 CloseClientStep::Sync(live) => {
@@ -5060,7 +5149,10 @@ impl Server {
                     let _ = rx.await;
                 }
                 Ok(Some((_reservation, live))) => {
-                    shutdown_live(live).await;
+                    self.orchestration
+                        .withdraw_access(thread, Some(&live.projection));
+                    shutdown_live(live.clone()).await;
+                    self.orchestration.notices.recheck_origin(&live);
                     return;
                 }
                 Ok(None) => return,
@@ -5072,7 +5164,10 @@ impl Server {
         let Some(live) = lock(&self.sessions).remove(thread) else {
             return;
         };
-        shutdown_live(live).await;
+        self.orchestration
+            .withdraw_access(thread, Some(&live.projection));
+        shutdown_live(live.clone()).await;
+        self.orchestration.notices.recheck_origin(&live);
     }
 
     /// Starts the session again from its file, so configuration and modules reload.
@@ -5129,6 +5224,7 @@ impl Server {
         };
         let closed_notified = reason.is_some();
         if let Some(reason) = reason {
+            self.orchestration.withdraw_access(thread, None);
             self.notify_session_closed_if_absent(thread.clone(), reason);
         }
         ReloadError {
@@ -5197,6 +5293,7 @@ impl Server {
         reservation.finish(PathOutcome::Opened(&reloaded));
         drop(close_guard);
         drop(guard);
+        orchestration_notices::recheck_session(self, thread);
         if initiator.is_some_and(|req| !lock(&self.clients).contains_key(&req.client_id)) {
             return Err(ReloadError {
                 rpc: internal("client disconnected"),
@@ -5225,7 +5322,7 @@ impl Server {
             ReplaceKeeper::Client(ClientRequest { client_id, seq: 0 })
         });
         if matches!(
-            self.attach_replace_clients(thread, reloaded, carried, keeper),
+            self.attach_replace_clients(thread, reloaded, carried, keeper, &sessions),
             AttachOutcome::Ended
         ) {
             sessions.remove(thread);
@@ -6009,6 +6106,16 @@ impl Server {
         }
     }
 
+    fn is_close_blocked(
+        &self,
+        thread: &ThreadId,
+        live: &Live,
+        sessions: &HashMap<ThreadId, Arc<Live>>,
+    ) -> bool {
+        is_session_busy_or_waiting(live)
+            || orchestration_notices::is_handoff_waiting_with_sessions(self, thread, live, sessions)
+    }
+
     async fn trust(&self, params: Value) -> Reply {
         let params: TrustParams = parse(params)?;
         let home = self.home.clone();
@@ -6156,6 +6263,29 @@ fn is_symlink_path(path: &Path) -> Result<bool, String> {
     }
 }
 
+#[cfg(feature = "workspace")]
+fn init_startup_bot_grants(home: &Path) {
+    if std::fs::symlink_metadata(home.join("bots")).is_err() {
+        return;
+    }
+    if let Err(error) = tiechui_workspace::init_bot_grants(home) {
+        eprintln!("chui app-server: bot grants: {}", error.message);
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn cleanup_session_grants(home: &Path, path: &Path, session_identity: &Option<(String, PathBuf)>) {
+    if let Some((session_id, _)) = session_identity
+        && let Err(error) = tiechui_workspace::delete_session_grants(home, session_id)
+    {
+        eprintln!(
+            "chui app-server: failed to clean up bot grants for {}: {}",
+            path.display(),
+            error.message
+        );
+    }
+}
+
 fn move_session_to_trash(
     home: &Path,
     path: &Path,
@@ -6199,6 +6329,8 @@ fn move_session_to_trash(
             path.display()
         );
     }
+    #[cfg(feature = "workspace")]
+    cleanup_session_grants(home, path, &session_identity);
     #[cfg(feature = "workspace")]
     if let Some((session_id, repo_root)) = checkpoint_target {
         let env = workspace::git_env(home);
@@ -7027,6 +7159,7 @@ pub(super) mod tests {
             path: PathBuf::new(),
             cwd: PathBuf::new(),
             origin: None,
+            is_handoff: false,
             runtime: "stub".into(),
             external_id: None,
             history: None,

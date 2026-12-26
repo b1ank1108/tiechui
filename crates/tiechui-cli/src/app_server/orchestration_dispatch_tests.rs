@@ -121,7 +121,7 @@ mod unix_dispatch_tests {
             assert_runtime_wire_mode, init_repo_and_project, install_fake_codex, read_worker_mode,
         },
         orchestration::tests::{
-            Mcp, codex_env, create_bot, lease_mcp, new_store, seed, write_ndjson,
+            Mcp, codex_env, create_bot, grant_bot_project, lease_mcp, new_store, seed, write_ndjson,
         },
         orchestration_notices::tests::wait_until,
         wait_projection,
@@ -308,6 +308,7 @@ mod unix_dispatch_tests {
     async fn session_permission_start_and_send_table() {
         let env = setup_perm_env();
         let bot = create_bot(&env.server, "PermBot");
+        grant_bot_project(&env.home, &bot.id, &env.proj, "yolo");
         let rows = [
             ModeRow(None, false, "rules", "yolo", DEFAULT_RUNTIME, "yolo"),
             ModeRow(None, false, "yolo", "rules", "codex", "rules"),
@@ -506,6 +507,7 @@ mod unix_dispatch_tests {
         );
 
         let bot = create_bot(s, "SenderBot");
+        grant_bot_project(&s.home, &bot.id, proj, "yolo");
         let (bt, _) = open_live_with_mode(s, None, bot.path.clone(), "rules").await;
         let (bm, _bl) = lease_mcp(s, &bt.0, &bot.path);
         let rb = send_ok(&bm, &at.0, "from-bot", false).await;
@@ -673,6 +675,8 @@ mod unix_dispatch_tests {
         assert_eq!(eo["runtime"], json!("chui"));
 
         let bot = create_bot(s, "DefaultsBot");
+        grant_bot_project(home, &bot.id, proj_a, "yolo");
+        grant_bot_project(home, &bot.id, plain, "yolo");
         let (bt, _) = open_live_with_mode(s, None, bot.path.clone(), "rules").await;
         let (bm, _lb) = lease_mcp(s, &bt.0, &bot.path);
         let e3 = start_err(&bm, json!({"prompt": "need project"})).await;
@@ -741,6 +745,7 @@ mod unix_dispatch_tests {
 
         let server = Server::new(home.clone());
         let bot = create_bot(&server, "LimitBot");
+        grant_bot_project(&home, &bot.id, &proj, "yolo");
         let (caller, _) = open_live_with_mode(&server, None, bot.path.clone(), "rules").await;
         let (mcp, _l) = lease_mcp(&server, &caller.0, &bot.path);
 

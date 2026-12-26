@@ -498,8 +498,10 @@ async fn session_authority_exec_has_no_session_tools() {
         .collect();
     assert!(tool_names.contains(&"read"), "{tool_names:?}");
     assert!(
-        tool_names.iter().all(|name| !name.starts_with("session_")),
-        "chui exec must not expose session_* tools: {tool_names:?}"
+        tool_names
+            .iter()
+            .all(|name| !name.starts_with("session_") && *name != "handoff_to_bot"),
+        "chui exec must not expose session tools: {tool_names:?}"
     );
 }
 

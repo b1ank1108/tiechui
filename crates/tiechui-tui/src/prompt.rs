@@ -66,6 +66,9 @@ impl Prompt {
             ApprovalRequest::Elicitation { server, request } => {
                 Self::Elicitation(Elicitation::new(&server, &request))
             }
+            ApprovalRequest::BotAccess {
+                project, subject, ..
+            } => Self::Information(crate::information::Information::new(project, subject)),
         }
     }
 

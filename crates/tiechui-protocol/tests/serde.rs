@@ -1146,3 +1146,118 @@ fn deferred_tool_result_image_ref_and_read_rpcs_round_trip() {
         height: Some(1),
     });
 }
+
+#[test]
+fn bot_grants_card_answer_access_notice_and_legacy_session_started_round_trip() {
+    for (action, expected_action) in [
+        (BotAccessAction::Start, "start"),
+        (BotAccessAction::Send, "send"),
+        (BotAccessAction::SwitchRuntime, "switch_runtime"),
+    ] {
+        let card = ApprovalRequest::BotAccess {
+            bots: vec![
+                BotAccessBot {
+                    id: "bot-a".into(),
+                    name: "Alpha".into(),
+                },
+                BotAccessBot {
+                    id: "bot-b".into(),
+                    name: "Beta".into(),
+                },
+            ],
+            action,
+            project: "tiechui".into(),
+            project_path: "/tmp/tiechui".into(),
+            subject: "Fix parser".into(),
+            modes: vec!["rules".into(), "auto".into()],
+        };
+        let wire = round_trip(&card);
+        assert_eq!(wire["kind"], "bot_access");
+        assert_eq!(wire["action"], expected_action);
+        assert_eq!(wire["bots"][0]["id"], "bot-a");
+        assert_eq!(wire["modes"], json!(["rules", "auto"]));
+    }
+
+    for (scope, expected_scope) in [
+        (BotAccessScope::Once, "once"),
+        (BotAccessScope::Project, "project"),
+    ] {
+        let answer = BotAccessAnswer {
+            scope,
+            permission_mode: "auto".into(),
+        };
+        let answer_wire = round_trip(&answer);
+        assert_eq!(answer_wire["scope"], expected_scope);
+        let decision = ApprovalDecision::Accept {
+            content: Some(answer_wire.clone()),
+        };
+        let decision_wire = round_trip(&decision);
+        let decoded: BotAccessAnswer =
+            serde_json::from_value(decision_wire["content"].clone()).unwrap();
+        assert_eq!(decoded, answer);
+    }
+
+    let access_notice = NotificationItem {
+        source: NotificationSource::Access,
+        task_id: "access-1".into(),
+        name: None,
+        outcome: NotificationOutcome::Completed,
+        summary: "access granted".into(),
+        detail: None,
+        timestamp: 100,
+    };
+    let notice_wire = round_trip(&access_notice);
+    assert_eq!(notice_wire["source"], "access");
+
+    let list_params = BotGrantsListParams {
+        bot_id: "bot-1".into(),
+    };
+    round_trip(&list_params);
+    let set_with_mode = BotGrantsSetParams {
+        bot_id: "bot-1".into(),
+        project_path: "/tmp/demo".into(),
+        permission_mode: Some("auto".into()),
+    };
+    assert_eq!(round_trip(&set_with_mode)["permission_mode"], "auto");
+    let set_null: BotGrantsSetParams = serde_json::from_value(json!({
+        "bot_id": "bot-1",
+        "project_path": "/tmp/demo",
+        "permission_mode": null
+    }))
+    .unwrap();
+    let set_absent: BotGrantsSetParams = serde_json::from_value(json!({
+        "bot_id": "bot-1",
+        "project_path": "/tmp/demo"
+    }))
+    .unwrap();
+    assert_eq!(set_null.permission_mode, None);
+    assert_eq!(set_absent, set_null);
+    assert!(round_trip(&set_absent).get("permission_mode").is_none());
+    round_trip(&BotGrantsResult {
+        grants: vec![BotGrant {
+            project_path: "/tmp/demo".into(),
+            permission_mode: "auto".into(),
+        }],
+    });
+
+    let legacy_started: SessionStarted = serde_json::from_value(json!({
+        "id": "ss-legacy",
+        "session_id": "sess-1",
+        "title": "Old dispatch",
+        "runtime": "codex",
+        "project": "tiechui",
+        "project_path": "/tmp/tiechui"
+    }))
+    .unwrap();
+    assert_eq!(legacy_started.branch, None);
+    assert_eq!(legacy_started.bot_id, None);
+    let legacy_wire = serde_json::to_value(&legacy_started).unwrap();
+    assert!(legacy_wire.get("bot_id").is_none());
+
+    let handoff_started = SessionStarted {
+        bot_id: Some("bot-receiver".into()),
+        ..legacy_started
+    };
+    let handoff_wire = round_trip(&handoff_started);
+    assert_eq!(handoff_wire["bot_id"], "bot-receiver");
+}

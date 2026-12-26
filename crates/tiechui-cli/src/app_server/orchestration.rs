@@ -1,17 +1,18 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use serde_json::Value;
 use tiechui_core::SessionProjection;
 use tiechui_protocol::app::{BotRecord, LiveState};
 use tiechui_protocol::{
-    BotProjectEntry, DEFAULT_RUNTIME, Event, EventKind, Item, KnownItem, ModelInfo,
-    NOTIFICATION_KIND, PLAN_EVENT, PlanStepStatus, RuntimeModelOptions, SessionPlanView,
-    ThinkingLevel, ThreadId, Turn, TurnId,
+    ApprovalDecision, ApprovalId, BotGrant, BotProjectEntry, DEFAULT_RUNTIME, Event, EventKind,
+    Item, KnownItem, ModelInfo, NOTIFICATION_KIND, PLAN_EVENT, PlanStepStatus, RuntimeModelOptions,
+    SessionPlanView, ThinkingLevel, ThreadId, Turn, TurnId, rpc,
 };
+use tiechui_runtime::PermissionRank;
 use tiechui_session::{SessionOrigin, SessionStore, Summary};
 use tokio_util::sync::CancellationToken;
 
@@ -20,9 +21,10 @@ use super::bot_sessions::{
     fold_snapshot_events, live_state_name, resolve_display_title, summarize_item, turn_status_name,
     user_content_text,
 };
+use super::projection::Projection;
 use super::{
-    Live, Server, builtin_mcp, lock, orchestration_control, orchestration_dispatch,
-    orchestration_notices,
+    Live, Server, builtin_mcp, lock, orchestration_access, orchestration_control,
+    orchestration_dispatch, orchestration_notices,
 };
 use crate::session_tools::{CallerKind, SessionAction, SessionCaller, SessionToolHost};
 
@@ -37,15 +39,40 @@ pub(super) struct SessionOrchestrationHub {
     server: Weak<Server>,
     pub(super) limiter: orchestration_dispatch::DispatchLimiter,
     pub(super) notices: orchestration_notices::NoticeTracker,
+    pub(super) access: orchestration_access::AccessRegistry,
 }
 
 impl SessionOrchestrationHub {
     pub(super) fn new(server: Weak<Server>) -> Arc<Self> {
         Arc::new(Self {
-            server,
+            server: server.clone(),
             limiter: orchestration_dispatch::DispatchLimiter::default(),
-            notices: orchestration_notices::NoticeTracker::default(),
+            notices: orchestration_notices::NoticeTracker::new(server),
+            access: orchestration_access::AccessRegistry::default(),
         })
+    }
+
+    pub(super) fn try_answer_access(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &ApprovalId,
+        decision: &ApprovalDecision,
+    ) -> Result<bool, rpc::Error> {
+        let Some(server) = self.server.upgrade() else {
+            return Ok(false);
+        };
+        self.access
+            .try_answer(&server, thread_id, approval_id, decision)
+    }
+
+    pub(super) fn withdraw_access(
+        &self,
+        thread_id: &ThreadId,
+        projection: Option<&Mutex<Projection>>,
+    ) {
+        if let Some(server) = self.server.upgrade() {
+            self.access.withdraw_session(&server, thread_id, projection);
+        }
     }
 }
 
@@ -122,6 +149,9 @@ impl SessionToolHost for SessionOrchestrationHub {
             SessionAction::SwitchRuntime(params) => {
                 orchestration_control::exec_switch_runtime(&server, &caller, *params).await
             }
+            SessionAction::HandoffToBot(params) => {
+                orchestration_dispatch::exec_handoff(&server, &caller, *params).await
+            }
         }
     }
 }
@@ -130,6 +160,15 @@ impl SessionToolHost for SessionOrchestrationHub {
 struct TargetsOverview {
     projects: Vec<TargetProject>,
     runtimes: Vec<TargetRuntime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bots: Option<Vec<TargetBot>>,
+}
+
+#[derive(Serialize)]
+struct TargetBot {
+    name: String,
+    id: String,
+    paused: bool,
 }
 
 #[derive(Serialize)]
@@ -139,8 +178,11 @@ struct TargetProject {
     git: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct KnownProject {
     pub(super) name: String,
     pub(super) path: PathBuf,
@@ -197,8 +239,8 @@ async fn exec_targets(
     }
     let home = server.home.clone();
     let caller_owned = caller.clone();
-    let projects =
-        tokio::task::spawn_blocking(move || collect_target_projects(&home, &caller_owned))
+    let (projects, bots) =
+        tokio::task::spawn_blocking(move || collect_targets_overview(&home, &caller_owned))
             .await
             .map_err(|e| e.to_string())?;
     let runtimes = server
@@ -213,7 +255,11 @@ async fn exec_targets(
             reason: (!info.available).then_some(info.reason).flatten(),
         })
         .collect();
-    to_compact_json(&TargetsOverview { projects, runtimes })
+    to_compact_json(&TargetsOverview {
+        projects,
+        runtimes,
+        bots,
+    })
 }
 
 async fn exec_targets_runtime(server: &Server, runtime: &str) -> Result<String, String> {
@@ -273,16 +319,88 @@ fn compact_model_options(opts: RuntimeModelOptions) -> Option<TargetModelOptions
     })
 }
 
-fn collect_target_projects(home: &Path, caller: &SessionCaller) -> Vec<TargetProject> {
-    collect_known_projects(home, Some(caller))
+fn collect_target_grants(
+    home: &Path,
+    caller: &SessionCaller,
+    known_bots: &[BotRecord],
+) -> Option<Vec<Vec<(PathBuf, PermissionRank)>>> {
+    let bot_ids: Vec<&str> = match &caller.kind {
+        CallerKind::Bot { bot_id } => vec![bot_id.as_str()],
+        CallerKind::Handoff {
+            bot_id,
+            from_bot_id,
+        } => {
+            if !known_bots.iter().any(|b| b.id == *from_bot_id) {
+                return None;
+            }
+            vec![bot_id.as_str(), from_bot_id.as_str()]
+        }
+        CallerKind::Ordinary | CallerKind::Dispatched => return None,
+    };
+    let lists = bot_ids
+        .into_iter()
+        .map(|id| {
+            load_bot_project_grants(home, id)
+                .into_iter()
+                .map(|g| {
+                    (
+                        canonical_key(Path::new(&g.project_path)),
+                        PermissionRank::parse(Some(&g.permission_mode)),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    Some(lists)
+}
+
+fn effective_target_access(
+    grant_lists: Option<&[Vec<(PathBuf, PermissionRank)>]>,
+    project_key: &Path,
+) -> Option<String> {
+    let lists = grant_lists?;
+    let mut lowest: Option<PermissionRank> = None;
+    for grants in lists {
+        let rank = grants
+            .iter()
+            .find(|(key, _)| paths_same(key, project_key))
+            .map(|(_, rank)| *rank)?;
+        lowest = Some(lowest.map_or(rank, |prev| prev.min(rank)));
+    }
+    lowest.map(|r| r.as_str().to_owned())
+}
+
+fn collect_targets_overview(
+    home: &Path,
+    caller: &SessionCaller,
+) -> (Vec<TargetProject>, Option<Vec<TargetBot>>) {
+    let known_bots = list_known_bots(home);
+    let grant_lists = collect_target_grants(home, caller, &known_bots);
+    let projects = collect_known_projects(home, Some(caller))
         .into_iter()
         .map(|entry| TargetProject {
             name: entry.name,
             path: entry.raw_path,
             git: is_git_repo(&entry.path),
             current: entry.current.then_some(true),
+            access: effective_target_access(grant_lists.as_deref(), &entry.key),
         })
-        .collect()
+        .collect();
+    let bots = match &caller.kind {
+        CallerKind::Bot { bot_id } => Some(
+            known_bots
+                .into_iter()
+                .filter(|b| b.id != *bot_id)
+                .map(|b| TargetBot {
+                    name: b.name,
+                    id: b.id,
+                    paused: b.paused,
+                })
+                .collect(),
+        ),
+        CallerKind::Handoff { .. } | CallerKind::Ordinary | CallerKind::Dispatched => None,
+    };
+    (projects, bots)
 }
 
 pub(super) fn collect_known_projects(
@@ -290,7 +408,7 @@ pub(super) fn collect_known_projects(
     caller: Option<&SessionCaller>,
 ) -> Vec<KnownProject> {
     let caller_root = caller.and_then(|c| match c.kind {
-        CallerKind::Bot { .. } => None,
+        CallerKind::Bot { .. } | CallerKind::Handoff { .. } => None,
         CallerKind::Ordinary | CallerKind::Dispatched => Some(resolve_project_root(home, &c.cwd)),
     });
     let caller_key = caller_root.as_deref().map(canonical_key);
@@ -334,6 +452,16 @@ fn push_synced_project(
 }
 
 #[cfg(feature = "workspace")]
+fn load_bot_project_grants(home: &Path, bot_id: &str) -> Vec<BotGrant> {
+    tiechui_workspace::list_bot_project_grants(home, bot_id).unwrap_or_default()
+}
+
+#[cfg(not(feature = "workspace"))]
+fn load_bot_project_grants(_home: &Path, _bot_id: &str) -> Vec<BotGrant> {
+    Vec::new()
+}
+
+#[cfg(feature = "workspace")]
 fn load_open_projects(home: &Path) -> Vec<BotProjectEntry> {
     tiechui_workspace::load_bot_open_projects(home).unwrap_or_default()
 }
@@ -354,13 +482,33 @@ pub(super) fn list_known_bots(_home: &Path) -> Vec<BotRecord> {
 }
 
 #[cfg(feature = "workspace")]
-fn resolve_project_root(home: &Path, cwd: &Path) -> PathBuf {
+pub(super) fn resolve_project_root(home: &Path, cwd: &Path) -> PathBuf {
     tiechui_workspace::worktree_project_root(home, cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 #[cfg(not(feature = "workspace"))]
-fn resolve_project_root(_home: &Path, cwd: &Path) -> PathBuf {
+pub(super) fn resolve_project_root(_home: &Path, cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn is_path_within(candidate: &Path, base: &Path) -> bool {
+    tiechui_workspace::is_path_within(candidate, base)
+}
+
+#[cfg(not(feature = "workspace"))]
+pub(super) fn is_path_within(candidate: &Path, base: &Path) -> bool {
+    candidate.starts_with(base)
+}
+
+#[cfg(feature = "workspace")]
+pub(super) fn is_under_bots_root(home: &Path, cwd: &Path) -> bool {
+    tiechui_workspace::is_under_bots_root(home, cwd)
+}
+
+#[cfg(not(feature = "workspace"))]
+pub(super) fn is_under_bots_root(_home: &Path, _cwd: &Path) -> bool {
+    false
 }
 
 #[cfg(feature = "workspace")]
@@ -397,7 +545,7 @@ pub(super) fn paths_same(left: &Path, right: &Path) -> bool {
     left == right
 }
 
-fn dir_display_name(path: &Path) -> String {
+pub(super) fn dir_display_name(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())

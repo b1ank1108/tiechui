@@ -39,6 +39,7 @@ fn ext_started(id: &str, branch: Option<&str>) -> SessionStarted {
         project: "repo".into(),
         project_path: "/tmp/repo".into(),
         branch: branch.map(str::to_owned),
+        bot_id: None,
     }
 }
 

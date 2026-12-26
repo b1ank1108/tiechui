@@ -88,11 +88,19 @@ preview?: FilePreview | null,
 /**
  * Optional human-readable explanation of why approval is requested (for example sandbox escalation).
  */
-reason?: string, } | { "kind": "elicitation", server: string, request: JsonValue, } | { "kind": "questions", questions: Array<Question>, };
+reason?: string, } | { "kind": "elicitation", server: string, request: JsonValue, } | { "kind": "questions", questions: Array<Question>, } | { "kind": "bot_access", bots: Array<BotAccessBot>, action: BotAccessAction, project: string, project_path: string, subject: string, modes: Array<string>, };
 
 export type ArchiveParams = { path: string, archived: boolean, };
 
 export type BackgroundNotification = { id: ItemId, notifications: Array<NotificationItem>, };
+
+export type BotAccessAction = "start" | "send" | "switch_runtime";
+
+export type BotAccessAnswer = { scope: BotAccessScope, permission_mode: string, };
+
+export type BotAccessBot = { id: string, name: string, };
+
+export type BotAccessScope = "once" | "project";
 
 export type BotCreateParams = { name: string, avatar?: string | null, 
 /**
@@ -103,6 +111,14 @@ description?: string | null, runtime?: string | null, model?: string | null, thi
 export type BotDeleteParams = { bot_id: string, delete_folder: boolean, };
 
 export type BotDeleteResult = { bot_id: string, deleted_folder: boolean, path: string, };
+
+export type BotGrant = { project_path: string, permission_mode: string, };
+
+export type BotGrantsListParams = { bot_id: string, };
+
+export type BotGrantsResult = { grants: Array<BotGrant>, };
+
+export type BotGrantsSetParams = { bot_id: string, project_path: string, permission_mode?: string | null, };
 
 export type BotListParams = Record<string, never>;
 
@@ -631,7 +647,7 @@ timestamp: number, };
 
 export type NotificationOutcome = "completed" | "failed" | "stopped";
 
-export type NotificationSource = "subagent" | "shell" | "session";
+export type NotificationSource = "subagent" | "shell" | "session" | "access";
 
 export type Op = { "kind": "compact", instructions: string | null, } | { "kind": "input_state", blocked: boolean, } | { "kind": "interrupt_idle" } | { "kind": "command_input", name: string, data: JsonValue, } | { "kind": "clear_draft" } | { "kind": "retry" } | { "kind": "user_input", content: Array<InputContent>, delivery: InputDelivery, 
 /**
@@ -1079,7 +1095,7 @@ export type SessionRewindResult = { mode: RewindMode,
  */
 submission_id?: SubmissionId | null, conflicts: Array<string>, commands: Array<string>, };
 
-export type SessionStarted = { id: ItemId, session_id: ThreadId, title: string, runtime: string, project: string, project_path: string, branch?: string, };
+export type SessionStarted = { id: ItemId, session_id: ThreadId, title: string, runtime: string, project: string, project_path: string, branch?: string, bot_id?: string, };
 
 export type SessionSummary = { thread_id: ThreadId, path: string, cwd: string, 
 /**

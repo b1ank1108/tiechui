@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +13,10 @@ use tokio_util::sync::CancellationToken;
 use super::bot_sessions::{ensure_target_open_at_path, find_session_file_sync};
 use super::delivery::{SendPayload, active_turn_id};
 use super::orchestration::to_compact_json;
+use super::orchestration_access::AccessOutcome;
 use super::orchestration_dispatch::{
-    check_control_origin, core_model_id, load_caller_bot, prepare_send,
+    ControlAccess, ControlAction, SendPreparation, check_control_origin, core_model_id,
+    load_caller_bot, prepare_send,
 };
 use super::projection::{Projection, active_runtime_subagent_ids, active_view_subagent_ids};
 use super::{Live, ReplaceKeeper, Server, SessionConfigParams, lock, wait_projection};
@@ -38,7 +40,7 @@ struct SessionStopResult {
 }
 
 #[derive(Serialize)]
-struct SwitchResult {
+pub(super) struct SwitchResult {
     session_id: String,
     runtime: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,28 +122,68 @@ async fn authorize_stop(
     Ok(live)
 }
 
+struct StopTarget {
+    tid: ThreadId,
+    live: Arc<Live>,
+    parent: Option<ThreadId>,
+}
+
+fn collect_direct_children(
+    sessions: &HashMap<ThreadId, Arc<Live>>,
+    parent: &ThreadId,
+    seen: &mut HashSet<ThreadId>,
+) -> Vec<StopTarget> {
+    let mut kids: Vec<_> = sessions
+        .iter()
+        .filter(|(tid, l)| {
+            !l.shutdown.is_cancelled()
+                && !seen.contains(*tid)
+                && l.origin.as_ref().is_some_and(|o| o.session_id == parent.0)
+        })
+        .map(|(t, l)| (t.clone(), Arc::clone(l)))
+        .collect();
+    kids.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    kids.into_iter()
+        .map(|(tid, live)| {
+            seen.insert(tid.clone());
+            StopTarget {
+                tid,
+                live,
+                parent: Some(parent.clone()),
+            }
+        })
+        .collect()
+}
+
 fn collect_targets(
     server: &Server,
     target: &ThreadId,
     live: Option<Arc<Live>>,
     cascade: bool,
-) -> Vec<(ThreadId, Arc<Live>, bool)> {
+) -> Vec<StopTarget> {
     let mut out: Vec<_> = live
         .filter(|l| !l.shutdown.is_cancelled())
-        .map(|l| (target.clone(), l, false))
+        .map(|l| StopTarget {
+            tid: target.clone(),
+            live: l,
+            parent: None,
+        })
         .into_iter()
         .collect();
-    if cascade {
-        let mut kids: Vec<_> = lock(&server.sessions)
-            .iter()
-            .filter(|(_, l)| {
-                !l.shutdown.is_cancelled()
-                    && l.origin.as_ref().is_some_and(|o| o.session_id == target.0)
-            })
-            .map(|(t, l)| (t.clone(), Arc::clone(l), true))
-            .collect();
-        kids.sort_by(|a, b| a.0.0.cmp(&b.0.0));
-        out.extend(kids);
+    if !cascade {
+        return out;
+    }
+    let mut seen = HashSet::from([target.clone()]);
+    let mut frontier = vec![target.clone()];
+    let sessions = lock(&server.sessions);
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for parent in &frontier {
+            let kids = collect_direct_children(&sessions, parent, &mut seen);
+            next.extend(kids.iter().map(|k| k.tid.clone()));
+            out.extend(kids);
+        }
+        frontier = next;
     }
     out
 }
@@ -150,25 +192,26 @@ async fn run_stop(
     server: Arc<Server>,
     caller: ThreadId,
     target: ThreadId,
-    targets: Vec<(ThreadId, Arc<Live>, bool)>,
+    targets: Vec<StopTarget>,
     cascade: bool,
 ) -> SessionStopResult {
     let notices = &server.orchestration.notices;
     notices.cancel_for_caller(&target, &caller);
     let mut withdrawn_messages = 0;
-    for (tid, live, is_child) in &targets {
-        let senders: &[&str] = if *is_child {
-            notices.cancel_for_caller(tid, &caller);
-            notices.cancel_for_caller(tid, &target);
-            &[&caller.0, &target.0]
-        } else {
-            &[&caller.0]
-        };
-        withdrawn_messages += withdraw_queued(&server, live, senders).await;
+    for item in &targets {
+        let mut senders = vec![caller.0.as_str()];
+        if let Some(parent) = &item.parent {
+            notices.cancel_for_caller(&item.tid, &caller);
+            notices.cancel_for_caller(&item.tid, parent);
+            if parent != &caller {
+                senders.push(parent.0.as_str());
+            }
+        }
+        withdrawn_messages += withdraw_queued(&server, &item.live, &senders).await;
     }
     let mut pending = Vec::new();
-    for (tid, live, _) in targets {
-        if let Some(p) = initiate_stop(&server, tid, live, cascade).await {
+    for item in targets {
+        if let Some(p) = initiate_stop(&server, item.tid, item.live, cascade).await {
             pending.push(p);
         }
     }
@@ -272,6 +315,7 @@ async fn initiate_stop(
         };
         let _ = server.submit(&p.tid, op).await;
     }
+    server.orchestration.withdraw_access(&p.tid, None);
     (p.turn.is_some() || !p.subagents.is_empty()).then_some(p)
 }
 
@@ -357,17 +401,39 @@ pub(super) async fn exec_switch_runtime(
     params: SessionSwitchRuntimeParams,
 ) -> Result<String, String> {
     let (_, caller_live) = check_caller(server, caller, &params.session_id, "switch runtime of")?;
-    let tid = ThreadId(params.session_id.clone());
-    let prep = prepare_send(server, caller, &caller_live, &tid).await?;
-    let res = tokio::spawn(run_switch(
-        Arc::clone(server),
-        tid,
-        prep.target_path,
-        params,
-    ))
+    let server_owned = Arc::clone(server);
+    let caller_owned = caller.clone();
+    let outcome = tokio::spawn(async move {
+        run_switch_with_access(
+            server_owned,
+            caller_owned,
+            caller_live,
+            params,
+            ControlAccess::CheckOrPrompt,
+        )
+        .await
+    })
     .await
     .map_err(|e| format!("session_switch_runtime task failed: {e}"))??;
-    to_compact_json(&res)
+    outcome.into_tool_json()
+}
+
+pub(super) async fn run_switch_with_access(
+    server: Arc<Server>,
+    caller: SessionCaller,
+    caller_live: Arc<Live>,
+    params: SessionSwitchRuntimeParams,
+    access: ControlAccess,
+) -> Result<AccessOutcome<SwitchResult>, String> {
+    let tid = ThreadId(params.session_id.clone());
+    let action = ControlAction::SwitchRuntime(params.clone());
+    let prep = match prepare_send(&server, &caller, &caller_live, action, access).await? {
+        SendPreparation::Ready(prep) => prep,
+        SendPreparation::Waiting(waiting) => return Ok(AccessOutcome::Waiting(waiting)),
+    };
+    let target_cwd = prep.target_cwd;
+    let res = run_switch(server, tid, prep.target_path, params).await?;
+    Ok(AccessOutcome::Done(res, target_cwd))
 }
 
 async fn run_switch(

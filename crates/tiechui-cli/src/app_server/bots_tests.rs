@@ -6,7 +6,10 @@ use tiechui_protocol::app::{
     DaemonStatus, LiveState, SessionSummary, Snapshot, TrashResult,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
-use tiechui_protocol::{BotWorktreeAdoptResult, InputContent, InputDelivery, Op};
+use tiechui_protocol::{
+    BotGrant, BotGrantsResult, BotProjectEntry, BotWorktreeAdoptResult, InputContent,
+    InputDelivery, Op,
+};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1130,5 +1133,226 @@ async fn bots_p0_worktree_adopt() {
         "missing no-goal cautious handoff request"
     );
 
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_grants_rpcs_list_set_replace_delete_and_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let moved = dir.path().join("moved-repo");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let mut client = TestClient::new(super::Server::new(home.clone()));
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Grants Bot" }))
+        .await;
+
+    let initial: BotGrantsResult = client
+        .call_ok("bots/grants_list", json!({ "bot_id": bot.id }))
+        .await;
+    assert_eq!(initial.grants, vec![]);
+
+    let added: BotGrantsResult = client
+        .call_ok(
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": repo, "permission_mode": "rules" }),
+        )
+        .await;
+    assert_eq!(
+        added.grants,
+        vec![BotGrant {
+            project_path: repo.display().to_string(),
+            permission_mode: "rules".into(),
+        }]
+    );
+
+    let replaced: BotGrantsResult = client
+        .call_ok(
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": repo, "permission_mode": "yolo" }),
+        )
+        .await;
+    assert_eq!(replaced.grants.len(), 1);
+    assert_eq!(replaced.grants[0].permission_mode, "yolo");
+
+    let with_moved: BotGrantsResult = client
+        .call_ok(
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": moved, "permission_mode": "auto" }),
+        )
+        .await;
+    assert_eq!(with_moved.grants.len(), 2);
+
+    let after_null: BotGrantsResult = client
+        .call_ok(
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": repo, "permission_mode": null }),
+        )
+        .await;
+    assert_eq!(
+        after_null.grants,
+        vec![BotGrant {
+            project_path: moved.display().to_string(),
+            permission_mode: "auto".into(),
+        }]
+    );
+
+    let after_absent: BotGrantsResult = client
+        .call_ok(
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": moved }),
+        )
+        .await;
+    assert_eq!(after_absent.grants, vec![]);
+
+    for (method, params) in [
+        ("bots/grants_list", json!({ "bot_id": "missing" })),
+        (
+            "bots/grants_set",
+            json!({ "bot_id": "missing", "project_path": repo, "permission_mode": "auto" }),
+        ),
+        (
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": repo, "permission_mode": "readonly" }),
+        ),
+        (
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": "relative/dir", "permission_mode": "auto" }),
+        ),
+        (
+            "bots/grants_set",
+            json!({ "bot_id": bot.id, "project_path": bot.path, "permission_mode": "auto" }),
+        ),
+    ] {
+        let err = client.call(method, params).await.unwrap_err();
+        assert_eq!(err["code"], -32602, "{method} -> {err}");
+    }
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_grants_server_startup_initializes_old_bots_and_tolerates_corrupt_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("git-repo");
+    let plain = dir.path().join("plain-dir");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    init_repo(&repo);
+    std::fs::create_dir_all(&plain).unwrap();
+
+    let env = super::workspace::git_env(&home);
+    tiechui_workspace::sync_bot_projects(
+        &home,
+        &[
+            BotProjectEntry {
+                id: "p1".into(),
+                name: "Git".into(),
+                path: repo.display().to_string(),
+            },
+            BotProjectEntry {
+                id: "p2".into(),
+                name: "Plain".into(),
+                path: plain.display().to_string(),
+            },
+        ],
+        &env,
+    )
+    .unwrap();
+    let old_bot = tiechui_workspace::BotRegistry::new(home.clone())
+        .create(
+            &tiechui_protocol::app::BotCreateParams {
+                name: "Legacy Bot".into(),
+                ..Default::default()
+            },
+            Path::new("/usr/bin/true"),
+        )
+        .unwrap();
+    let grants_path = tiechui_workspace::bot_grants_file_path(&home).unwrap();
+    std::fs::remove_file(&grants_path).unwrap();
+
+    let mut client = TestClient::new(super::Server::new(home.clone()));
+    let listed: BotGrantsResult = client
+        .call_ok("bots/grants_list", json!({ "bot_id": old_bot.id }))
+        .await;
+    assert_eq!(listed.grants.len(), 2);
+    assert!(listed.grants.iter().all(|g| g.permission_mode == "auto"));
+
+    let new_bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Fresh Bot" }))
+        .await;
+    let new_listed: BotGrantsResult = client
+        .call_ok("bots/grants_list", json!({ "bot_id": new_bot.id }))
+        .await;
+    assert_eq!(new_listed.grants, vec![]);
+    client.close().await;
+
+    std::fs::write(&grants_path, "{broken").unwrap();
+    let mut corrupt_client = TestClient::new(super::Server::new(home.clone()));
+    let bots: Vec<BotRecord> = corrupt_client.call_ok("bots/list", json!({})).await;
+    assert_eq!(bots.len(), 2);
+    let err = corrupt_client
+        .call("bots/grants_list", json!({ "bot_id": old_bot.id }))
+        .await
+        .unwrap_err();
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("bots/grants.json")),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&grants_path).unwrap(), "{broken");
+    corrupt_client.close().await;
+}
+
+#[tokio::test]
+async fn bot_grants_session_trash_cleans_session_grants_and_tolerates_corrupt_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let mut client = new_configured_client(&home).await;
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Trash Grants Bot" }))
+        .await;
+    let s1: Snapshot = client.call_ok("session/open", json!({ "cwd": work })).await;
+    let s2: Snapshot = client.call_ok("session/open", json!({ "cwd": work })).await;
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": s1.thread_id }))
+        .await;
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": s2.thread_id }))
+        .await;
+
+    tiechui_workspace::set_bot_session_grant(&home, &bot.id, &s1.thread_id.0, Some("auto"))
+        .unwrap();
+    tiechui_workspace::set_bot_session_grant(&home, &bot.id, &s2.thread_id.0, Some("yolo"))
+        .unwrap();
+
+    let trashed1: TrashResult = client
+        .call_ok("session/trash", json!({ "path": s1.path }))
+        .await;
+    assert!(trashed1.trashed);
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot.id, &s1.thread_id.0).unwrap(),
+        None
+    );
+    assert_eq!(
+        tiechui_workspace::bot_session_grant(&home, &bot.id, &s2.thread_id.0).unwrap(),
+        Some("yolo".into())
+    );
+
+    let grants_path = tiechui_workspace::bot_grants_file_path(&home).unwrap();
+    std::fs::write(&grants_path, "{broken").unwrap();
+    let trashed2: TrashResult = client
+        .call_ok("session/trash", json!({ "path": s2.path }))
+        .await;
+    assert!(trashed2.trashed);
+    assert_eq!(std::fs::read_to_string(&grants_path).unwrap(), "{broken");
     client.close().await;
 }
