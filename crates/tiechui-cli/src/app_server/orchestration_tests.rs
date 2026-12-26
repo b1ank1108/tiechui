@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 #[cfg(feature = "workspace")]
 use std::collections::BTreeMap;
 use std::fs;

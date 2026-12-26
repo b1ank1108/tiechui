@@ -228,13 +228,13 @@ pub fn render_bot_projects_fragment(
         .collect::<Vec<_>>()
         .join("\n");
     Some(format!(
-        "<bot_projects path=\"{}\">\n当前执行主机已打开的可派发 Git 项目（跨项目代码修改必须通过受管 Worktree 工作会话执行，Bot 自身目录保持不变）：\n{}\n</bot_projects>",
+        "<bot_projects path=\"{}\">\n当前执行主机已打开的可派发项目（在其他项目工作时调用 `session_start` 并指定 `project`，默认新建 Worktree，传 `worktree: false` 可直接在项目目录工作；你的工作目录保持在当前 Bot 主目录）：\n{}\n</bot_projects>",
         escape_attr(&projects_path.display().to_string()),
         escape_body(&list),
     ))
 }
 
-pub fn render_agents_worktree_section(exe: &str, projects: &[BotProjectEntry]) -> String {
+pub fn render_agents_worktree_section(projects: &[BotProjectEntry]) -> String {
     let project_lines = if projects.is_empty() {
         "- （当前暂无已同步的同机 Git 项目）".to_owned()
     } else {
@@ -245,7 +245,7 @@ pub fn render_agents_worktree_section(exe: &str, projects: &[BotProjectEntry]) -
             .join("\n")
     };
     format!(
-        "\n## 跨项目受管 Worktree 派发\n\n你的工作目录始终锁定在当前 Bot 主目录，严禁直接把业务仓库加入当前会话可写目录。需要在同机已打开的 Git 项目上阅读或修改代码时，请派发独立的受管 Worktree 后台工作会话：\n\n- 创建受管 Worktree 并后台派发任务：`{exe} bot worktree start <project> \"<prompt>\" [--base <branch>] [--runtime <rt>] [--model <model>] [--thinking <原生档位>] [--effort <外部执行模式>] [--service-tier <外部速度>]`\n- 查看当前 Bot 关联的受管 Worktree 与运行状态：`{exe} bot worktree list [--project <project>]`\n- 向已有 Worktree 工作会话追加指令：`{exe} bot worktree send <session_id|worktree> \"<message>\"`\n- 中止正在运行的 Worktree 工作会话回合：`{exe} bot worktree stop <session_id|worktree>`\n- 附理由拒绝等待中的工具审批（允许操作仅限桌面端真人确认，禁止代点 `--allow`）：`{exe} bot worktree approve <session_id|worktree> --deny \"<reason>\"`\n\n### 同机可派发 Git 项目\n\n{project_lines}\n"
+        "\n## 同机会话与跨项目派发\n\n你的工作目录始终保持在当前 Bot 主目录。原生与外部 Runtime 均直接提供以下工具，不再通过命令行执行：\n\n- 跨项目派发：调用 `session_start` 在其他项目派发新会话；必须指定 `project`（可用 `session_targets` 查看可派发项目与 Runtime），默认新建 Worktree，传 `worktree: false` 可直接在项目目录工作。\n- 查看会话：调用 `session_list` 与 `session_read` 查看本机其他会话。\n- 指挥会话：调用 `session_send`、`session_stop`、`session_switch_runtime` 发消息、停止或切换 Runtime；不要对当前会话自身执行。\n- 通知与审批：派出会话结束后会自动送达通知，不要轮询；派出会话的权限与确认审批由用户在界面处理。\n\n### 同机可派发项目\n\n{project_lines}\n"
     )
 }
 

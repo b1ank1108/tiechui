@@ -963,7 +963,6 @@ fn read_live_state(thread_id: &ThreadId, live: &Live) -> LiveReadState {
     let proj = lock(&live.projection);
     let core = proj.core();
     let active_turn = fold_snapshot_events(core.open_turn_events())
-        .turns
         .pop()
         .map(|mut turn| {
             turn.id = TurnId(stable_turn_id(&thread_id.0, &turn));

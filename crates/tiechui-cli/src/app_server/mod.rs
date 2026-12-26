@@ -4032,7 +4032,7 @@ impl Server {
         }
         #[cfg(feature = "workspace")]
         if let (Some(ev), Some(live)) = (hook_event, &active_live) {
-            bot_worktrees::on_session_event(self, thread, live, &ev);
+            bot_worktrees::on_session_event(self, live, &ev);
         }
         self.touch();
         if let Some(live) = active_live {

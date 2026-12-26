@@ -24,17 +24,6 @@ pub(super) enum Delivered {
     Interrupted,
 }
 
-impl Delivered {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Sent => "sent",
-            Self::Steered => "steered",
-            Self::Queued => "queued",
-            Self::Interrupted => "interrupted",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DeliveryReport {
     pub(super) delivered: Delivered,
@@ -107,21 +96,6 @@ impl SendPayload {
                 tiechui_session::new_id()
             ),
         }
-    }
-}
-
-impl From<String> for SendPayload {
-    fn from(text: String) -> Self {
-        Self {
-            text,
-            client_id: format!("send-{}", tiechui_session::new_id()),
-        }
-    }
-}
-
-impl From<&str> for SendPayload {
-    fn from(text: &str) -> Self {
-        Self::from(text.to_owned())
     }
 }
 
@@ -631,7 +605,6 @@ pub(super) mod tests {
             (Delivered::Interrupted, "interrupted"),
         ] {
             assert_eq!(serde_json::to_value(variant).unwrap(), json!(expected));
-            assert_eq!(variant.as_str(), expected);
         }
         let report = DeliveryReport {
             delivered: Delivered::Steered,
@@ -701,7 +674,7 @@ pub(super) mod tests {
     }
 
     fn completed_turns(live: &Live) -> Vec<Turn> {
-        fold_snapshot_events(&lock(&live.projection).snapshot()).turns
+        fold_snapshot_events(&lock(&live.projection).snapshot())
     }
 
     #[cfg(feature = "fake-runtime")]
@@ -738,10 +711,25 @@ pub(super) mod tests {
 
     async fn wait_idle_with_turns(live: &Live, count: usize) {
         wait_projection(live, |p| {
-            p.state() == LiveState::Idle && fold_snapshot_events(&p.snapshot()).turns.len() >= count
+            p.state() == LiveState::Idle && fold_snapshot_events(&p.snapshot()).len() >= count
         })
         .await
         .unwrap();
+    }
+
+    async fn send_test(
+        server: &Arc<Server>,
+        live: &Arc<Live>,
+        text: &str,
+        interrupt: bool,
+    ) -> Result<DeliveryReport, String> {
+        send_text(
+            server,
+            live,
+            SendPayload::for_caller("test", text.into()),
+            interrupt,
+        )
+        .await
     }
 
     async fn assert_turn_failed_send_opens_turn(
@@ -755,7 +743,7 @@ pub(super) mod tests {
         })
         .await
         .unwrap();
-        let after_fail = send_text(server, live, text.into(), false).await.unwrap();
+        let after_fail = send_test(server, live, text, false).await.unwrap();
         assert_eq!(after_fail.delivered, Delivered::Sent);
         assert!(!after_fail.pending);
         wait_idle_with_turns(live, 2).await;
@@ -854,9 +842,7 @@ pub(super) mod tests {
             let steps = codex_steer_case_steps("thr-case", accept);
             let (server, _tid, live) = open_running_codex(dir.path(), &home, &steps).await;
 
-            let report = send_text(&server, &live, "steer-msg".into(), false)
-                .await
-                .unwrap();
+            let report = send_test(&server, &live, "steer-msg", false).await.unwrap();
             assert_eq!(report.delivered, expected, "accept={accept}");
             assert!(!report.pending);
             assert!(report.client_id.starts_with("send-"));
@@ -917,9 +903,7 @@ pub(super) mod tests {
         let steps = slow_codex_steer_steps("thr-slow");
         let (server, tid, live) = open_running_codex(root, &home, &steps).await;
         let started = Instant::now();
-        let report = send_text(&server, &live, "slow-msg".into(), false)
-            .await
-            .unwrap();
+        let report = send_test(&server, &live, "slow-msg", false).await.unwrap();
         assert_eq!(report.delivered, Delivered::Steered);
         assert!(report.pending);
         assert!(
@@ -960,21 +944,21 @@ pub(super) mod tests {
         let server = server_with_bin(&home, &bin);
         let (_tid, live) = open_live_with_mode(&server, Some("agy"), proj, "rules").await;
 
-        let idle_report = send_text(&server, &live, "idle-first".into(), false)
+        let idle_report = send_test(&server, &live, "idle-first", false)
             .await
             .unwrap();
         assert_eq!(idle_report.delivered, Delivered::Sent);
         assert!(!idle_report.pending);
         wait_idle_with_turns(&live, 1).await;
 
-        let slow_report = send_text(&server, &live, "slow-second".into(), false)
+        let slow_report = send_test(&server, &live, "slow-second", false)
             .await
             .unwrap();
         assert_eq!(slow_report.delivered, Delivered::Sent);
         assert_ne!(idle_report.client_id, slow_report.client_id);
         wait_running(&live).await;
 
-        let queued_report = send_text(&server, &live, "queued-third".into(), false)
+        let queued_report = send_test(&server, &live, "queued-third", false)
             .await
             .unwrap();
         assert_eq!(queued_report.delivered, Delivered::Queued);
@@ -1055,7 +1039,7 @@ pub(super) mod tests {
             .submit(&tid, Op::SetQueuePaused { paused: true })
             .await
             .unwrap();
-        let user_paused = send_text(&server, &live, "held-by-user".into(), false)
+        let user_paused = send_test(&server, &live, "held-by-user", false)
             .await
             .unwrap();
         assert_eq!(user_paused.delivered, Delivered::Queued);
@@ -1119,7 +1103,7 @@ pub(super) mod tests {
         let log_path = home.parent().unwrap().join("fake-interrupt.log");
         let (server, tid, live) = open_fake_session(&home).await;
 
-        let idle = send_text(&server, &live, "idle-interrupt".into(), true)
+        let idle = send_test(&server, &live, "idle-interrupt", true)
             .await
             .unwrap();
         assert_eq!(idle.delivered, Delivered::Sent);
@@ -1134,9 +1118,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        let int_unpaused = send_text(&server, &live, "urgent-1".into(), true)
-            .await
-            .unwrap();
+        let int_unpaused = send_test(&server, &live, "urgent-1", true).await.unwrap();
         assert_eq!(int_unpaused.delivered, Delivered::Interrupted);
         assert!(!int_unpaused.pending);
         wait_idle_with_turns(&live, 5).await;
@@ -1168,9 +1150,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        let int_paused = send_text(&server, &live2, "urgent-2".into(), true)
-            .await
-            .unwrap();
+        let int_paused = send_test(&server, &live2, "urgent-2", true).await.unwrap();
         assert_eq!(int_paused.delivered, Delivered::Interrupted);
         assert!(!int_paused.pending);
         wait_idle_with_turns(&live2, 3).await;
@@ -1446,18 +1426,14 @@ pub(super) mod tests {
         ])
         .await;
 
-        let sent = send_text(&server, &live, "idle".into(), false)
-            .await
-            .unwrap();
+        let sent = send_test(&server, &live, "idle", false).await.unwrap();
         assert_eq!(sent.delivered, Delivered::Sent);
         assert!(!sent.pending);
         wait_idle_with_turns(&live, 1).await;
 
         submit_follow_up(&server, &tid, "slow").await;
         steer_entered.notified().await;
-        let steered = send_text(&server, &live, "mid-turn".into(), false)
-            .await
-            .unwrap();
+        let steered = send_test(&server, &live, "mid-turn", false).await.unwrap();
         assert_eq!(steered.delivered, Delivered::Steered);
         assert!(!steered.pending);
         steer_release.notify_one();
@@ -1468,9 +1444,7 @@ pub(super) mod tests {
         );
 
         start_running_turn_with_queued(&server, &tid, &live, &int_entered, "hang", "old-1").await;
-        let interrupted = send_text(&server, &live, "urgent".into(), true)
-            .await
-            .unwrap();
+        let interrupted = send_test(&server, &live, "urgent", true).await.unwrap();
         assert_eq!(interrupted.delivered, Delivered::Interrupted);
         assert!(!interrupted.pending);
         wait_idle_with_turns(&live, 5).await;
@@ -1482,9 +1456,7 @@ pub(super) mod tests {
             .submit(&tid, Op::SetQueuePaused { paused: true })
             .await
             .unwrap();
-        let paused = send_text(&server, &live, "user-held".into(), false)
-            .await
-            .unwrap();
+        let paused = send_test(&server, &live, "user-held", false).await.unwrap();
         assert_eq!(paused.delivered, Delivered::Queued);
         assert_eq!(
             queue_snapshot(&live),
@@ -1554,7 +1526,7 @@ pub(super) mod tests {
 
         start_running_turn_with_queued(&server, &tid, &live, &entered, "hang", "old-1").await;
 
-        let mut send = Box::pin(send_text(&server, &live, "urgent".into(), true));
+        let mut send = Box::pin(send_test(&server, &live, "urgent", true));
         tokio::select! {
             res = &mut send => panic!("send_text returned before interrupted turn ended: {res:?}"),
             paused = wait_projection(&live, |p| queue_snapshot_of(p).1) => paused.unwrap(),
@@ -1719,7 +1691,7 @@ pub(super) mod tests {
             }
             let report = tokio::time::timeout(
                 Duration::from_secs(1),
-                send_text(&server, &live, "never-projected".into(), interrupt),
+                send_test(&server, &live, "never-projected", interrupt),
             )
             .await
             .expect("send_text waited without bound when message never appeared in projection")

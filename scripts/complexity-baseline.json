@@ -4,17 +4,9 @@
       10
     ]
   },
-  "crates/tiechui-cli/src/app_server/bot_sessions.rs": {
-    "dispatch_action": [
-      10
-    ]
-  },
   "crates/tiechui-cli/src/app_server/bot_worktrees.rs": {
     "adopt_worktree": [
       17
-    ],
-    "deliver_wakeup_to_bot": [
-      10
     ]
   },
   "crates/tiechui-cli/src/app_server/bots.rs": {
@@ -24,7 +16,7 @@
   },
   "crates/tiechui-cli/src/app_server/builtin_mcp.rs": {
     "call_tool": [
-      15
+      14
     ],
     "format_children_summary": [
       10
@@ -147,17 +139,6 @@
     ],
     "handle": [
       44
-    ]
-  },
-  "crates/tiechui-cli/src/bot.rs": {
-    "format_action_value": [
-      11
-    ],
-    "parse_tool_action": [
-      12
-    ],
-    "run": [
-      13
     ]
   },
   "crates/tiechui-cli/src/doctor.rs": {

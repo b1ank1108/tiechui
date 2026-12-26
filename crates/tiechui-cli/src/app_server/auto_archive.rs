@@ -659,7 +659,7 @@ mod tests {
 
     #[cfg(feature = "workspace")]
     #[tokio::test]
-    async fn auto_archive_bot_session_list_includes_marks() {
+    async fn auto_archive_bot_sessions_list_includes_marks() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();

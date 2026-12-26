@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used)]
 #![cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
 
 use std::collections::HashSet;

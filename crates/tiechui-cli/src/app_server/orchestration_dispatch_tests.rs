@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used)]
 #![cfg(feature = "workspace")]
 
 use std::path::Path;
@@ -65,7 +64,6 @@ async fn session_dispatch_started_item_native_live_and_reopen() {
         .call_ok("session/open", json!({"path": &cpath}))
         .await;
     let replayed: Vec<SessionStarted> = fold_snapshot_events(&re.events)
-        .turns
         .iter()
         .flat_map(|t| started_items(&t.items))
         .collect();
@@ -153,7 +151,6 @@ mod unix_dispatch_tests {
 
     fn live_started(live: &Live) -> Vec<SessionStarted> {
         fold_snapshot_events(&lock(&live.projection).snapshot())
-            .turns
             .iter()
             .flat_map(|t| started_items(&t.items))
             .collect()
@@ -364,11 +361,7 @@ mod unix_dispatch_tests {
                 assert!(s.live(target).is_err(), "closed target must stay closed");
             }
         }
-        assert!(
-            fold_snapshot_events(&lock(&ol.projection).snapshot())
-                .turns
-                .is_empty()
-        );
+        assert!(fold_snapshot_events(&lock(&ol.projection).snapshot()).is_empty());
         let r1 = send_ok(&bot_r_mcp, &def_ext.0, "ok", false).await;
         let r2 = send_ok(&bot_y_mcp, &cy.0, "same", false).await;
         assert_eq!(r1["delivered"], json!("sent"));
@@ -892,7 +885,7 @@ mod unix_dispatch_tests {
         let branch = started["branch"].as_str().unwrap().to_owned();
         allow_next_approval(&server, &ct, &cl).await;
         wait_projection(&cl, |p| {
-            let turns = fold_snapshot_events(&p.snapshot()).turns;
+            let turns = fold_snapshot_events(&p.snapshot());
             turns.iter().any(|t| !started_items(&t.items).is_empty())
                 && p.state() == LiveState::Idle
         })

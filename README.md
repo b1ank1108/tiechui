@@ -263,9 +263,8 @@ Other subcommands (each with `--help`):
 - `home relocate --from OLD_DIR [--profile DIR] [--json]` rewrites absolute
   paths across session headers, encoded session directories, worktree
   registries and rewind manifests after moving `$TIECHUI_HOME`.
-- `bot` runs Bot autonomy commands from an active Bot session:
-  `bot session list|read|send|stop`, `bot memory forget`, and
-  `bot worktree start|list|send|stop|approve`.
+- `bot` manages durable Bot memory from an active Bot session
+  (`bot memory forget`).
 - `task` queries, creates and updates unified tasks (`list`, `show`, `add`,
   `update`) across project and Bot scopes from an active session.
 - `app-server` serves sessions to desktop clients over JSON-RPC on stdio or a
@@ -403,7 +402,7 @@ Disabling a module removes its commands. [Prompt templates](#skills-prompts-cont
   [crates/tiechui-runtime](crates/tiechui-runtime/README.md)
 - **Built-in MCP gateway.**
   - `chui app-server` starts a local Streamable HTTP MCP server (`127.0.0.1:0/mcp`) with per-session Bearer tokens injected natively into Codex (`TIECHUI_MCP_TOKEN` env var), Claude Code (`0600` temp `--mcp-config` file) and agy (ACP `mcpServers`), never passed on the command line.
-  - It exposes core tools (`subagent*`, `set_plan`, `task_list`, `task_get`, `task_add`, `task_update` and `tool_search`) directly, and exposes `bot_*` tools in Bot sessions or on demand through `tool_search`.
+  - It exposes core tools (`subagent*`, `set_plan`, `task_list`, `task_get`, `task_add`, `task_update`) and `session_*` orchestration tools directly.
 
   [crates/tiechui-cli](crates/tiechui-cli/README.md)
 - **Session plans, inline visuals and message queue.**
@@ -417,9 +416,11 @@ Disabling a module removes its commands. [Prompt templates](#skills-prompts-cont
   - Optional user-only `[claude] idle_compaction = true` (off by default) schedules one idle `/compact` at minute 54 for idle 1-hour-cached sessions at or above 200,000 tokens.
 
   [examples/config.toml](examples/config.toml)
+- **Session orchestration.**
+  - Ordinary sessions and Bots can dispatch, inspect, message, stop and switch the runtime of other sessions on the same host with `session_*` tools, both natively and through the built-in MCP server, receiving automatic completion notices.
 - **Unified tasks and Bots.**
   - **Unified tasks** track persistent work across project and Bot scopes (`todo | in_progress | in_review | done | canceled`, priorities, labels, checklist steps) through `chui task`, native/MCP `task_*` tools and `app-server` RPCs. Only clients can permanently delete tasks.
-  - **Bots** store default runtime, model and options (`thinking` or `runtime_options`) in `bot.json`, keep durable notes in `MEMORY.md` and dispatch cross-project worktree workers (`chui bot worktree`).
+  - **Bots** store default runtime, model and options (`thinking` or `runtime_options`) in `bot.json`, keep durable notes in `MEMORY.md` (`bot_memory_forget` / `chui bot memory forget`), and dispatch cross-project worktree sessions by default via `session_start`.
 
   [crates/tiechui-workspace](crates/tiechui-workspace/README.md) · [crates/tiechui-cli](crates/tiechui-cli/README.md)
 

@@ -32,7 +32,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{Server, lock};
-use crate::bot::{BotSessionAction, BotSessionHost as _};
 use crate::loopback::{constant_time_eq, generate_secret_token};
 use crate::session_tools::{CallerKind, DISPATCHED_REFUSAL, SessionCaller, SessionToolHost as _};
 use crate::task_cli::{TaskAgentAction, TaskCaller, TaskSessionHost as _};
@@ -59,9 +58,7 @@ struct ActiveMcpLease {
     thread_id: ThreadId,
     cwd: PathBuf,
     runtime: String,
-    is_bot: bool,
     session_caller: CallerKind,
-    unlocked_tools: HashSet<String>,
     write_visual: Option<Arc<WriteVisual>>,
     plans: mpsc::Sender<McpPlanRequest>,
 }
@@ -443,7 +440,6 @@ impl BuiltinMcpHub {
         let bot_id = tiechui_workspace::bot_for_cwd(&self.home, cwd).map(|bot| bot.id);
         #[cfg(not(feature = "workspace"))]
         let bot_id: Option<String> = None;
-        let is_bot = bot_id.is_some();
         let session_caller = CallerKind::from_identity(has_origin, bot_id);
         lock(&self.leases).insert(
             tid.clone(),
@@ -453,9 +449,7 @@ impl BuiltinMcpHub {
                 thread_id: tid.clone(),
                 cwd: cwd.to_path_buf(),
                 runtime: runtime.to_owned(),
-                is_bot,
                 session_caller,
-                unlocked_tools: HashSet::new(),
                 write_visual: visuals
                     .filter(|_| runtime == "codex")
                     .map(|v| Arc::new(WriteVisual::new(v.clone()))),
@@ -518,15 +512,6 @@ impl BuiltinMcpHub {
             }
         }
         matched
-    }
-
-    fn unlock_tools(&self, thread_id: &ThreadId, names: &[String]) {
-        let mut leases = lock(&self.leases);
-        if let Some(lease) = leases.get_mut(thread_id) {
-            for name in names {
-                lease.unlocked_tools.insert(name.clone());
-            }
-        }
     }
 
     #[cfg(test)]
@@ -929,7 +914,6 @@ impl BuiltinMcpHub {
             "task_get" => self.tool_task_get(lease, &arguments).await,
             "task_add" => self.tool_task_add(lease, &arguments).await,
             "task_update" => self.tool_task_update(lease, &arguments).await,
-            "tool_search" => self.tool_search(lease, &arguments),
             other => self.call_prefixed_tool(lease, other, &arguments).await,
         }
     }
@@ -942,9 +926,6 @@ impl BuiltinMcpHub {
     ) -> Result<ToolReply, String> {
         if crate::session_tools::is_session_tool_name(name) {
             return self.tool_session(lease, name, arguments).await;
-        }
-        if name.starts_with("bot_") {
-            return self.tool_bot(lease, name, arguments).await;
         }
         Err(format!("Unknown MCP tool '{name}'"))
     }
@@ -985,47 +966,6 @@ impl BuiltinMcpHub {
             .map_err(|_| "session closed")?;
         saved.await.map_err(|_| "session closed")??;
         Ok(result)
-    }
-
-    fn tool_search(&self, lease: &ActiveMcpLease, arguments: &Value) -> Result<ToolReply, String> {
-        let query = arguments["query"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let deferred = deferred_tool_defs();
-        let matched: Vec<Value> = deferred
-            .into_iter()
-            .filter(|def| {
-                if query.is_empty() {
-                    return true;
-                }
-                let name = def["name"].as_str().unwrap_or("").to_ascii_lowercase();
-                let desc = def["description"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                name.contains(&query) || desc.contains(&query)
-            })
-            .collect();
-        let names: Vec<String> = matched
-            .iter()
-            .filter_map(|def| def["name"].as_str().map(str::to_owned))
-            .collect();
-        self.unlock_tools(&lease.thread_id, &names);
-        let text = if names.is_empty() {
-            format!("No deferred tools matched query '{query}'.")
-        } else {
-            format!(
-                "Unlocked {} deferred tool(s): {}",
-                names.len(),
-                names.join(", ")
-            )
-        };
-        Ok(ToolReply::ok(
-            text,
-            Some(json!({ "tools": matched, "unlocked": names })),
-        ))
     }
 
     async fn tool_task_list(
@@ -1139,24 +1079,6 @@ impl BuiltinMcpHub {
         let result = server
             .task_sessions
             .execute(task_caller(lease), action)
-            .await?;
-        Ok(ToolReply::json(result))
-    }
-
-    async fn tool_bot(
-        &self,
-        lease: &ActiveMcpLease,
-        name: &str,
-        arguments: &Value,
-    ) -> Result<ToolReply, String> {
-        let server = self
-            .server
-            .upgrade()
-            .ok_or_else(|| "app-server is shutting down".to_owned())?;
-        let action = parse_bot_tool_action(name, arguments)?;
-        let result = server
-            .bot_sessions
-            .execute(&lease.thread_id.0, action)
             .await?;
         Ok(ToolReply::json(result))
     }
@@ -2860,54 +2782,6 @@ fn parse_opt_json<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn parse_json_arg<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, String> {
-    serde_json::from_value(arguments.clone()).map_err(|e| e.to_string())
-}
-
-fn parse_bot_session_action(
-    name: &str,
-    arguments: &Value,
-) -> Result<Option<BotSessionAction>, String> {
-    Ok(Some(match name {
-        "bot_session_list" => BotSessionAction::List,
-        "bot_session_read" => BotSessionAction::Read {
-            session_id: req_str(arguments, "session_id")?,
-            limit: arguments["limit"].as_u64().map(|n| n as usize),
-        },
-        "bot_session_send" => BotSessionAction::Send {
-            session_id: req_str(arguments, "session_id")?,
-            message: req_str(arguments, "message")?,
-        },
-        "bot_session_stop" => BotSessionAction::Stop {
-            session_id: req_str(arguments, "session_id")?,
-        },
-        _ => return Ok(None),
-    }))
-}
-
-fn parse_bot_worktree_action(
-    name: &str,
-    arguments: &Value,
-) -> Result<Option<BotSessionAction>, String> {
-    Ok(Some(match name {
-        "bot_worktree_list" => BotSessionAction::WorktreeList(parse_json_arg(arguments)?),
-        "bot_worktree_start" => BotSessionAction::WorktreeStart(parse_json_arg(arguments)?),
-        "bot_worktree_send" => BotSessionAction::WorktreeSend(parse_json_arg(arguments)?),
-        "bot_worktree_stop" => BotSessionAction::WorktreeStop(parse_json_arg(arguments)?),
-        _ => return Ok(None),
-    }))
-}
-
-fn parse_bot_tool_action(name: &str, arguments: &Value) -> Result<BotSessionAction, String> {
-    if let Some(action) = parse_bot_session_action(name, arguments)? {
-        return Ok(action);
-    }
-    if let Some(action) = parse_bot_worktree_action(name, arguments)? {
-        return Ok(action);
-    }
-    Err(format!("Unknown bot tool '{name}'"))
-}
-
 fn external_records_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
     if thread_id.is_empty()
         || thread_id.contains(['/', '\\', '\0'])
@@ -3095,79 +2969,6 @@ fn core_tool_defs() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "name": "tool_search",
-            "description": "Search and unlock deferred Tiechui tools (such as bot session and worktree tools) by keyword.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" }
-                }
-            }
-        }),
-    ]
-}
-
-fn deferred_tool_defs() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "bot_session_list",
-            "description": "List active and recent sessions across Tiechui bots.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_session_read",
-            "description": "Read recent turns from another bot session.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["session_id"],
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        }),
-        json!({
-            "name": "bot_session_send",
-            "description": "Send a message to another bot session.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["session_id", "message"],
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "message": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "bot_session_stop",
-            "description": "Stop another running bot session.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
-            }
-        }),
-        json!({
-            "name": "bot_worktree_list",
-            "description": "List bot-managed git worktrees.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_worktree_start",
-            "description": "Start a new bot worktree task.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_worktree_send",
-            "description": "Send a message to a running bot worktree session.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        json!({
-            "name": "bot_worktree_stop",
-            "description": "Stop a running bot worktree session.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
     ]
 }
 
@@ -3183,15 +2984,6 @@ fn list_tools_for_lease(lease: &ActiveMcpLease) -> Vec<Value> {
             "description": spec.description,
             "inputSchema": spec.input_schema,
         }));
-    }
-    for def in deferred_tool_defs() {
-        let name = def["name"].as_str().unwrap_or("");
-        if !lease.is_bot && name.starts_with("bot_worktree_") {
-            continue;
-        }
-        if lease.is_bot || lease.unlocked_tools.contains(name) {
-            tools.push(def);
-        }
     }
     tools
 }
@@ -3446,22 +3238,21 @@ pub(super) mod tests {
         assert_eq!(status_init, StatusCode::OK);
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "tiechui");
 
-        // Tool Gateway (#7): non-bot session lists core tools and defers bot_* tools.
-        let (_, list_before) = mcp_post(
+        let (_, list_resp) = mcp_post(
             &cfg.url,
             Some(&cfg.bearer_token),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         )
         .await;
-        let names_before: Vec<&str> = list_before["result"]["tools"]
+        let names: Vec<&str> = list_resp["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(names_before.contains(&"subagent"));
-        assert!(names_before.contains(&"set_plan"));
-        let plan_schema = &list_before["result"]["tools"]
+        assert!(names.contains(&"subagent"));
+        assert!(names.contains(&"set_plan"));
+        let plan_schema = &list_resp["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
@@ -3472,29 +3263,14 @@ pub(super) mod tests {
             json!(["pending", "in_progress", "completed", "skipped", "failed"])
         );
         assert_eq!(plan_schema["active_form"]["type"], "string");
-        assert!(names_before.contains(&"task_list"));
-        assert!(!names_before.contains(&"task_delete"));
-        assert!(names_before.contains(&"tool_search"));
-        assert!(!names_before.contains(&"bot_session_list"));
-        assert!(!names_before.iter().any(|name| name.starts_with("room_")));
+        assert!(names.contains(&"task_list"));
+        assert!(!names.contains(&"task_delete"));
+        assert!(names.contains(&"session_list"));
+        assert!(names.contains(&"session_start"));
+        assert!(!names.contains(&"tool_search"));
+        assert!(!names.iter().any(|name| name.starts_with("bot_")));
+        assert!(!names.iter().any(|name| name.starts_with("room_")));
 
-        let (_, room_search) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 25,
-                "method": "tools/call",
-                "params": { "name": "tool_search", "arguments": { "query": "room" } }
-            }),
-        )
-        .await;
-        assert_eq!(
-            room_search["result"]["structuredContent"]["unlocked"],
-            json!([])
-        );
-
-        // tool_search unlocks deferred bot_* tools for this lease.
         let (_, search_resp) = mcp_post(
             &cfg.url,
             Some(&cfg.bearer_token),
@@ -3502,24 +3278,15 @@ pub(super) mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "tool_search", "arguments": { "query": "bot_session" } }
+                "params": { "name": "tool_search", "arguments": { "query": "session" } }
             }),
         )
         .await;
-        assert_eq!(search_resp["result"]["isError"], false);
-        let (_, list_after) = mcp_post(
-            &cfg.url,
-            Some(&cfg.bearer_token),
-            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
-        )
-        .await;
-        let names_after: Vec<&str> = list_after["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(names_after.contains(&"bot_session_list"));
+        assert_eq!(search_resp["result"]["isError"], true);
+        assert_eq!(
+            search_resp["result"]["content"][0]["text"],
+            "Unknown MCP tool 'tool_search'"
+        );
 
         // Revoking lease immediately invalidates the bearer token.
         lease.revoke();
@@ -3652,11 +3419,6 @@ pub(super) mod tests {
             assert_eq!(status, StatusCode::OK);
             reply["result"].clone()
         };
-        let search = call("tool_search", json!({"query": "task_delete"})).await;
-        assert_eq!(search["isError"], false);
-        assert_eq!(search["structuredContent"]["tools"], json!([]));
-        assert_eq!(search["structuredContent"]["unlocked"], json!([]));
-
         let added = call(
             "task_add",
             json!({"title": "Verify builtin MCP task", "priority": "high"}),
@@ -4961,9 +4723,7 @@ pub(super) mod tests {
             thread_id: ThreadId("thr-mcp-trust".into()),
             cwd: cwd.clone(),
             runtime: "claude".into(),
-            is_bot: false,
             session_caller: CallerKind::Ordinary,
-            unlocked_tools: HashSet::new(),
             write_visual: None,
             plans: plans_tx,
         };

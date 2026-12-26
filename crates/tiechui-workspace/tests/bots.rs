@@ -139,11 +139,20 @@ fn create_validates_names_normalizes_slugs_and_writes_seed_and_managed_files() {
         "{agents}"
     );
     let exe_str = chui_exe.display().to_string();
-    for subcmd in ["list", "read", "send", "stop"] {
-        assert!(
-            agents.contains(&format!("{exe_str} bot session {subcmd}")),
-            "missing {subcmd} in:\n{agents}"
-        );
+    assert!(
+        agents.contains(&format!("{exe_str} bot memory forget --fact")),
+        "missing bot memory forget in:\n{agents}"
+    );
+    for tool in [
+        "session_targets",
+        "session_list",
+        "session_read",
+        "session_start",
+        "session_send",
+        "session_stop",
+        "session_switch_runtime",
+    ] {
+        assert!(agents.contains(tool), "missing {tool} in:\n{agents}");
     }
     assert_eq!(
         fs::read_to_string(ops.path.join("CLAUDE.md")).unwrap(),
@@ -666,12 +675,25 @@ fn sync_bot_projects_writes_0600_filters_non_git_and_bot_dirs_and_injects_prompt
 
     registry.refresh_all_managed_files(&chui_exe).unwrap();
     let agents = fs::read_to_string(bot.path.join("AGENTS.md")).unwrap();
-    assert!(agents.contains("bot worktree start"), "{agents}");
-    assert!(agents.contains("Sample Repo"), "{agents}");
+    for needle in [
+        "session_start",
+        "session_list",
+        "session_read",
+        "session_send",
+        "session_stop",
+        "session_switch_runtime",
+        "worktree: false",
+        "Sample Repo",
+    ] {
+        assert!(agents.contains(needle), "missing {needle} in {agents}");
+    }
+    assert!(!agents.contains("同机会话查看与干预"), "{agents}");
+    assert!(!agents.contains("跨项目受管 Worktree 派发"), "{agents}");
 
     let ctx = load_bot_prompt_context(&home, &bot.path).unwrap().unwrap();
     let rendered = ctx.render_fragments().join("\n\n");
     assert!(rendered.contains("<bot_projects"), "{rendered}");
+    assert!(rendered.contains("session_start"), "{rendered}");
     assert!(rendered.contains("Sample Repo"), "{rendered}");
     assert!(tiechui_workspace::resolve_registered_bot_project(&home, "Sample Repo", &env).is_ok());
     assert!(

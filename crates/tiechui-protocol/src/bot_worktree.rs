@@ -1,12 +1,9 @@
-//! Contracts for Bot cross-project managed worktree dispatch, lifecycle control, and ownership.
+//! Contracts for Bot project sync and managed worktree ownership handoff.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::WorktreeEntry;
-use crate::{
-    ApprovalDecision, ApprovalId, RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId,
-};
+use crate::ThreadId;
 
 /// An open Git project on the same execution host synced from the desktop client.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -28,130 +25,6 @@ pub struct BotSyncProjectsParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotSyncProjectsResult {
     pub projects: Vec<BotProjectEntry>,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeStartParams {
-    /// Same-host registered Git project name, id, or absolute path.
-    pub project: String,
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub base_branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub runtime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub thinking: Option<ThinkingLevel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub runtime_options: Option<RuntimeOptions>,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeStartResult {
-    pub session_id: ThreadId,
-    pub project_name: String,
-    pub worktree: WorktreeEntry,
-    pub runtime: String,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct BotWorktreeListParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub bot_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub project: Option<String>,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeItem {
-    pub worktree: WorktreeEntry,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub project_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub session_id: Option<ThreadId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub runtime: Option<String>,
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub pending_approval_id: Option<ApprovalId>,
-    pub modified: u64,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeListResult {
-    pub worktrees: Vec<BotWorktreeItem>,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeSendParams {
-    /// Worktree session id, worktree name, or worktree path.
-    pub target: String,
-    pub message: String,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeSendResult {
-    pub session_id: ThreadId,
-    pub worktree_path: String,
-    pub delivery: String,
-    pub submission_id: SubmissionId,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeStopParams {
-    /// Worktree session id, worktree name, or worktree path.
-    pub target: String,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeStopResult {
-    pub session_id: ThreadId,
-    pub turn_id: TurnId,
-    pub submission_id: SubmissionId,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeApproveParams {
-    /// Worktree session id, worktree name, or worktree path.
-    pub target: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional))]
-    pub approval_id: Option<ApprovalId>,
-    pub decision: ApprovalDecision,
-}
-
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct BotWorktreeApproveResult {
-    pub session_id: ThreadId,
-    pub approval_id: ApprovalId,
-    pub submission_id: SubmissionId,
 }
 
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -202,7 +75,7 @@ mod tests {
 
     use super::*;
     use crate::app::SessionWorktree;
-    use crate::workspace::PostCreateResult;
+    use crate::workspace::{PostCreateResult, WorktreeEntry};
 
     #[test]
     fn bot_worktree_contracts_round_trip_and_omit_absent_owner_fields() {
@@ -231,19 +104,27 @@ mod tests {
             owner_bot_id: Some("release-bot".into()),
             coordinator_session_id: Some(ThreadId("sess-coord-1".into())),
         };
-        let start = BotWorktreeStartResult {
-            session_id: ThreadId("sess-worker-1".into()),
-            project_name: "sample-repo".into(),
-            worktree: owned_entry,
-            runtime: "chui".into(),
+        let encoded = serde_json::to_value(&owned_entry).unwrap();
+        assert_eq!(encoded["owner_bot_id"], "release-bot");
+        assert_eq!(encoded["coordinator_session_id"], "sess-coord-1");
+        let decoded: WorktreeEntry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, owned_entry);
+
+        let adopt: BotWorktreeAdoptParams = serde_json::from_value(json!({
+            "path": owned_entry.path,
+            "bot_id": "release-bot",
+        }))
+        .unwrap();
+        assert!(adopt.notify);
+        let adopt_res = BotWorktreeAdoptResult {
+            path: adopt.path,
+            bot_id: adopt.bot_id,
+            coordinator_session_id: Some(ThreadId("sess-coord-1".into())),
+            adopted: true,
+            notified: true,
         };
-        let encoded = serde_json::to_value(&start).unwrap();
-        assert_eq!(encoded["worktree"]["owner_bot_id"], "release-bot");
-        assert_eq!(
-            encoded["worktree"]["coordinator_session_id"],
-            "sess-coord-1"
-        );
-        let decoded: BotWorktreeStartResult = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded, start);
+        let encoded_adopt = serde_json::to_value(&adopt_res).unwrap();
+        let decoded_adopt: BotWorktreeAdoptResult = serde_json::from_value(encoded_adopt).unwrap();
+        assert_eq!(decoded_adopt, adopt_res);
     }
 }

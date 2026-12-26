@@ -136,47 +136,9 @@ export type BotWorktreeAdoptParams = { path: string, bot_id: string, goal?: stri
 
 export type BotWorktreeAdoptResult = { path: string, bot_id: string, coordinator_session_id?: ThreadId, adopted: boolean, notified: boolean, };
 
-export type BotWorktreeApproveParams = { 
-/**
- * Worktree session id, worktree name, or worktree path.
- */
-target: string, approval_id?: ApprovalId, decision: ApprovalDecision, };
-
-export type BotWorktreeApproveResult = { session_id: ThreadId, approval_id: ApprovalId, submission_id: SubmissionId, };
-
-export type BotWorktreeItem = { worktree: WorktreeEntry, project_name?: string, session_id?: ThreadId, title?: string, runtime?: string, state: string, pending_approval_id?: ApprovalId, modified: number, };
-
-export type BotWorktreeListParams = { bot_id?: string, project?: string, };
-
-export type BotWorktreeListResult = { worktrees: Array<BotWorktreeItem>, };
-
 export type BotWorktreeReleaseParams = { path: string, };
 
 export type BotWorktreeReleaseResult = { path: string, released: boolean, };
-
-export type BotWorktreeSendParams = { 
-/**
- * Worktree session id, worktree name, or worktree path.
- */
-target: string, message: string, };
-
-export type BotWorktreeSendResult = { session_id: ThreadId, worktree_path: string, delivery: string, submission_id: SubmissionId, };
-
-export type BotWorktreeStartParams = { 
-/**
- * Same-host registered Git project name, id, or absolute path.
- */
-project: string, prompt: string, base_branch?: string, runtime?: string, model?: string, thinking?: ThinkingLevel, runtime_options?: RuntimeOptions, };
-
-export type BotWorktreeStartResult = { session_id: ThreadId, project_name: string, worktree: WorktreeEntry, runtime: string, };
-
-export type BotWorktreeStopParams = { 
-/**
- * Worktree session id, worktree name, or worktree path.
- */
-target: string, };
-
-export type BotWorktreeStopResult = { session_id: ThreadId, turn_id: TurnId, submission_id: SubmissionId, };
 
 export type BotsChanged = { bots: Array<BotRecord>, bots_enabled?: boolean, };
 

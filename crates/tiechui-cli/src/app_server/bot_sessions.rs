@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -7,23 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
-use tiechui_model::{Content, Role};
 use tiechui_protocol::app::{BotRecord, LiveState};
 use tiechui_protocol::{
-    ApprovalId, ApprovalRequest, DEFAULT_RUNTIME, Event, EventKind, InputContent, Item, KnownItem,
-    Op, SubagentItem, ThreadId, Turn, TurnId, TurnStatus,
+    DEFAULT_RUNTIME, Event, EventKind, InputContent, Item, KnownItem, SubagentItem, ThreadId, Turn,
+    TurnStatus,
 };
 use tiechui_runtime::PermissionRank;
-use tiechui_session::{EntryKind, SessionStore, Summary};
+use tiechui_session::SessionStore;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use super::{Live, Server, lock};
 use crate::bot::{
     BOT_CREDENTIAL_VERSION, BotCredentialHandle, BotLoopbackRequest, BotSessionAction,
-    BotSessionBinding, BotSessionCredential, BotSessionHost, BotSessionListItem,
-    BotSessionListResult, BotSessionReadResult, BotSessionSendResult, BotSessionStepView,
-    BotSessionStopResult, BotSessionTurnView,
+    BotSessionBinding, BotSessionCredential, BotSessionHost,
 };
 use crate::loopback::{
     self, LOOPBACK_IO_TIMEOUT, LeaseGuard, LeaseOwner, LoopbackServer, constant_time_eq,
@@ -31,9 +27,6 @@ use crate::loopback::{
     write_loopback_response,
 };
 
-const DEFAULT_READ_LIMIT: usize = 10;
-const MAX_READ_LIMIT: usize = 50;
-const MAX_PERSISTED_LIST: usize = 50;
 const SUMMARY_CHARS: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,13 +401,7 @@ impl BotSessionHost for BotSessionHub {
 
 #[cfg(feature = "workspace")]
 fn action_requires_bots_enabled(action: &BotSessionAction) -> bool {
-    !matches!(
-        action,
-        BotSessionAction::List
-            | BotSessionAction::Read { .. }
-            | BotSessionAction::WorktreeList(_)
-            | BotSessionAction::TakeContextUpdate
-    )
+    !matches!(action, BotSessionAction::TakeContextUpdate)
 }
 
 async fn dispatch_action(
@@ -424,37 +411,12 @@ async fn dispatch_action(
     action: BotSessionAction,
 ) -> Result<Value, String> {
     match action {
-        BotSessionAction::List => exec_list(server).await,
-        BotSessionAction::Read { session_id, limit } => {
-            let id = clean_target_id(&session_id)?;
-            exec_read(server, &id, limit).await
-        }
-        BotSessionAction::Send {
-            session_id,
-            message,
-        } => {
-            let id = reject_self_target(caller_id, &session_id)?;
-            let caller_mode = server.live_permission_mode(&ThreadId(caller_id.to_owned()));
-            exec_send(
-                server,
-                &caller_bot.name,
-                caller_mode.as_deref(),
-                &id,
-                &message,
-            )
-            .await
-        }
-        BotSessionAction::Stop { session_id } => {
-            let id = reject_self_target(caller_id, &session_id)?;
-            exec_stop(server, &id).await
-        }
         BotSessionAction::MemoryForget { fact } => {
             exec_memory_forget(server, caller_id, caller_bot, &fact).await
         }
         BotSessionAction::TakeContextUpdate => {
             exec_take_context_update(server, caller_id, caller_bot).await
         }
-        other => super::bot_worktrees::dispatch_action(server, caller_id, caller_bot, other).await,
     }
 }
 
@@ -520,24 +482,6 @@ async fn exec_take_context_update(
     }
 }
 
-fn clean_target_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("session_id must not be empty".into());
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn reject_self_target(caller_id: &str, raw_target: &str) -> Result<String, String> {
-    let target = clean_target_id(raw_target)?;
-    if target == caller_id {
-        return Err(format!(
-            "refusing self-targeted operation on current bot session {target}"
-        ));
-    }
-    Ok(target)
-}
-
 async fn serve_connection(hub: Arc<BotSessionHub>, mut stream: TcpStream) {
     let outcome = handle_connection(&hub, &mut stream).await;
     write_loopback_response(&mut stream, outcome).await;
@@ -563,20 +507,6 @@ pub(super) fn resolve_bot(_home: &Path, _cwd: &Path) -> Option<BotRecord> {
     None
 }
 
-#[cfg(feature = "workspace")]
-fn load_known_bots(server: &Server) -> Vec<BotRecord> {
-    server
-        .workspace
-        .bots()
-        .and_then(|b| b.list())
-        .unwrap_or_default()
-}
-
-#[cfg(not(feature = "workspace"))]
-fn load_known_bots(_server: &Server) -> Vec<BotRecord> {
-    Vec::new()
-}
-
 pub(super) fn bot_id_for_cwd(bots: &[BotRecord], cwd: &Path) -> Option<String> {
     #[cfg(feature = "workspace")]
     {
@@ -591,22 +521,16 @@ pub(super) fn bot_id_for_cwd(bots: &[BotRecord], cwd: &Path) -> Option<String> {
     }
 }
 
+#[cfg(feature = "workspace")]
 pub(super) struct LiveSessionSnap {
     pub(super) session_id: String,
     pub(super) path: PathBuf,
     pub(super) cwd: PathBuf,
-    pub(super) runtime: String,
     pub(super) state: LiveState,
-    pub(super) folded: FoldedSnapshot,
-}
-
-pub(super) struct FoldedSnapshot {
     pub(super) turns: Vec<Turn>,
-    pub(super) in_flight_tools: Vec<String>,
-    #[cfg_attr(not(feature = "workspace"), allow(dead_code))]
-    pub(super) pending_approvals: Vec<(ApprovalId, String)>,
 }
 
+#[cfg(feature = "workspace")]
 pub(super) fn snapshot_open_sessions(server: &Server) -> Vec<LiveSessionSnap> {
     lock(&server.sessions)
         .iter()
@@ -614,6 +538,7 @@ pub(super) fn snapshot_open_sessions(server: &Server) -> Vec<LiveSessionSnap> {
         .collect()
 }
 
+#[cfg(feature = "workspace")]
 fn snapshot_one_live(thread_id: &ThreadId, live: &Live) -> LiveSessionSnap {
     let (state, events) = {
         let proj = lock(&live.projection);
@@ -623,30 +548,12 @@ fn snapshot_one_live(thread_id: &ThreadId, live: &Live) -> LiveSessionSnap {
         session_id: thread_id.0.clone(),
         path: live.path.clone(),
         cwd: live.cwd.clone(),
-        runtime: live.runtime.clone(),
         state,
-        folded: fold_snapshot_events(&events),
+        turns: fold_snapshot_events(&events),
     }
 }
 
-pub(super) fn active_turn_id(live: &Live) -> Option<TurnId> {
-    let events = lock(&live.projection).snapshot();
-    active_turn_id_in_events(&events)
-}
-
-pub(super) fn active_turn_id_in_events(events: &[Event]) -> Option<TurnId> {
-    let mut current = None;
-    for ev in events {
-        match &ev.event {
-            EventKind::ThreadStarted { .. } | EventKind::TurnCompleted { .. } => current = None,
-            EventKind::TurnStarted { turn } => current = Some(turn.id.clone()),
-            _ => {}
-        }
-    }
-    current
-}
-
-pub(super) fn fold_snapshot_events(events: &[Event]) -> FoldedSnapshot {
+pub(super) fn fold_snapshot_events(events: &[Event]) -> Vec<Turn> {
     let mut state = SnapshotFoldState::default();
     for ev in events {
         state.apply(&ev.event);
@@ -658,52 +565,29 @@ pub(super) fn fold_snapshot_events(events: &[Event]) -> FoldedSnapshot {
 struct SnapshotFoldState {
     completed: Vec<Turn>,
     active: Option<Turn>,
-    completed_calls: HashSet<String>,
-    pending_approvals: Vec<(ApprovalId, String)>,
 }
 
 impl SnapshotFoldState {
     fn apply(&mut self, kind: &EventKind) {
-        if self.apply_turn_lifecycle(kind) {
-            return;
-        }
-        self.apply_turn_detail(kind);
-    }
-
-    fn apply_turn_lifecycle(&mut self, kind: &EventKind) -> bool {
         match kind {
             EventKind::ThreadStarted { thread, .. } => {
                 self.completed = thread.turns.clone();
                 self.active = None;
-                self.completed_calls.clear();
-                self.pending_approvals.clear();
             }
             EventKind::TurnStarted { turn } => {
-                self.completed_calls = finished_call_ids(&turn.items);
                 self.active = Some(turn.clone());
             }
             EventKind::TurnCompleted { turn } => self.on_turn_completed(turn),
-            _ => return false,
-        }
-        true
-    }
-
-    fn apply_turn_detail(&mut self, kind: &EventKind) {
-        match kind {
             EventKind::ItemStarted { item, .. } => self.on_item_started(item),
-            EventKind::ItemCompleted { item, .. } => self.on_item_completed(item),
+            EventKind::ItemCompleted { item, .. } => {
+                if let Some(turn) = self.active.as_mut() {
+                    upsert_turn_item(&mut turn.items, item.clone());
+                }
+            }
             EventKind::ItemDelta { item_id, delta, .. } => {
                 if let Some(turn) = self.active.as_mut() {
                     append_item_delta(&mut turn.items, &item_id.0, delta);
                 }
-            }
-            EventKind::ApprovalRequested {
-                turn_id,
-                approval_id,
-                request: ApprovalRequest::Permission { tool, .. },
-            } => self.on_approval_requested(turn_id.as_ref(), approval_id, tool),
-            EventKind::ApprovalResolved { approval_id } => {
-                self.pending_approvals.retain(|(id, _)| id != approval_id);
             }
             _ => {}
         }
@@ -718,31 +602,7 @@ impl SnapshotFoldState {
         {
             finished.items = active.items;
         }
-        self.completed_calls.clear();
-        self.pending_approvals.clear();
         upsert_completed_turn(&mut self.completed, finished);
-    }
-
-    fn on_approval_requested(
-        &mut self,
-        turn_id: Option<&TurnId>,
-        approval_id: &ApprovalId,
-        tool: &str,
-    ) {
-        if turn_id.is_some_and(|id| id.0.starts_with("side-")) {
-            return;
-        }
-        if let Some((_, existing)) = self
-            .pending_approvals
-            .iter_mut()
-            .find(|(id, _)| id == approval_id)
-        {
-            existing.clear();
-            existing.push_str(tool);
-            return;
-        }
-        self.pending_approvals
-            .push((approval_id.clone(), tool.to_owned()));
     }
 
     fn on_item_started(&mut self, item: &Item) {
@@ -754,29 +614,11 @@ impl SnapshotFoldState {
         }
     }
 
-    fn on_item_completed(&mut self, item: &Item) {
-        if let Some(call_id) = extract_tool_result_call_id(item) {
-            self.completed_calls.insert(call_id);
-        }
-        if let Some(turn) = self.active.as_mut() {
-            upsert_turn_item(&mut turn.items, item.clone());
-        }
-    }
-
-    fn finish(mut self) -> FoldedSnapshot {
-        let in_flight_tools = compute_in_flight_tools(
-            self.active.as_ref(),
-            &self.completed_calls,
-            &self.pending_approvals,
-        );
+    fn finish(mut self) -> Vec<Turn> {
         if let Some(turn) = self.active {
             self.completed.push(turn);
         }
-        FoldedSnapshot {
-            turns: self.completed,
-            in_flight_tools,
-            pending_approvals: self.pending_approvals,
-        }
+        self.completed
     }
 }
 
@@ -819,60 +661,6 @@ fn append_item_delta(items: &mut [Item], target_id: &str, delta: &str) {
             text.push_str(delta);
             return;
         }
-    }
-}
-
-fn compute_in_flight_tools(
-    active: Option<&Turn>,
-    finished: &HashSet<String>,
-    pending_approvals: &[(ApprovalId, String)],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(turn) = active {
-        for item in &turn.items {
-            if let Some((call_id, name)) = extract_tool_call(item)
-                && !finished.contains(call_id)
-            {
-                push_unique(&mut out, name);
-            }
-        }
-    }
-    for (_, tool) in pending_approvals {
-        push_unique(&mut out, tool);
-    }
-    out
-}
-
-fn finished_call_ids(items: &[Item]) -> HashSet<String> {
-    let mut done = HashSet::new();
-    for item in items {
-        if let Some(call_id) = extract_tool_result_call_id(item) {
-            done.insert(call_id);
-        }
-    }
-    done
-}
-
-fn extract_tool_call(item: &Item) -> Option<(&str, &str)> {
-    match item {
-        Item::Known(KnownItem::ToolCall { id, name, .. }) => Some((&id.0, name)),
-        _ => None,
-    }
-}
-
-fn extract_tool_result_call_id(item: &Item) -> Option<String> {
-    match item {
-        Item::Known(KnownItem::ToolResult { call_id, .. }) => Some(call_id.0.clone()),
-        _ => SubagentItem::from_item(item).and_then(|sub| match sub.item {
-            KnownItem::ToolResult { call_id, .. } => Some(call_id.0),
-            _ => None,
-        }),
-    }
-}
-
-fn push_unique(list: &mut Vec<String>, value: &str) {
-    if !list.iter().any(|existing| existing == value) {
-        list.push(value.to_owned());
     }
 }
 
@@ -938,308 +726,17 @@ pub(super) fn first_user_in_turns(turns: &[Turn]) -> Option<String> {
         })
 }
 
-fn latest_qa_in_turns(turns: &[Turn]) -> (Option<String>, Option<String>) {
-    let mut latest_user = None;
-    let mut latest_assistant = None;
-    for item in turns.iter().rev().flat_map(|t| t.items.iter().rev()) {
-        if latest_user.is_none()
-            && let Item::Known(KnownItem::UserMessage { content, .. }) = item
-        {
-            latest_user = compact_preview(&user_content_text(content));
-        }
-        if latest_assistant.is_none()
-            && let Item::Known(KnownItem::AssistantMessage { text, .. }) = item
-        {
-            latest_assistant = compact_preview(text);
-        }
-        if latest_user.is_some() && latest_assistant.is_some() {
-            break;
-        }
-    }
-    (latest_user, latest_assistant)
+pub(super) struct SessionStepView {
+    pub(super) kind: String,
+    pub(super) summary: String,
 }
 
-fn latest_qa_in_store(store: &SessionStore) -> (Option<String>, Option<String>) {
-    let mut latest_user = None;
-    let mut latest_assistant = None;
-    for entry in store.entries().iter().rev() {
-        let EntryKind::Message { message, .. } = &entry.kind else {
-            continue;
-        };
-        if latest_user.is_none() && message.role == Role::User {
-            latest_user = message_text_preview(&message.content);
-        } else if latest_assistant.is_none() && message.role == Role::Assistant {
-            latest_assistant = message_text_preview(&message.content);
-        }
-        if latest_user.is_some() && latest_assistant.is_some() {
-            break;
-        }
-    }
-    (latest_user, latest_assistant)
-}
-
-fn message_text_preview(parts: &[Content]) -> Option<String> {
-    let joined = parts
-        .iter()
-        .filter_map(|part| match part {
-            Content::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    compact_preview(&joined)
-}
-
-async fn exec_list(server: &Server) -> Result<Value, String> {
-    let home = server.home.clone();
-    let live_snaps = snapshot_open_sessions(server);
-    let bots = load_known_bots(server);
-    let sessions = tokio::task::spawn_blocking(move || {
-        build_session_list(&home, live_snaps, &bots, &CancellationToken::new())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    serde_json::to_value(BotSessionListResult { sessions }).map_err(|e| e.to_string())
-}
-
-fn build_session_list(
-    home: &Path,
-    live_snaps: Vec<LiveSessionSnap>,
-    bots: &[BotRecord],
-    cancel: &CancellationToken,
-) -> Result<Vec<BotSessionListItem>, String> {
-    let (mut summaries, _) =
-        tiechui_session::summaries_without_text(home, None, cancel).map_err(|e| e.to_string())?;
-    summaries.sort_by_key(|s| Reverse(s.modified));
-    let summary_by_id: HashMap<String, Summary> = summaries
-        .iter()
-        .map(|s| (s.header.id.clone(), s.clone()))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
-    for snap in live_snaps {
-        seen.insert(snap.session_id.clone());
-        let sum = summary_by_id.get(&snap.session_id);
-        items.push(build_live_list_item(snap, sum, bots));
-    }
-    append_persisted_list_items(&summaries, &mut seen, bots, cancel, &mut items);
-    append_unspoken_bot_chats(home, bots, &mut seen, cancel, &mut items);
-    items.sort_by(|a, b| {
-        Reverse(a.modified)
-            .cmp(&Reverse(b.modified))
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    Ok(items)
-}
-
-fn build_live_list_item(
-    snap: LiveSessionSnap,
-    persisted: Option<&Summary>,
-    bots: &[BotRecord],
-) -> BotSessionListItem {
-    let disk_meta = persisted
-        .map(|s| s.meta.clone())
-        .or_else(|| tiechui_session::meta(&snap.path).ok())
-        .unwrap_or_default();
-    let first_user = first_user_in_turns(&snap.folded.turns)
-        .or_else(|| persisted.map(|s| s.first_message.clone()));
-    let (latest_user, latest_assistant) = latest_qa_in_turns(&snap.folded.turns);
-    let modified = persisted
-        .map(|s| s.modified)
-        .unwrap_or_else(tiechui_session::now_ms);
-    BotSessionListItem {
-        session_id: snap.session_id,
-        title: resolve_display_title(disk_meta.title.as_deref(), first_user.as_deref()),
-        cwd: snap.cwd.display().to_string(),
-        bot_id: bot_id_for_cwd(bots, &snap.cwd),
-        runtime: snap.runtime,
-        state: live_state_name(snap.state).into(),
-        modified,
-        latest_user,
-        latest_assistant,
-        in_flight_tools: snap.folded.in_flight_tools,
-    }
-}
-
-fn append_persisted_list_items(
-    summaries: &[Summary],
-    seen: &mut HashSet<String>,
-    bots: &[BotRecord],
-    cancel: &CancellationToken,
-    out: &mut Vec<BotSessionListItem>,
-) {
-    let mut count = 0_usize;
-    for sum in summaries {
-        if sum.meta.archived_at.is_some() || !seen.insert(sum.header.id.clone()) {
-            continue;
-        }
-        if count >= MAX_PERSISTED_LIST {
-            break;
-        }
-        count += 1;
-        out.push(build_persisted_list_item(sum, bots, cancel));
-    }
-}
-
-fn append_unspoken_bot_chats(
-    home: &Path,
-    bots: &[BotRecord],
-    seen: &mut HashSet<String>,
-    cancel: &CancellationToken,
-    out: &mut Vec<BotSessionListItem>,
-) {
-    for bot in bots {
-        let Some(chat_id) = &bot.chat_session_id else {
-            continue;
-        };
-        if !seen.insert(chat_id.0.clone()) {
-            continue;
-        }
-        if let Ok(path) = find_session_file_sync(home, &chat_id.0, cancel)
-            && let Ok(header) = tiechui_session::read_header(&path)
-        {
-            let meta = tiechui_session::meta(&path).ok().unwrap_or_default();
-            let runtime = header.runtime.unwrap_or_else(|| DEFAULT_RUNTIME.into());
-            out.push(BotSessionListItem {
-                session_id: header.id,
-                title: resolve_display_title(meta.title.as_deref(), None),
-                cwd: header.cwd.display().to_string(),
-                bot_id: Some(bot.id.clone()),
-                runtime,
-                state: "persisted".into(),
-                modified: header.created_at,
-                latest_user: None,
-                latest_assistant: None,
-                in_flight_tools: Vec::new(),
-            });
-        }
-    }
-}
-
-fn build_persisted_list_item(
-    sum: &Summary,
-    bots: &[BotRecord],
-    cancel: &CancellationToken,
-) -> BotSessionListItem {
-    let (latest_user, latest_assistant) = SessionStore::open_read_only(&sum.path, cancel)
-        .ok()
-        .map(|store| latest_qa_in_store(&store))
-        .unwrap_or_else(|| (compact_preview(&sum.first_message), None));
-    let runtime = sum
-        .header
-        .runtime
-        .clone()
-        .unwrap_or_else(|| DEFAULT_RUNTIME.into());
-    BotSessionListItem {
-        session_id: sum.header.id.clone(),
-        title: resolve_display_title(sum.meta.title.as_deref(), Some(&sum.first_message)),
-        cwd: sum.header.cwd.display().to_string(),
-        bot_id: bot_id_for_cwd(bots, &sum.header.cwd),
-        runtime,
-        state: "persisted".into(),
-        modified: sum.modified,
-        latest_user,
-        latest_assistant,
-        in_flight_tools: Vec::new(),
-    }
-}
-
-async fn exec_read(
-    server: &Server,
-    session_id: &str,
-    limit: Option<usize>,
-) -> Result<Value, String> {
-    let cap = limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
-    let bots = load_known_bots(server);
-    let thread_id = ThreadId(session_id.to_owned());
-    if let Ok(live) = server.live(&thread_id) {
-        let snap = snapshot_one_live(&thread_id, &live);
-        let result = tokio::task::spawn_blocking(move || read_from_live(snap, cap, &bots))
-            .await
-            .map_err(|e| e.to_string())?;
-        return serde_json::to_value(result).map_err(|e| e.to_string());
-    }
-    let home = server.home.clone();
-    let target_id = session_id.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        read_from_disk(&home, &target_id, cap, &bots, &CancellationToken::new())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    serde_json::to_value(result).map_err(|e| e.to_string())
-}
-
-fn read_from_live(snap: LiveSessionSnap, limit: usize, bots: &[BotRecord]) -> BotSessionReadResult {
-    let meta = tiechui_session::meta(&snap.path).ok().unwrap_or_default();
-    let first_user = first_user_in_turns(&snap.folded.turns);
-    let total_turns = snap.folded.turns.len();
-    let turns = slice_recent_turns(&snap.folded.turns, limit);
-    BotSessionReadResult {
-        session_id: snap.session_id,
-        title: resolve_display_title(meta.title.as_deref(), first_user.as_deref()),
-        cwd: snap.cwd.display().to_string(),
-        bot_id: bot_id_for_cwd(bots, &snap.cwd),
-        runtime: snap.runtime,
-        state: live_state_name(snap.state).into(),
-        total_turns,
-        turns,
-        in_flight_tools: snap.folded.in_flight_tools,
-    }
-}
-
-fn read_from_disk(
-    home: &Path,
-    session_id: &str,
-    limit: usize,
-    bots: &[BotRecord],
-    cancel: &CancellationToken,
-) -> Result<BotSessionReadResult, String> {
-    let path = find_session_file_sync(home, session_id, cancel)?;
-    let store = SessionStore::open_read_only(&path, cancel).map_err(|e| e.to_string())?;
-    let meta = tiechui_session::meta(&path).ok().unwrap_or_default();
-    let all_turns = tiechui_runtime::turns(&store);
-    let first_user = first_user_in_turns(&all_turns);
-    let total_turns = all_turns.len();
-    let turns = slice_recent_turns(&all_turns, limit);
-    let header = store.header();
-    let runtime = header
-        .runtime
-        .clone()
-        .unwrap_or_else(|| DEFAULT_RUNTIME.into());
-    Ok(BotSessionReadResult {
-        session_id: header.id.clone(),
-        title: resolve_display_title(meta.title.as_deref(), first_user.as_deref()),
-        cwd: header.cwd.display().to_string(),
-        bot_id: bot_id_for_cwd(bots, &header.cwd),
-        runtime,
-        state: "persisted".into(),
-        total_turns,
-        turns,
-        in_flight_tools: Vec::new(),
-    })
-}
-
-fn slice_recent_turns(turns: &[Turn], limit: usize) -> Vec<BotSessionTurnView> {
-    let start = turns.len().saturating_sub(limit);
-    turns[start..].iter().map(summarize_turn).collect()
-}
-
-fn summarize_turn(turn: &Turn) -> BotSessionTurnView {
-    let steps = turn.items.iter().filter_map(summarize_item).collect();
-    BotSessionTurnView {
-        turn_id: turn.id.0.clone(),
-        status: turn_status_name(turn.status).into(),
-        steps,
-        error: turn.error.clone(),
-    }
-}
-
-pub(super) fn summarize_item(item: &Item) -> Option<BotSessionStepView> {
+pub(super) fn summarize_item(item: &Item) -> Option<SessionStepView> {
     match item {
         Item::Known(known) => summarize_known_item(known),
         _ => SubagentItem::from_item(item).and_then(|sub| {
             let inner = summarize_known_item(&sub.item)?;
-            Some(BotSessionStepView {
+            Some(SessionStepView {
                 kind: format!("subagent:{}", inner.kind),
                 summary: inner.summary,
             })
@@ -1247,7 +744,7 @@ pub(super) fn summarize_item(item: &Item) -> Option<BotSessionStepView> {
     }
 }
 
-fn summarize_known_item(item: &KnownItem) -> Option<BotSessionStepView> {
+fn summarize_known_item(item: &KnownItem) -> Option<SessionStepView> {
     let (kind, raw) = match item {
         KnownItem::UserMessage { content, .. } => ("user", user_content_text(content)),
         KnownItem::AssistantMessage { text, .. } => ("assistant", text.clone()),
@@ -1260,7 +757,7 @@ fn summarize_known_item(item: &KnownItem) -> Option<BotSessionStepView> {
         KnownItem::Compaction { summary, .. } => ("compaction", summary.clone()),
         KnownItem::Thinking { .. } => return None,
     };
-    Some(BotSessionStepView {
+    Some(SessionStepView {
         kind: kind.into(),
         summary: compact_preview(&raw).unwrap_or_default(),
     })
@@ -1373,53 +870,6 @@ pub(super) fn check_send_permission_mode(
     Ok(())
 }
 
-pub(super) async fn ensure_bot_send_permitted(
-    server: &Server,
-    caller_mode: Option<&str>,
-    target_thread: &ThreadId,
-) -> Result<(), String> {
-    let target_mode = match server.live_permission_mode(target_thread) {
-        Some(mode) => mode,
-        None => {
-            let home = server.home.clone();
-            let id = target_thread.0.clone();
-            tokio::task::spawn_blocking(move || {
-                let cancel = CancellationToken::new();
-                let path = find_session_file_sync(&home, &id, &cancel)?;
-                closed_target_permission_mode_at_path(&home, &path, &cancel)
-            })
-            .await
-            .map_err(|e| e.to_string())??
-            .to_owned()
-        }
-    };
-    check_send_permission_mode(&target_thread.0, caller_mode, &target_mode)
-}
-
-async fn exec_send(
-    server: &Arc<Server>,
-    bot_name: &str,
-    caller_mode: Option<&str>,
-    target_id: &str,
-    raw_message: &str,
-) -> Result<Value, String> {
-    let trimmed = raw_message.trim();
-    if trimmed.is_empty() {
-        return Err("message must not be empty".into());
-    }
-    let target_thread = ThreadId(target_id.to_owned());
-    ensure_bot_send_permitted(server, caller_mode, &target_thread).await?;
-    let prefixed = format!("[来自 Bot {bot_name}]\n{trimmed}");
-    let (live, _) = ensure_target_open(server, &target_thread).await?;
-    let report = super::delivery::send_text(server, &live, prefixed.into(), false).await?;
-    serde_json::to_value(BotSessionSendResult {
-        session_id: target_id.to_owned(),
-        delivery: report.delivered.as_str().into(),
-        submission_id: report.submission_id.0,
-    })
-    .map_err(|e| e.to_string())
-}
-
 pub(super) async fn ensure_target_open_at_path(
     server: &Arc<Server>,
     target_thread: &ThreadId,
@@ -1436,6 +886,7 @@ pub(super) async fn ensure_target_open_at_path(
     Ok((live, true))
 }
 
+#[cfg(feature = "workspace")]
 pub(super) async fn ensure_target_open(
     server: &Arc<Server>,
     target_thread: &ThreadId,
@@ -1453,35 +904,10 @@ pub(super) async fn ensure_target_open(
     ensure_target_open_at_path(server, target_thread, path).await
 }
 
-async fn exec_stop(server: &Server, target_id: &str) -> Result<Value, String> {
-    let target_thread = ThreadId(target_id.to_owned());
-    let live = server
-        .live(&target_thread)
-        .map_err(|_| format!("session {target_id} is not open or running"))?;
-    let turn_id = active_turn_id(&live)
-        .ok_or_else(|| format!("session {target_id} has no active turn to interrupt"))?;
-    let submitted = server
-        .submit(
-            &target_thread,
-            Op::Interrupt {
-                turn_id: turn_id.clone(),
-            },
-        )
-        .await
-        .map_err(|e| e.message)?;
-    serde_json::to_value(BotSessionStopResult {
-        session_id: target_id.to_owned(),
-        turn_id: turn_id.0,
-        submission_id: submitted.submission_id.0,
-    })
-    .map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use tiechui_protocol::{ApprovalId, ItemId, SessionEpoch, Thread};
+    use tiechui_protocol::{ItemId, SessionEpoch, Thread, TurnId};
 
     fn ev(kind: EventKind) -> Event {
         Event {
@@ -1504,24 +930,8 @@ mod tests {
         }
     }
 
-    fn perm_request(tool: &str, call_id: &str) -> ApprovalRequest {
-        ApprovalRequest::Permission {
-            actor: None,
-            call_id: call_id.into(),
-            tool: tool.into(),
-            arguments: json!({}),
-            surface: tool.into(),
-            values: vec![],
-            matched_pattern: None,
-            origin: "direct".into(),
-            session_patterns: vec![],
-            preview: None,
-            reason: None,
-        }
-    }
-
     #[test]
-    fn fold_and_active_turn_finalize_completed_turns_and_resolved_or_side_approvals() {
+    fn fold_snapshot_events_finalizes_streamed_and_completed_turns() {
         let user_1 = Item::Known(KnownItem::UserMessage {
             message_id: None,
             id: ItemId("u1".into()),
@@ -1557,30 +967,7 @@ mod tests {
                 replay: false,
             }),
             ev(EventKind::TurnStarted {
-                turn: make_turn("t1", TurnStatus::InProgress, vec![user_1.clone()]),
-            }),
-            ev(EventKind::ApprovalRequested {
-                turn_id: Some(TurnId("t1".into())),
-                approval_id: ApprovalId("ap-1".into()),
-                request: perm_request("write", "call-1"),
-            }),
-            ev(EventKind::ApprovalRequested {
-                turn_id: Some(TurnId("t1".into())),
-                approval_id: ApprovalId("ap-2".into()),
-                request: perm_request("write", "call-2"),
-            }),
-            ev(EventKind::ApprovalResolved {
-                approval_id: ApprovalId("ap-1".into()),
-            }),
-        ];
-
-        assert_eq!(active_turn_id_in_events(&events), Some(TurnId("t1".into())));
-        let mid_fold = fold_snapshot_events(&events);
-        assert_eq!(mid_fold.in_flight_tools, vec!["write".to_owned()]);
-
-        events.extend([
-            ev(EventKind::ApprovalResolved {
-                approval_id: ApprovalId("ap-2".into()),
+                turn: make_turn("t1", TurnStatus::InProgress, vec![user_1]),
             }),
             ev(EventKind::ItemStarted {
                 turn_id: TurnId("t1".into()),
@@ -1594,20 +981,13 @@ mod tests {
             ev(EventKind::TurnCompleted {
                 turn: make_turn("t1", TurnStatus::Completed, vec![]),
             }),
-            ev(EventKind::ApprovalRequested {
-                turn_id: Some(TurnId("side-1".into())),
-                approval_id: ApprovalId("ap-side".into()),
-                request: perm_request("bash", "command-side-1-call_1"),
-            }),
-        ]);
+        ];
 
-        assert_eq!(active_turn_id_in_events(&events), None);
         let after_t1 = fold_snapshot_events(&events);
-        assert_eq!(after_t1.turns.len(), 1);
-        assert_eq!(after_t1.turns[0].id, TurnId("t1".into()));
-        assert_eq!(after_t1.turns[0].status, TurnStatus::Completed);
-        assert_eq!(after_t1.turns[0].items.len(), 2);
-        assert!(after_t1.in_flight_tools.is_empty());
+        assert_eq!(after_t1.len(), 1);
+        assert_eq!(after_t1[0].id, TurnId("t1".into()));
+        assert_eq!(after_t1[0].status, TurnStatus::Completed);
+        assert_eq!(after_t1[0].items.len(), 2);
 
         events.extend([
             ev(EventKind::TurnStarted {
@@ -1616,48 +996,32 @@ mod tests {
             ev(EventKind::TurnCompleted {
                 turn: make_turn("t2", TurnStatus::Completed, vec![user_2, assistant_2]),
             }),
-        ]);
-
-        assert_eq!(active_turn_id_in_events(&events), None);
-        let after_t2 = fold_snapshot_events(&events);
-        assert_eq!(after_t2.turns.len(), 2);
-        assert_eq!(after_t2.turns[0].id, TurnId("t1".into()));
-        assert_eq!(after_t2.turns[0].status, TurnStatus::Completed);
-        assert_eq!(after_t2.turns[1].id, TurnId("t2".into()));
-        assert_eq!(after_t2.turns[1].status, TurnStatus::Completed);
-        assert!(after_t2.in_flight_tools.is_empty());
-
-        events.extend([
             ev(EventKind::TurnStarted {
                 turn: make_turn("t3", TurnStatus::InProgress, vec![]),
-            }),
-            ev(EventKind::ApprovalRequested {
-                turn_id: Some(TurnId("t3".into())),
-                approval_id: ApprovalId("ap-3".into()),
-                request: perm_request("bash", "call-3"),
             }),
             ev(EventKind::TurnCompleted {
                 turn: make_turn("t3", TurnStatus::Interrupted, vec![]),
             }),
         ]);
 
-        assert_eq!(active_turn_id_in_events(&events), None);
         let after_t3 = fold_snapshot_events(&events);
-        assert_eq!(after_t3.turns.len(), 3);
-        assert_eq!(after_t3.turns[2].status, TurnStatus::Interrupted);
-        assert!(after_t3.in_flight_tools.is_empty());
+        assert_eq!(after_t3.len(), 3);
+        assert_eq!(after_t3[1].status, TurnStatus::Completed);
+        assert_eq!(after_t3[2].status, TurnStatus::Interrupted);
     }
 }
 
 #[cfg(test)]
 pub(super) mod bot_permission_tests {
+    use std::fs;
     #[cfg(all(unix, feature = "workspace"))]
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
-    #[cfg(all(unix, feature = "workspace"))]
+    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
     use serde_json::json;
     #[cfg(all(unix, feature = "workspace"))]
-    use tiechui_protocol::{InputDelivery, PERMISSION_MODE_EVENT};
+    use tiechui_protocol::PERMISSION_MODE_EVENT;
 
     #[cfg(all(unix, feature = "workspace"))]
     use super::*;
@@ -1666,7 +1030,6 @@ pub(super) mod bot_permission_tests {
     const FAKE_AGY_MJS: &str =
         include_str!("../../../tiechui-runtime/tests/fixtures/fake-acp-server.mjs");
 
-    #[cfg(all(unix, feature = "workspace"))]
     pub(in crate::app_server) fn write_test_home(home: &Path, host_mode: Option<&str>) {
         tiechui_config::private::create_dir_all(home).unwrap();
         let providers = "[alpha]\nwire = \"openai-completions\"\nbase_url = \"http://127.0.0.1:9\"\napi_key = \"sk-test\"\nmodels = [{ id = \"m1\", context_window = 128000, max_output = 4096 }]\n";
@@ -1705,34 +1068,6 @@ pub(super) mod bot_permission_tests {
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         log
-    }
-
-    #[cfg(all(unix, feature = "workspace"))]
-    pub(in crate::app_server) fn make_bot_record(
-        home: &Path,
-        id: &str,
-        runtime: &str,
-    ) -> BotRecord {
-        let path = home.join("bots").join(id);
-        fs::create_dir_all(&path).unwrap();
-        BotRecord {
-            id: id.into(),
-            name: id.into(),
-            slug: id.into(),
-            avatar: None,
-            runtime: runtime.into(),
-            model: (runtime == DEFAULT_RUNTIME).then(|| "alpha/m1".into()),
-            thinking: None,
-            runtime_options: None,
-            permission_mode: Some("yolo".into()),
-            paused: false,
-            first_run: false,
-            chat_session_id: None,
-            path,
-            sidebar_order: 0,
-            created_at: 0,
-            updated_at: 0,
-        }
     }
 
     #[cfg(all(unix, feature = "workspace"))]
@@ -1778,132 +1113,6 @@ pub(super) mod bot_permission_tests {
             err.contains(caller_mode) && err.contains(target_mode),
             "expected refusal error naming both {caller_mode} and {target_mode}, got: {err}"
         );
-    }
-
-    #[cfg(all(unix, feature = "workspace"))]
-    fn send_action(session_id: &ThreadId, message: &str) -> BotSessionAction {
-        BotSessionAction::Send {
-            session_id: session_id.0.clone(),
-            message: message.into(),
-        }
-    }
-
-    #[cfg(all(unix, feature = "workspace"))]
-    async fn assert_closed_send_refused(
-        server: &Arc<Server>,
-        caller: &ThreadId,
-        bot: &BotRecord,
-        target: &ThreadId,
-        caller_mode: &str,
-        target_mode: &str,
-    ) {
-        let err = dispatch_action(server, &caller.0, bot, send_action(target, "no"))
-            .await
-            .expect_err("lower-mode bot must not send to higher-mode closed session");
-        assert_refused_naming_both(&err, caller_mode, target_mode);
-        assert!(
-            server.live(target).is_err(),
-            "refused closed target must remain closed"
-        );
-    }
-
-    #[cfg(all(unix, feature = "workspace"))]
-    #[tokio::test]
-    async fn bot_permission_send_ordinary_session_enforces_mode_ceiling() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let proj = dir.path().join("proj");
-        let bin = dir.path().join("bin");
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&bin).unwrap();
-        write_test_home(&home, Some("yolo"));
-        let _agy_log = install_fake_agy(dir.path(), &bin);
-        let search =
-            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let server = Server::with_runtimes(
-            home.clone(),
-            Arc::new(tiechui_runtime::Registry::builtin(
-                tiechui_runtime::Launch { path: Some(search) },
-            )),
-        );
-        let bot = make_bot_record(&home, "bot-perm", DEFAULT_RUNTIME);
-        let (bot_rules, _) = open_live_with_mode(&server, None, bot.path.clone(), "rules").await;
-        let (bot_yolo, _) = open_live_with_mode(&server, None, bot.path.clone(), "yolo").await;
-
-        let (open_yolo, open_yolo_live) =
-            open_live_with_mode(&server, None, proj.clone(), "yolo").await;
-        let (closed_stored_yolo, _) =
-            open_live_with_mode(&server, None, proj.clone(), "yolo").await;
-        server.force_close(&closed_stored_yolo).await;
-
-        let cancel = CancellationToken::new();
-        let default_native_store =
-            SessionStore::create_for_runtime(&home, &proj, None, false, None, &cancel).unwrap();
-        let closed_default_native = ThreadId(default_native_store.header().id.clone());
-        drop(default_native_store);
-
-        let default_ext_store =
-            SessionStore::create_for_runtime(&home, &proj, Some("agy"), false, None, &cancel)
-                .unwrap();
-        let closed_default_ext = ThreadId(default_ext_store.header().id.clone());
-        drop(default_ext_store);
-
-        let (open_rules, _) =
-            open_live_with_mode(&server, Some("agy"), proj.clone(), "rules").await;
-        let (closed_auto, _) =
-            open_live_with_mode(&server, Some("agy"), proj.clone(), "auto").await;
-        server.force_close(&closed_auto).await;
-
-        let err = dispatch_action(&server, &bot_rules.0, &bot, send_action(&open_yolo, "no"))
-            .await
-            .expect_err("rules bot must not send to open yolo session");
-        assert_refused_naming_both(&err, "rules", "yolo");
-        assert!(
-            fold_snapshot_events(&lock(&open_yolo_live.projection).snapshot())
-                .turns
-                .is_empty(),
-            "nothing should be submitted to refused open target"
-        );
-
-        for closed_higher in [&closed_stored_yolo, &closed_default_native] {
-            assert_closed_send_refused(&server, &bot_rules, &bot, closed_higher, "rules", "yolo")
-                .await;
-        }
-
-        let delivered_ext = dispatch_action(
-            &server,
-            &bot_rules.0,
-            &bot,
-            send_action(&closed_default_ext, "ext-ok"),
-        )
-        .await
-        .expect("closed external session without stored mode defaults to rules");
-        assert_eq!(delivered_ext["delivery"], json!("sent"));
-        assert!(server.live(&closed_default_ext).is_ok());
-
-        let delivered_eq = dispatch_action(
-            &server,
-            &bot_rules.0,
-            &bot,
-            send_action(&open_rules, "eq-ok"),
-        )
-        .await
-        .expect("equal mode send must succeed");
-        assert_eq!(delivered_eq["delivery"], json!("sent"));
-
-        let delivered_lo = dispatch_action(
-            &server,
-            &bot_yolo.0,
-            &bot,
-            send_action(&closed_auto, "lo-ok"),
-        )
-        .await
-        .expect("higher caller sending to lower closed target must succeed");
-        assert_eq!(delivered_lo["delivery"], json!("sent"));
-        assert!(server.live(&closed_auto).is_ok());
-
-        server.shutdown_all().await;
     }
 
     #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
@@ -2041,78 +1250,5 @@ pub(super) mod bot_permission_tests {
         json!({"emit": {"method": "turn/completed", "params": {
             "threadId": thread, "turn": {"id": turn, "items": [], "status": "completed"}
         }}})
-    }
-
-    #[cfg(all(unix, feature = "workspace", feature = "fake-runtime"))]
-    #[tokio::test]
-    async fn session_delivery_bot_send_refused_codex_steer_reports_queued() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        let proj = dir.path().join("proj");
-        let bin = dir.path().join("bin");
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&bin).unwrap();
-        write_test_home(&home, Some("rules"));
-
-        let mut steps = codex_handshake_steps("thr-refuse");
-        steps.extend(codex_turn_start("thr-refuse", "first", "turn-1"));
-        steps.extend([
-            json!({"expect": {"method": "turn/steer", "params": {
-                "threadId": "thr-refuse",
-                "expectedTurnId": "turn-1",
-                "input": [{"type": "text", "text": "[来自 Bot bot-deliv]\nalso this"}]
-            }}}),
-            json!({"emit": {"id": "$id", "error": {"code": -32600, "message": "turn is not steerable"}}}),
-            codex_turn_done("thr-refuse", "turn-1"),
-        ]);
-        steps.extend(codex_turn_start(
-            "thr-refuse",
-            "[来自 Bot bot-deliv]\nalso this",
-            "turn-2",
-        ));
-        steps.push(codex_turn_done("thr-refuse", "turn-2"));
-        let _codex_log = install_fake_codex_script(dir.path(), &bin, &steps);
-        let search =
-            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                .unwrap();
-        let server = Server::with_runtimes(
-            home.clone(),
-            Arc::new(tiechui_runtime::Registry::builtin(
-                tiechui_runtime::Launch { path: Some(search) },
-            )),
-        );
-        let bot = make_bot_record(&home, "bot-deliv", DEFAULT_RUNTIME);
-        let (caller, _) = open_live_with_mode(&server, None, bot.path.clone(), "rules").await;
-        let (target, target_live) =
-            open_live_with_mode(&server, Some("codex"), proj.clone(), "rules").await;
-
-        server
-            .submit(
-                &target,
-                Op::UserInput {
-                    content: vec![InputContent::Text {
-                        text: "first".into(),
-                    }],
-                    delivery: InputDelivery::FollowUp,
-                    client_id: None,
-                },
-            )
-            .await
-            .unwrap();
-        super::super::wait_projection(&target_live, |p| p.state() == LiveState::Running)
-            .await
-            .unwrap();
-
-        let res = dispatch_action(&server, &caller.0, &bot, send_action(&target, "also this"))
-            .await
-            .unwrap();
-        assert_eq!(res["delivery"], json!("queued"));
-
-        super::super::wait_projection(&target_live, |p| {
-            fold_snapshot_events(&p.snapshot()).turns.len() == 2 && p.state() == LiveState::Idle
-        })
-        .await
-        .unwrap();
-        server.shutdown_all().await;
     }
 }
