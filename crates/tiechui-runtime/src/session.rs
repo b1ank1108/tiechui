@@ -1763,9 +1763,9 @@ impl Session {
         !self.turns.is_open() && self.retry_input().is_some()
     }
 
-    fn emit_retry_cleared(&self) {
+    fn emit_retry_available(&self, available: bool) {
         if self.capabilities.retry && !self.publishing {
-            self.turns.emit_retry_available(false);
+            self.turns.emit_retry_available(available);
         }
     }
 
@@ -1896,7 +1896,7 @@ impl Session {
                 }
             },
         );
-        self.emit_retry_cleared();
+        self.emit_retry_available(false);
         match &mut starting.kind {
             StartKind::Direct { .. } => {
                 for item in starting.input.items(UserItemIds::Indexed(&starting.entry)) {
@@ -2162,7 +2162,7 @@ impl Session {
             self.model_ref.clone(),
             self.started.runtime_options.clone(),
         );
-        self.emit_retry_cleared();
+        self.emit_retry_available(false);
         self.turns.show_item(marker);
         Ok(())
     }
@@ -2217,9 +2217,7 @@ impl Session {
                 self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
             self.sync_background_work();
-            if self.capabilities.retry && !self.publishing {
-                self.turns.emit_retry_available(self.can_retry());
-            }
+            self.emit_retry_available(status == TurnStatus::Failed && self.can_retry());
             self.turns.finish_close(closing);
         } else {
             self.turns.set_submission(None);
