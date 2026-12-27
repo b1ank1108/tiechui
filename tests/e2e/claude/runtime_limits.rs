@@ -300,6 +300,15 @@ fn failure_cases() -> Vec<FailureCase> {
             frames: vec![
                 init_with_source("ANTHROPIC_API_KEY"),
                 system("status", json!({"status": "requesting"})),
+                frame(
+                    "rate_limit_event",
+                    json!({
+                        "rate_limit_info": {
+                            "status": "rejected",
+                            "isUsingOverage": false,
+                        },
+                    }),
+                ),
                 synthetic_assistant(
                     "8ebb4190-08e3-4080-bd0e-9b6eb140f05c",
                     "60a5e6c5-202e-4c71-a22b-3edebac08fb4",

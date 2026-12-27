@@ -78,10 +78,17 @@ impl LimitState {
         &mut self,
         info: RateLimitInfo,
     ) -> Option<Vec<RuntimeLimitWindow>> {
-        self.rejected = (info.status.as_deref() == Some("rejected")).then(|| RejectedLimit {
-            window_minutes: info.rate_limit_type.as_deref().and_then(window_minutes),
-            resets_at: info.resets_at.map(seconds_to_ms),
-        });
+        self.rejected = if info.status.as_deref() == Some("rejected") {
+            info.rate_limit_type
+                .as_deref()
+                .filter(|kind| !kind.trim().is_empty())
+                .map(|kind| RejectedLimit {
+                    window_minutes: window_minutes(kind),
+                    resets_at: info.resets_at.map(seconds_to_ms),
+                })
+        } else {
+            None
+        };
         let windows: Vec<RuntimeLimitWindow> = info
             .unified_windows?
             .into_iter()
@@ -327,16 +334,35 @@ mod tests {
             expected_usage
         );
 
-        state.observe_rate_limit(rate_limit(json!({"status": "allowed"})));
-        assert_eq!(
-            state.classify(Some("rate_limit"), Some("none")),
-            Some(TurnFailure {
-                kind: TurnFailureKind::RateLimit,
-                window_minutes: None,
-                resets_at: None,
-                login_command: None,
-            })
-        );
+        let expected_rate_limit = Some(TurnFailure {
+            kind: TurnFailureKind::RateLimit,
+            window_minutes: None,
+            resets_at: None,
+            login_command: None,
+        });
+        for (payload, expected) in [
+            (json!({"status": "allowed"}), expected_rate_limit.clone()),
+            (
+                json!({"status": "rejected", "rateLimitType": "monthly_extra"}),
+                Some(TurnFailure {
+                    kind: TurnFailureKind::UsageLimit,
+                    window_minutes: None,
+                    resets_at: None,
+                    login_command: None,
+                }),
+            ),
+            (
+                json!({"status": "rejected", "isUsingOverage": false}),
+                expected_rate_limit.clone(),
+            ),
+            (
+                json!({"status": "rejected", "rateLimitType": "   "}),
+                expected_rate_limit,
+            ),
+        ] {
+            assert_eq!(state.observe_rate_limit(rate_limit(payload)), None);
+            assert_eq!(state.classify(Some("rate_limit"), Some("none")), expected);
+        }
 
         let err_frame: Incoming =
             serde_json::from_value(json!({"type": "assistant", "error": "billing_error"})).unwrap();
