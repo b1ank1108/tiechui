@@ -4,6 +4,7 @@ mod browse;
 mod entry;
 mod meta;
 mod relocate;
+mod search;
 mod storage;
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,10 @@ pub use entry::{
 };
 pub use meta::{Meta, meta, save_meta, set_initial_title, trash, update_meta};
 pub use relocate::{SessionRelocateReport, relocate_sessions, rewrite_session_file_path};
+pub use search::{
+    CandidateFile, SearchQuery, SearchScope, collect_candidate_files,
+    strip_leading_pasted_attachments,
+};
 pub use storage::{
     SessionInfo, SessionList, encode_cwd_bytes, encode_cwd_dir_name, list, new_id, now_ms,
     resolve_cwd, session_dir,

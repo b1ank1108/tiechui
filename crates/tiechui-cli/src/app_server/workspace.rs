@@ -7,14 +7,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tiechui_protocol::app::TrashWorktreePolicy;
-use tiechui_protocol::rpc::{self, Id};
+use tiechui_protocol::rpc::Id;
 use tiechui_protocol::workspace::*;
 use tiechui_workspace::{self as ws, Sink, Workspace};
 use tokio_util::sync::CancellationToken;
 
 use super::{Reply, Server, SwitchTarget, check_switch_safety, internal, lock, parse, value};
-
-const REQUEST_CANCELLED_CODE: i64 = -32800;
 
 #[derive(Default)]
 pub(super) struct TrashPlan {
@@ -202,47 +200,38 @@ async fn dispatch_search(
 ) -> Reply {
     let params: SearchParams = parse(params)?;
     let request_id = params.request_id.clone();
-    let cancel =
-        lock(&server.cancels).register(client_id, rpc_id, request_id.as_deref(), &server.shutdown);
-    if cancel.is_cancelled() {
-        lock(&server.cancels).finish(client_id, rpc_id, request_id.as_deref());
-        return Err(rpc::Error {
-            code: REQUEST_CANCELLED_CODE,
-            message: "request cancelled".into(),
-            data: None,
-        });
-    }
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let flag_for_watch = Arc::clone(&cancel_flag);
-    let cancel_for_watch = cancel.clone();
-    let watch_task = tokio::spawn(async move {
-        cancel_for_watch.cancelled().await;
-        flag_for_watch.store(true, Ordering::Relaxed);
-    });
     let home = server.home.clone();
-    let flag_for_worker = Arc::clone(&cancel_flag);
-    let joined = tokio::task::spawn_blocking(move || {
-        ws::search_with_home_cancellable(
-            Some(&home),
-            &ws::root(&params.root)?,
-            &params,
-            Some(&flag_for_worker),
-        )
-    })
-    .await;
-    watch_task.abort();
-    lock(&server.cancels).finish(client_id, rpc_id, request_id.as_deref());
-    if cancel.is_cancelled() {
-        return Err(rpc::Error {
-            code: REQUEST_CANCELLED_CODE,
-            message: "request cancelled".into(),
-            data: None,
-        });
-    }
-    joined
-        .map_err(internal)?
-        .map_err(|error| internal(error.0))
-        .and_then(value)
+    super::textgen::run_cancellable(
+        server,
+        client_id,
+        rpc_id,
+        request_id.as_deref(),
+        |cancel| async move {
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let flag_for_watch = Arc::clone(&cancel_flag);
+            let cancel_for_watch = cancel.clone();
+            let watch_task = tokio::spawn(async move {
+                cancel_for_watch.cancelled().await;
+                flag_for_watch.store(true, Ordering::Relaxed);
+            });
+            let flag_for_worker = Arc::clone(&cancel_flag);
+            let joined = tokio::task::spawn_blocking(move || {
+                ws::search_with_home_cancellable(
+                    Some(&home),
+                    &ws::root(&params.root)?,
+                    &params,
+                    Some(&flag_for_worker),
+                )
+            })
+            .await;
+            watch_task.abort();
+            joined
+                .map_err(internal)?
+                .map_err(|error| internal(error.0))
+                .and_then(value)
+        },
+    )
+    .await
 }
 
 fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {

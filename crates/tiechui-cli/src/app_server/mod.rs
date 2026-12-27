@@ -37,6 +37,7 @@ mod retention;
 mod runtime_models;
 #[cfg(all(test, feature = "fake-runtime"))]
 mod session_model;
+mod session_search;
 mod skills;
 mod subagents;
 #[cfg(test)]
@@ -2089,7 +2090,7 @@ impl Server {
             "runtimes/models" => self.runtime_models(params).await,
             "trust" => self.trust(params).await,
             _ if method.starts_with("session/") || turns::handles(method) => {
-                self.dispatch_session(client_id, inbound_seq, method, params)
+                self.dispatch_session(client_id, inbound_seq, id, method, params)
                     .await
             }
             _ => self.dispatch_module(client_id, id, method, params).await,
@@ -2250,6 +2251,7 @@ impl Server {
         self: &Arc<Self>,
         client_id: u64,
         inbound_seq: u64,
+        rpc_id: &Id,
         method: &str,
         params: Value,
     ) -> Reply {
@@ -2308,12 +2310,23 @@ impl Server {
                 .await;
                 Ok(Value::Null)
             }
-            _ => self.dispatch_session_meta(method, params).await,
+            _ => {
+                self.dispatch_session_meta(client_id, rpc_id, method, params)
+                    .await
+            }
         }
     }
 
-    async fn dispatch_session_meta(self: &Arc<Self>, method: &str, params: Value) -> Reply {
+    async fn dispatch_session_meta(
+        self: &Arc<Self>,
+        client_id: u64,
+        rpc_id: &Id,
+        method: &str,
+        params: Value,
+    ) -> Reply {
         match method {
+            "session/search" => session_search::search(self, client_id, rpc_id, params).await,
+            "session/cancel_search" => textgen::cancel_search(self, params),
             "session/rename" => self.rename(params).await,
             "session/archive" => self.archive(params).await,
             "session/mark" => self.mark(params).await,
@@ -2826,13 +2839,7 @@ impl Server {
                 })
                 .collect();
         let listed = blocking(move |cancel| {
-            let mut cwds = vec![cwd.clone()];
-            #[cfg(feature = "workspace")]
-            cwds.extend(
-                tiechui_workspace::project_worktree_paths(&home, &cwd)
-                    .into_iter()
-                    .filter(|p| !tiechui_workspace::is_under_bots_root(&home, p)),
-            );
+            let cwds = project_session_cwds(&home, &cwd);
             let live_map: HashMap<ThreadId, (LiveState, String)> = live_entries
                 .iter()
                 .map(|(tid, _, _, st, rt)| (tid.clone(), (*st, rt.clone())))
@@ -6545,6 +6552,24 @@ fn chui_options(
         thinking: thinking.map(|level| json!(level).as_str().unwrap_or_default().to_owned()),
         mode,
         ..Default::default()
+    }
+}
+
+pub(super) fn project_session_cwds(home: &Path, cwd: &Path) -> Vec<PathBuf> {
+    #[cfg(feature = "workspace")]
+    {
+        let mut cwds = vec![cwd.to_path_buf()];
+        cwds.extend(
+            tiechui_workspace::project_worktree_paths(home, cwd)
+                .into_iter()
+                .filter(|p| !tiechui_workspace::is_under_bots_root(home, p)),
+        );
+        cwds
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let _ = home;
+        vec![cwd.to_path_buf()]
     }
 }
 

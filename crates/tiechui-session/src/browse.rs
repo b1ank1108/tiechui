@@ -337,7 +337,7 @@ pub fn summaries_in_without_text(
     summaries_in_opts(home, cwds, cancel, false)
 }
 
-fn session_dirs_in(home: &Path, cwds: &[PathBuf]) -> Result<Vec<PathBuf>, SessionError> {
+pub(crate) fn session_dirs_in(home: &Path, cwds: &[PathBuf]) -> Result<Vec<PathBuf>, SessionError> {
     let Some((first, rest)) = cwds.split_first() else {
         return Ok(Vec::new());
     };
@@ -467,7 +467,7 @@ fn collect_jsonl_entry(
     }
 }
 
-fn collect_dir_files(
+pub(crate) fn collect_dir_files(
     directory: &Path,
     cancel: &CancellationToken,
     candidates: &mut Vec<(PathBuf, PathBuf)>,
