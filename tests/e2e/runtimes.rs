@@ -14,6 +14,8 @@ mod plans;
 mod queue_recovery;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
+#[path = "runtimes/session_search.rs"]
+mod session_search;
 mod support;
 #[path = "runtimes/visuals.rs"]
 mod visuals;

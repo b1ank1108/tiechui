@@ -265,10 +265,7 @@ fn apply_edited_text(
 }
 
 fn edited_text(original: &str, body: &str) -> String {
-    let mut rest = original;
-    while let Some((_, next)) = tiechui_session::parse_leading_pasted_envelope(rest) {
-        rest = next;
-    }
+    let rest = tiechui_session::strip_leading_pasted_attachments(original);
     let attachments = original[..original.len() - rest.len()].trim_end_matches('\n');
     if attachments.is_empty() {
         body.to_owned()

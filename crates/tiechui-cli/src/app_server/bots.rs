@@ -823,6 +823,17 @@ pub(super) async fn list_bot_sessions(
 }
 
 #[cfg(feature = "workspace")]
+pub(super) fn bot_session_cwds(bot_dir: &Path, live_cwds: &[PathBuf]) -> Vec<PathBuf> {
+    let mut cwds = vec![bot_dir.to_path_buf()];
+    for cwd in live_cwds {
+        if tiechui_workspace::is_path_within(cwd, bot_dir) && cwd.is_dir() && !cwds.contains(cwd) {
+            cwds.push(cwd.clone());
+        }
+    }
+    cwds
+}
+
+#[cfg(feature = "workspace")]
 fn collect_bot_summaries(
     home: &Path,
     bot_dir: &Path,
@@ -831,12 +842,8 @@ fn collect_bot_summaries(
     include_archived: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<SessionSummary>, String> {
-    let mut cwds = vec![bot_dir.to_path_buf()];
-    for item in live_sessions {
-        if item.cwd.is_dir() && !cwds.contains(&item.cwd) {
-            cwds.push(item.cwd.clone());
-        }
-    }
+    let live_cwds: Vec<PathBuf> = live_sessions.iter().map(|item| item.cwd.clone()).collect();
+    let cwds = bot_session_cwds(bot_dir, &live_cwds);
     let (persisted, _) = tiechui_session::summaries_in_without_text(home, &cwds, cancel)
         .map_err(|e| e.to_string())?;
     let live_map: HashMap<ThreadId, LiveState> = live_sessions

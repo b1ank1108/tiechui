@@ -21,6 +21,7 @@ mod context;
 pub mod rpc;
 mod runtime;
 mod runtime_limits;
+pub mod session_search;
 pub mod usage;
 pub mod workspace;
 pub use bot_grants::*;
@@ -28,6 +29,7 @@ pub use bot_worktree::*;
 pub use context::*;
 pub use runtime::*;
 pub use runtime_limits::*;
+pub use session_search::*;
 pub use usage::*;
 
 use schemars::JsonSchema;

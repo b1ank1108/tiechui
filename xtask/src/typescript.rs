@@ -96,6 +96,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::SessionMarks>();
         d.visit::<app::SessionOriginView>();
         d.visit::<app::SessionSummary>();
+        d.visit::<tiechui_protocol::SessionSearchParams>();
+        d.visit::<tiechui_protocol::SessionSearchRole>();
+        d.visit::<tiechui_protocol::SessionSearchHit>();
+        d.visit::<tiechui_protocol::SessionSearchResult>();
         d.visit::<app::SessionOpenParams>();
         d.visit::<app::Snapshot>();
         d.visit::<app::ThreadParams>();

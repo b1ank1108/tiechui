@@ -18,13 +18,12 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::{Reply, Server, failure, lock, parse, rpc};
 #[cfg(feature = "workspace")]
-use super::{Reply, failure, internal, parse, rpc, value};
-use super::{Server, lock};
+use super::{internal, value};
 
 const MAX_PRE_CANCELLED: usize = 64;
-#[cfg(feature = "workspace")]
-const REQUEST_CANCELLED_CODE: i64 = -32800;
+pub(super) const REQUEST_CANCELLED_CODE: i64 = -32800;
 
 #[derive(Default)]
 pub(super) struct CancelRegistry {
@@ -32,7 +31,6 @@ pub(super) struct CancelRegistry {
     by_rpc: HashMap<(u64, String), CancellationToken>,
     by_request_id: HashMap<String, (u64, CancellationToken)>,
     pre_cancelled_rpc: VecDeque<(u64, String)>,
-    #[cfg(feature = "workspace")]
     pre_cancelled: VecDeque<String>,
 }
 
@@ -81,7 +79,6 @@ impl CancelRegistry {
         take_queued(&mut self.pre_cancelled_rpc, &key);
     }
 
-    #[cfg(feature = "workspace")]
     pub(super) fn register(
         &mut self,
         client_id: u64,
@@ -106,7 +103,6 @@ impl CancelRegistry {
         token
     }
 
-    #[cfg(feature = "workspace")]
     pub(super) fn finish(&mut self, client_id: u64, rpc_id: &Id, request_id: Option<&str>) {
         let key = (client_id, rpc_key(rpc_id));
         self.by_rpc.remove(&key);
@@ -116,7 +112,6 @@ impl CancelRegistry {
         }
     }
 
-    #[cfg(feature = "workspace")]
     pub(super) fn cancel_request_id(&mut self, request_id: &str) {
         if let Some((_, token)) = self.by_request_id.remove(request_id) {
             token.cancel();
@@ -455,9 +450,38 @@ fn prepare_commit_job(
     Ok((provider, model, diff))
 }
 
-#[cfg(feature = "workspace")]
-fn cancelled_error() -> rpc::Error {
+pub(super) fn cancelled_error() -> rpc::Error {
     failure(REQUEST_CANCELLED_CODE, "request cancelled")
+}
+
+pub(super) fn cancel_search(server: &Server, params: Value) -> Reply {
+    let params: tiechui_protocol::workspace::CancelSearchParams = parse(params)?;
+    lock(&server.cancels).cancel_request_id(&params.request_id);
+    Ok(Value::Null)
+}
+
+pub(super) async fn run_cancellable<T, F, Fut>(
+    server: &Server,
+    client_id: u64,
+    rpc_id: &Id,
+    request_id: Option<&str>,
+    work: F,
+) -> Result<T, rpc::Error>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T, rpc::Error>>,
+{
+    let cancel = lock(&server.cancels).register(client_id, rpc_id, request_id, &server.shutdown);
+    if cancel.is_cancelled() {
+        lock(&server.cancels).finish(client_id, rpc_id, request_id);
+        return Err(cancelled_error());
+    }
+    let result = work(cancel.clone()).await;
+    lock(&server.cancels).finish(client_id, rpc_id, request_id);
+    if cancel.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    result
 }
 
 #[cfg(test)]

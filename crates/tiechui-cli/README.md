@@ -86,6 +86,17 @@ Claude Code 会话未信任且存在自动执行项目设置时停用项目级�
 内置工具 `set_plan` 以独占并发（`Concurrency::Exclusive`）执行，使同一回合内批量
 发出的计划更新按调用顺序依次写入 `tiechui.plan` 条目，不并行竞态。
 
+## 会话搜索
+
+`session/search` 只读扫描所给 `cwds` 展开后的会话文件（项目连同受管 Worktree、Bot
+连同名下会话），仅匹配当前分支上的用户消息与助手回复正文，不搜粘贴附件、思考、
+工具参数与输出、已回退分支及废纸篓会话。查询按空白分词且不区分大小写，单条消息
+须包含全部词；每个会话只返回最新一条命中、命中条数及 UTF-16 高亮片段，按最近
+消息时间倒序截断到 `limit` 并以 `more` 标明是否还有更多，`session/cancel_search`
+按 `request_id` 取消进行中的查询。每条命中附带两个定位标识：`turn_id` 为重开会话
+后的回合 ID，`message_id` 为命中处或之前最近一条用户消息的投递 ID（旧会话无记录时
+省略），客户端在打开的会话里先按 `turn_id` 定位，找不到再按 `message_id` 定位。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with
