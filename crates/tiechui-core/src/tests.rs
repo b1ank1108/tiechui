@@ -5963,3 +5963,51 @@ async fn runtime_failure_survives_overflow_and_compaction_terminal_paths() {
     assert_eq!(failed.failure, failure_of(TurnFailureKind::UsageLimit));
     manual_compact.stop().await;
 }
+
+#[tokio::test]
+async fn native_session_disk_full_emits_once_before_error() {
+    for (kind, expect_disk_full) in [
+        (std::io::ErrorKind::StorageFull, true),
+        (std::io::ErrorKind::QuotaExceeded, true),
+        (std::io::ErrorKind::PermissionDenied, false),
+    ] {
+        let mut h = Harness::new(vec![]).await;
+        h.until(|e| matches!(e, EventKind::RetryAvailable { .. }))
+            .await;
+        let _guard = SessionStore::fail_writes_at(&h.path, kind);
+        h.input("hello", InputDelivery::FollowUp).await;
+        assert!(
+            h.handle.task.await.unwrap().is_err(),
+            "{kind:?}: session must close with error"
+        );
+        let events: Vec<EventKind> = std::iter::from_fn(|| h.handle.events.try_recv().ok())
+            .map(|ev| ev.event)
+            .collect();
+        let disk_full: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ev)| match ev {
+                EventKind::Extension { name, data }
+                    if name == tiechui_protocol::DISK_FULL_EVENT =>
+                {
+                    assert_eq!(*data, serde_json::Value::Null, "{kind:?}");
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        let error_idx = events
+            .iter()
+            .position(|ev| matches!(ev, EventKind::Error { .. }))
+            .expect("missing Error event");
+        assert_eq!(
+            disk_full.len(),
+            usize::from(expect_disk_full),
+            "{kind:?}: {events:?}"
+        );
+        assert!(
+            disk_full.first().is_none_or(|&idx| idx < error_idx),
+            "{kind:?}: disk_full must precede error"
+        );
+    }
+}

@@ -38,7 +38,8 @@ Claude Code 原生回退后，重开会话时从活动分支的 `session.branch`
 会话通过 `RetryAvailable(true)` 告知可重试（开新轮或衍生轮时发出 `false`，重开和
 回退按同一规则重算）；`Op::Retry` 按当前模型与选项直接把该轮最后一条用户记录
 （含已读插话和图片）原样再开一轮，不入队，重试轮正常完成后解除 `turn_failed`
-暂停并继续出队。
+暂停并继续出队。追加会话条目因磁盘已满或超出配额失败时，会话先发出数据为 `null`
+的扩展事件 `tiechui.disk_full`，再照旧上报错误并关闭。
 派出会话完成通知经 `SessionHandle.inbox` 在首条后 500 毫秒合并为根回合提交，等待快照、审批和未确认插话完成，队列暂停与草稿不阻塞送达；`record_started` 将 `runtime.session_started` 写入当前回合或独立衍生回合。
 
 Codex 每次 `turn/start` 用 `effort` 和 `serviceTier` 发送当前模型支持的选择。

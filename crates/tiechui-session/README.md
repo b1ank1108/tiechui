@@ -40,7 +40,9 @@ unmodified snapshot without acquiring a writer lock and can fork that committed
 history. The lock protects cooperating local writers, including symlink aliases.
 It does not provide live attachment, handoff, or protection from noncooperating
 writers. An unexpected file length change rejects an append. After an I/O failure,
-reopen the store before writing again.
+reopen the store before writing again. When committing an entry fails with
+`StorageFull` or `QuotaExceeded`, `SessionError::is_disk_full` returns `true`
+while keeping the underlying error text.
 
 Each append writes a complete JSON line and syncs it before updating memory.
 Loading ignores malformed JSON only at an unterminated final line and reports a

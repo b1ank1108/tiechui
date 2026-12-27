@@ -639,7 +639,7 @@ impl SessionStore {
         if self.valid_len != self.file_len {
             self.file
                 .set_len(self.valid_len)
-                .map_err(|error| SessionError::new(&self.path, error))?;
+                .map_err(|error| SessionError::from_write_io(&self.path, error))?;
         }
         let mut committed = Vec::new();
         if self.needs_newline {
@@ -654,12 +654,15 @@ impl SessionStore {
             use std::io::{Seek, SeekFrom};
             self.file
                 .seek(SeekFrom::End(0))
-                .map_err(|error| SessionError::new(&self.path, error))?;
+                .map_err(|error| SessionError::from_write_io(&self.path, error))?;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::injected_write_error(&self.path)
+            .map_err(|error| SessionError::from_write_io(&self.path, error))?;
         self.file
             .write_all(&committed)
             .and_then(|()| self.file.sync_data())
-            .map_err(|error| SessionError::new(&self.path, error))?;
+            .map_err(|error| SessionError::from_write_io(&self.path, error))?;
         Ok(committed.len() as u64)
     }
 }

@@ -417,6 +417,14 @@ impl SessionActor {
         .map_err(|error| error.to_string())?;
         self.store = Some(store);
         self.invalidate_branch_view();
+        if let Err(error) = &result
+            && error.is_disk_full()
+        {
+            self.emit(EventKind::Extension {
+                name: tiechui_protocol::DISK_FULL_EVENT.into(),
+                data: serde_json::Value::Null,
+            });
+        }
         result.map_err(|error| error.to_string())
     }
 

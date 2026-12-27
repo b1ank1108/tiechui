@@ -1641,6 +1641,14 @@ impl Session {
         .await
         .map_err(|error| error.to_string())?;
         self.store = Some(store);
+        if let Err(error) = &result
+            && error.is_disk_full()
+        {
+            self.turns.emit_extension(
+                tiechui_protocol::DISK_FULL_EVENT.into(),
+                serde_json::Value::Null,
+            );
+        }
         result.map_err(|error| error.to_string())
     }
 
@@ -7117,5 +7125,58 @@ mod tests {
         ));
         shutdown.cancel();
         let _ = opened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn external_session_disk_full_emits_once_before_error() {
+        for (kind, expect_disk_full) in [
+            (std::io::ErrorKind::StorageFull, true),
+            (std::io::ErrorKind::QuotaExceeded, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+        ] {
+            let mut h = retry_harness(Steered::Accepted).await;
+            let _guard = SessionStore::fail_writes_at(&h.path, kind);
+            h.submit(Op::UserInput {
+                content: vec![InputContent::Text {
+                    text: "hello".into(),
+                }],
+                delivery: InputDelivery::FollowUp,
+                client_id: None,
+            })
+            .await;
+            assert!(
+                h.task.await.unwrap().is_err(),
+                "{kind:?}: session must close with error"
+            );
+            let events: Vec<EventKind> = std::iter::from_fn(|| h.events.try_recv().ok())
+                .map(|ev| ev.event)
+                .collect();
+            let disk_full_count = events
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        EventKind::Extension { name, data }
+                            if name == tiechui_protocol::DISK_FULL_EVENT && data.is_null()
+                    )
+                })
+                .count();
+            let first_disk_full = events.iter().position(|ev| {
+                matches!(ev, EventKind::Extension { name, .. } if name == tiechui_protocol::DISK_FULL_EVENT)
+            });
+            let first_error = events
+                .iter()
+                .position(|ev| matches!(ev, EventKind::Error { .. }))
+                .expect("missing Error event");
+            assert_eq!(
+                disk_full_count,
+                usize::from(expect_disk_full),
+                "{kind:?}: {events:?}"
+            );
+            assert!(
+                first_disk_full.is_none_or(|idx| idx < first_error),
+                "{kind:?}"
+            );
+        }
     }
 }

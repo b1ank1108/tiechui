@@ -2021,3 +2021,35 @@ fn session_origin_header_persists_omits_when_absent_and_drops_on_fork() {
     .unwrap();
     assert_eq!(legacy.origin, None);
 }
+
+#[test]
+fn disk_full_classification() {
+    let fixture = Fixture::new();
+    for (kind, expected_disk_full) in [
+        (std::io::ErrorKind::StorageFull, true),
+        (std::io::ErrorKind::QuotaExceeded, true),
+        (std::io::ErrorKind::PermissionDenied, false),
+    ] {
+        let mut store = fixture.create();
+        let _guard = SessionStore::fail_writes_at(store.path(), kind);
+        let entry = EntryKind::Custom {
+            kind: "note".into(),
+            data: json!("boom"),
+        };
+        let first = store
+            .append(entry.clone(), &fixture.cancel)
+            .expect_err("first append must fail");
+        assert_eq!(first.is_disk_full(), expected_disk_full, "{kind:?}");
+        assert_eq!(
+            first.message,
+            std::io::Error::from(kind).to_string(),
+            "{kind:?}: message text must be preserved"
+        );
+
+        let second = store
+            .append(entry, &fixture.cancel)
+            .expect_err("second append after failed write must fail");
+        assert!(!second.is_disk_full(), "{kind:?}: second write");
+        assert!(second.message.contains("previous write failed"), "{second}");
+    }
+}

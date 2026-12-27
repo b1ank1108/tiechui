@@ -28,6 +28,7 @@ fake-runtime = []
 libc.workspace = true
 
 [dev-dependencies]
+tiechui-session = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
