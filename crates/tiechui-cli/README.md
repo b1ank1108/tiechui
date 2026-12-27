@@ -57,6 +57,11 @@ runtime. See the [root README](../../README.md) for configuration and usage.
 生效目标配置。Bot 的外部默认值同样使用 `runtime_options`，跨会话派发（`session_start` /
 `session_switch_runtime`）同样通过 `runtime_options` 传参。原生会话使用 `thinking` 与 `set_thinking`。
 
+`runtimes/limits { runtime, refresh? }` 返回本机指定 runtime 在内存中保存的最新套餐额度
+窗口（未知 runtime 拒绝，尚无上报时返回空列表且省略 `updated_at`）。外部会话收到额度
+窗口更新且内容变化时，服务向所有已连接客户端广播 `runtimes/limits_changed` 通知；重复
+上报相同窗口仅刷新 `updated_at` 而不重复广播。
+
 启动外部会话与子代理时（新建、重开、重载、切换 Runtime、分叉、Bot 派发、内置 MCP
 子代理与原生会话派出的外部子代理，`yolo` 模式不例外），服务从共享的 `TrustStore`
 查询工作目录的信任决定（受管工作树继承所属项目根的决定）并传入 `SessionConfig.project_trust`。

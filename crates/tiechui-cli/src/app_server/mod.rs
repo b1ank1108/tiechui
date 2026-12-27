@@ -34,6 +34,7 @@ mod projection;
 mod prompts;
 mod providers;
 mod retention;
+mod runtime_limits;
 mod runtime_models;
 #[cfg(all(test, feature = "fake-runtime"))]
 mod session_model;
@@ -893,6 +894,7 @@ struct Server {
     rt: Option<tokio::runtime::Handle>,
     runtimes: Arc<Registry>,
     runtime_models: runtime_models::RuntimeModelCache,
+    runtime_limits: runtime_limits::RuntimeLimitsStore,
     client_limits: ClientLimits,
     clients: Arc<Mutex<HashMap<u64, ClientOut>>>,
     client_closes: Mutex<ClientCloseRegistry>,
@@ -1594,6 +1596,7 @@ impl Server {
                 next_session_instance: AtomicU64::new(1),
                 runtimes: runtimes.clone(),
                 runtime_models: runtime_models::RuntimeModelCache::default(),
+                runtime_limits: runtime_limits::RuntimeLimitsStore::default(),
                 home,
                 usage,
                 rt,
@@ -2085,14 +2088,22 @@ impl Server {
         match method {
             "initialize" => self.initialize(params),
             "daemon/status" => value(self.daemon_status()),
-            "runtimes/list" => value(self.runtimes.list().await),
-            "runtimes/models" => self.runtime_models(params).await,
             "trust" => self.trust(params).await,
+            _ if method.starts_with("runtimes/") => self.dispatch_runtimes(method, params).await,
             _ if method.starts_with("session/") || turns::handles(method) => {
                 self.dispatch_session(client_id, inbound_seq, method, params)
                     .await
             }
             _ => self.dispatch_module(client_id, id, method, params).await,
+        }
+    }
+
+    async fn dispatch_runtimes(&self, method: &str, params: Value) -> Reply {
+        match method {
+            "runtimes/list" => value(self.runtimes.list().await),
+            "runtimes/models" => self.runtime_models(params).await,
+            "runtimes/limits" => self.runtime_limits(params),
+            _ => Err(failure(-32601, format!("unknown method {method}"))),
         }
     }
 
@@ -3419,6 +3430,25 @@ impl Server {
         slot
     }
 
+    fn configure_external_limits(self: &Arc<Self>, config: &mut SessionConfig) {
+        let weak = Arc::downgrade(self);
+        config.limits_hook = Some(tiechui_runtime::LimitsHook::new(move |runtime, windows| {
+            if let Some(server) = weak.upgrade() {
+                server.report_runtime_limits(runtime, windows);
+            }
+        }));
+    }
+
+    fn report_runtime_limits(
+        self: &Arc<Self>,
+        runtime: &str,
+        windows: Vec<tiechui_protocol::RuntimeLimitWindow>,
+    ) {
+        if let Some(updated) = self.runtime_limits.report(runtime, windows) {
+            self.notify(runtime_limits::RUNTIME_LIMITS_CHANGED, updated);
+        }
+    }
+
     fn configure_external_mcp(
         &self,
         config: &mut SessionConfig,
@@ -3542,6 +3572,7 @@ impl Server {
         let bot_lease_slot = self.configure_external_bot_env(&mut config);
         let task_lease_slot = self.configure_external_task_env(&mut config, runtime);
         let mcp_lease_slot = self.configure_external_mcp(&mut config, runtime, origin.clone());
+        self.configure_external_limits(&mut config);
         let opened = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return Err(StartError::SessionEnded),
@@ -4314,6 +4345,19 @@ impl Server {
         self.load_runtime_models(runtime, params.refresh)
             .await
             .and_then(value)
+    }
+
+    fn runtime_limits(&self, params: Value) -> Reply {
+        let params: tiechui_protocol::RuntimeLimitsParams = parse(params)?;
+        let runtime = params.runtime.trim();
+        if runtime.is_empty() {
+            return Err(invalid("runtime must not be empty"));
+        }
+        if runtime != tiechui_protocol::DEFAULT_RUNTIME && self.runtimes.driver(runtime).is_none() {
+            return Err(invalid(format!("unknown runtime {runtime}")));
+        }
+        let _ = params.refresh;
+        value(self.runtime_limits.get(runtime))
     }
 
     async fn validate_switch_target(

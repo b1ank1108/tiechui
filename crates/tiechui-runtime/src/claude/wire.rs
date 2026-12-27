@@ -26,6 +26,16 @@ pub struct Incoming {
     pub description: Option<String>,
     pub status: Option<String>,
     pub summary: Option<String>,
+    /// `system` `api_retry`.
+    pub attempt: Option<u32>,
+    pub max_retries: Option<u32>,
+    pub retry_delay_ms: Option<u64>,
+    pub error_status: Option<u16>,
+    /// `system` `status` compaction completion.
+    pub compact_result: Option<String>,
+    pub compact_error: Option<String>,
+    /// `rate_limit_event`.
+    pub rate_limit_info: Option<RateLimitInfo>,
     /// `control_request` and `control_response`.
     pub request_id: Option<String>,
     pub request: Option<Request>,
@@ -60,6 +70,23 @@ pub struct Incoming {
 #[derive(Debug, Deserialize)]
 pub struct BackgroundTask {
     pub task_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RateLimitInfo {
+    pub status: Option<String>,
+    pub resets_at: Option<u64>,
+    pub rate_limit_type: Option<String>,
+    pub unified_windows: Option<std::collections::BTreeMap<String, UnifiedWindow>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnifiedWindow {
+    pub utilization: Option<f64>,
+    pub resets_at: Option<u64>,
+    pub status: Option<String>,
 }
 
 impl Incoming {

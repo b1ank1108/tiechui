@@ -1,7 +1,9 @@
 # 外部 Agent Runtime
 
 驱动通过 `Started` 返回当前模型和线程选项，通过 `BackendEvent::Models` 发布模型
-目录，并通过无副作用的 `Driver::list_models` 在打开会话前返回 `ModelCatalogue`
+目录，通过 `BackendEvent::Retry`、`CompactionStarted` / `CompactionEnded`、
+`Limits`（经 `SessionConfig.limits_hook` 回调）与 `TurnCompleted.failure` 上报重试、
+压缩、额度窗口与结构化失败类别，并通过无副作用的 `Driver::list_models` 在打开会话前返回 `ModelCatalogue`
 （含 `models` 与可选 `default_model`）：`codex` 经 `model/list`、`claude` 经
 `--no-session-persistence --strict-mcp-config` 下的 `initialize`（保持最低版本
 `2.1.322` 门禁）、`agy` 经 `agy models`、`fake` 返回固定目录，均不落盘会话或

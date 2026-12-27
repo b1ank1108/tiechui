@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tiechui_protocol::{
     ApprovalDecision, ApprovalRequest, ClaudeProjectSettingsEvent, CommandInfo, InputContent,
-    ItemId, KnownItem, ModelInfo, QueueError, RuntimeOptions, SessionPlanView, SteeringMode,
-    SubagentState, TokenUsage, TurnStatus,
+    ItemId, KnownItem, ModelInfo, QueueError, RuntimeLimitWindow, RuntimeOptions, SessionPlanView,
+    SteeringMode, SubagentState, TokenUsage, TurnFailure, TurnStatus,
 };
 use tokio::sync::mpsc;
 
@@ -325,10 +325,23 @@ pub enum BackendEvent {
     TurnActivity(TurnActivity),
     /// Replaces the open turn's native id when the root thread reports a new resume point.
     NativeTurnId(Option<String>),
+    Retry {
+        attempt: u32,
+        max_retries: Option<u32>,
+        delay_ms: Option<u64>,
+        message: String,
+        failure: Option<TurnFailure>,
+    },
+    CompactionStarted,
+    CompactionEnded {
+        error: Option<String>,
+    },
+    Limits(Vec<RuntimeLimitWindow>),
     /// The root thread's turn ended. Nothing else ends a turn.
     TurnCompleted {
         status: TurnStatus,
         error: Option<String>,
+        failure: Option<TurnFailure>,
     },
     /// Settings reported by the runtime for a pending or running root turn.
     TurnSettings {

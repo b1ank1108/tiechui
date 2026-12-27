@@ -15,6 +15,7 @@ pub struct Client {
     lines: Lines<BufReader<ChildStdout>>,
     next: u64,
     pub events: Vec<SessionEvent>,
+    pub notifications: Vec<(String, Value)>,
 }
 
 impl Client {
@@ -32,6 +33,7 @@ impl Client {
             lines,
             next: 0,
             events: vec![],
+            notifications: vec![],
         }
     }
 
@@ -88,6 +90,19 @@ impl Client {
         if message["method"] == "session/event" {
             self.events
                 .push(serde_json::from_value(message["params"].clone()).unwrap());
+        } else if let Some(method) = message.get("method").and_then(Value::as_str) {
+            self.notifications
+                .push((method.to_owned(), message["params"].clone()));
+        }
+    }
+
+    pub async fn until_notification(&mut self, method: &str) -> Value {
+        loop {
+            if let Some(index) = self.notifications.iter().position(|(m, _)| m == method) {
+                return self.notifications.remove(index).1;
+            }
+            let message = self.read().await;
+            self.buffer(message);
         }
     }
 

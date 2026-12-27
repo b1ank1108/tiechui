@@ -4,10 +4,12 @@
 
 mod branch;
 mod idle_compaction;
+mod runtime_status;
 #[cfg(test)]
 mod session_notice_tests;
 pub use branch::{SessionHistory, starts_turn};
 pub use idle_compaction::IdleCompactionPolicy;
+pub use runtime_status::LimitsHook;
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::path::PathBuf;
@@ -28,7 +30,7 @@ use tiechui_protocol::{
     NotificationItem, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget, QueuedInput,
     RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch, SessionPlanView,
     SessionStarted, SubagentItem, SubagentState, SubagentStatus, Submission, SubmissionId,
-    ThreadId, TokenUsage, TurnId, TurnStatus,
+    ThreadId, TokenUsage, TurnFailure, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -183,6 +185,7 @@ pub struct SessionConfig {
     pub idle_compaction: Option<IdleCompactionPolicy>,
     pub env_hook: Option<EnvHook>,
     pub mcp_hook: Option<McpHook>,
+    pub limits_hook: Option<LimitsHook>,
     pub project_trust: ProjectTrust,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
@@ -201,6 +204,7 @@ impl SessionConfig {
             idle_compaction: None,
             env_hook: None,
             mcp_hook: None,
+            limits_hook: None,
             project_trust: ProjectTrust::Undecided,
             #[cfg(test)]
             end_snapshot_delay: None,
@@ -791,6 +795,8 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         is_subagent: launch.is_subagent,
         compaction: idle_compaction::State::default(),
         idle_compaction: config.idle_compaction,
+        runtime_compaction: runtime_status::RuntimeCompaction::default(),
+        limits_hook: config.limits_hook,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
@@ -820,7 +826,7 @@ mod turn_state {
     use tiechui_protocol::{
         ApprovalId, ApprovalRequest, CommandInfo, Event, EventKind, Item, ItemId, ModelInfo,
         QueueTarget, QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId,
-        TokenUsage, Turn, TurnId, TurnStatus,
+        TokenUsage, Turn, TurnFailure, TurnId, TurnStatus,
     };
     use tiechui_session::{EntryKind, ModelRef};
 
@@ -1009,6 +1015,12 @@ mod turn_state {
         pub(super) fn set_native_turn_id(&mut self, id: Option<String>) {
             if let Some(open) = &mut self.turn {
                 open.native_turn_id = id;
+            }
+        }
+
+        pub(super) fn set_failure(&mut self, failure: Option<TurnFailure>) {
+            if let Some(open) = &mut self.turn {
+                open.turn.failure = failure;
             }
         }
 
@@ -1420,6 +1432,8 @@ struct Session {
     is_subagent: bool,
     compaction: idle_compaction::State,
     idle_compaction: Option<IdleCompactionPolicy>,
+    runtime_compaction: runtime_status::RuntimeCompaction,
+    limits_hook: Option<LimitsHook>,
     #[cfg(test)]
     end_snapshot_delay: Option<Duration>,
 }
@@ -2085,6 +2099,7 @@ impl Session {
     }
 
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
+        self.abort_runtime_compaction();
         self.drain_session_started_best_effort().await;
         self.pending_completion = None;
         let keep_interrupt = self.turns.open_root()
@@ -2669,6 +2684,7 @@ impl Session {
             return Ok(());
         }
         if !self.compaction.in_flight()
+            && !self.runtime_compaction.is_running()
             && !self.turns.is_open()
             && !self.backend.has_background_work()
         {
@@ -2678,6 +2694,7 @@ impl Session {
     }
 
     async fn interrupt_backend(&mut self) -> Result<(), String> {
+        self.abort_runtime_compaction();
         if let Err(error) = self.backend.interrupt().await {
             self.turns.emit_error(error);
         }
@@ -2793,9 +2810,11 @@ impl Session {
                 self.turns.set_native_turn_id(id);
                 Ok(())
             }
-            BackendEvent::TurnCompleted { status, error } => {
-                self.handle_turn_completed(status, error).await
-            }
+            BackendEvent::TurnCompleted {
+                status,
+                error,
+                failure,
+            } => self.handle_turn_completed(status, error, failure).await,
             BackendEvent::TurnSettings { id, options } => {
                 self.handle_turn_settings(id, options).await
             }
@@ -2820,6 +2839,7 @@ impl Session {
         &mut self,
         status: TurnStatus,
         error: Option<String>,
+        failure: Option<TurnFailure>,
     ) -> Result<(), String> {
         if self.compaction.in_flight() {
             self.interrupt_at = None;
@@ -2833,17 +2853,21 @@ impl Session {
             self.close_derived(status).await;
             return self.drain_queue().await;
         }
+        self.abort_runtime_compaction();
         if let Some(pending) = self.pending_turn_start.take() {
             match pending.options {
                 TurnOptions::Sent { preferences, .. } => {
                     self.accepted_options = self.accepted_options.with_patch(&preferences);
                 }
                 TurnOptions::Rejected(message) => {
+                    self.turns.set_failure(None);
                     self.pending_completion = Some((TurnStatus::Failed, Some(message)));
                     return self.drain_queue().await;
                 }
             }
         }
+        self.turns
+            .set_failure(history::turn_failure(status, failure));
         if let Some(message) = &error {
             self.turns.emit_error(message.clone());
         }
@@ -2955,6 +2979,7 @@ impl Session {
     }
 
     async fn handle_idle(&mut self) -> Result<(), String> {
+        self.abort_runtime_compaction();
         self.sync_background_work();
         if !self.turns.open_root() {
             self.cancel_compaction(IdleCompactionSkip::BackgroundWork);
@@ -3043,25 +3068,7 @@ impl Session {
                 self.update_models(models).await;
                 Ok(())
             }
-            BackendEvent::ItemStarted(_)
-            | BackendEvent::ItemDelta { .. }
-            | BackendEvent::ItemCompleted(_)
-            | BackendEvent::Plan(_)
-            | BackendEvent::Usage(_)
-            | BackendEvent::ContextWindow(_)
-            | BackendEvent::Approval { .. }
-            | BackendEvent::ApprovalWithdrawn { .. }
-            | BackendEvent::Subagent(_)
-            | BackendEvent::TurnActivity(_)
-            | BackendEvent::NativeTurnId(_)
-            | BackendEvent::TurnCompleted { .. }
-            | BackendEvent::TurnSettings { .. }
-            | BackendEvent::TurnStartAccepted { .. }
-            | BackendEvent::TurnStartFailed { .. }
-            | BackendEvent::SteerResolved { .. }
-            | BackendEvent::Idle
-            | BackendEvent::Exited(_)
-            | BackendEvent::Error(_) => Ok(()),
+            other => self.handle_runtime_status(other),
         }
     }
 
@@ -3355,6 +3362,12 @@ mod tests {
                 .push(format!("set_model {model}"));
             Ok(options::model_without_options("mock", model, 0))
         }
+        async fn set_runtime_options(
+            &mut self,
+            options: &RuntimeOptions,
+        ) -> Result<RuntimeOptions, String> {
+            Ok(options.clone())
+        }
     }
 
     fn text(input: &[InputContent]) -> String {
@@ -3507,6 +3520,7 @@ mod tests {
         BackendEvent::TurnCompleted {
             status: TurnStatus::Completed,
             error: None,
+            failure: None,
         }
     }
 
@@ -3632,6 +3646,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 error: None,
+                failure: None,
             })
             .await
             .unwrap();
@@ -3865,6 +3880,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some("backend 503".into()),
+                failure: None,
             })
             .await
             .unwrap();
@@ -3901,6 +3917,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 error: Some("ignored non-failure error".into()),
+                failure: None,
             })
             .await
             .unwrap();
@@ -4525,6 +4542,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Completed,
                 error: None,
+                failure: None,
             })
             .await
             .unwrap();
@@ -5194,6 +5212,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some("backend error".into()),
+                failure: None,
             })
             .await
             .unwrap();
@@ -5591,6 +5610,7 @@ mod tests {
             BackendEvent::TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some(error.into()),
+                failure: None,
             }
         }
 
@@ -5703,6 +5723,7 @@ mod tests {
                 .send(BackendEvent::TurnCompleted {
                     status: TurnStatus::Interrupted,
                     error: None,
+                    failure: None,
                 })
                 .await
                 .unwrap();

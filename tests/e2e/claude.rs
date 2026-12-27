@@ -7,6 +7,8 @@ mod project_settings;
 mod prompt_cache;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
+#[path = "claude/runtime_limits.rs"]
+mod runtime_limits;
 mod support;
 
 use std::ops::Deref;

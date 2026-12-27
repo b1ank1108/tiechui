@@ -502,6 +502,7 @@ impl AcpTranslator {
             .emit_after_flush(BackendEvent::TurnCompleted {
                 status,
                 error: turn_err,
+                failure: None,
             })
             .await
     }

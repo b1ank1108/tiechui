@@ -1,4 +1,5 @@
 mod agents;
+mod limits;
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::atomic::Ordering;
@@ -111,6 +112,7 @@ pub struct Translator {
     next_child_block_index: HashMap<ScopedItemId, u32>,
     outside_turn_output_seen: bool,
     last_reply: Option<LastReply>,
+    limits: limits::LimitState,
 }
 
 impl Translator {
@@ -143,6 +145,7 @@ impl Translator {
             next_child_block_index: HashMap::new(),
             outside_turn_output_seen: false,
             last_reply: None,
+            limits: limits::LimitState::default(),
         }
     }
 
@@ -193,6 +196,7 @@ impl Translator {
                 .send_now(BackendEvent::TurnCompleted {
                     status: TurnStatus::Failed,
                     error: Some(format!("claude exited{detail}")),
+                    failure: None,
                 })
                 .await;
         } else {
@@ -257,6 +261,9 @@ impl Translator {
     }
 
     async fn content(&mut self, incoming: Incoming) -> bool {
+        if incoming.kind == "rate_limit_event" {
+            return self.rate_limit_event(incoming).await;
+        }
         let of_child = !incoming.is_root();
         match (incoming.kind.as_str(), of_child) {
             ("stream_event", true) => true,
@@ -304,7 +311,7 @@ impl Translator {
             Some("init") => self.turn_init(incoming).await,
             Some("commands_changed") => self.commands_changed(incoming).await,
             Some("background_tasks_changed") => self.background_tasks_changed(incoming).await,
-            _ => true,
+            _ => self.system_status_or_retry(incoming).await,
         }
     }
 
@@ -694,6 +701,7 @@ impl Translator {
             .map(Message::blocks)
             .unwrap_or_default();
         self.record_reply(&incoming, &blocks);
+        self.limits.record_assistant_error(&incoming);
         if incoming.message.is_none() {
             return true;
         }
@@ -836,6 +844,7 @@ impl Translator {
         failed: bool,
         aborted: bool,
         message: String,
+        last_error: Option<String>,
     ) -> bool {
         self.outside_turn_output_seen = false;
         if failed && !aborted && turn == ActiveTurn::IdleCompaction {
@@ -845,6 +854,12 @@ impl Translator {
                 .await;
         }
         let (status, error) = turn_end(failed, aborted, message);
+        let failure = (status == TurnStatus::Failed)
+            .then(|| {
+                self.limits
+                    .classify(last_error.as_deref(), self.api_key_source.as_deref())
+            })
+            .flatten();
         if status == TurnStatus::Completed {
             if !matches!(turn, ActiveTurn::IdleCompaction | ActiveTurn::Compacted) {
                 self.shared
@@ -863,12 +878,17 @@ impl Translator {
             self.stop_after_error_grace();
         }
         self.out
-            .send_now(BackendEvent::TurnCompleted { status, error })
+            .send_now(BackendEvent::TurnCompleted {
+                status,
+                error,
+                failure,
+            })
             .await
     }
 
     async fn result(&mut self, incoming: Incoming) -> bool {
         let last_reply = self.last_reply.take();
+        let last_error = self.limits.take_assistant_error();
         let (failed, message) = outcome(&incoming, last_reply.as_ref());
         if failed
             && self
@@ -890,7 +910,7 @@ impl Translator {
         let turn = self.shared.turn().take();
         match turn {
             Some(turn) => {
-                self.finish_active_turn(turn, failed, aborted, message)
+                self.finish_active_turn(turn, failed, aborted, message, last_error)
                     .await
             }
             None => {
@@ -1219,7 +1239,7 @@ mod tests {
         }
         let mut completed = None;
         while let Ok(event) = events.try_recv() {
-            if let BackendEvent::TurnCompleted { status, error } = event {
+            if let BackendEvent::TurnCompleted { status, error, .. } = event {
                 completed = Some((status, error));
             }
         }

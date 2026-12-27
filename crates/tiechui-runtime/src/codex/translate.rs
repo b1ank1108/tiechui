@@ -1028,7 +1028,11 @@ impl Translator {
         self.outside_turn_output_seen = false;
         let error = turn.error.map(turn_error_text);
         self.out
-            .emit_after_flush(BackendEvent::TurnCompleted { status, error })
+            .emit_after_flush(BackendEvent::TurnCompleted {
+                status,
+                error,
+                failure: None,
+            })
             .await
     }
 
