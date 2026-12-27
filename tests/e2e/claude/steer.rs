@@ -899,3 +899,88 @@ async fn claude_steer_close_and_reopen_with_unread_steer() {
         finish_and_check(&fixture, client.finish().await);
     }
 }
+
+fn subagent_states_in_turns(turns: &[tiechui_protocol::Turn]) -> Vec<(String, SubagentState)> {
+    turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(SubagentStatus::from_item)
+        .map(|status| (status.agent_id, status.state))
+        .collect()
+}
+
+fn child_error_results_in_turns(turns: &[tiechui_protocol::Turn]) -> usize {
+    turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(SubagentItem::from_item)
+        .filter(|child| matches!(child.item, KnownItem::ToolResult { is_error: true, .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn claude_steer_forced_stop_keeps_subagent_end() {
+    let fixture = Fixture::new();
+    let input = json!({"command": "sleep 25"});
+    let mut steps = handshake();
+    steps.push(user_message("go"));
+    steps.extend(background_spawn("a1", "toolu_agent"));
+    steps.extend([
+        child_tool_use(
+            "a1",
+            "toolu_agent",
+            "msg_c1",
+            "toolu_bg_bash",
+            "Bash",
+            &input,
+        ),
+        expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+        json!({"hang": true}),
+    ]);
+    fixture.script_for_launch(0, steps);
+    fixture.script_for_launch(1, handshake());
+
+    let mut client = fixture.client_with(&[("CHUI_EXTERNAL_INTERRUPT_WINDOW_MS", "200")]);
+    let opened = open(&mut client, &fixture, None).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    client.until(is_completed).await;
+
+    let child = client
+        .until(|kind| {
+            matches!(
+                kind,
+                EventKind::ItemCompleted { item, .. } if SubagentItem::from_item(item).is_some()
+            )
+        })
+        .await;
+    let EventKind::ItemCompleted { turn_id, .. } = &child.last().unwrap().event.event else {
+        unreachable!()
+    };
+    client
+        .ok("session/submit", interrupt(&thread, turn_id))
+        .await;
+    let stopped = client.until(is_completed).await;
+    assert_eq!(completed_status(&stopped), TurnStatus::Interrupted);
+
+    set_paused(&mut client, &thread, true).await;
+    client
+        .until(|kind| matches!(kind, EventKind::QueueUpdated { paused: true, .. }))
+        .await;
+
+    let view = view_of(&mut client, &thread).await;
+    let turns = snapshot_turns(&view);
+    let expected = vec![
+        ("a1".to_owned(), SubagentState::Running),
+        ("a1".to_owned(), SubagentState::Interrupted),
+    ];
+    assert_eq!(subagent_states_in_turns(&turns), expected);
+    assert_eq!(child_error_results_in_turns(&turns), 1);
+
+    let reopened = close_and_reopen(&mut client, &opened).await;
+    assert_eq!(
+        subagent_states_in_turns(&snapshot_turns(&reopened)),
+        expected
+    );
+    finish_and_check(&fixture, client.finish().await);
+}

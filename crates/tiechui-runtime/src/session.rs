@@ -1371,6 +1371,19 @@ fn maybe_delay_end_snapshot(override_delay: Option<Duration>, cancel: &Cancellat
     }
 }
 
+fn partition_stop_event(
+    event: BackendEvent,
+    keep_other: bool,
+    resolved: &mut Vec<(u64, SteerOutcome)>,
+    deferred: &mut Vec<BackendEvent>,
+) {
+    match event {
+        BackendEvent::SteerResolved { id, outcome } => resolved.push((id, outcome)),
+        other if keep_other => deferred.push(other),
+        _ => {}
+    }
+}
+
 fn strip_runtime_prefix<'a>(runtime: &str, model: &'a str) -> &'a str {
     if runtime.is_empty() {
         return model;
@@ -1568,7 +1581,7 @@ impl Session {
         }
         let cancelled = self.cancel_unsent_steers().await;
         self.cancel_approvals(ApprovalDecision::Cancel).await;
-        let settled = self.settle_stopped_steers(true, true).await;
+        let settled = self.settle_stopped_steers(true, true).await.map(|_| ());
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
             self.turns.emit_error(message.to_owned());
             self.complete(TurnStatus::Failed, Some(message.to_owned()))
@@ -2591,8 +2604,13 @@ impl Session {
         }
     }
 
-    async fn stop_backend_and_drain_steers(&mut self, shutdown: bool) -> Vec<(u64, SteerOutcome)> {
+    async fn stop_backend_and_drain_steers(
+        &mut self,
+        shutdown: bool,
+    ) -> (Vec<(u64, SteerOutcome)>, Vec<BackendEvent>) {
         let mut resolved = Vec::new();
+        let mut deferred = Vec::new();
+        let keep_other = !shutdown;
         let stop = async {
             if shutdown {
                 self.backend.shutdown().await;
@@ -2606,28 +2624,25 @@ impl Session {
             tokio::select! {
                 () = &mut stop => break,
                 event = recv_backend_when(events_open, &mut self.backend_events) => match event {
-                    Some(BackendEvent::SteerResolved { id, outcome }) => {
-                        resolved.push((id, outcome));
+                    Some(event) => {
+                        partition_stop_event(event, keep_other, &mut resolved, &mut deferred);
                     }
-                    Some(_) => {}
                     None => events_open = false,
                 }
             }
         }
         while let Ok(event) = self.backend_events.try_recv() {
-            if let BackendEvent::SteerResolved { id, outcome } = event {
-                resolved.push((id, outcome));
-            }
+            partition_stop_event(event, keep_other, &mut resolved, &mut deferred);
         }
-        resolved
+        (resolved, deferred)
     }
 
     async fn settle_stopped_steers(
         &mut self,
         shutdown: bool,
         release_as_waiting: bool,
-    ) -> Result<(), String> {
-        let resolved = self.stop_backend_and_drain_steers(shutdown).await;
+    ) -> Result<Vec<BackendEvent>, String> {
+        let (resolved, deferred) = self.stop_backend_and_drain_steers(shutdown).await;
         let mut queue_changed = false;
         for (id, outcome) in resolved {
             queue_changed |= self
@@ -2638,7 +2653,7 @@ impl Session {
         if queue_changed && !flushed {
             self.publish_queue();
         }
-        Ok(())
+        Ok(deferred)
     }
 
     async fn resolve_steer(&mut self, id: u64, outcome: SteerOutcome) -> Result<(), String> {
@@ -2847,8 +2862,11 @@ impl Session {
             ));
             self.cancel_approvals(ApprovalDecision::Cancel).await;
             self.cancel_unsent_steers().await?;
-            self.settle_stopped_steers(false, false).await?;
+            let deferred = self.settle_stopped_steers(false, false).await?;
             self.complete(TurnStatus::Interrupted, None).await;
+            for event in deferred {
+                self.handle_backend(event).await?;
+            }
             self.drain_queue().await?;
         }
         Ok(())
@@ -6478,5 +6496,211 @@ mod tests {
         assert!(updates.contains(&"remove"), "{updates:?}");
         assert!(!updates.contains(&"release"), "{updates:?}");
         assert!(InputQueue::restore(&store).unwrap().is_empty());
+    }
+
+    struct StopEmitMock {
+        events: Option<mpsc::Receiver<BackendEvent>>,
+        tx: mpsc::Sender<BackendEvent>,
+        on_stop: Arc<Mutex<Vec<BackendEvent>>>,
+        started_turns: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Backend for StopEmitMock {
+        async fn start(
+            &mut self,
+            _: StartParams,
+        ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            Ok((
+                Started {
+                    external_id: "stop-ext".into(),
+                    resumed: false,
+                    model: options::model_without_options("mock", "m", 0),
+                    runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
+                },
+                self.events.take().unwrap(),
+            ))
+        }
+        async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+            self.started_turns.lock().unwrap().push(text(input));
+            Ok(TurnStart::Started)
+        }
+        async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+            Ok(Steered::Rejected("unused".into()))
+        }
+        async fn interrupt(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn abandon_turn(&mut self) {
+            let events: Vec<_> = self.on_stop.lock().unwrap().drain(..).collect();
+            for event in events {
+                let _ = self.tx.send(event).await;
+            }
+        }
+        async fn answer_approval(&mut self, _: &str, _: ApprovalDecision) -> Result<(), String> {
+            Ok(())
+        }
+        async fn shutdown(&mut self) {
+            let events: Vec<_> = self.on_stop.lock().unwrap().drain(..).collect();
+            for event in events {
+                let _ = self.tx.send(event).await;
+            }
+        }
+    }
+
+    async fn open_stop_mock(
+        on_stop: Vec<BackendEvent>,
+    ) -> (
+        tempfile::TempDir,
+        Opened,
+        Arc<Mutex<Vec<String>>>,
+        CancellationToken,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        let started_turns = Arc::new(Mutex::new(Vec::new()));
+        let mut config = SessionConfig::new(
+            home,
+            Open::New {
+                cwd,
+                inline_visuals: false,
+                origin: None,
+            },
+        );
+        config.interrupt_window = Duration::from_millis(50);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            RuntimeCapabilities::minimal(),
+            Box::new(StopEmitMock {
+                events: Some(rx),
+                tx,
+                on_stop: Arc::new(Mutex::new(on_stop)),
+                started_turns: started_turns.clone(),
+            }),
+            config,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        (dir, opened, started_turns, shutdown)
+    }
+
+    fn stop_subagent_end_events() -> Vec<BackendEvent> {
+        vec![
+            BackendEvent::Subagent(crate::backend::SubagentUpdate {
+                agent_id: "a1".into(),
+                parent_call_id: ItemId("spawn-1".into()),
+                name: Some("worker".into()),
+                state: SubagentState::Interrupted,
+                message: None,
+            }),
+            BackendEvent::Idle,
+        ]
+    }
+
+    async fn send_mock_text(
+        submissions: &mpsc::Sender<Box<Submission>>,
+        thread: &ThreadId,
+        id: &str,
+        body: &str,
+    ) {
+        submissions
+            .send(Box::new(Submission {
+                id: SubmissionId(id.into()),
+                thread_id: thread.clone(),
+                epoch: SessionEpoch(0),
+                op: Op::UserInput {
+                    content: vec![InputContent::Text { text: body.into() }],
+                    delivery: InputDelivery::FollowUp,
+                    client_id: None,
+                },
+            }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_stop_replays_collected_events_before_queue() {
+        let (_dir, opened, started_turns, shutdown) =
+            open_stop_mock(stop_subagent_end_events()).await;
+        let thread = ThreadId(opened.id.clone());
+        let mut events = opened.handle.events;
+        send_mock_text(&opened.handle.submissions, &thread, "s1", "go").await;
+        let EventKind::TurnStarted { turn } = recv_matching(&mut events, started).await else {
+            unreachable!()
+        };
+        send_mock_text(&opened.handle.submissions, &thread, "s2", "queued").await;
+        opened
+            .handle
+            .submissions
+            .send(Box::new(Submission {
+                id: SubmissionId("s3".into()),
+                thread_id: thread.clone(),
+                epoch: SessionEpoch(0),
+                op: Op::Interrupt {
+                    turn_id: turn.id.clone(),
+                },
+            }))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let queued_started = matches!(
+                &ev,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { content, .. }),
+                    ..
+                } if content == &vec![InputContent::Text { text: "queued".into() }]
+            );
+            seen.push(ev);
+            if queued_started {
+                break;
+            }
+        }
+        let stopped_idx = seen
+            .iter()
+            .position(|e| matches!(e, EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Interrupted))
+            .expect("forced stop turn completed");
+        let subagent_idx = seen
+            .iter()
+            .position(|e| matches!(e, EventKind::ItemCompleted { item, .. } if SubagentStatus::from_item(item).is_some_and(|s| s.state == SubagentState::Interrupted)))
+            .expect("deferred subagent end replayed");
+        assert!(stopped_idx < subagent_idx && subagent_idx < seen.len() - 1);
+        assert_eq!(*started_turns.lock().unwrap(), vec!["go", "queued"]);
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn close_drops_collected_events_during_shutdown() {
+        let (_dir, opened, _, shutdown) = open_stop_mock(stop_subagent_end_events()).await;
+        let thread = ThreadId(opened.id.clone());
+        let mut events = opened.handle.events;
+        send_mock_text(&opened.handle.submissions, &thread, "c1", "go").await;
+        recv_matching(&mut events, started).await;
+        shutdown.cancel();
+        opened.handle.task.await.unwrap().unwrap();
+        let mut closed_events = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            closed_events.push(ev.event);
+        }
+        assert!(
+            !closed_events.iter().any(|e| matches!(
+                e,
+                EventKind::ItemCompleted { item, .. } if SubagentStatus::from_item(item).is_some()
+            )),
+            "close() must keep dropping deferred events: {closed_events:?}"
+        );
     }
 }
