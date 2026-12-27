@@ -100,6 +100,8 @@ pub struct ThreadResponse {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub model_provider: Option<String>,
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
 }
@@ -233,13 +235,93 @@ pub struct TurnBody {
     pub error: Option<TurnError>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexErrorInfo {
+    pub kind: Option<String>,
+    pub http_status_code: Option<u16>,
+}
+
+impl CodexErrorInfo {
+    fn from_value(value: &Value) -> Self {
+        match value {
+            Value::String(kind) => Self {
+                kind: Some(kind.clone()),
+                http_status_code: None,
+            },
+            Value::Object(map) if map.len() == 1 => match map.iter().next() {
+                Some((kind, body)) => Self {
+                    kind: Some(kind.clone()),
+                    http_status_code: body
+                        .get("httpStatusCode")
+                        .and_then(Value::as_u64)
+                        .and_then(|code| u16::try_from(code).ok()),
+                },
+                None => Self::default(),
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CodexErrorInfo {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(Self::from_value(&value))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnError {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
+    pub codex_error_info: Option<CodexErrorInfo>,
+    #[serde(default)]
     pub additional_details: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorNotification {
+    pub error: TurnError,
+    #[serde(default)]
+    pub will_retry: bool,
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsNotification {
+    pub rate_limits: RateLimitSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitsResponse {
+    pub rate_limits: RateLimitSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitSnapshot {
+    #[serde(default)]
+    pub limit_id: Option<String>,
+    #[serde(default)]
+    pub primary: Option<RateLimitWindow>,
+    #[serde(default)]
+    pub secondary: Option<RateLimitWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitWindow {
+    pub used_percent: f64,
+    #[serde(default, deserialize_with = "deserialize_tolerant_u64")]
+    pub window_duration_mins: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_tolerant_u64")]
+    pub resets_at: Option<u64>,
 }
 
 fn parse_non_negative_i64(value: &Value) -> Option<i64> {

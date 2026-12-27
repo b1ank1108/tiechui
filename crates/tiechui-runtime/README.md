@@ -7,7 +7,9 @@
 （含 `models` 与可选 `default_model`）：`codex` 经 `model/list`、`claude` 经
 `--no-session-persistence --strict-mcp-config` 下的 `initialize`（保持最低版本
 `2.1.322` 门禁）、`agy` 经 `agy models`、`fake` 返回固定目录，均不落盘会话或
-rollout 文件。执行模式和速度沿用运行时原始值。会话在调用 `Backend::set_runtime_options`
+rollout 文件；并通过可选的 `Driver::read_limits` 按需查询套餐额度窗口（不支持主动
+查询的驱动默认返回 `Ok(None)`，`codex` 复用临时 `codex app-server` 探活查询
+`account/rateLimits/read`，未登录时的 `-32600` 返回空列表）。执行模式和速度沿用运行时原始值。会话在调用 `Backend::set_runtime_options`
 前校验整次提交，在活动分支用 `runtime.options` 记录显式偏好。
 
 重开时只恢复当前 runtime 的选择。某个值不再可用时优先采用线程报告的可用值，

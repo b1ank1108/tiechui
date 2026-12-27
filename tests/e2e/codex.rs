@@ -3,6 +3,10 @@
 mod client;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
+#[path = "codex/runtime_limits.rs"]
+mod runtime_limits;
+#[path = "support/runtime_limits.rs"]
+mod runtime_limits_support;
 mod support;
 
 use std::ops::Deref;

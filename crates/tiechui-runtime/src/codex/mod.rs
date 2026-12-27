@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tiechui_protocol::{
     ApprovalDecision, CommandInfo, InputContent, ModelInfo, PERMISSIONS_COMMAND,
-    RuntimeCapabilities, RuntimeOptions,
+    RuntimeCapabilities, RuntimeLimitWindow, RuntimeOptions,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -123,6 +123,15 @@ impl Driver for CodexDriver {
 
     async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String> {
         list_codex_models(launch, Timeouts::current()).await
+    }
+
+    async fn read_limits(
+        &self,
+        launch: &Launch,
+    ) -> Result<Option<Vec<RuntimeLimitWindow>>, String> {
+        read_codex_limits(launch, Timeouts::current())
+            .await
+            .map(Some)
     }
 
     fn backend(&self, launch: &Launch) -> Result<Box<dyn Backend>, String> {
@@ -475,6 +484,7 @@ impl CodexBackend {
             .map_err(|error| format!("codex thread response: {error}"))?;
         *run.shared.thread.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(thread.thread.id.clone());
+        run.shared.set_model_provider(thread.model_provider.clone());
         self.history = match version.filter(|v| at_least(v, MIN_HISTORY_VERSION)) {
             None => HistorySupport::Handoff,
             Some(_) if thread.thread.history_mode == wire::HistoryMode::Legacy => {
@@ -1081,7 +1091,7 @@ async fn forward_probe_rpc(mut frames: mpsc::Receiver<Vec<u8>>, rpc: Arc<Rpc>) {
     rpc.close();
 }
 
-async fn probe_codex_catalogue(rpc: &Rpc, timeouts: Timeouts) -> Result<ModelCatalogue, String> {
+async fn initialize_probe(rpc: &Rpc, timeouts: Timeouts) -> Result<(), String> {
     let response = rpc
         .call("initialize", wire::initialize_params(), timeouts.handshake)
         .await
@@ -1092,23 +1102,18 @@ async fn probe_codex_catalogue(rpc: &Rpc, timeouts: Timeouts) -> Result<ModelCat
     {
         return Err(reason);
     }
-    rpc.notify("initialized").await?;
-    let raw = fetch_models(rpc, timeouts.request).await?;
-    let mut default_model = None;
-    let mut models = Vec::new();
-    for model in raw.iter().filter(|model| !model.hidden) {
-        if default_model.is_none() && model.is_default {
-            default_model = Some(model.id.clone());
-        }
-        models.push(items::model_info(model));
-    }
-    Ok(ModelCatalogue {
-        models,
-        default_model,
-    })
+    rpc.notify("initialized").await
 }
 
-async fn list_codex_models(launch: &Launch, timeouts: Timeouts) -> Result<ModelCatalogue, String> {
+async fn with_codex_probe<T, F, Fut>(
+    launch: &Launch,
+    timeouts: Timeouts,
+    query: F,
+) -> Result<T, String>
+where
+    F: FnOnce(Arc<Rpc>, Timeouts) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
     let probe = probe_at_least("codex", MIN_VERSION, launch).await;
     if !probe.available {
         return Err(probe
@@ -1135,7 +1140,11 @@ async fn list_codex_models(launch: &Launch, timeouts: Timeouts) -> Result<ModelC
     let stderr_task = tokio::spawn(process::read_stderr("codex", stderr, tail.clone()));
     let dispatch_task = tokio::spawn(forward_probe_rpc(inbound, rpc.clone()));
 
-    let outcome = probe_codex_catalogue(&rpc, timeouts).await;
+    let outcome = async {
+        initialize_probe(&rpc, timeouts).await?;
+        query(rpc.clone(), timeouts).await
+    }
+    .await;
 
     rpc.close();
     read_task.abort();
@@ -1149,6 +1158,46 @@ async fn list_codex_models(launch: &Launch, timeouts: Timeouts) -> Result<ModelC
             error
         }
     })
+}
+
+async fn list_codex_models(launch: &Launch, timeouts: Timeouts) -> Result<ModelCatalogue, String> {
+    with_codex_probe(launch, timeouts, |rpc, timeouts| async move {
+        let raw = fetch_models(&rpc, timeouts.request).await?;
+        let mut default_model = None;
+        let mut models = Vec::new();
+        for model in raw.iter().filter(|model| !model.hidden) {
+            if default_model.is_none() && model.is_default {
+                default_model = Some(model.id.clone());
+            }
+            models.push(items::model_info(model));
+        }
+        Ok(ModelCatalogue {
+            models,
+            default_model,
+        })
+    })
+    .await
+}
+
+async fn read_codex_limits(
+    launch: &Launch,
+    timeouts: Timeouts,
+) -> Result<Vec<RuntimeLimitWindow>, String> {
+    with_codex_probe(launch, timeouts, |rpc, timeouts| async move {
+        match rpc
+            .call("account/rateLimits/read", json!({}), timeouts.request)
+            .await
+        {
+            Ok(value) => {
+                let response: wire::RateLimitsResponse = serde_json::from_value(value)
+                    .map_err(|error| format!("codex account/rateLimits/read response: {error}"))?;
+                Ok(translate::limits::map_snapshot(response.rate_limits).unwrap_or_default())
+            }
+            Err(CallError::Rpc(error)) if error.code == -32600 => Ok(Vec::new()),
+            Err(error) => Err(error.describe("codex", "account/rateLimits/read")),
+        }
+    })
+    .await
 }
 
 /// `codex app-server` (0.171.0) reports missing rollouts with `-32600` and

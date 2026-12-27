@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{debug, goal, items};
 mod agents;
+pub(super) mod limits;
 use agents::Agent;
 
 use super::wire::{
@@ -91,6 +92,7 @@ pub(super) struct ClosingFork {
 pub struct Shared {
     pub(super) goal: goal::Pending,
     pub thread: Mutex<Option<String>>,
+    model_provider: Mutex<Option<String>>,
     closing_fork: Mutex<Option<ClosingFork>>,
     pub turn: watch::Sender<TurnState>,
     agent_turns: Mutex<HashMap<String, AgentTurn>>,
@@ -111,6 +113,7 @@ impl Default for Shared {
         Self {
             goal: goal::Pending::default(),
             thread: Mutex::new(None),
+            model_provider: Mutex::new(None),
             closing_fork: Mutex::default(),
             turn: watch::channel(TurnState::default()).0,
             agent_turns: Mutex::default(),
@@ -165,6 +168,20 @@ impl Shared {
 
     pub fn root(&self) -> Option<String> {
         self.thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_model_provider(&self, provider: Option<String>) {
+        *self
+            .model_provider
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
+    pub fn model_provider(&self) -> Option<String> {
+        self.model_provider
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -433,6 +450,7 @@ pub struct Translator {
     outside_turn_output_seen: bool,
     agents: HashMap<String, Agent>,
     child_tools: HashMap<ScopedItemId, ChildTool>,
+    limits: limits::LimitState,
     stderr: StderrTail,
 }
 
@@ -457,6 +475,7 @@ impl Translator {
             outside_turn_output_seen: false,
             agents: HashMap::new(),
             child_tools: HashMap::new(),
+            limits: limits::LimitState::default(),
             stderr,
         }
     }
@@ -666,6 +685,8 @@ impl Translator {
         match method {
             "serverRequest/resolved" => self.on_request_resolved(params).await,
             "mcpServer/startupStatus/updated" => self.on_mcp_startup_status(params),
+            "error" => self.on_error(params).await,
+            "account/rateLimits/updated" => self.on_rate_limits_updated(params).await,
             _ => true,
         }
     }
@@ -875,6 +896,9 @@ impl Translator {
                 .await;
         }
         self.note_derived();
+        if kind == "contextCompaction" {
+            return self.on_compaction_item(started).await;
+        }
         if kind == "subAgentActivity" {
             return self.sub_agent_activity(&note.thread_id, &note.item).await;
         }
@@ -1026,12 +1050,20 @@ impl Translator {
         });
         self.last_completed = Some(turn.id);
         self.outside_turn_output_seen = false;
+        let failure = (status == TurnStatus::Failed)
+            .then(|| {
+                turn.error.as_ref().and_then(|error| {
+                    let provider = self.shared.model_provider();
+                    self.limits.classify(error, provider.as_deref())
+                })
+            })
+            .flatten();
         let error = turn.error.map(turn_error_text);
         self.out
             .emit_after_flush(BackendEvent::TurnCompleted {
                 status,
                 error,
-                failure: None,
+                failure,
             })
             .await
     }
@@ -1831,8 +1863,14 @@ fn other_dones(kind: &str, item: &Value) -> Option<(String, Vec<ToolDone>)> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn unsafe_command_approval_clears_session_patterns_and_downgrades_allow_session() {
+    pub(super) fn test_translator(
+        root: &str,
+    ) -> (
+        Arc<Shared>,
+        Translator,
+        mpsc::Receiver<BackendEvent>,
+        tokio::process::Child,
+    ) {
         let mut command = if cfg!(windows) {
             let mut cmd = tokio::process::Command::new("cmd");
             cmd.args(["/C", "exit", "0"]);
@@ -1851,14 +1889,20 @@ mod tests {
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let shared = Arc::new(Shared::default());
-        *shared.thread.lock().unwrap() = Some("thr-root".into());
-        let (out_tx, mut out_rx) = mpsc::channel(32);
-        let mut translator = Translator::new(
+        *shared.thread.lock().unwrap() = Some(root.into());
+        let (out_tx, out_rx) = mpsc::channel(32);
+        let translator = Translator::new(
             Arc::clone(&shared),
             Arc::new(Rpc::new(stdin, "codex", false)),
             out_tx,
             StderrTail::default(),
         );
+        (shared, translator, out_rx, child)
+    }
+
+    #[tokio::test]
+    async fn unsafe_command_approval_clears_session_patterns_and_downgrades_allow_session() {
+        let (shared, mut translator, mut out_rx, _child) = test_translator("thr-root");
         let allow_session = ApprovalDecision::AllowSession {
             both_directions: false,
         };

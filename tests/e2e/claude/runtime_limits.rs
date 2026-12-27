@@ -1,23 +1,16 @@
+use super::runtime_limits_support::{
+    assert_compaction_pair, assert_no_limits_broadcast, assert_reopened_failure, completed_turn,
+    expect_limits_broadcast, limits_notifications, login_failure as shared_login_failure,
+    parse_limits, retries_in, run_compaction_turn, run_single_turn, simple_failure, start_daemon,
+};
 use super::*;
 
-use tiechui_protocol::{
-    CompactionReason, RuntimeLimitStatus, RuntimeLimitWindow, RuntimeLimits, TurnFailure,
-    TurnFailureKind,
-};
+use tiechui_protocol::{RuntimeLimitStatus, RuntimeLimitWindow, TurnFailure, TurnFailureKind};
 
 const AUTH_ERROR: &str = "Failed to authenticate. API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token.";
 const USAGE_ERROR: &str = "You've hit your 5-hour limit \u{00b7} resets 1:19pm (Asia/Shanghai)";
 const FIVE_HOUR_RESET_SECS: u64 = 1_798_348_777;
 const SEVEN_DAY_RESET_SECS: u64 = 1_798_435_177;
-
-#[derive(Debug, PartialEq, Eq)]
-struct RetryInfo {
-    attempt: u32,
-    max_retries: Option<u32>,
-    delay_ms: Option<u64>,
-    message: String,
-    failure: Option<TurnFailure>,
-}
 
 fn init_with_source(api_key_source: &str) -> Value {
     system(
@@ -140,62 +133,8 @@ fn usage_limit_tail_frames() -> Vec<Value> {
     ]
 }
 
-fn retries_in(events: &[SessionEvent]) -> Vec<RetryInfo> {
-    events
-        .iter()
-        .filter_map(|ev| match &ev.event.event {
-            EventKind::RequestRetry {
-                attempt,
-                max_retries,
-                delay_ms,
-                message,
-                failure,
-                ..
-            } => Some(RetryInfo {
-                attempt: *attempt,
-                max_retries: *max_retries,
-                delay_ms: *delay_ms,
-                message: message.clone(),
-                failure: failure.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-fn completed_turn(events: &[SessionEvent]) -> &tiechui_protocol::Turn {
-    events
-        .iter()
-        .rev()
-        .find_map(|ev| match &ev.event.event {
-            EventKind::TurnCompleted { turn } => Some(turn),
-            _ => None,
-        })
-        .expect("TurnCompleted event")
-}
-
-fn simple_failure(kind: TurnFailureKind) -> TurnFailure {
-    TurnFailure {
-        kind,
-        window_minutes: None,
-        resets_at: None,
-        login_command: None,
-    }
-}
-
 fn login_failure() -> TurnFailure {
-    TurnFailure {
-        login_command: Some("claude auth login".into()),
-        ..simple_failure(TurnFailureKind::LoginRequired)
-    }
-}
-
-async fn run_single_turn(fixture: &Fixture) -> (Client, Snapshot, Vec<SessionEvent>) {
-    let mut client = fixture.client();
-    let opened = open(&mut client, fixture, None).await;
-    submit(&mut client, &opened.thread_id.0, "go", "follow_up").await;
-    let events = client.until(is_completed).await;
-    (client, opened, events)
+    shared_login_failure("claude auth login")
 }
 
 #[tokio::test]
@@ -408,24 +347,7 @@ async fn runtime_failure_claude() {
         assert_eq!(turn.status, TurnStatus::Failed, "{}", case.name);
         assert_eq!(turn.failure, case.expected, "live {}", case.name);
 
-        client
-            .ok("session/close", json!({"thread_id": opened.thread_id}))
-            .await;
-        let reopened = snapshot(
-            client
-                .ok("session/open", json!({"path": opened.path}))
-                .await,
-        );
-        let EventKind::ThreadStarted { thread, .. } = &reopened.events[0].event else {
-            panic!("missing ThreadStarted for {}", case.name);
-        };
-        assert_eq!(thread.turns.len(), 1, "{}", case.name);
-        assert_eq!(thread.turns[0].status, TurnStatus::Failed, "{}", case.name);
-        assert_eq!(
-            thread.turns[0].failure, case.expected,
-            "reopened {}",
-            case.name
-        );
+        assert_reopened_failure(&mut client, &opened, case.name, &case.expected).await;
 
         assert!(client.finish().await.success());
         assert_script_followed(&fixture);
@@ -520,58 +442,6 @@ fn compaction_cases() -> Vec<CompactionCase> {
     ]
 }
 
-fn assert_compaction_pair(
-    name: &str,
-    events: &[SessionEvent],
-    expected_aborted: bool,
-    expected_error: Option<&str>,
-    expected_turn_status: TurnStatus,
-) {
-    let starts: Vec<_> = events
-        .iter()
-        .enumerate()
-        .filter_map(|(i, ev)| match &ev.event.event {
-            EventKind::CompactionStarted { reason } => Some((i, *reason)),
-            _ => None,
-        })
-        .collect();
-    let ends: Vec<_> = events
-        .iter()
-        .enumerate()
-        .filter_map(|(i, ev)| match &ev.event.event {
-            EventKind::CompactionEnded {
-                reason,
-                aborted,
-                error,
-                ..
-            } => Some((i, *reason, *aborted, error.clone())),
-            _ => None,
-        })
-        .collect();
-    let completed_idx = events
-        .iter()
-        .position(|ev| is_completed(&ev.event.event))
-        .expect("TurnCompleted index");
-
-    assert_eq!(starts.len(), 1, "{name}: starts={starts:?}");
-    assert_eq!(starts[0].1, CompactionReason::Threshold, "{name}");
-    assert_eq!(ends.len(), 1, "{name}: ends={ends:?}");
-    assert_eq!(ends[0].1, CompactionReason::Threshold, "{name}");
-    assert_eq!(ends[0].2, expected_aborted, "{name}");
-    assert_eq!(ends[0].3.as_deref(), expected_error, "{name}");
-    assert!(
-        starts[0].0 < ends[0].0 && ends[0].0 < completed_idx,
-        "{name}: order start={} end={} completed={completed_idx}",
-        starts[0].0,
-        ends[0].0
-    );
-    assert_eq!(
-        completed_turn(events).status,
-        expected_turn_status,
-        "{name}"
-    );
-}
-
 #[tokio::test]
 async fn runtime_compaction_claude() {
     for case in compaction_cases() {
@@ -584,32 +454,8 @@ async fn runtime_compaction_claude() {
         script.extend(case.tail);
         fixture.script(script);
 
-        let mut client = fixture.client();
-        let opened = open(&mut client, &fixture, None).await;
-        let thread = &opened.thread_id.0;
-        submit(&mut client, thread, "/compact", "follow_up").await;
-        let events = if case.interrupt_after_start {
-            let mut all = client
-                .until(|e| matches!(e, EventKind::CompactionStarted { .. }))
-                .await;
-            let turn_id = all
-                .iter()
-                .find_map(|e| match &e.event.event {
-                    EventKind::TurnStarted { turn } => Some(turn.id.0.clone()),
-                    _ => None,
-                })
-                .expect("TurnStarted id");
-            submit_op(
-                &mut client,
-                thread,
-                json!({"kind": "interrupt", "turn_id": turn_id}),
-            )
-            .await;
-            all.extend(client.until(is_completed).await);
-            all
-        } else {
-            client.until(is_completed).await
-        };
+        let (client, events) =
+            run_compaction_turn(&fixture, "/compact", case.interrupt_after_start).await;
 
         assert_compaction_pair(
             case.name,
@@ -687,19 +533,6 @@ fn expected_windows(
     ]
 }
 
-fn parse_limits(value: Value) -> RuntimeLimits {
-    serde_json::from_value(value).unwrap()
-}
-
-fn limits_notifications(client: &Client) -> Vec<RuntimeLimits> {
-    client
-        .notifications
-        .iter()
-        .filter(|(method, _)| method == "runtimes/limits_changed")
-        .map(|(_, params)| parse_limits(params.clone()))
-        .collect()
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn runtime_limits_claude() {
@@ -735,19 +568,7 @@ async fn runtime_limits_claude() {
     oauth_script.extend(usage_limit_tail_frames());
     fixture.script_for_launch(1, oauth_script);
 
-    let dir = tempfile::Builder::new()
-        .prefix("tc-limits-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let socket = dir.path().join("app.sock");
-    let mut daemon = fixture.daemon(&socket);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while tokio::net::UnixStream::connect(&socket).await.is_err() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("daemon socket");
+    let (_dir, socket, mut daemon) = start_daemon(&fixture).await;
 
     let mut first = fixture.connect(&socket);
     let mut second = fixture.connect(&socket);
@@ -785,12 +606,7 @@ async fn runtime_limits_claude() {
     first.until(is_completed).await;
 
     let warn_windows = expected_windows(93, RuntimeLimitStatus::Warning);
-    let first_warn = parse_limits(first.until_notification("runtimes/limits_changed").await);
-    let second_warn = parse_limits(second.until_notification("runtimes/limits_changed").await);
-    assert_eq!(first_warn.runtime, "claude");
-    assert_eq!(first_warn.windows, warn_windows);
-    assert!(first_warn.updated_at.is_some());
-    assert_eq!(second_warn, first_warn);
+    expect_limits_broadcast(&mut first, &mut second, "claude", &warn_windows).await;
 
     let queried_warn = parse_limits(
         second
@@ -802,24 +618,12 @@ async fn runtime_limits_claude() {
 
     submit(&mut first, thread, "warn-2", "follow_up").await;
     first.until(is_completed).await;
-    first.ok("daemon/status", json!({})).await;
-    second.ok("daemon/status", json!({})).await;
-    assert!(
-        limits_notifications(&first).is_empty(),
-        "equal report must not broadcast again"
-    );
-    assert!(
-        limits_notifications(&second).is_empty(),
-        "equal report must not broadcast to second client"
-    );
+    assert_no_limits_broadcast(&mut first, &mut second).await;
 
     submit(&mut first, thread, "limit", "follow_up").await;
     first.until(is_completed).await;
     let limit_windows = expected_windows(100, RuntimeLimitStatus::Exhausted);
-    let first_limit = parse_limits(first.until_notification("runtimes/limits_changed").await);
-    let second_limit = parse_limits(second.until_notification("runtimes/limits_changed").await);
-    assert_eq!(first_limit.windows, limit_windows);
-    assert_eq!(second_limit, first_limit);
+    expect_limits_broadcast(&mut first, &mut second, "claude", &limit_windows).await;
 
     let queried_limit = parse_limits(
         first

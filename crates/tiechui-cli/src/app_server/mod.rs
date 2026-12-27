@@ -2098,11 +2098,11 @@ impl Server {
         }
     }
 
-    async fn dispatch_runtimes(&self, method: &str, params: Value) -> Reply {
+    async fn dispatch_runtimes(self: &Arc<Self>, method: &str, params: Value) -> Reply {
         match method {
             "runtimes/list" => value(self.runtimes.list().await),
             "runtimes/models" => self.runtime_models(params).await,
-            "runtimes/limits" => self.runtime_limits(params),
+            "runtimes/limits" => self.runtime_limits(params).await,
             _ => Err(failure(-32601, format!("unknown method {method}"))),
         }
     }
@@ -4347,17 +4347,56 @@ impl Server {
             .and_then(value)
     }
 
-    fn runtime_limits(&self, params: Value) -> Reply {
+    async fn runtime_limits(self: &Arc<Self>, params: Value) -> Reply {
         let params: tiechui_protocol::RuntimeLimitsParams = parse(params)?;
         let runtime = params.runtime.trim();
         if runtime.is_empty() {
             return Err(invalid("runtime must not be empty"));
         }
-        if runtime != tiechui_protocol::DEFAULT_RUNTIME && self.runtimes.driver(runtime).is_none() {
-            return Err(invalid(format!("unknown runtime {runtime}")));
+        let driver = self.limits_driver(runtime)?;
+        if params.refresh
+            && let Some(driver) = driver
+            && let Some(updated) = self.refresh_runtime_limits(runtime, driver).await?
+        {
+            return value(updated);
         }
-        let _ = params.refresh;
         value(self.runtime_limits.get(runtime))
+    }
+
+    fn limits_driver(
+        &self,
+        runtime: &str,
+    ) -> Result<Option<Arc<dyn tiechui_runtime::Driver>>, rpc::Error> {
+        if runtime == tiechui_protocol::DEFAULT_RUNTIME {
+            return Ok(None);
+        }
+        self.runtimes
+            .driver(runtime)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("unknown runtime {runtime}")))
+    }
+
+    async fn refresh_runtime_limits(
+        self: &Arc<Self>,
+        runtime: &str,
+        driver: Arc<dyn tiechui_runtime::Driver>,
+    ) -> Result<Option<tiechui_protocol::RuntimeLimits>, rpc::Error> {
+        let queried = runtime_limits::query_driver(
+            driver,
+            self.runtimes.launch().clone(),
+            self.shutdown.clone(),
+        )
+        .await
+        .map_err(internal)?;
+        let Some(windows) = queried else {
+            return Ok(None);
+        };
+        let (updated, changed) = self.runtime_limits.replace(runtime, windows);
+        if changed {
+            self.notify(runtime_limits::RUNTIME_LIMITS_CHANGED, updated.clone());
+        }
+        Ok(Some(updated))
     }
 
     async fn validate_switch_target(
