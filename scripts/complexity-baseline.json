@@ -135,7 +135,7 @@
   },
   "crates/tiechui-cli/src/app_server/workspace.rs": {
     "dispatch": [
-      21
+      20
     ],
     "handle": [
       44

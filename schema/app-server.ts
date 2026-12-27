@@ -1095,6 +1095,38 @@ export type SessionRewindResult = { mode: RewindMode,
  */
 submission_id?: SubmissionId | null, conflicts: Array<string>, commands: Array<string>, };
 
+export type SessionSearchHit = { 
+/**
+ * Entry of `cwds` that contains the session.
+ */
+root: string, thread_id: ThreadId, path: string, cwd: string, title: string | null, first_message: string, 
+/**
+ * Unix milliseconds of the latest user or assistant message.
+ */
+modified: number, archived_at: number | null, role: SessionSearchRole, turn_id: TurnId, 
+/**
+ * Delivery id of the last user message at or before the match, when recorded.
+ */
+message_id?: MessageId, 
+/**
+ * Number of matching messages in this session.
+ */
+count: number, snippet: string, 
+/**
+ * UTF-16 offsets into `snippet`.
+ */
+ranges: Array<[number, number]>, };
+
+export type SessionSearchParams = { query: string, cwds: Array<string>, limit: number, 
+/**
+ * Optional client-assigned id used by `session/cancel_search` to cancel an in-flight search.
+ */
+request_id?: string, };
+
+export type SessionSearchResult = { hits: Array<SessionSearchHit>, more: boolean, };
+
+export type SessionSearchRole = "user" | "assistant";
+
 export type SessionStarted = { id: ItemId, session_id: ThreadId, title: string, runtime: string, project: string, project_path: string, branch?: string, bot_id?: string, };
 
 export type SessionSummary = { thread_id: ThreadId, path: string, cwd: string, 

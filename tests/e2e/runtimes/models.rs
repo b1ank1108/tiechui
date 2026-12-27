@@ -36,7 +36,7 @@ fn read_json_log(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn sse_reply(text: &str) -> ResponseTemplate {
+pub(super) fn sse_reply(text: &str) -> ResponseTemplate {
     let body = format!(
         "data: {}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n",
         json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]})
