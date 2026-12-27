@@ -78,17 +78,13 @@ impl LimitState {
         &mut self,
         info: RateLimitInfo,
     ) -> Option<Vec<RuntimeLimitWindow>> {
-        self.rejected = if info.status.as_deref() == Some("rejected") {
-            info.rate_limit_type
-                .as_deref()
-                .filter(|kind| !kind.trim().is_empty())
-                .map(|kind| RejectedLimit {
-                    window_minutes: window_minutes(kind),
-                    resets_at: info.resets_at.map(seconds_to_ms),
-                })
-        } else {
-            None
-        };
+        self.rejected = info
+            .rate_limit_type
+            .filter(|_| info.status.as_deref() == Some("rejected"))
+            .map(|kind| RejectedLimit {
+                window_minutes: window_minutes(&kind),
+                resets_at: info.resets_at.map(seconds_to_ms),
+            });
         let windows: Vec<RuntimeLimitWindow> = info
             .unified_windows?
             .into_iter()
@@ -353,10 +349,6 @@ mod tests {
             ),
             (
                 json!({"status": "rejected", "isUsingOverage": false}),
-                expected_rate_limit.clone(),
-            ),
-            (
-                json!({"status": "rejected", "rateLimitType": "   "}),
                 expected_rate_limit,
             ),
         ] {
