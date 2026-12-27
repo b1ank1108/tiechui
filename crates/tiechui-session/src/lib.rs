@@ -6,6 +6,9 @@ mod meta;
 mod relocate;
 mod search;
 mod storage;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -78,6 +81,7 @@ pub struct SessionError {
     pub path: PathBuf,
     pub line: Option<usize>,
     pub message: String,
+    disk_full: bool,
 }
 
 impl SessionError {
@@ -86,6 +90,20 @@ impl SessionError {
             path: path.to_owned(),
             line: None,
             message: message.to_string(),
+            disk_full: false,
+        }
+    }
+
+    fn from_write_io(path: &Path, error: std::io::Error) -> Self {
+        let disk_full = matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        );
+        Self {
+            path: path.to_owned(),
+            line: None,
+            message: error.to_string(),
+            disk_full,
         }
     }
 
@@ -94,7 +112,12 @@ impl SessionError {
             path: path.to_owned(),
             line: Some(line),
             message: message.to_string(),
+            disk_full: false,
         }
+    }
+
+    pub fn is_disk_full(&self) -> bool {
+        self.disk_full
     }
 }
 
@@ -636,6 +659,17 @@ fn check_cancel(path: &Path, cancel: &CancellationToken) -> Result<(), SessionEr
         Err(SessionError::new(path, "operation cancelled"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SessionStore {
+    #[doc(hidden)]
+    pub fn fail_writes_at(
+        path: &Path,
+        kind: std::io::ErrorKind,
+    ) -> test_support::WriteFailureGuard {
+        test_support::fail_writes_at(path, kind)
     }
 }
 

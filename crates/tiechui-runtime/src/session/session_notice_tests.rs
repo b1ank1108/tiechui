@@ -319,6 +319,7 @@ async fn verify_ext_paused_by_turn_failed() {
         .send(BackendEvent::TurnCompleted {
             status: TurnStatus::Failed,
             error: Some("failed".into()),
+            failure: None,
         })
         .await
         .unwrap();

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tiechui_model::{Content, Message, ReasoningLevel, Role, StopReason, Usage};
 use tiechui_module_api::{LifecycleEvent, RuntimeEvent};
 use tiechui_protocol::*;
-use tiechui_providers::{ErrorKind, ProviderError};
+use tiechui_providers::{ErrorKind, ProviderError, TerminalRejection};
 use tiechui_session::{EntryKind, ModelRef};
 use tokio_util::sync::CancellationToken;
 
@@ -20,9 +20,31 @@ use super::{
 pub(super) enum TurnSettlement {
     Completed,
     Interrupted,
-    Failed(String),
+    Failed(String, Option<TurnFailure>),
     BudgetExceeded(String),
     BudgetWrappedUp(String),
+}
+
+pub(super) fn provider_turn_failure(error: &ProviderError) -> Option<TurnFailure> {
+    let (kind, resets_at) = match error.terminal_rejection {
+        Some(TerminalRejection::Billing) => (TurnFailureKind::Billing, None),
+        Some(TerminalRejection::UsageLimit) => (TurnFailureKind::UsageLimit, None),
+        Some(TerminalRejection::ContentPolicy) => return None,
+        None if error.kind == ErrorKind::RateLimit => {
+            let resets_at = error.retry_after.map(|delay| {
+                tiechui_session::now_ms()
+                    .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
+            });
+            (TurnFailureKind::RateLimit, resets_at)
+        }
+        None => return None,
+    };
+    Some(TurnFailure {
+        kind,
+        window_minutes: None,
+        resets_at,
+        login_command: None,
+    })
 }
 
 pub(super) struct TurnLoopState {
@@ -220,8 +242,8 @@ impl SessionActor {
                 self.complete(TurnStatus::Interrupted).await;
                 Ok(())
             }
-            TurnSettlement::Failed(message) => {
-                self.fail_turn(message).await;
+            TurnSettlement::Failed(message, failure) => {
+                self.fail_turn(message, failure).await;
                 Ok(())
             }
             TurnSettlement::BudgetExceeded(reason) => self.stop_for_budget(reason).await,
@@ -269,9 +291,9 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
                 Ok(Some(TurnSettlement::Completed))
             }
-            CompactOutcome::Terminal(message) => {
+            CompactOutcome::Terminal(message, failure) => {
                 self.runtime(RuntimeEvent::Failure(message.clone())).await?;
-                Ok(Some(TurnSettlement::Failed(message)))
+                Ok(Some(TurnSettlement::Failed(message, failure)))
             }
             CompactOutcome::Compacted => self.apply_post_compaction_steering(state).await,
             CompactOutcome::NotCompacted => Ok(None),
@@ -845,9 +867,9 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
                 Some(RequestErrorFlow::Settle(TurnSettlement::Completed))
             }
-            CompactOutcome::Terminal(message) => {
-                Some(RequestErrorFlow::Settle(TurnSettlement::Failed(message)))
-            }
+            CompactOutcome::Terminal(message, failure) => Some(RequestErrorFlow::Settle(
+                TurnSettlement::Failed(message, failure),
+            )),
             CompactOutcome::NotCompacted => None,
         }
     }
@@ -882,7 +904,7 @@ impl SessionActor {
         {
             return Ok(Some(RequestErrorFlow::Settle(settlement)));
         }
-        if let Some(RequestErrorFlow::Settle(TurnSettlement::Failed(ref message))) = flow {
+        if let Some(RequestErrorFlow::Settle(TurnSettlement::Failed(ref message, _))) = flow {
             if let Some(settlement) = self.budget_failure_settlement(state, message) {
                 return Ok(Some(RequestErrorFlow::Settle(settlement)));
             }
@@ -985,14 +1007,17 @@ impl SessionActor {
     ) -> Result<TurnSettlement, String> {
         if error.kind != ErrorKind::ContextOverflow
             && !error.is_terminal_rejection()
-            && let CompactOutcome::Stopped(message) | CompactOutcome::Terminal(message) =
+            && let CompactOutcome::Stopped(message) | CompactOutcome::Terminal(message, _) =
                 self.auto_compact(false).await?
         {
             self.emit(EventKind::Error { message });
         }
         let message = error.to_string();
         self.runtime(RuntimeEvent::Failure(message.clone())).await?;
-        Ok(TurnSettlement::Failed(message))
+        Ok(TurnSettlement::Failed(
+            message,
+            provider_turn_failure(error),
+        ))
     }
 
     async fn finish_turn_step(
@@ -1108,9 +1133,9 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
                 return Ok(Some(TurnSettlement::Completed));
             }
-            CompactOutcome::Terminal(message) => {
+            CompactOutcome::Terminal(message, failure) => {
                 self.runtime(RuntimeEvent::Failure(message.clone())).await?;
-                return Ok(Some(TurnSettlement::Failed(message)));
+                return Ok(Some(TurnSettlement::Failed(message, failure)));
             }
             CompactOutcome::Compacted => {
                 self.drain_submissions().await?;
@@ -1360,7 +1385,7 @@ mod tests {
             None
         );
         let terminal = ProviderError::new(ErrorKind::RateLimit, "limit")
-            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit);
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::UsageLimit);
         assert_eq!(
             decide_retry_delay(&terminal, 0, false, false, &policy),
             None

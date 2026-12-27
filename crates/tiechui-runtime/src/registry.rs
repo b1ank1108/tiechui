@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tiechui_protocol::{DEFAULT_RUNTIME, GATED_OPS, ModelInfo, RuntimeCapabilities, RuntimeInfo};
+use tiechui_protocol::{
+    DEFAULT_RUNTIME, GATED_OPS, ModelInfo, RuntimeCapabilities, RuntimeInfo, RuntimeLimitWindow,
+};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -76,6 +78,14 @@ pub trait Driver: Send + Sync {
     async fn probe(&self, launch: &Launch) -> Probe;
     /// Lists models advertised by the runtime without creating any session or rollout files.
     async fn list_models(&self, launch: &Launch) -> Result<ModelCatalogue, String>;
+    /// Queries quota windows directly without opening a session, or returns `Ok(None)` when the
+    /// runtime cannot be queried on demand.
+    async fn read_limits(
+        &self,
+        _launch: &Launch,
+    ) -> Result<Option<Vec<RuntimeLimitWindow>>, String> {
+        Ok(None)
+    }
     fn backend(&self, launch: &Launch) -> Result<Box<dyn Backend>, String>;
 }
 
@@ -583,6 +593,7 @@ mod tests {
                 branch: true,
                 fork: true,
                 rewind: true,
+                retry: true,
                 commands: true,
                 permissions: true,
                 runtime_options: true,
@@ -598,6 +609,7 @@ mod tests {
                 branch: true,
                 fork: true,
                 rewind: true,
+                retry: true,
                 model: true,
                 runtime_options: true,
                 commands: true,

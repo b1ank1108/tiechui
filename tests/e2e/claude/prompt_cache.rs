@@ -2,7 +2,7 @@ use super::*;
 
 const NOW: u64 = 1_800_000_000_000;
 const REQUESTED: u64 = 1_799_999_998_750;
-const DUE: u64 = 1_800_003_238_750;
+pub(super) const DUE: u64 = 1_800_003_238_750;
 const EXPIRES: u64 = 1_800_003_598_750;
 
 #[tokio::test]
@@ -31,18 +31,18 @@ async fn idle_compaction_is_a_host_preference_off_by_default() {
     assert_eq!(reopened.ok(get, json!({})).await[field], false);
 }
 
-fn clock_client(fixture: &Fixture) -> Client {
+pub(super) fn clock_client(fixture: &Fixture) -> Client {
     let clock = fixture.path("clock");
     set_time(fixture, NOW);
     fixture.client_with(&[("CHUI_CLAUDE_CLOCK_FILE", clock.to_str().unwrap())])
 }
 
-fn set_time(fixture: &Fixture, time: u64) {
+pub(super) fn set_time(fixture: &Fixture, time: u64) {
     tiechui_config::private::write_atomic(&fixture.path("clock"), time.to_string().as_bytes())
         .unwrap();
 }
 
-fn hour_request(id: &str, tokens: u64) -> Value {
+pub(super) fn hour_request(id: &str, tokens: u64) -> Value {
     start(
         id,
         json!({
@@ -52,11 +52,11 @@ fn hour_request(id: &str, tokens: u64) -> Value {
     )
 }
 
-fn compact_handshake() -> Vec<Value> {
+pub(super) fn compact_handshake() -> Vec<Value> {
     initialize_with(json!({"commands":[{"name":"compact", "builtin":true}]}))
 }
 
-async fn set_enabled(client: &mut Client, enabled: bool) {
+pub(super) async fn set_enabled(client: &mut Client, enabled: bool) {
     client
         .ok(
             "config/update",
@@ -65,7 +65,7 @@ async fn set_enabled(client: &mut Client, enabled: bool) {
         .await;
 }
 
-fn compaction(event: &EventKind) -> Option<&Value> {
+pub(super) fn compaction(event: &EventKind) -> Option<&Value> {
     match event {
         EventKind::Extension { name, data } if name == "tiechui.idle_compaction" => Some(data),
         _ => None,

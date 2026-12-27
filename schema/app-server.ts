@@ -300,7 +300,7 @@ paused?: string | null, } | { "kind": "composer_restored", content: Array<InputC
 /**
  * Replay a changed branch even when the client already shows this session.
  */
-replay?: boolean, } | { "kind": "turn_started", turn: Turn, } | { "kind": "request_retry", turn_id: TurnId, attempt: number, max_retries: number | null, delay_ms: number | null, message: string, } | { "kind": "item_started", turn_id: TurnId, item: Item, } | { "kind": "item_delta", turn_id: TurnId, item_id: ItemId, delta: string, } | { "kind": "item_completed", turn_id: TurnId, item: Item, } | { "kind": "token_usage_updated", turn_id: TurnId, 
+replay?: boolean, } | { "kind": "turn_started", turn: Turn, } | { "kind": "request_retry", turn_id: TurnId, attempt: number, max_retries: number | null, delay_ms: number | null, message: string, failure?: TurnFailure, } | { "kind": "item_started", turn_id: TurnId, item: Item, } | { "kind": "item_delta", turn_id: TurnId, item_id: ItemId, delta: string, } | { "kind": "item_completed", turn_id: TurnId, item: Item, } | { "kind": "token_usage_updated", turn_id: TurnId, 
 /**
  * Token usage for the latest model request.
  */
@@ -961,6 +961,26 @@ path?: string,
  */
 reason?: string, capabilities: RuntimeCapabilities, };
 
+export type RuntimeLimitStatus = "allowed" | "warning" | "exhausted";
+
+export type RuntimeLimitWindow = { id: string, window_minutes?: number, 
+/**
+ * Percentage of the window consumed, rounded down.
+ */
+used_percent: number, 
+/**
+ * Unix milliseconds when this window resets.
+ */
+resets_at?: number, status: RuntimeLimitStatus, };
+
+export type RuntimeLimits = { runtime: string, windows: Array<RuntimeLimitWindow>, 
+/**
+ * Unix milliseconds when this snapshot was last updated.
+ */
+updated_at?: number, };
+
+export type RuntimeLimitsParams = { runtime: string, refresh?: boolean, };
+
 export type RuntimeModelOptions = { efforts: Array<RuntimeOption>, service_tiers: Array<RuntimeOption>, default_effort?: string, default_service_tier?: string, };
 
 export type RuntimeModelsParams = { runtime: string, refresh?: boolean, };
@@ -1435,6 +1455,10 @@ ended_at?: number | null,
  */
 error?: string, 
 /**
+ * Structured failure details when `status` is `Failed`.
+ */
+failure?: TurnFailure, 
+/**
  * Model id used for this turn.
  */
 model?: string, };
@@ -1444,6 +1468,22 @@ export type TurnChanges = { changes: Array<FileChange>,
  * Whether the turn has been undone.
  */
 reverted: boolean, };
+
+export type TurnFailure = { kind: TurnFailureKind, 
+/**
+ * Length of the exhausted quota window in minutes.
+ */
+window_minutes?: number, 
+/**
+ * Unix milliseconds when the limit resets.
+ */
+resets_at?: number, 
+/**
+ * Command to run on the execution host to re-authenticate.
+ */
+login_command?: string, };
+
+export type TurnFailureKind = "usage_limit" | "rate_limit" | "billing" | "login_required";
 
 export type TurnId = string;
 

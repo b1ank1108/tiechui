@@ -51,6 +51,8 @@ pub enum PromptCacheEvent {
 
 pub const IDLE_COMPACTION_EVENT: &str = "tiechui.idle_compaction";
 
+pub const DISK_FULL_EVENT: &str = "tiechui.disk_full";
+
 pub const CLAUDE_PROJECT_SETTINGS_EVENT: &str = "tiechui.claude.project_settings";
 
 /// Recorded folder trust state while Claude Code project settings are held.

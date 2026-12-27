@@ -23,6 +23,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+tiechui-session = { workspace = true, features = ["test-support"] }
 tiechui-module-subagents.workspace = true
 tiechui-module-compaction.workspace = true
 tiechui-module-goal.workspace = true

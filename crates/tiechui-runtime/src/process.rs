@@ -390,6 +390,11 @@ impl Outbox {
         self.flush().await && self.send_now(event).await
     }
 
+    pub async fn reserve_after_flush(&mut self) -> Option<mpsc::Permit<'_, BackendEvent>> {
+        self.flush().await.then_some(())?;
+        self.events.reserve().await.ok()
+    }
+
     pub async fn push_delta(&mut self, item: &ItemId, delta: &str) -> bool {
         self.deltas.push(item, delta);
         self.buffered += delta.len();

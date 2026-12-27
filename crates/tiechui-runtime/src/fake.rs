@@ -495,6 +495,7 @@ async fn play(
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Completed,
                 error: None,
+                failure: None,
             })
             .await;
     }
@@ -566,6 +567,7 @@ impl Player {
                 self.send(BackendEvent::TurnCompleted {
                     status: TurnStatus::Interrupted,
                     error: None,
+                    failure: None,
                 })
                 .await;
                 false
@@ -580,6 +582,7 @@ impl Player {
                 self.send(BackendEvent::TurnCompleted {
                     status,
                     error: None,
+                    failure: None,
                 })
                 .await
             }
@@ -751,6 +754,7 @@ impl Player {
                 self.send(BackendEvent::TurnCompleted {
                     status: TurnStatus::Interrupted,
                     error: None,
+                    failure: None,
                 }).await;
                 self.ended = true;
                 return false;

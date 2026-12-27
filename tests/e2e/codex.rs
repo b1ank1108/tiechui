@@ -3,6 +3,10 @@
 mod client;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
+#[path = "codex/runtime_limits.rs"]
+mod runtime_limits;
+#[path = "support/runtime_limits.rs"]
+mod runtime_limits_support;
 mod support;
 
 use std::ops::Deref;
@@ -5871,6 +5875,7 @@ async fn codex_open_snapshot_and_session_list_carry_codex_runtime_and_capabiliti
         branch: true,
         fork: true,
         rewind: true,
+        retry: true,
         model: true,
         runtime_options: true,
         commands: true,

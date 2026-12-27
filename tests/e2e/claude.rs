@@ -7,6 +7,12 @@ mod project_settings;
 mod prompt_cache;
 #[path = "support/runtime_e2e.rs"]
 mod runtime_e2e;
+#[path = "claude/runtime_limits.rs"]
+mod runtime_limits;
+#[path = "support/runtime_limits.rs"]
+mod runtime_limits_support;
+#[path = "claude/steer.rs"]
+mod steer;
 mod support;
 
 use std::ops::Deref;
@@ -286,6 +292,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
         "branch",
         "fork",
         "rewind",
+        "retry",
         "commands",
         "runtime_options",
         "model",
@@ -293,7 +300,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     ] {
         assert_eq!(claude["capabilities"][gated], true, "{gated}");
     }
-    for gated in ["thinking", "retry", "compact", "side_chat", "shell"] {
+    for gated in ["thinking", "compact", "side_chat", "shell"] {
         assert_eq!(claude["capabilities"][gated], false, "{gated}");
     }
     let argv: Vec<_> = fixture
@@ -3057,6 +3064,7 @@ async fn send_now_gives_only_the_selected_claude_message_same_turn_priority() {
         user_message("start"),
         message_start("msg_1"),
         expect(json!({"type":"user"})),
+        steer::command_lifecycle("started"),
     ]);
     steps.extend(streamed_block("msg_1", 0, "text", &["done"]));
     steps.extend(message_end("msg_1", usage_json(1, 1, 0, 0), "end_turn"));
@@ -3126,6 +3134,7 @@ async fn a_message_written_during_a_turn_joins_it_and_does_not_start_another() {
         system("init", json!({})),
         message_start("msg_1"),
         user_message("also this"),
+        steer::command_lifecycle("started"),
     ]);
     steps.extend(streamed_block("msg_1", 0, "text", &["both"]));
     steps.extend(message_end("msg_1", usage_json(1, 1, 0, 0), "end_turn"));
@@ -4759,6 +4768,7 @@ async fn a_permission_switch_is_refused_while_a_turn_runs_an_approval_waits_or_a
         system("init", json!({})),
         message_start("msg_a"),
         user_message("go on"),
+        steer::command_lifecycle("started"),
     ]);
     steps.extend(streamed_block("msg_a", 0, "text", &["done"]));
     steps.extend(message_end("msg_a", usage_json(1, 1, 0, 0), "end_turn"));
@@ -4839,6 +4849,7 @@ async fn the_last_skill_mentioned_opens_the_message_and_commands_run_as_prompts(
         system("init", json!({})),
         message_start("msg_1"),
         user_message("/review and"),
+        steer::command_lifecycle("started"),
     ]);
     steps.extend(streamed_block("msg_1", 0, "text", &["ok"]));
     steps.extend(message_end("msg_1", usage_json(1, 1, 0, 0), "end_turn"));

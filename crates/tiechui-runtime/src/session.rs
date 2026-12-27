@@ -4,10 +4,12 @@
 
 mod branch;
 mod idle_compaction;
+mod runtime_status;
 #[cfg(test)]
 mod session_notice_tests;
 pub use branch::{SessionHistory, starts_turn};
 pub use idle_compaction::IdleCompactionPolicy;
+pub use runtime_status::LimitsHook;
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::path::PathBuf;
@@ -25,10 +27,10 @@ use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, BackgroundNotification,
     CLAUDE_PROJECT_SETTINGS_EVENT, CommandInfo, DerivedReason, IdleCompactionOutcome,
     IdleCompactionSkip, InputContent, InputDelivery, Item, ItemId, MessageId, ModelInfo,
-    NotificationItem, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget, QueuedInput,
-    RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch, SessionPlanView,
-    SessionStarted, SubagentItem, SubagentState, SubagentStatus, Submission, SubmissionId,
-    ThreadId, TokenUsage, TurnId, TurnStatus,
+    NotificationItem, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueuePauseReason,
+    QueueTarget, QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch,
+    SessionPlanView, SessionStarted, SubagentItem, SubagentState, SubagentStatus, Submission,
+    SubmissionId, ThreadId, TokenUsage, TurnFailure, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -183,6 +185,7 @@ pub struct SessionConfig {
     pub idle_compaction: Option<IdleCompactionPolicy>,
     pub env_hook: Option<EnvHook>,
     pub mcp_hook: Option<McpHook>,
+    pub limits_hook: Option<LimitsHook>,
     pub project_trust: ProjectTrust,
     #[cfg(test)]
     pub(crate) end_snapshot_delay: Option<Duration>,
@@ -201,6 +204,7 @@ impl SessionConfig {
             idle_compaction: None,
             env_hook: None,
             mcp_hook: None,
+            limits_hook: None,
             project_trust: ProjectTrust::Undecided,
             #[cfg(test)]
             end_snapshot_delay: None,
@@ -766,6 +770,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         pending_handoff,
         in_flight_handoff: None,
         replay_on_start,
+        publishing: false,
         tracks_turn_end,
         turns: turn_state::TurnLog::new(ThreadId(id.clone()), config.epoch, events),
         last_turn: None,
@@ -774,6 +779,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         pending_turn_start: None,
         pending_completion: None,
         pending_steers: HashMap::new(),
+        withdrawn_steers: Vec::new(),
         approvals: Vec::new(),
         active_subagents: HashSet::new(),
         background_work: background_work.clone(),
@@ -791,6 +797,8 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         is_subagent: launch.is_subagent,
         compaction: idle_compaction::State::default(),
         idle_compaction: config.idle_compaction,
+        runtime_compaction: runtime_status::RuntimeCompaction::default(),
+        limits_hook: config.limits_hook,
         #[cfg(test)]
         end_snapshot_delay: config.end_snapshot_delay,
     };
@@ -820,7 +828,7 @@ mod turn_state {
     use tiechui_protocol::{
         ApprovalId, ApprovalRequest, CommandInfo, Event, EventKind, Item, ItemId, ModelInfo,
         QueueTarget, QueuedInput, RuntimeOptions, SessionEpoch, SubmissionId, Thread, ThreadId,
-        TokenUsage, Turn, TurnId, TurnStatus,
+        TokenUsage, Turn, TurnFailure, TurnId, TurnStatus,
     };
     use tiechui_session::{EntryKind, ModelRef};
 
@@ -828,9 +836,25 @@ mod turn_state {
 
     const ACTIVITY: &str = "tiechui.runtime.activity";
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum TurnKind {
+        Root { retry: bool },
+        Derived,
+    }
+
+    impl TurnKind {
+        pub(super) fn is_derived(self) -> bool {
+            matches!(self, Self::Derived)
+        }
+
+        pub(super) fn is_retry(self) -> bool {
+            matches!(self, Self::Root { retry: true })
+        }
+    }
+
     struct OpenTurn {
         turn: Turn,
-        derived: bool,
+        kind: TurnKind,
         native_turn_id: Option<String>,
         model_ref: ModelRef,
         runtime_options: RuntimeOptions,
@@ -839,7 +863,7 @@ mod turn_state {
 
     pub(super) struct ClosingTurn {
         turn: Turn,
-        derived: bool,
+        kind: TurnKind,
         native_turn_id: Option<String>,
     }
 
@@ -853,6 +877,7 @@ mod turn_state {
                 &self.turn.id,
                 self.turn.status,
                 self.turn.error.as_deref(),
+                self.turn.failure.clone(),
                 self.turn.model.as_deref(),
                 self.turn.items.is_empty().then_some(self.turn.started_at),
                 self.native_turn_id.as_ref().map(|id| history::NativeTurn {
@@ -863,7 +888,11 @@ mod turn_state {
         }
 
         pub(super) fn is_derived(&self) -> bool {
-            self.derived
+            self.kind.is_derived()
+        }
+
+        pub(super) fn is_retry(&self) -> bool {
+            self.kind.is_retry()
         }
     }
 
@@ -934,17 +963,21 @@ mod turn_state {
         }
 
         pub(super) fn open_root(&self) -> bool {
-            self.turn.as_ref().is_some_and(|open| !open.derived)
+            self.turn
+                .as_ref()
+                .is_some_and(|open| !open.kind.is_derived())
         }
 
         pub(super) fn open_derived(&self) -> bool {
-            self.turn.as_ref().is_some_and(|open| open.derived)
+            self.turn
+                .as_ref()
+                .is_some_and(|open| open.kind.is_derived())
         }
 
         pub(super) fn receiving_turn(&self) -> Option<&TurnId> {
             self.turn
                 .as_ref()
-                .filter(|open| !open.derived || open.activity.is_some())
+                .filter(|open| !open.kind.is_derived() || open.activity.is_some())
                 .map(|open| &open.turn.id)
         }
 
@@ -960,17 +993,17 @@ mod turn_state {
         pub(super) fn start_turn(
             &mut self,
             id: TurnId,
-            derived: bool,
+            kind: TurnKind,
             model_ref: ModelRef,
             runtime_options: RuntimeOptions,
         ) {
-            self.start_turn_with_hook(id, derived, model_ref, runtime_options, || {});
+            self.start_turn_with_hook(id, kind, model_ref, runtime_options, || {});
         }
 
         pub(super) fn start_turn_with_hook(
             &mut self,
             id: TurnId,
-            derived: bool,
+            kind: TurnKind,
             model_ref: ModelRef,
             runtime_options: RuntimeOptions,
             after_apply: impl FnOnce(),
@@ -983,6 +1016,7 @@ mod turn_state {
                 started_at: tiechui_session::now_ms(),
                 ended_at: None,
                 error: None,
+                failure: None,
                 model: tiechui_core::model_display_id(&model_ref),
             };
             self.events.emit_then(
@@ -996,7 +1030,7 @@ mod turn_state {
             );
             self.turn = Some(OpenTurn {
                 turn,
-                derived,
+                kind,
                 native_turn_id: None,
                 model_ref,
                 runtime_options,
@@ -1007,6 +1041,12 @@ mod turn_state {
         pub(super) fn set_native_turn_id(&mut self, id: Option<String>) {
             if let Some(open) = &mut self.turn {
                 open.native_turn_id = id;
+            }
+        }
+
+        pub(super) fn set_failure(&mut self, failure: Option<TurnFailure>) {
+            if let Some(open) = &mut self.turn {
+                open.turn.failure = failure;
             }
         }
 
@@ -1070,9 +1110,10 @@ mod turn_state {
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
             turn.error = history::turn_error(status, error.as_deref());
+            turn.failure = history::turn_failure(status, turn.failure);
             Some(ClosingTurn {
                 turn,
-                derived: open.derived,
+                kind: open.kind,
                 native_turn_id: open.native_turn_id,
             })
         }
@@ -1224,7 +1265,9 @@ struct StartingTurn {
 }
 
 enum StartKind {
-    Direct,
+    Direct {
+        retry: bool,
+    },
     Queue,
     Notice {
         notifications: Vec<NotificationItem>,
@@ -1236,11 +1279,16 @@ impl StartKind {
     fn is_queue(&self) -> bool {
         matches!(self, Self::Queue)
     }
+
+    fn is_retry(&self) -> bool {
+        matches!(self, Self::Direct { retry: true })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnSource {
     Direct,
+    Retry,
     Queue,
 }
 
@@ -1355,6 +1403,19 @@ fn maybe_delay_end_snapshot(override_delay: Option<Duration>, cancel: &Cancellat
     }
 }
 
+fn partition_stop_event(
+    event: BackendEvent,
+    keep_other: bool,
+    resolved: &mut Vec<(u64, SteerOutcome)>,
+    deferred: &mut Vec<BackendEvent>,
+) {
+    match event {
+        BackendEvent::SteerResolved { id, outcome } => resolved.push((id, outcome)),
+        other if keep_other => deferred.push(other),
+        _ => {}
+    }
+}
+
 fn strip_runtime_prefix<'a>(runtime: &str, model: &'a str) -> &'a str {
     if runtime.is_empty() {
         return model;
@@ -1392,6 +1453,7 @@ struct Session {
     pending_handoff: Option<RuntimeHandoff>,
     in_flight_handoff: Option<RuntimeHandoff>,
     replay_on_start: bool,
+    publishing: bool,
     tracks_turn_end: bool,
     turns: turn_state::TurnLog,
     last_turn: Option<TurnId>,
@@ -1400,6 +1462,7 @@ struct Session {
     pending_turn_start: Option<PendingTurnStart>,
     pending_completion: Option<(TurnStatus, Option<String>)>,
     pending_steers: HashMap<u64, PendingSteer>,
+    withdrawn_steers: Vec<InputBatch>,
     approvals: Vec<(String, Option<TurnId>)>,
     active_subagents: HashSet<String>,
     background_work: BackgroundWork,
@@ -1417,6 +1480,8 @@ struct Session {
     is_subagent: bool,
     compaction: idle_compaction::State,
     idle_compaction: Option<IdleCompactionPolicy>,
+    runtime_compaction: runtime_status::RuntimeCompaction,
+    limits_hook: Option<LimitsHook>,
     #[cfg(test)]
     end_snapshot_delay: Option<Duration>,
 }
@@ -1549,6 +1614,7 @@ impl Session {
         }
         let cancelled = self.cancel_unsent_steers().await;
         self.cancel_approvals(ApprovalDecision::Cancel).await;
+        let settled = self.settle_stopped_steers(true, true).await.map(|_| ());
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
             self.turns.emit_error(message.to_owned());
             self.complete(TurnStatus::Failed, Some(message.to_owned()))
@@ -1557,8 +1623,7 @@ impl Session {
             self.complete(TurnStatus::Interrupted, None).await;
         }
         self.end_snapshots.wait().await;
-        self.backend.shutdown().await;
-        cancelled
+        cancelled.and(settled)
     }
 
     async fn append(&mut self, kind: EntryKind) -> Result<String, String> {
@@ -1576,6 +1641,14 @@ impl Session {
         .await
         .map_err(|error| error.to_string())?;
         self.store = Some(store);
+        if let Err(error) = &result
+            && error.is_disk_full()
+        {
+            self.turns.emit_extension(
+                tiechui_protocol::DISK_FULL_EVENT.into(),
+                serde_json::Value::Null,
+            );
+        }
         result.map_err(|error| error.to_string())
     }
 
@@ -1665,15 +1738,35 @@ impl Session {
         self.turns.emit_commands_updated(self.commands.clone());
         self.publish_queue();
         let pending = std::mem::take(&mut self.startup_events);
-        self.publish_pending_events(pending).await?;
+        self.publishing = true;
+        let published = self.publish_pending_events(pending).await;
+        self.publishing = false;
+        published?;
         if std::mem::take(&mut self.resume_failed) {
             self.turns.emit_error(format!(
                 "{} could not resume its thread; this session continues on a new one",
                 self.runtime
             ));
         }
-        self.turns.emit_retry_available(false);
+        self.turns.emit_retry_available(self.can_retry());
         Ok(())
+    }
+
+    fn retry_input(&self) -> Option<Vec<InputContent>> {
+        if !self.capabilities.retry {
+            return None;
+        }
+        self.store().ok().and_then(history::retryable_input)
+    }
+
+    fn can_retry(&self) -> bool {
+        !self.turns.is_open() && self.retry_input().is_some()
+    }
+
+    fn emit_retry_available(&self, available: bool) {
+        if self.capabilities.retry && !self.publishing {
+            self.turns.emit_retry_available(available);
+        }
     }
 
     fn emit_project_settings(&self) {
@@ -1720,8 +1813,13 @@ impl Session {
         Ok(())
     }
 
-    async fn pause_queue_on_failure(&mut self) {
-        let Some(entry) = self.queue.pause_after_turn_failed() else {
+    async fn settle_turn_queue(&mut self, status: TurnStatus, retry: bool) {
+        let entry = match status {
+            TurnStatus::Failed => self.queue.pause_after_turn_failed(),
+            TurnStatus::Completed if retry => self.queue.clear_failure_pause(),
+            _ => None,
+        };
+        let Some(entry) = entry else {
             return;
         };
         if let Err(message) = self.append(entry).await {
@@ -1782,13 +1880,14 @@ impl Session {
         let input = starting.input.first();
         self.turns.set_submission(Some(input.submission_id.clone()));
         let turn_id = TurnId(starting.entry.clone());
+        let retry = starting.kind.is_retry();
         let notice_guard = match &mut starting.kind {
             StartKind::Notice { guard, .. } => guard.take(),
-            StartKind::Direct | StartKind::Queue => None,
+            StartKind::Direct { .. } | StartKind::Queue => None,
         };
         self.turns.start_turn_with_hook(
             turn_id.clone(),
-            false,
+            turn_state::TurnKind::Root { retry },
             self.model_ref.clone(),
             input.target.runtime_options.clone(),
             move || {
@@ -1797,8 +1896,9 @@ impl Session {
                 }
             },
         );
+        self.emit_retry_available(false);
         match &mut starting.kind {
-            StartKind::Direct => {
+            StartKind::Direct { .. } => {
                 for item in starting.input.items(UserItemIds::Indexed(&starting.entry)) {
                     self.turns.show_item(Item::Known(item));
                 }
@@ -1827,10 +1927,12 @@ impl Session {
     ) -> Result<(), String> {
         self.ensure_turn_end_tracking().await?;
         let (entry, kind) = match source {
-            TurnSource::Direct => (
+            TurnSource::Direct | TurnSource::Retry => (
                 self.append(user_entry(&input, InputDelivery::FollowUp, None))
                     .await?,
-                StartKind::Direct,
+                StartKind::Direct {
+                    retry: source == TurnSource::Retry,
+                },
             ),
             TurnSource::Queue => (tiechui_session::new_id(), StartKind::Queue),
         };
@@ -2056,10 +2158,11 @@ impl Session {
         let marker = history::marker_item(&entry, &from, reason);
         self.turns.start_turn(
             TurnId(entry),
-            true,
+            turn_state::TurnKind::Derived,
             self.model_ref.clone(),
             self.started.runtime_options.clone(),
         );
+        self.emit_retry_available(false);
         self.turns.show_item(marker);
         Ok(())
     }
@@ -2081,8 +2184,16 @@ impl Session {
         }
     }
 
+    async fn flush_withdrawn_steers_best_effort(&mut self) {
+        if let Err(message) = self.flush_withdrawn_steers().await {
+            self.turns.emit_error(message);
+        }
+    }
+
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
+        self.abort_runtime_compaction();
         self.drain_session_started_best_effort().await;
+        self.flush_withdrawn_steers_best_effort().await;
         self.pending_completion = None;
         let keep_interrupt = self.turns.open_root()
             && status == TurnStatus::Completed
@@ -2101,13 +2212,12 @@ impl Session {
                 self.tracks_turn_end = true;
             }
             if !closing.is_derived() {
-                if status == TurnStatus::Failed {
-                    self.pause_queue_on_failure().await;
-                }
+                self.settle_turn_queue(status, closing.is_retry()).await;
                 self.schedule_compaction(status);
                 self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
             self.sync_background_work();
+            self.emit_retry_available(status == TurnStatus::Failed && self.can_retry());
             self.turns.finish_close(closing);
         } else {
             self.turns.set_submission(None);
@@ -2225,8 +2335,10 @@ impl Session {
         if let Op::RunCommand { name, arguments } = submission.op.clone() {
             return self.run_command(submission, name, arguments).await;
         }
+        let submission_id = submission.id.clone();
         let previous = self.turns.set_submission(Some(submission.id));
         let result = match submission.op {
+            Op::Retry => self.retry(submission_id).await,
             Op::CommandInput { name, data } => {
                 if let Err(message) = self.backend.command_input(&name, data).await {
                     self.turns.emit_error(message);
@@ -2243,6 +2355,38 @@ impl Session {
         };
         self.turns.set_submission(previous);
         result
+    }
+
+    fn retry_blocked(&self) -> Option<&'static str> {
+        if !self.approvals.is_empty() {
+            Some("Finish the current interaction before retrying.")
+        } else if !self.queue.is_empty()
+            && self.queue.pause_reason() != Some(QueuePauseReason::TurnFailed)
+        {
+            Some("Finish queued messages before retrying.")
+        } else if self.turns.is_open()
+            || self.starting_turn.is_some()
+            || self.compaction.in_flight()
+            || !self.pending_steers.is_empty()
+        {
+            Some("A request is already running.")
+        } else {
+            None
+        }
+    }
+
+    async fn retry(&mut self, submission_id: SubmissionId) -> Result<(), String> {
+        if let Some(message) = self.retry_blocked() {
+            self.turns.emit_error(message.into());
+            return Ok(());
+        }
+        let Some(content) = self.retry_input() else {
+            self.turns.emit_error("No failed request to retry.".into());
+            return Ok(());
+        };
+        self.cancel_compaction(IdleCompactionSkip::NewMessage);
+        let input = queued_input(submission_id, content, None, self.queue_target());
+        self.begin_root_turn(input.into(), TurnSource::Retry).await
     }
 
     async fn run_command(
@@ -2488,27 +2632,144 @@ impl Session {
         Ok(())
     }
 
-    async fn resolve_steer(&mut self, id: u64, outcome: SteerOutcome) -> Result<(), String> {
-        let hash_map::Entry::Occupied(mut entry) = self.pending_steers.entry(id) else {
-            return Ok(());
+    async fn flush_withdrawn_steers(&mut self) -> Result<bool, String> {
+        if self.withdrawn_steers.is_empty() {
+            return Ok(false);
+        }
+        let batches = std::mem::take(&mut self.withdrawn_steers);
+        let mut message_ids = Vec::new();
+        for batch in &batches {
+            self.queue.release(batch, None);
+            message_ids.extend(batch.inputs().iter().map(|input| input.message_id.clone()));
+        }
+        let op = Op::Retract { message_ids };
+        let Some(change) = self.queue.apply(&op, None) else {
+            return Ok(false);
         };
-        if let SteerOutcome::Unconfirmed(error) = outcome {
-            entry.get_mut().unconfirmed = true;
-            self.turns.emit_error(error);
-            return self.drain_queue().await;
+        if let Some(entry) = self.queue.change_entry(&op, &change) {
+            self.append(entry).await?;
         }
-        let pending = entry.remove();
-        if let SteerOutcome::Rejected(reason) = outcome {
-            let explicit = pending.source == TurnSource::Queue;
-            self.release_inputs(&pending.batch, explicit.then_some(&reason))
-                .await?;
-            if explicit {
-                self.turns.emit_error(reason);
-            }
-        } else {
-            self.accept_steer(pending.turn_id, pending.batch).await?;
+        self.clear_empty_failure_pause().await?;
+        let Ok(QueueChange::Retracted(inputs)) = change else {
+            return Ok(false);
+        };
+        if inputs.is_empty() {
+            return Ok(false);
         }
+        self.turns.emit_input_retracted(inputs);
         self.publish_queue();
+        Ok(true)
+    }
+
+    async fn apply_rejected_steer(
+        &mut self,
+        pending: PendingSteer,
+        reason: String,
+        release_as_waiting: bool,
+    ) -> Result<bool, String> {
+        let explicit = !release_as_waiting && pending.source == TurnSource::Queue;
+        self.release_inputs(&pending.batch, explicit.then_some(&reason))
+            .await?;
+        if explicit {
+            self.turns.emit_error(reason);
+        }
+        Ok(true)
+    }
+
+    async fn apply_steer_outcome(
+        &mut self,
+        id: u64,
+        outcome: SteerOutcome,
+        release_as_waiting: bool,
+    ) -> Result<bool, String> {
+        let hash_map::Entry::Occupied(mut entry) = self.pending_steers.entry(id) else {
+            return Ok(false);
+        };
+        match outcome {
+            SteerOutcome::Unconfirmed(error) => {
+                entry.get_mut().unconfirmed = true;
+                self.turns.emit_error(error);
+                Ok(false)
+            }
+            SteerOutcome::Accepted => {
+                let pending = entry.remove();
+                self.accept_steer(pending.turn_id, pending.batch).await?;
+                Ok(true)
+            }
+            SteerOutcome::Rejected(reason) => {
+                let pending = entry.remove();
+                self.apply_rejected_steer(pending, reason, release_as_waiting)
+                    .await
+            }
+            SteerOutcome::Withdrawn => {
+                self.withdrawn_steers.push(entry.remove().batch);
+                Ok(false)
+            }
+        }
+    }
+
+    async fn stop_backend_and_drain_steers(
+        &mut self,
+        shutdown: bool,
+    ) -> (Vec<(u64, SteerOutcome)>, Vec<BackendEvent>) {
+        let mut resolved = Vec::new();
+        let mut deferred = Vec::new();
+        let keep_other = !shutdown;
+        let stop = async {
+            if shutdown {
+                self.backend.shutdown().await;
+            } else {
+                self.backend.abandon_turn().await;
+            }
+        };
+        tokio::pin!(stop);
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                () = &mut stop => break,
+                event = recv_backend_when(events_open, &mut self.backend_events) => match event {
+                    Some(event) => {
+                        partition_stop_event(event, keep_other, &mut resolved, &mut deferred);
+                    }
+                    None => events_open = false,
+                }
+            }
+        }
+        while let Ok(event) = self.backend_events.try_recv() {
+            partition_stop_event(event, keep_other, &mut resolved, &mut deferred);
+        }
+        (resolved, deferred)
+    }
+
+    async fn settle_stopped_steers(
+        &mut self,
+        shutdown: bool,
+        release_as_waiting: bool,
+    ) -> Result<Vec<BackendEvent>, String> {
+        let (resolved, deferred) = self.stop_backend_and_drain_steers(shutdown).await;
+        let mut queue_changed = false;
+        for (id, outcome) in resolved {
+            queue_changed |= self
+                .apply_steer_outcome(id, outcome, release_as_waiting)
+                .await?;
+        }
+        let flushed = self.flush_withdrawn_steers().await?;
+        if queue_changed && !flushed {
+            self.publish_queue();
+        }
+        Ok(deferred)
+    }
+
+    async fn resolve_steer(&mut self, id: u64, outcome: SteerOutcome) -> Result<(), String> {
+        let queue_changed = self.apply_steer_outcome(id, outcome, false).await?;
+        let flushed = if !self.awaiting_steers() {
+            self.flush_withdrawn_steers().await?
+        } else {
+            false
+        };
+        if queue_changed && !flushed {
+            self.publish_queue();
+        }
         self.drain_queue().await
     }
 
@@ -2666,6 +2927,7 @@ impl Session {
             return Ok(());
         }
         if !self.compaction.in_flight()
+            && !self.runtime_compaction.is_running()
             && !self.turns.is_open()
             && !self.backend.has_background_work()
         {
@@ -2675,6 +2937,7 @@ impl Session {
     }
 
     async fn interrupt_backend(&mut self) -> Result<(), String> {
+        self.abort_runtime_compaction();
         if let Err(error) = self.backend.interrupt().await {
             self.turns.emit_error(error);
         }
@@ -2703,8 +2966,11 @@ impl Session {
             ));
             self.cancel_approvals(ApprovalDecision::Cancel).await;
             self.cancel_unsent_steers().await?;
-            self.backend.abandon_turn().await;
+            let deferred = self.settle_stopped_steers(false, false).await?;
             self.complete(TurnStatus::Interrupted, None).await;
+            for event in deferred {
+                self.handle_backend(event).await?;
+            }
             self.drain_queue().await?;
         }
         Ok(())
@@ -2790,9 +3056,11 @@ impl Session {
                 self.turns.set_native_turn_id(id);
                 Ok(())
             }
-            BackendEvent::TurnCompleted { status, error } => {
-                self.handle_turn_completed(status, error).await
-            }
+            BackendEvent::TurnCompleted {
+                status,
+                error,
+                failure,
+            } => self.handle_turn_completed(status, error, failure).await,
             BackendEvent::TurnSettings { id, options } => {
                 self.handle_turn_settings(id, options).await
             }
@@ -2817,6 +3085,7 @@ impl Session {
         &mut self,
         status: TurnStatus,
         error: Option<String>,
+        failure: Option<TurnFailure>,
     ) -> Result<(), String> {
         if self.compaction.in_flight() {
             self.interrupt_at = None;
@@ -2830,17 +3099,21 @@ impl Session {
             self.close_derived(status).await;
             return self.drain_queue().await;
         }
+        self.abort_runtime_compaction();
         if let Some(pending) = self.pending_turn_start.take() {
             match pending.options {
                 TurnOptions::Sent { preferences, .. } => {
                     self.accepted_options = self.accepted_options.with_patch(&preferences);
                 }
                 TurnOptions::Rejected(message) => {
+                    self.turns.set_failure(None);
                     self.pending_completion = Some((TurnStatus::Failed, Some(message)));
                     return self.drain_queue().await;
                 }
             }
         }
+        self.turns
+            .set_failure(history::turn_failure(status, failure));
         if let Some(message) = &error {
             self.turns.emit_error(message.clone());
         }
@@ -2952,6 +3225,7 @@ impl Session {
     }
 
     async fn handle_idle(&mut self) -> Result<(), String> {
+        self.abort_runtime_compaction();
         self.sync_background_work();
         if !self.turns.open_root() {
             self.cancel_compaction(IdleCompactionSkip::BackgroundWork);
@@ -3040,25 +3314,7 @@ impl Session {
                 self.update_models(models).await;
                 Ok(())
             }
-            BackendEvent::ItemStarted(_)
-            | BackendEvent::ItemDelta { .. }
-            | BackendEvent::ItemCompleted(_)
-            | BackendEvent::Plan(_)
-            | BackendEvent::Usage(_)
-            | BackendEvent::ContextWindow(_)
-            | BackendEvent::Approval { .. }
-            | BackendEvent::ApprovalWithdrawn { .. }
-            | BackendEvent::Subagent(_)
-            | BackendEvent::TurnActivity(_)
-            | BackendEvent::NativeTurnId(_)
-            | BackendEvent::TurnCompleted { .. }
-            | BackendEvent::TurnSettings { .. }
-            | BackendEvent::TurnStartAccepted { .. }
-            | BackendEvent::TurnStartFailed { .. }
-            | BackendEvent::SteerResolved { .. }
-            | BackendEvent::Idle
-            | BackendEvent::Exited(_)
-            | BackendEvent::Error(_) => Ok(()),
+            other => self.handle_runtime_status(other),
         }
     }
 
@@ -3352,6 +3608,12 @@ mod tests {
                 .push(format!("set_model {model}"));
             Ok(options::model_without_options("mock", model, 0))
         }
+        async fn set_runtime_options(
+            &mut self,
+            options: &RuntimeOptions,
+        ) -> Result<RuntimeOptions, String> {
+            Ok(options.clone())
+        }
     }
 
     fn text(input: &[InputContent]) -> String {
@@ -3504,6 +3766,7 @@ mod tests {
         BackendEvent::TurnCompleted {
             status: TurnStatus::Completed,
             error: None,
+            failure: None,
         }
     }
 
@@ -3629,6 +3892,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 error: None,
+                failure: None,
             })
             .await
             .unwrap();
@@ -3862,6 +4126,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some("backend 503".into()),
+                failure: None,
             })
             .await
             .unwrap();
@@ -3898,6 +4163,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 error: Some("ignored non-failure error".into()),
+                failure: None,
             })
             .await
             .unwrap();
@@ -4522,6 +4788,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Completed,
                 error: None,
+                failure: None,
             })
             .await
             .unwrap();
@@ -4930,7 +5197,7 @@ mod tests {
 
         log.start_turn(
             TurnId("turn-1".into()),
-            false,
+            turn_state::TurnKind::Root { retry: false },
             ModelRef {
                 provider: "mock".into(),
                 model: ModelId("m".into()),
@@ -5191,6 +5458,7 @@ mod tests {
             .send(BackendEvent::TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some("backend error".into()),
+                failure: None,
             })
             .await
             .unwrap();
@@ -5588,6 +5856,7 @@ mod tests {
             BackendEvent::TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some(error.into()),
+                failure: None,
             }
         }
 
@@ -5700,6 +5969,7 @@ mod tests {
                 .send(BackendEvent::TurnCompleted {
                     status: TurnStatus::Interrupted,
                     error: None,
+                    failure: None,
                 })
                 .await
                 .unwrap();
@@ -6143,5 +6413,768 @@ mod tests {
         assert_eq!(header.origin, Some(origin));
         shutdown.cancel();
         let _ = opened.handle.task.await;
+    }
+
+    struct SeqSteerMock {
+        events: Option<mpsc::Receiver<BackendEvent>>,
+        next_id: u64,
+    }
+
+    #[async_trait]
+    impl Backend for SeqSteerMock {
+        async fn start(
+            &mut self,
+            _: StartParams,
+        ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            Ok((
+                Started {
+                    external_id: "ext-1".into(),
+                    resumed: false,
+                    model: options::model_without_options("claude", "default", 0),
+                    runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
+                },
+                self.events.take().unwrap(),
+            ))
+        }
+        async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+            Ok(TurnStart::Started)
+        }
+        async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+            self.next_id += 1;
+            Ok(Steered::Pending(self.next_id))
+        }
+        async fn interrupt(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn answer_approval(&mut self, _: &str, _: ApprovalDecision) -> Result<(), String> {
+            Ok(())
+        }
+        async fn shutdown(&mut self) {}
+    }
+
+    async fn collect_until_turn_completed(
+        events: &mut broadcast::Receiver<Event>,
+    ) -> Vec<EventKind> {
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let done = is_turn_completed(&ev);
+            seen.push(ev);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn assert_single_retract_before_queue_and_completion(seen: &[EventKind], expected: &[&str]) {
+        let retracted: Vec<&Vec<QueuedInput>> = seen
+            .iter()
+            .filter_map(|e| match e {
+                EventKind::InputRetracted { inputs } => Some(inputs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retracted.len(), 1, "{seen:?}");
+        let texts: Vec<_> = retracted[0].iter().map(|i| text(&i.content)).collect();
+        assert_eq!(texts, expected);
+        let retract_pos = seen
+            .iter()
+            .position(|e| matches!(e, EventKind::InputRetracted { .. }))
+            .unwrap();
+        let queue_pos = seen
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    EventKind::QueueUpdated { steering, follow_up, .. }
+                        if steering.is_empty() && follow_up.is_empty()
+                )
+            })
+            .unwrap();
+        assert!(
+            retract_pos < queue_pos && queue_pos < seen.len() - 1,
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_steer_withdrawn_batches_in_queue_order_before_turn_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (backend, rx) = mpsc::channel(32);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "claude",
+            RuntimeCapabilities::minimal(),
+            Box::new(SeqSteerMock {
+                events: Some(rx),
+                next_id: 0,
+            }),
+            SessionConfig::new(
+                home,
+                Open::New {
+                    cwd,
+                    inline_visuals: false,
+                    origin: None,
+                },
+            ),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let thread = ThreadId(opened.id);
+        let mut events = opened.handle.events;
+        let send = |id: &str, body: &str, delivery: InputDelivery| Submission {
+            id: SubmissionId(id.into()),
+            thread_id: thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::UserInput {
+                content: vec![InputContent::Text { text: body.into() }],
+                delivery,
+                client_id: None,
+            },
+        };
+        for (id, body, delivery) in [
+            ("s1", "go", InputDelivery::FollowUp),
+            ("s2", "first", InputDelivery::Steer),
+            ("s3", "second", InputDelivery::Steer),
+        ] {
+            opened
+                .handle
+                .submissions
+                .send(Box::new(send(id, body, delivery)))
+                .await
+                .unwrap();
+            if id == "s1" {
+                recv_matching(&mut events, started).await;
+            }
+        }
+        recv_matching(
+            &mut events,
+            |k| matches!(k, EventKind::QueueUpdated { steering, .. } if steering.len() == 2),
+        )
+        .await;
+
+        for event in [
+            BackendEvent::SteerResolved {
+                id: 2,
+                outcome: SteerOutcome::Withdrawn,
+            },
+            BackendEvent::SteerResolved {
+                id: 1,
+                outcome: SteerOutcome::Withdrawn,
+            },
+            BackendEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                error: None,
+                failure: None,
+            },
+        ] {
+            backend.send(event).await.unwrap();
+        }
+
+        let seen = collect_until_turn_completed(&mut events).await;
+        assert_single_retract_before_queue_and_completion(&seen, &["first", "second"]);
+
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+
+        let store = SessionStore::open_read_only(&opened.path, &CancellationToken::new()).unwrap();
+        let updates: Vec<&str> = store
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Custom { kind, data } if kind == "queue.update" => {
+                    data["update"]["kind"].as_str()
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(updates.contains(&"remove"), "{updates:?}");
+        assert!(!updates.contains(&"release"), "{updates:?}");
+        assert!(InputQueue::restore(&store).unwrap().is_empty());
+    }
+
+    struct StopEmitMock {
+        events: Option<mpsc::Receiver<BackendEvent>>,
+        tx: mpsc::Sender<BackendEvent>,
+        on_stop: Arc<Mutex<Vec<BackendEvent>>>,
+        started_turns: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Backend for StopEmitMock {
+        async fn start(
+            &mut self,
+            _: StartParams,
+        ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            Ok((
+                Started {
+                    external_id: "stop-ext".into(),
+                    resumed: false,
+                    model: options::model_without_options("mock", "m", 0),
+                    runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
+                },
+                self.events.take().unwrap(),
+            ))
+        }
+        async fn start_turn(&mut self, input: &[InputContent]) -> Result<TurnStart, String> {
+            self.started_turns.lock().unwrap().push(text(input));
+            Ok(TurnStart::Started)
+        }
+        async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+            Ok(Steered::Rejected("unused".into()))
+        }
+        async fn interrupt(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn abandon_turn(&mut self) {
+            let events: Vec<_> = self.on_stop.lock().unwrap().drain(..).collect();
+            for event in events {
+                let _ = self.tx.send(event).await;
+            }
+        }
+        async fn answer_approval(&mut self, _: &str, _: ApprovalDecision) -> Result<(), String> {
+            Ok(())
+        }
+        async fn shutdown(&mut self) {
+            let events: Vec<_> = self.on_stop.lock().unwrap().drain(..).collect();
+            for event in events {
+                let _ = self.tx.send(event).await;
+            }
+        }
+    }
+
+    async fn open_stop_mock(
+        on_stop: Vec<BackendEvent>,
+    ) -> (
+        tempfile::TempDir,
+        Opened,
+        Arc<Mutex<Vec<String>>>,
+        CancellationToken,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        let started_turns = Arc::new(Mutex::new(Vec::new()));
+        let mut config = SessionConfig::new(
+            home,
+            Open::New {
+                cwd,
+                inline_visuals: false,
+                origin: None,
+            },
+        );
+        config.interrupt_window = Duration::from_millis(50);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "mock",
+            RuntimeCapabilities::minimal(),
+            Box::new(StopEmitMock {
+                events: Some(rx),
+                tx,
+                on_stop: Arc::new(Mutex::new(on_stop)),
+                started_turns: started_turns.clone(),
+            }),
+            config,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        (dir, opened, started_turns, shutdown)
+    }
+
+    fn stop_subagent_end_events() -> Vec<BackendEvent> {
+        vec![
+            BackendEvent::Subagent(crate::backend::SubagentUpdate {
+                agent_id: "a1".into(),
+                parent_call_id: ItemId("spawn-1".into()),
+                name: Some("worker".into()),
+                state: SubagentState::Interrupted,
+                message: None,
+            }),
+            BackendEvent::Idle,
+        ]
+    }
+
+    async fn send_mock_text(
+        submissions: &mpsc::Sender<Box<Submission>>,
+        thread: &ThreadId,
+        id: &str,
+        body: &str,
+    ) {
+        submissions
+            .send(Box::new(Submission {
+                id: SubmissionId(id.into()),
+                thread_id: thread.clone(),
+                epoch: SessionEpoch(0),
+                op: Op::UserInput {
+                    content: vec![InputContent::Text { text: body.into() }],
+                    delivery: InputDelivery::FollowUp,
+                    client_id: None,
+                },
+            }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_stop_replays_collected_events_before_queue() {
+        let (_dir, opened, started_turns, shutdown) =
+            open_stop_mock(stop_subagent_end_events()).await;
+        let thread = ThreadId(opened.id.clone());
+        let mut events = opened.handle.events;
+        send_mock_text(&opened.handle.submissions, &thread, "s1", "go").await;
+        let EventKind::TurnStarted { turn } = recv_matching(&mut events, started).await else {
+            unreachable!()
+        };
+        send_mock_text(&opened.handle.submissions, &thread, "s2", "queued").await;
+        opened
+            .handle
+            .submissions
+            .send(Box::new(Submission {
+                id: SubmissionId("s3".into()),
+                thread_id: thread.clone(),
+                epoch: SessionEpoch(0),
+                op: Op::Interrupt {
+                    turn_id: turn.id.clone(),
+                },
+            }))
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let queued_started = matches!(
+                &ev,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { content, .. }),
+                    ..
+                } if content == &vec![InputContent::Text { text: "queued".into() }]
+            );
+            seen.push(ev);
+            if queued_started {
+                break;
+            }
+        }
+        let stopped_idx = seen
+            .iter()
+            .position(|e| matches!(e, EventKind::TurnCompleted { turn } if turn.status == TurnStatus::Interrupted))
+            .expect("forced stop turn completed");
+        let subagent_idx = seen
+            .iter()
+            .position(|e| matches!(e, EventKind::ItemCompleted { item, .. } if SubagentStatus::from_item(item).is_some_and(|s| s.state == SubagentState::Interrupted)))
+            .expect("deferred subagent end replayed");
+        assert!(stopped_idx < subagent_idx && subagent_idx < seen.len() - 1);
+        assert_eq!(*started_turns.lock().unwrap(), vec!["go", "queued"]);
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn close_drops_collected_events_during_shutdown() {
+        let (_dir, opened, _, shutdown) = open_stop_mock(stop_subagent_end_events()).await;
+        let thread = ThreadId(opened.id.clone());
+        let mut events = opened.handle.events;
+        send_mock_text(&opened.handle.submissions, &thread, "c1", "go").await;
+        recv_matching(&mut events, started).await;
+        shutdown.cancel();
+        opened.handle.task.await.unwrap().unwrap();
+        let mut closed_events = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            closed_events.push(ev.event);
+        }
+        assert!(
+            !closed_events.iter().any(|e| matches!(
+                e,
+                EventKind::ItemCompleted { item, .. } if SubagentStatus::from_item(item).is_some()
+            )),
+            "close() must keep dropping deferred events: {closed_events:?}"
+        );
+    }
+
+    async fn retry_harness(steer: Steered) -> Harness {
+        let caps = RuntimeCapabilities {
+            retry: true,
+            branch: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        let mut h = harness(steer, caps, Duration::from_secs(5)).await;
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+        h
+    }
+
+    async fn assert_next_error(h: &mut Harness, expected: &str) {
+        let EventKind::Error { message } =
+            recv_matching(&mut h.events, |k| matches!(k, EventKind::Error { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(message, expected);
+    }
+
+    #[tokio::test]
+    async fn runtime_manual_retry_refusals_and_derived_turn() {
+        let mut h = retry_harness(Steered::Pending(7)).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text { text: "go".into() }],
+            delivery: InputDelivery::FollowUp,
+            client_id: None,
+        })
+        .await;
+        recv_matching(&mut h.events, started).await;
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "A request is already running.").await;
+
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "steer-wait".into(),
+            }],
+            delivery: InputDelivery::Steer,
+            client_id: None,
+        })
+        .await;
+        recv_matching(
+            &mut h.events,
+            |k| matches!(k, EventKind::QueueUpdated { steering, .. } if steering.len() == 1),
+        )
+        .await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some("err".into()),
+                failure: None,
+            })
+            .await
+            .unwrap();
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "Finish queued messages before retrying.").await;
+
+        h.backend
+            .send(BackendEvent::SteerResolved {
+                id: 7,
+                outcome: SteerOutcome::Accepted,
+            })
+            .await
+            .unwrap();
+        let failed_events = collect_until_turn_completed(&mut h.events).await;
+        assert!(
+            failed_events
+                .iter()
+                .any(|e| matches!(e, EventKind::RetryAvailable { available: true }))
+        );
+
+        h.submit(Op::SetQueuePaused { paused: true }).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "queued".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+            client_id: None,
+        })
+        .await;
+        recv_matching(
+            &mut h.events,
+            |k| matches!(k, EventKind::QueueUpdated { follow_up, paused: true, .. } if follow_up.len() == 1),
+        )
+        .await;
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "Finish queued messages before retrying.").await;
+
+        h.backend
+            .send(BackendEvent::Approval {
+                id: "ap-1".into(),
+                request: ApprovalRequest::Information {
+                    title: "t".into(),
+                    text: "x".into(),
+                },
+            })
+            .await
+            .unwrap();
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::ApprovalRequested { .. })
+        })
+        .await;
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "Finish the current interaction before retrying.").await;
+
+        h.shutdown.cancel();
+        let _ = h.task.await;
+    }
+
+    #[tokio::test]
+    async fn runtime_manual_retry_uses_last_read_steer() {
+        let mut h = retry_harness(Steered::Accepted).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "initial".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+            client_id: None,
+        })
+        .await;
+        recv_matching(&mut h.events, started).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "steered".into(),
+            }],
+            delivery: InputDelivery::Steer,
+            client_id: None,
+        })
+        .await;
+        recv_matching(&mut h.events, |k| {
+            matches!(
+                k,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { content, .. }),
+                    ..
+                } if content == &vec![InputContent::Text { text: "steered".into() }]
+            )
+        })
+        .await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some("boom".into()),
+                failure: None,
+            })
+            .await
+            .unwrap();
+        collect_until_turn_completed(&mut h.events).await;
+
+        h.submit(Op::Retry).await;
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+        assert_eq!(
+            h.calls.lock().unwrap().as_slice(),
+            &["turn initial", "steer steered", "turn steered"]
+        );
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                error: None,
+                failure: None,
+            })
+            .await
+            .unwrap();
+        collect_until_turn_completed(&mut h.events).await;
+        h.shutdown.cancel();
+        let _ = h.task.await;
+    }
+
+    struct NativeRevertMock(Option<mpsc::Receiver<BackendEvent>>);
+
+    #[async_trait]
+    impl Backend for NativeRevertMock {
+        async fn start(
+            &mut self,
+            _: StartParams,
+        ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            Ok((
+                Started {
+                    external_id: "rev-ext".into(),
+                    resumed: false,
+                    model: options::model_without_options("mock", "m", 0),
+                    runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
+                },
+                self.0.take().unwrap(),
+            ))
+        }
+        async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+            Ok(TurnStart::Started)
+        }
+        async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+            Ok(Steered::Rejected("unused".into()))
+        }
+        async fn interrupt(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn answer_approval(&mut self, _: &str, _: ApprovalDecision) -> Result<(), String> {
+            Ok(())
+        }
+        async fn revert_thread(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<crate::NativeOutcome<()>, String> {
+            Ok(crate::NativeOutcome::Native(()))
+        }
+        async fn shutdown(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn runtime_manual_retry_rewind_publishes_retry_available_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        let shutdown = CancellationToken::new();
+        let caps = RuntimeCapabilities {
+            retry: true,
+            branch: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        let opened = open_session(
+            "mock",
+            caps,
+            Box::new(NativeRevertMock(Some(rx))),
+            SessionConfig::new(
+                home,
+                Open::New {
+                    cwd,
+                    inline_visuals: false,
+                    origin: None,
+                },
+            ),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let thread = ThreadId(opened.id.clone());
+        let mut events = opened.handle.events;
+        recv_matching(&mut events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+
+        send_mock_text(&opened.handle.submissions, &thread, "s1", "first").await;
+        recv_matching(&mut events, started).await;
+        tx.send(BackendEvent::NativeTurnId(Some("nt-1".into())))
+            .await
+            .unwrap();
+        tx.send(BackendEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            error: Some("fail".into()),
+            failure: None,
+        })
+        .await
+        .unwrap();
+        collect_until_turn_completed(&mut events).await;
+
+        let store = SessionStore::open_read_only(&opened.path, &CancellationToken::new()).unwrap();
+        let failed_end = store.current_leaf().unwrap().to_owned();
+        drop(store);
+        opened.end_snapshots.wait().await;
+
+        send_mock_text(&opened.handle.submissions, &thread, "s2", "second").await;
+        recv_matching(&mut events, started).await;
+        tx.send(BackendEvent::NativeTurnId(Some("nt-2".into())))
+            .await
+            .unwrap();
+        tx.send(BackendEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            error: None,
+            failure: None,
+        })
+        .await
+        .unwrap();
+        collect_until_turn_completed(&mut events).await;
+
+        let origin = opened
+            .history
+            .branch(failed_end, SubmissionId("rewind".into()))
+            .await
+            .unwrap();
+        assert!(origin.is_none());
+
+        let mut replayed = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let done = matches!(ev, EventKind::RetryAvailable { .. });
+            replayed.push(ev);
+            if done {
+                break;
+            }
+        }
+        assert!(events.try_recv().is_err(), "RetryAvailable must come last");
+        assert!(matches!(
+            replayed.last(),
+            Some(EventKind::RetryAvailable { available: true })
+        ));
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn external_session_disk_full_emits_once_before_error() {
+        for (kind, expect_disk_full) in [
+            (std::io::ErrorKind::StorageFull, true),
+            (std::io::ErrorKind::QuotaExceeded, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+        ] {
+            let mut h = retry_harness(Steered::Accepted).await;
+            let _guard = SessionStore::fail_writes_at(&h.path, kind);
+            h.submit(Op::UserInput {
+                content: vec![InputContent::Text {
+                    text: "hello".into(),
+                }],
+                delivery: InputDelivery::FollowUp,
+                client_id: None,
+            })
+            .await;
+            assert!(
+                h.task.await.unwrap().is_err(),
+                "{kind:?}: session must close with error"
+            );
+            let events: Vec<EventKind> = std::iter::from_fn(|| h.events.try_recv().ok())
+                .map(|ev| ev.event)
+                .collect();
+            let disk_full_count = events
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        EventKind::Extension { name, data }
+                            if name == tiechui_protocol::DISK_FULL_EVENT && data.is_null()
+                    )
+                })
+                .count();
+            let first_disk_full = events.iter().position(|ev| {
+                matches!(ev, EventKind::Extension { name, .. } if name == tiechui_protocol::DISK_FULL_EVENT)
+            });
+            let first_error = events
+                .iter()
+                .position(|ev| matches!(ev, EventKind::Error { .. }))
+                .expect("missing Error event");
+            assert_eq!(
+                disk_full_count,
+                usize::from(expect_disk_full),
+                "{kind:?}: {events:?}"
+            );
+            assert!(
+                first_disk_full.is_none_or(|idx| idx < first_error),
+                "{kind:?}"
+            );
+        }
     }
 }

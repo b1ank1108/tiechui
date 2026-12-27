@@ -35,6 +35,7 @@ fn turn() -> Turn {
         started_at: 0,
         ended_at: None,
         error: None,
+        failure: None,
         model: None,
         id: TurnId("turn-1".into()),
         status: TurnStatus::InProgress,
@@ -1260,4 +1261,154 @@ fn bot_grants_card_answer_access_notice_and_legacy_session_started_round_trip() 
     };
     let handoff_wire = round_trip(&handoff_started);
     assert_eq!(handoff_wire["bot_id"], "bot-receiver");
+}
+
+#[test]
+fn turn_failure_retry_and_runtime_limits_round_trip_and_load_legacy() {
+    let legacy_turn: Turn = serde_json::from_value(json!({
+        "id": "turn-legacy",
+        "status": "failed",
+        "items": [],
+        "error": "upstream error"
+    }))
+    .expect("legacy turn without failure loads");
+    assert_eq!(legacy_turn.failure, None);
+    assert!(round_trip(&legacy_turn).get("failure").is_none());
+
+    let legacy_retry: EventKind = serde_json::from_value(json!({
+        "kind": "request_retry",
+        "turn_id": "turn-1",
+        "attempt": 1,
+        "max_retries": 3,
+        "delay_ms": 2000,
+        "message": "rate limited"
+    }))
+    .expect("legacy request_retry without failure loads");
+    assert!(matches!(
+        legacy_retry,
+        EventKind::RequestRetry { failure: None, .. }
+    ));
+    assert!(round_trip(&legacy_retry).get("failure").is_none());
+
+    for (kind, wire) in [
+        (TurnFailureKind::UsageLimit, "usage_limit"),
+        (TurnFailureKind::RateLimit, "rate_limit"),
+        (TurnFailureKind::Billing, "billing"),
+        (TurnFailureKind::LoginRequired, "login_required"),
+    ] {
+        assert_eq!(round_trip(&kind), json!(wire));
+    }
+
+    let full_failure = TurnFailure {
+        kind: TurnFailureKind::UsageLimit,
+        window_minutes: Some(300),
+        resets_at: Some(1_767_225_600_000),
+        login_command: Some("claude auth login".into()),
+    };
+    let failure_wire = round_trip(&full_failure);
+    assert_eq!(
+        failure_wire,
+        json!({
+            "kind": "usage_limit",
+            "window_minutes": 300,
+            "resets_at": 1_767_225_600_000u64,
+            "login_command": "claude auth login"
+        })
+    );
+
+    let minimal_failure = TurnFailure {
+        kind: TurnFailureKind::Billing,
+        window_minutes: None,
+        resets_at: None,
+        login_command: None,
+    };
+    assert_eq!(round_trip(&minimal_failure), json!({ "kind": "billing" }));
+
+    let failed_turn = Turn {
+        status: TurnStatus::Failed,
+        error: Some("usage limit reached".into()),
+        failure: Some(full_failure.clone()),
+        ..turn()
+    };
+    assert_eq!(round_trip(&failed_turn)["failure"], failure_wire);
+
+    let retry_with_failure = EventKind::RequestRetry {
+        turn_id: TurnId("turn-1".into()),
+        attempt: 1,
+        max_retries: Some(3),
+        delay_ms: Some(1500),
+        message: "auth required".into(),
+        failure: Some(TurnFailure {
+            kind: TurnFailureKind::LoginRequired,
+            window_minutes: None,
+            resets_at: None,
+            login_command: Some("codex login".into()),
+        }),
+    };
+    let retry_wire = round_trip(&retry_with_failure);
+    assert_eq!(
+        retry_wire["failure"],
+        json!({
+            "kind": "login_required",
+            "login_command": "codex login"
+        })
+    );
+
+    let default_params: RuntimeLimitsParams =
+        serde_json::from_value(json!({ "runtime": "codex" })).expect("default refresh loads");
+    assert!(!default_params.refresh);
+    assert!(round_trip(&default_params).get("refresh").is_none());
+
+    let refresh_params = RuntimeLimitsParams {
+        runtime: "codex".into(),
+        refresh: true,
+    };
+    assert_eq!(
+        round_trip(&refresh_params),
+        json!({ "runtime": "codex", "refresh": true })
+    );
+
+    for (status, wire) in [
+        (RuntimeLimitStatus::Allowed, "allowed"),
+        (RuntimeLimitStatus::Warning, "warning"),
+        (RuntimeLimitStatus::Exhausted, "exhausted"),
+    ] {
+        assert_eq!(round_trip(&status), json!(wire));
+    }
+
+    let limits = RuntimeLimits {
+        runtime: "claude".into(),
+        windows: vec![RuntimeLimitWindow {
+            id: "five_hour".into(),
+            window_minutes: Some(300),
+            used_percent: 91,
+            resets_at: Some(1_767_225_600_000),
+            status: RuntimeLimitStatus::Warning,
+        }],
+        updated_at: Some(1_767_220_000_000),
+    };
+    assert_eq!(
+        round_trip(&limits),
+        json!({
+            "runtime": "claude",
+            "windows": [{
+                "id": "five_hour",
+                "window_minutes": 300,
+                "used_percent": 91,
+                "resets_at": 1_767_225_600_000u64,
+                "status": "warning"
+            }],
+            "updated_at": 1_767_220_000_000u64
+        })
+    );
+
+    let empty_limits = RuntimeLimits {
+        runtime: "codex".into(),
+        windows: vec![],
+        updated_at: None,
+    };
+    assert_eq!(
+        round_trip(&empty_limits),
+        json!({ "runtime": "codex", "windows": [] })
+    );
 }

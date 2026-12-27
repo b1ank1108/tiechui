@@ -20,10 +20,10 @@ use serde_json::{Value, json};
 use tiechui_core::queue::{UserItemIds, replay_users};
 use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
-    DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item, ItemId, KnownItem,
-    RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnId, TurnStatus,
+    DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, InputContent, Item, ItemId,
+    KnownItem, RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnFailure, TurnId, TurnStatus,
 };
-use tiechui_session::{Entry, EntryKind, Header, SessionStore};
+use tiechui_session::{Entry, EntryKind, Header, RUNTIME_SWITCH_ENTRY, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 pub const THREAD_ENTRY: &str = "runtime.thread";
@@ -66,6 +66,8 @@ struct TurnEndData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<TurnFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_turn: Option<NativeTurn>,
@@ -77,6 +79,10 @@ pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
         .flatten()
         .filter(|message| !message.is_empty())
         .map(str::to_owned)
+}
+
+pub fn turn_failure(status: TurnStatus, failure: Option<TurnFailure>) -> Option<TurnFailure> {
+    (status == TurnStatus::Failed).then_some(failure).flatten()
 }
 
 pub fn thread_entry(runtime: &str, external_id: &str) -> EntryKind {
@@ -102,6 +108,7 @@ pub fn turn_end_entry(
     turn: &TurnId,
     status: TurnStatus,
     error: Option<&str>,
+    failure: Option<TurnFailure>,
     model: Option<&str>,
     empty_started_at: Option<u64>,
     native_turn: Option<NativeTurn>,
@@ -113,6 +120,7 @@ pub fn turn_end_entry(
             status,
             empty_started_at,
             error: turn_error(status, error),
+            failure: turn_failure(status, failure),
             model: model.filter(|m| !m.is_empty()).map(str::to_owned),
             native_turn,
         })
@@ -537,16 +545,37 @@ pub fn turns(store: &SessionStore) -> Vec<Turn> {
 }
 
 pub fn turns_with_usage(store: &SessionStore) -> (Vec<Turn>, Vec<TurnUsage>) {
+    build_turns(store).finish()
+}
+
+pub fn retryable_input(store: &SessionStore) -> Option<Vec<InputContent>> {
+    build_turns(store).retryable_input()
+}
+
+fn build_turns(store: &SessionStore) -> TurnBuilder {
     let mut builder = TurnBuilder::new();
     for entry in on_branch(store) {
         builder.push_entry(entry);
     }
-    builder.finish()
+    builder
 }
 
 struct BuiltTurn {
     turn: Turn,
     fallback_model: Option<String>,
+    user_root: bool,
+    last_user_content: Option<Vec<InputContent>>,
+}
+
+impl BuiltTurn {
+    fn other(turn: Turn, fallback_model: Option<String>) -> Self {
+        Self {
+            turn,
+            fallback_model,
+            user_root: false,
+            last_user_content: None,
+        }
+    }
 }
 
 struct TurnBuilder {
@@ -557,6 +586,7 @@ struct TurnBuilder {
     tracks_turn_end: bool,
     active_model: Option<String>,
     seen_entry_ids: HashSet<String>,
+    switched_since_last_turn: bool,
 }
 
 impl TurnBuilder {
@@ -569,7 +599,24 @@ impl TurnBuilder {
             tracks_turn_end: false,
             active_model: None,
             seen_entry_ids: HashSet::new(),
+            switched_since_last_turn: false,
         }
+    }
+
+    fn push_turn(&mut self, built: BuiltTurn) {
+        self.switched_since_last_turn = false;
+        self.turns.push(built);
+    }
+
+    fn retryable_input(&self) -> Option<Vec<InputContent>> {
+        if self.switched_since_last_turn {
+            return None;
+        }
+        let last = self.turns.last()?;
+        (last.user_root && last.turn.status == TurnStatus::Failed)
+            .then(|| last.last_user_content.clone())
+            .flatten()
+            .filter(|content| !content.is_empty())
     }
 
     fn finish(self) -> (Vec<Turn>, Vec<TurnUsage>) {
@@ -596,8 +643,8 @@ impl TurnBuilder {
                 details,
                 ..
             } => {
-                self.turns.push(BuiltTurn {
-                    turn: new_turn(
+                self.push_turn(BuiltTurn::other(
+                    new_turn(
                         &entry.id,
                         entry.timestamp,
                         vec![Item::Known(KnownItem::Compaction {
@@ -607,8 +654,8 @@ impl TurnBuilder {
                             degraded: details["degraded"] == true,
                         })],
                     ),
-                    fallback_model: None,
-                });
+                    None,
+                ));
             }
             EntryKind::ModelChange { model } => {
                 self.active_model = tiechui_core::model_display_id(model);
@@ -618,15 +665,7 @@ impl TurnBuilder {
                 model,
                 details,
                 ..
-            } if push_message(
-                &mut self.turns,
-                entry,
-                message,
-                model.as_ref(),
-                details.as_ref(),
-                self.active_model.as_deref(),
-            ) =>
-            {
+            } if self.push_message_entry(entry, message, model.as_ref(), details.as_ref()) => {
                 self.mark_open();
             }
             EntryKind::Usage { usage, model, .. } => self.push_usage(usage, model.as_ref()),
@@ -674,26 +713,38 @@ impl TurnBuilder {
         let Some(turn) = tiechui_core::build_notification_turn(entry, details) else {
             return;
         };
-        self.turns.push(BuiltTurn {
-            turn,
-            fallback_model: self.active_model.clone(),
-        });
+        let fallback = self.active_model.clone();
+        self.push_turn(BuiltTurn::other(turn, fallback));
     }
 
     fn push_derived_entry(&mut self, entry: &Entry, data: &Value) {
-        if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) {
-            self.mark_open();
-        }
+        let Ok(derived) = serde_json::from_value::<DerivedData>(data.clone()) else {
+            return;
+        };
+        let fallback = self.active_model.clone();
+        self.push_turn(BuiltTurn::other(
+            new_turn(
+                &entry.id,
+                entry.timestamp,
+                vec![marker_item(
+                    &entry.id,
+                    &derived.derived_from,
+                    derived.reason,
+                )],
+            ),
+            fallback,
+        ));
+        self.mark_open();
     }
 
     fn push_handoff_entry(&mut self, entry: &Entry, data: &Value) {
         if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
             && crate::handoff::handoff_valid_for_branch(&handoff, &self.seen_entry_ids)
         {
-            self.turns.push(BuiltTurn {
-                turn: new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
-                fallback_model: None,
-            });
+            self.push_turn(BuiltTurn::other(
+                new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
+                None,
+            ));
         }
     }
 
@@ -716,6 +767,7 @@ impl TurnBuilder {
                 }
             }
             HANDOFF_KIND => self.push_handoff_entry(entry, data),
+            RUNTIME_SWITCH_ENTRY => self.switched_since_last_turn = true,
             _ => {}
         }
     }
@@ -729,10 +781,8 @@ impl TurnBuilder {
             TURN_RETRY_ENTRY | NOTIFICATION_RETRY_ENTRY => {
                 let mut turn = new_turn(&entry.id, entry.timestamp, Vec::new());
                 turn.status = TurnStatus::Interrupted;
-                self.turns.push(BuiltTurn {
-                    turn,
-                    fallback_model: self.active_model.clone(),
-                });
+                let fallback = self.active_model.clone();
+                self.push_turn(BuiltTurn::other(turn, fallback));
             }
             DERIVED_ENTRY => self.push_derived_entry(entry, data),
             _ => self.push_custom_item(entry, kind, data),
@@ -747,10 +797,40 @@ impl TurnBuilder {
         }
     }
 
+    fn push_message_entry(
+        &mut self,
+        entry: &Entry,
+        message: &Message,
+        model: Option<&tiechui_session::ModelRef>,
+        details: Option<&Value>,
+    ) -> bool {
+        if replay_late_steer_built(&mut self.turns, entry, message, details) {
+            return false;
+        }
+        let steer = is_steered_message(details, &self.turns);
+        let user_root = message.role == Role::User && !steer;
+        let opened = self.turns.is_empty() || user_root;
+        if opened {
+            let fallback = self.active_model.clone();
+            self.push_turn(BuiltTurn {
+                turn: new_turn(&entry.id, entry.timestamp, vec![]),
+                fallback_model: fallback,
+                user_root,
+                last_user_content: None,
+            });
+        }
+        append_message_to_last(&mut self.turns, entry, message, model, details);
+        opened
+    }
+
     fn fold_unmarked_steers(&mut self, pos: usize) {
         // Older writers did not mark steers. The end record identifies their opening turn.
         let steers = self.turns.split_off(pos + 1);
         let steer_model = steers.iter().rev().find_map(|s| s.turn.model.clone());
+        let steer_user = steers
+            .iter()
+            .rev()
+            .find_map(|s| s.last_user_content.clone());
         if !steers.is_empty() {
             let target_id = self.turns[pos].turn.id.clone();
             let nested_ids: Vec<TurnId> = steers.iter().map(|s| s.turn.id.clone()).collect();
@@ -776,6 +856,9 @@ impl TurnBuilder {
         if let Some(model) = steer_model {
             self.turns[pos].turn.model = Some(model);
         }
+        if let Some(content) = steer_user {
+            self.turns[pos].last_user_content = Some(content);
+        }
         self.last_closed = Some(pos);
     }
 
@@ -785,10 +868,11 @@ impl TurnBuilder {
         };
         self.tracks_turn_end = true;
         if let Some(start) = end.empty_started_at {
-            self.turns.push(BuiltTurn {
-                turn: new_turn(&end.turn.0, start, Vec::new()),
-                fallback_model: self.active_model.clone(),
-            });
+            let fallback = self.active_model.clone();
+            self.push_turn(BuiltTurn::other(
+                new_turn(&end.turn.0, start, Vec::new()),
+                fallback,
+            ));
         }
         let Some(pos) = self
             .turns
@@ -803,35 +887,12 @@ impl TurnBuilder {
         let turn = &mut self.turns[pos].turn;
         turn.status = end.status;
         turn.error = turn_error(end.status, end.error.as_deref());
+        turn.failure = turn_failure(end.status, end.failure);
         if turn.model.is_none() {
             turn.model = end.model.filter(|m| !m.is_empty());
         }
         turn.ended_at = Some(entry.timestamp);
     }
-}
-
-fn push_derived(
-    turns: &mut Vec<BuiltTurn>,
-    entry: &Entry,
-    data: &Value,
-    active_model: Option<&str>,
-) -> bool {
-    let Ok(derived) = serde_json::from_value::<DerivedData>(data.clone()) else {
-        return false;
-    };
-    turns.push(BuiltTurn {
-        turn: new_turn(
-            &entry.id,
-            entry.timestamp,
-            vec![marker_item(
-                &entry.id,
-                &derived.derived_from,
-                derived.reason,
-            )],
-        ),
-        fallback_model: active_model.map(str::to_owned),
-    });
-    true
 }
 
 fn push_runtime_item(turns: &mut [BuiltTurn], entry: &Entry, data: &Value) {
@@ -867,37 +928,43 @@ fn message_items(entry: &Entry, message: &Message, details: Option<&Value>) -> V
     items
 }
 
-fn push_message(
-    turns: &mut Vec<BuiltTurn>,
+fn replay_late_steer_built(
+    turns: &mut [BuiltTurn],
+    entry: &Entry,
+    message: &Message,
+    details: Option<&Value>,
+) -> bool {
+    if !tiechui_core::queue::replay_late_steer(entry, turns.iter_mut().map(|built| &mut built.turn))
+    {
+        return false;
+    }
+    if let Some(anchor) = details.and_then(|d| d["runtime.steer_turn"].as_str())
+        && let Some(built) = turns.iter_mut().rev().find(|b| b.turn.id.0 == anchor)
+    {
+        built.last_user_content = Some(tiechui_core::input_content(&message.content));
+    }
+    true
+}
+
+fn append_message_to_last(
+    turns: &mut [BuiltTurn],
     entry: &Entry,
     message: &Message,
     model: Option<&tiechui_session::ModelRef>,
     details: Option<&Value>,
-    active_model: Option<&str>,
-) -> bool {
-    if tiechui_core::queue::replay_late_steer(entry, turns.iter_mut().map(|built| &mut built.turn))
-    {
-        return false;
-    }
-    let steer = is_steered_message(details, turns);
-    let opened = turns.is_empty() || (message.role == Role::User && !steer);
-    if opened {
-        turns.push(BuiltTurn {
-            turn: new_turn(&entry.id, entry.timestamp, vec![]),
-            fallback_model: active_model.map(str::to_owned),
-        });
-    }
+) {
     let items = message_items(entry, message, details);
     if let Some(built) = turns.last_mut() {
         built.turn.items.extend(items);
-        if message.role == Role::Assistant
+        if message.role == Role::User {
+            built.last_user_content = Some(tiechui_core::input_content(&message.content));
+        } else if message.role == Role::Assistant
             && let Some(model) = model.and_then(tiechui_core::model_display_id)
         {
             built.turn.model = Some(model);
         }
         built.turn.ended_at = Some(entry.timestamp);
     }
-    opened
 }
 
 fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
@@ -908,6 +975,7 @@ fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
         started_at: at,
         ended_at: Some(at),
         error: None,
+        failure: None,
         model: None,
     }
 }
@@ -1173,6 +1241,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(native.clone()),
             ),
         );
@@ -1207,6 +1276,7 @@ mod tests {
             &TurnId("t1".into()),
             TurnStatus::Failed,
             Some("boom"),
+            None,
             Some("m1"),
             None,
             None,
@@ -1223,6 +1293,7 @@ mod tests {
             &TurnId("t2".into()),
             TurnStatus::Failed,
             Some(""),
+            None,
             Some(""),
             None,
             None,
@@ -1235,6 +1306,7 @@ mod tests {
             &TurnId("t3".into()),
             TurnStatus::Interrupted,
             Some("ignored"),
+            None,
             None,
             None,
             None,
@@ -1646,6 +1718,206 @@ mod tests {
             item,
             Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "parent got result"
         )));
+    }
+
+    #[test]
+    fn runtime_failure_reads_back_through_turns() {
+        use tiechui_protocol::{TurnFailure, TurnFailureKind};
+
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("mock", "ext-1"));
+
+        let usage_failure = TurnFailure {
+            kind: TurnFailureKind::UsageLimit,
+            window_minutes: Some(300),
+            resets_at: Some(1_767_225_600_000),
+            login_command: None,
+        };
+        let billing_failure = TurnFailure {
+            kind: TurnFailureKind::Billing,
+            window_minutes: None,
+            resets_at: None,
+            login_command: None,
+        };
+        let login_failure = TurnFailure {
+            kind: TurnFailureKind::LoginRequired,
+            window_minutes: None,
+            resets_at: None,
+            login_command: Some("claude auth login".into()),
+        };
+        let rate_failure = TurnFailure {
+            kind: TurnFailureKind::RateLimit,
+            window_minutes: None,
+            resets_at: Some(1_767_225_700_000),
+            login_command: None,
+        };
+
+        for (prompt, status, error, failure) in [
+            ("usage", "failed", Some("quota reached"), &usage_failure),
+            (
+                "billing",
+                "failed",
+                Some("credit balance is too low"),
+                &billing_failure,
+            ),
+            ("login", "failed", Some("session expired"), &login_failure),
+            (
+                "completed ignores failure",
+                "completed",
+                None,
+                &billing_failure,
+            ),
+        ] {
+            let (id, _) = append(&mut store, text_user(prompt));
+            let mut data = json!({ "turn": id, "status": status, "failure": failure });
+            if let Some(error) = error {
+                data["error"] = error.into();
+            }
+            append(
+                &mut store,
+                EntryKind::Custom {
+                    kind: TURN_END_ENTRY.into(),
+                    data,
+                },
+            );
+        }
+
+        let (t_legacy, _) = append(&mut store, text_user("legacy failed"));
+        append(
+            &mut store,
+            raw_turn_end(&t_legacy, "failed", Some("old error")),
+        );
+
+        let (t_interrupted, _) = append(&mut store, text_user("interrupted ignores failure"));
+        append(
+            &mut store,
+            turn_end_entry(
+                &TurnId(t_interrupted),
+                TurnStatus::Interrupted,
+                Some("ignored"),
+                Some(usage_failure.clone()),
+                None,
+                None,
+                None,
+            ),
+        );
+
+        let (t_rate, _) = append(&mut store, text_user("rate limit via helper"));
+        append(
+            &mut store,
+            turn_end_entry(
+                &TurnId(t_rate),
+                TurnStatus::Failed,
+                Some("rate limited"),
+                Some(rate_failure.clone()),
+                None,
+                None,
+                None,
+            ),
+        );
+
+        let reopened =
+            SessionStore::open_read_only(store.path(), &CancellationToken::new()).unwrap();
+        let restored = crate::turns(&reopened);
+        assert_eq!(restored.len(), 7);
+        assert_eq!(restored[0].failure, Some(usage_failure));
+        assert_eq!(restored[1].failure, Some(billing_failure));
+        assert_eq!(restored[2].failure, Some(login_failure));
+        assert_eq!(restored[3].status, TurnStatus::Completed);
+        assert_eq!(restored[3].failure, None);
+        assert_eq!(restored[4].status, TurnStatus::Failed);
+        assert_eq!(restored[4].failure, None);
+        assert_eq!(restored[5].status, TurnStatus::Interrupted);
+        assert_eq!(restored[5].failure, None);
+        assert_eq!(restored[6].status, TurnStatus::Failed);
+        assert_eq!(restored[6].failure, Some(rate_failure));
+    }
+
+    fn user_with_image(text: &str, delivery: InputDelivery) -> EntryKind {
+        use tiechui_protocol::{QueueTarget, SubmissionId};
+        let input = tiechui_core::queue::queued_input(
+            SubmissionId("fixture".into()),
+            vec![
+                InputContent::Image {
+                    mime_type: "image/png".into(),
+                    data: "AQID".into(),
+                },
+                InputContent::Text { text: text.into() },
+            ],
+            None,
+            QueueTarget {
+                runtime: "mock".into(),
+                provider: "mock".into(),
+                model: "m".into(),
+                runtime_options: RuntimeOptions::default(),
+                thinking: None,
+            },
+        );
+        tiechui_core::queue::user_entry(&input.into(), delivery, None)
+    }
+
+    #[test]
+    fn runtime_manual_retry_history_rules() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("mock", "ext-1"));
+        let (t1, _) = append(&mut store, text_user("root"));
+        append(&mut store, user_with_image("steer", InputDelivery::Steer));
+        let (t1_end, _) = append(&mut store, raw_turn_end(&t1, "failed", Some("boom")));
+        let expected_steer = vec![
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "AQID".into(),
+            },
+            InputContent::Text {
+                text: "steer".into(),
+            },
+        ];
+        assert_eq!(retryable_input(&store), Some(expected_steer.clone()));
+
+        append(
+            &mut store,
+            tiechui_session::runtime_switch_entry("mock", "other"),
+        );
+        assert_eq!(retryable_input(&store), None, "runtime.switch clears retry");
+
+        store.branch_to(&t1_end).unwrap();
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: BRANCH_ENTRY.into(),
+                data: Value::Null,
+            },
+        );
+        assert_eq!(
+            retryable_input(&store),
+            Some(expected_steer),
+            "rewind to failed root restores retry"
+        );
+
+        let (derived, _) = append(
+            &mut store,
+            derived_entry(&TurnId(t1.clone()), DerivedReason::Subagent),
+        );
+        append(&mut store, raw_turn_end(&derived, "failed", Some("sub")));
+        assert_eq!(retryable_input(&store), None, "derived turn not retryable");
+
+        append(
+            &mut store,
+            turn_end_entry(
+                &TurnId("empty-turn".into()),
+                TurnStatus::Failed,
+                Some("rejected"),
+                None,
+                None,
+                Some(123),
+                None,
+            ),
+        );
+        assert_eq!(
+            retryable_input(&store),
+            None,
+            "empty failed turn has no user message"
+        );
     }
 }
 
@@ -2073,6 +2345,7 @@ mod proptests {
                                 &turn_id,
                                 TurnStatus::Completed,
                                 None,
+                                None,
                                 Some("m0"),
                                 None,
                                 native.clone(),
@@ -2112,6 +2385,7 @@ mod proptests {
                                 err,
                                 None,
                                 None,
+                                None,
                                 native.clone(),
                             ));
                         }
@@ -2131,6 +2405,7 @@ mod proptests {
                                 &turn_id,
                                 TurnStatus::Interrupted,
                                 Some("ignored"),
+                                None,
                                 None,
                                 None,
                                 None,

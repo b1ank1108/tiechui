@@ -713,6 +713,7 @@ fn turn(status: TurnStatus) -> Turn {
         started_at: 0,
         ended_at: None,
         error: None,
+        failure: None,
         model: None,
         id: TurnId("turn".into()),
         status,

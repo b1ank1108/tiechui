@@ -1,4 +1,5 @@
 mod agents;
+mod limits;
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::sync::atomic::Ordering;
@@ -21,7 +22,7 @@ use super::wire::{
     Usage, control_error,
 };
 use crate::agents::{self as runtime_agents, ScopedItemId};
-use crate::backend::{BackendEvent, BackendItem};
+use crate::backend::{BackendEvent, BackendItem, SteerOutcome};
 use crate::process::{Outbox, StderrTail};
 use agents::{Agent, ChildCall};
 
@@ -111,6 +112,7 @@ pub struct Translator {
     next_child_block_index: HashMap<ScopedItemId, u32>,
     outside_turn_output_seen: bool,
     last_reply: Option<LastReply>,
+    limits: limits::LimitState,
 }
 
 impl Translator {
@@ -143,6 +145,7 @@ impl Translator {
             next_child_block_index: HashMap::new(),
             outside_turn_output_seen: false,
             last_reply: None,
+            limits: limits::LimitState::default(),
         }
     }
 
@@ -182,9 +185,11 @@ impl Translator {
         }
         self.out.flush().await;
         self.shared.claude_turn.store(false, Ordering::SeqCst);
+        let interrupted = self.shared.interrupt_sent.load(Ordering::SeqCst);
         if !self.withdraw_approvals_where(|_| true).await
             || !self.finish_open_items().await
             || !self.interrupt_agents().await
+            || !self.resolve_unread_steers(interrupted, &detail).await
         {
             return;
         }
@@ -193,11 +198,58 @@ impl Translator {
                 .send_now(BackendEvent::TurnCompleted {
                     status: TurnStatus::Failed,
                     error: Some(format!("claude exited{detail}")),
+                    failure: None,
                 })
                 .await;
         } else {
             self.maybe_idle().await;
         }
+    }
+
+    async fn resolve_unread_steers(&mut self, interrupted: bool, detail: &str) -> bool {
+        while self.shared.has_unread_steers() {
+            let Some(permit) = self.out.reserve_after_flush().await else {
+                return false;
+            };
+            let Some(steer) = self.shared.take_next_unread_steer() else {
+                break;
+            };
+            let outcome = steer.exit_outcome(interrupted, || format!("claude exited{detail}"));
+            permit.send(BackendEvent::SteerResolved {
+                id: steer.id,
+                outcome,
+            });
+        }
+        true
+    }
+
+    async fn command_lifecycle(&mut self, incoming: Incoming) -> bool {
+        if incoming.is_replay {
+            return true;
+        }
+        let (Some(uuid), Some(state)) =
+            (incoming.command_uuid.as_deref(), incoming.state.as_deref())
+        else {
+            return true;
+        };
+        let Some(outcome) = steer_lifecycle_outcome(state) else {
+            return true;
+        };
+        if !self.shared.has_unread_steer_uuid(uuid) {
+            return true;
+        }
+        {
+            let Some(permit) = self.out.reserve_after_flush().await else {
+                return false;
+            };
+            if let Some(steer) = self.shared.take_steer_by_uuid(uuid) {
+                permit.send(BackendEvent::SteerResolved {
+                    id: steer.id,
+                    outcome,
+                });
+            }
+        }
+        self.maybe_idle().await
     }
 
     async fn confirm_turn_start(&mut self, incoming: &Incoming) -> bool {
@@ -257,6 +309,12 @@ impl Translator {
     }
 
     async fn content(&mut self, incoming: Incoming) -> bool {
+        if incoming.kind == "rate_limit_event" {
+            return self.rate_limit_event(incoming).await;
+        }
+        if incoming.kind == "command_lifecycle" {
+            return self.command_lifecycle(incoming).await;
+        }
         let of_child = !incoming.is_root();
         match (incoming.kind.as_str(), of_child) {
             ("stream_event", true) => true,
@@ -304,7 +362,7 @@ impl Translator {
             Some("init") => self.turn_init(incoming).await,
             Some("commands_changed") => self.commands_changed(incoming).await,
             Some("background_tasks_changed") => self.background_tasks_changed(incoming).await,
-            _ => true,
+            _ => self.system_status_or_retry(incoming).await,
         }
     }
 
@@ -694,6 +752,7 @@ impl Translator {
             .map(Message::blocks)
             .unwrap_or_default();
         self.record_reply(&incoming, &blocks);
+        self.limits.record_assistant_error(&incoming);
         if incoming.message.is_none() {
             return true;
         }
@@ -836,6 +895,7 @@ impl Translator {
         failed: bool,
         aborted: bool,
         message: String,
+        last_error: Option<String>,
     ) -> bool {
         self.outside_turn_output_seen = false;
         if failed && !aborted && turn == ActiveTurn::IdleCompaction {
@@ -845,6 +905,12 @@ impl Translator {
                 .await;
         }
         let (status, error) = turn_end(failed, aborted, message);
+        let failure = (status == TurnStatus::Failed)
+            .then(|| {
+                self.limits
+                    .classify(last_error.as_deref(), self.api_key_source.as_deref())
+            })
+            .flatten();
         if status == TurnStatus::Completed {
             if !matches!(turn, ActiveTurn::IdleCompaction | ActiveTurn::Compacted) {
                 self.shared
@@ -860,15 +926,20 @@ impl Translator {
             }
         }
         if status == TurnStatus::Failed {
-            self.stop_after_error_grace();
+            self.reap_after_error();
         }
         self.out
-            .send_now(BackendEvent::TurnCompleted { status, error })
+            .send_now(BackendEvent::TurnCompleted {
+                status,
+                error,
+                failure,
+            })
             .await
     }
 
     async fn result(&mut self, incoming: Incoming) -> bool {
         let last_reply = self.last_reply.take();
+        let last_error = self.limits.take_assistant_error();
         let (failed, message) = outcome(&incoming, last_reply.as_ref());
         if failed
             && self
@@ -890,7 +961,7 @@ impl Translator {
         let turn = self.shared.turn().take();
         match turn {
             Some(turn) => {
-                self.finish_active_turn(turn, failed, aborted, message)
+                self.finish_active_turn(turn, failed, aborted, message, last_error)
                     .await
             }
             None => {
@@ -940,12 +1011,18 @@ impl Translator {
         message: String,
     ) -> bool {
         if failed && !aborted {
-            self.stop_after_error_grace();
+            self.reap_after_error();
             if !self.out.send_now(BackendEvent::Error(message)).await {
                 return false;
             }
         }
         self.maybe_idle().await
+    }
+
+    fn reap_after_error(&self) {
+        if !self.shared.has_unread_steers() {
+            self.stop_after_error_grace();
+        }
     }
 
     fn stop_after_error_grace(&self) {
@@ -988,6 +1065,18 @@ impl UsageHistory {
                 context_tokens,
             },
         }
+    }
+}
+
+fn steer_lifecycle_outcome(state: &str) -> Option<SteerOutcome> {
+    match state {
+        "started" | "completed" => Some(SteerOutcome::Accepted),
+        "cancelled" => Some(SteerOutcome::Withdrawn),
+        "discarded" => Some(SteerOutcome::Rejected(
+            "claude discarded the message".into(),
+        )),
+        "refused" => Some(SteerOutcome::Rejected("claude refused the message".into())),
+        _ => None,
     }
 }
 
@@ -1219,7 +1308,7 @@ mod tests {
         }
         let mut completed = None;
         while let Ok(event) = events.try_recv() {
-            if let BackendEvent::TurnCompleted { status, error } = event {
+            if let BackendEvent::TurnCompleted { status, error, .. } = event {
                 completed = Some((status, error));
             }
         }
@@ -1469,5 +1558,125 @@ mod tests {
             assert!(error.is_some(), "rejected case lost error text: {case}");
             assert!(!usable, "rejected case stayed usable: {case}");
         }
+    }
+
+    fn lifecycle_frame(command_uuid: &str, state: &str) -> Vec<u8> {
+        json!({
+            "type": "command_lifecycle",
+            "command_uuid": command_uuid,
+            "state": state,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn claude_steer_command_lifecycle_states_and_unknown_uuid() {
+        let (out, mut events) = mpsc::channel(32);
+        let (mut translator, shared) = translator(out);
+        for (id, uuid) in [
+            (1, "u-started"),
+            (2, "u-completed"),
+            (3, "u-cancelled"),
+            (4, "u-discarded"),
+            (5, "u-refused"),
+        ] {
+            shared.push_unread_steer(id, uuid.into());
+        }
+
+        let frames = [
+            lifecycle_frame("u-unknown", "started"),
+            lifecycle_frame("u-started", "queued"),
+            lifecycle_frame("u-started", "started"),
+            lifecycle_frame("u-started", "completed"),
+            lifecycle_frame("u-completed", "completed"),
+            lifecycle_frame("u-cancelled", "cancelled"),
+            lifecycle_frame("u-discarded", "discarded"),
+            lifecycle_frame("u-refused", "refused"),
+        ];
+        for frame in &frames {
+            assert!(translator.frame(frame).await);
+        }
+
+        let mut resolved = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let BackendEvent::SteerResolved { id, outcome } = event {
+                resolved.push((id, outcome));
+            }
+        }
+        assert_eq!(
+            resolved,
+            vec![
+                (1, SteerOutcome::Accepted),
+                (2, SteerOutcome::Accepted),
+                (3, SteerOutcome::Withdrawn),
+                (
+                    4,
+                    SteerOutcome::Rejected("claude discarded the message".into())
+                ),
+                (
+                    5,
+                    SteerOutcome::Rejected("claude refused the message".into())
+                ),
+            ]
+        );
+        assert!(!shared.has_unread_steers());
+    }
+
+    #[tokio::test]
+    async fn claude_steer_exited_resolves_unread_before_turn_completed() {
+        for interrupted in [false, true] {
+            let (out, mut events) = mpsc::channel(16);
+            let (mut translator, shared) = translator(out);
+            *shared.turn() = Some(ActiveTurn::User);
+            shared.push_unread_steer(11, "u-1".into());
+            shared.push_unread_steer(12, "u-2".into());
+            if interrupted {
+                shared.interrupt_sent.store(true, Ordering::SeqCst);
+            }
+            translator.exited().await;
+
+            let mut seen = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                seen.push(event);
+            }
+            let expected = if interrupted {
+                SteerOutcome::Withdrawn
+            } else {
+                SteerOutcome::Rejected("claude exited".into())
+            };
+            assert_eq!(
+                seen,
+                vec![
+                    BackendEvent::SteerResolved {
+                        id: 11,
+                        outcome: expected.clone(),
+                    },
+                    BackendEvent::SteerResolved {
+                        id: 12,
+                        outcome: expected,
+                    },
+                    BackendEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        error: Some("claude exited".into()),
+                        failure: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_steer_failed_result_keeps_run_usable_while_steer_unread() {
+        let (out, _events) = mpsc::channel(16);
+        let (mut translator, shared) = translator(out);
+        *shared.turn() = Some(ActiveTurn::User);
+        shared.push_unread_steer(1, "u-1".into());
+        assert!(translator.frame(&error_result()).await);
+        assert!(shared.is_usable(), "unread steer must prevent error reap");
+
+        assert!(translator.frame(&lifecycle_frame("u-1", "started")).await);
+        assert!(translator.frame(&error_result()).await);
+        assert!(!shared.is_usable(), "next failed result marks run unusable");
     }
 }

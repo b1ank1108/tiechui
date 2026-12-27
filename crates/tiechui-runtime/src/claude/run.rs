@@ -40,6 +40,23 @@ pub enum ActiveTurn {
     Compacted,
 }
 
+#[derive(Debug, Clone)]
+pub struct UnreadSteer {
+    pub id: u64,
+    pub uuid: String,
+    pub cancel_requested: bool,
+}
+
+impl UnreadSteer {
+    pub fn exit_outcome(&self, interrupted: bool, reason: impl FnOnce() -> String) -> SteerOutcome {
+        if interrupted || self.cancel_requested {
+            SteerOutcome::Withdrawn
+        } else {
+            SteerOutcome::Rejected(reason())
+        }
+    }
+}
+
 pub struct Shared {
     pub handshake: watch::Sender<Handshake>,
     pub initialize_request_id: String,
@@ -54,6 +71,7 @@ pub struct Shared {
     /// Sub-agents still running or waiting, a background one included.
     pub live_agents: AtomicUsize,
     background_tasks: Mutex<HashSet<String>>,
+    unread_steers: Mutex<Vec<UnreadSteer>>,
     pub supervisor: mpsc::UnboundedSender<SupervisorCommand>,
     answered_agents: mpsc::UnboundedSender<String>,
     pending_by_approval_id: Mutex<BTreeMap<String, Pending>>,
@@ -84,6 +102,7 @@ impl Shared {
             usable: AtomicBool::new(true),
             live_agents: AtomicUsize::new(0),
             background_tasks: Mutex::default(),
+            unread_steers: Mutex::default(),
             supervisor,
             answered_agents,
             pending_by_approval_id: Mutex::default(),
@@ -138,6 +157,10 @@ impl Shared {
         self.claude_turn.load(Ordering::SeqCst)
     }
 
+    pub fn claude_turn_or_unread_steers(&self) -> bool {
+        self.claude_turn() || self.has_unread_steers()
+    }
+
     pub fn background_tasks(&self) -> MutexGuard<'_, HashSet<String>> {
         self.background_tasks
             .lock()
@@ -149,6 +172,58 @@ impl Shared {
             || !self.background_tasks().is_empty()
             || self.live_agents.load(Ordering::SeqCst) > 0
             || !self.approvals().is_empty()
+            || self.has_unread_steers()
+    }
+
+    fn unread_steers(&self) -> MutexGuard<'_, Vec<UnreadSteer>> {
+        self.unread_steers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn push_unread_steer(&self, id: u64, uuid: String) {
+        self.unread_steers().push(UnreadSteer {
+            id,
+            uuid,
+            cancel_requested: false,
+        });
+    }
+
+    pub fn has_unread_steers(&self) -> bool {
+        !self.unread_steers().is_empty()
+    }
+
+    pub fn has_unread_steer_uuid(&self, uuid: &str) -> bool {
+        self.unread_steers().iter().any(|steer| steer.uuid == uuid)
+    }
+
+    pub fn mark_unread_steers_cancelled(&self) -> Vec<String> {
+        let mut steers = self.unread_steers();
+        let mut uuids = Vec::with_capacity(steers.len());
+        for steer in steers.iter_mut() {
+            steer.cancel_requested = true;
+            uuids.push(steer.uuid.clone());
+        }
+        uuids
+    }
+
+    pub fn take_steer_by_id(&self, id: u64) -> Option<UnreadSteer> {
+        let mut steers = self.unread_steers();
+        let index = steers.iter().position(|steer| steer.id == id)?;
+        Some(steers.remove(index))
+    }
+
+    pub fn take_steer_by_uuid(&self, uuid: &str) -> Option<UnreadSteer> {
+        let mut steers = self.unread_steers();
+        let index = steers.iter().position(|steer| steer.uuid == uuid)?;
+        Some(steers.remove(index))
+    }
+
+    pub fn take_next_unread_steer(&self) -> Option<UnreadSteer> {
+        let mut steers = self.unread_steers();
+        (!steers.is_empty()).then(|| steers.remove(0))
+    }
+
+    pub fn take_all_unread_steers(&self) -> Vec<UnreadSteer> {
+        std::mem::take(&mut *self.unread_steers())
     }
 
     pub fn approvals(&self) -> MutexGuard<'_, BTreeMap<String, Pending>> {
@@ -223,7 +298,11 @@ impl UserWrite {
             return;
         };
         match self {
-            Self::Steer(id) => permit.send(BackendEvent::SteerResolved { id, outcome }),
+            Self::Steer(id) => {
+                if shared.take_steer_by_id(id).is_some() {
+                    permit.send(BackendEvent::SteerResolved { id, outcome });
+                }
+            }
             Self::Start(id) => {
                 let mut starting = shared.starting();
                 if starting.take_if(|pending| *pending == id).is_none() {
@@ -240,6 +319,7 @@ impl UserWrite {
                             rejected,
                         }
                     }
+                    SteerOutcome::Withdrawn => return,
                 });
             }
         }
@@ -275,8 +355,10 @@ impl Writer {
                 };
                 let failure = match tokio::time::timeout(WRITE_TIMEOUT, write).await {
                     Ok(Ok(())) => {
-                        if let Some(user) = user {
-                            user.report(&shared, &events, SteerOutcome::Accepted).await;
+                        if let Some(UserWrite::Start(id)) = user {
+                            UserWrite::Start(id)
+                                .report(&shared, &events, SteerOutcome::Accepted)
+                                .await;
                         }
                         continue;
                     }

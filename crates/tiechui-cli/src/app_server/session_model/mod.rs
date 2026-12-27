@@ -996,6 +996,7 @@ fn forged_trace_triggers_closed_session_ends() {
         started_at: 1,
         ended_at: None,
         error: None,
+        failure: None,
         model: None,
     };
     obs_keep.record_session_event(
@@ -1317,6 +1318,7 @@ fn forged_trace_triggers_message_id_at_most_once() {
         started_at: 0,
         ended_at: None,
         error: None,
+        failure: None,
         model: None,
     };
     let snap = Snapshot {

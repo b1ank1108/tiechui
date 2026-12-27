@@ -218,6 +218,7 @@ impl ChildRunner for Runner {
                 started_at: 0,
                 ended_at: None,
                 error: None,
+                failure: None,
                 model: None,
                 id: turn_id,
                 status,

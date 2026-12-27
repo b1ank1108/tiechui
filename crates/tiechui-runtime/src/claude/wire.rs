@@ -11,6 +11,9 @@ pub struct Incoming {
     pub kind: String,
     pub subtype: Option<String>,
     pub uuid: Option<String>,
+    /// `command_lifecycle`: the inbound steer `uuid` and its lifecycle state.
+    pub command_uuid: Option<String>,
+    pub state: Option<String>,
     /// Set on every frame a sub-agent produced: the call that spawned the sub-agent.
     pub parent_tool_use_id: Option<String>,
     /// The sub-agent that produced the frame; the `task_*` frames call it `task_id`.
@@ -26,6 +29,16 @@ pub struct Incoming {
     pub description: Option<String>,
     pub status: Option<String>,
     pub summary: Option<String>,
+    /// `system` `api_retry`.
+    pub attempt: Option<u32>,
+    pub max_retries: Option<u32>,
+    pub retry_delay_ms: Option<u64>,
+    pub error_status: Option<u16>,
+    /// `system` `status` compaction completion.
+    pub compact_result: Option<String>,
+    pub compact_error: Option<String>,
+    /// `rate_limit_event`.
+    pub rate_limit_info: Option<RateLimitInfo>,
     /// `control_request` and `control_response`.
     pub request_id: Option<String>,
     pub request: Option<Request>,
@@ -60,6 +73,23 @@ pub struct Incoming {
 #[derive(Debug, Deserialize)]
 pub struct BackgroundTask {
     pub task_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RateLimitInfo {
+    pub status: Option<String>,
+    pub resets_at: Option<u64>,
+    pub rate_limit_type: Option<String>,
+    pub unified_windows: Option<std::collections::BTreeMap<String, UnifiedWindow>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnifiedWindow {
+    pub utilization: Option<f64>,
+    pub resets_at: Option<u64>,
+    pub status: Option<String>,
 }
 
 impl Incoming {
@@ -279,6 +309,13 @@ pub fn initialize_request(id: &str) -> Value {
 
 pub fn interrupt_request(id: &str) -> Value {
     control_request(id, json!({"subtype": "interrupt"}))
+}
+
+pub fn cancel_async_message_request(id: &str, message_uuid: &str) -> Value {
+    control_request(
+        id,
+        json!({"subtype": "cancel_async_message", "message_uuid": message_uuid}),
+    )
 }
 
 pub fn user_message(content: &[InputContent]) -> Value {

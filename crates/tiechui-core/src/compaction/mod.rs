@@ -73,7 +73,7 @@ pub(super) enum CompactOutcome {
     Compacted,
     NotCompacted,
     Stopped(String),
-    Terminal(String),
+    Terminal(String, Option<TurnFailure>),
 }
 
 #[cfg(test)]
@@ -86,7 +86,7 @@ impl CompactOutcome {
 enum CompactError {
     Cancelled,
     Stopped(String),
-    Terminal(String),
+    Terminal(String, Option<TurnFailure>),
     Failed(String),
 }
 
@@ -337,11 +337,11 @@ impl SessionActor {
                 None,
                 CompactOutcome::Stopped(message),
             ),
-            CompactError::Terminal(message) => (
+            CompactError::Terminal(message, failure) => (
                 false,
                 Some(format!("{}: {message}", compaction_failure_prefix(reason))),
                 self.compaction_failure_paused(reason, source, resume),
-                CompactOutcome::Terminal(message),
+                CompactOutcome::Terminal(message, failure),
             ),
             CompactError::Failed(message) => (
                 false,
@@ -768,7 +768,10 @@ impl SessionActor {
             return Err(CompactError::Cancelled);
         }
         if error.is_terminal_rejection() {
-            return Err(CompactError::Terminal(format!("{label} failed: {error}")));
+            return Err(CompactError::Terminal(
+                format!("{label} failed: {error}"),
+                turn::provider_turn_failure(error),
+            ));
         }
         Ok(())
     }

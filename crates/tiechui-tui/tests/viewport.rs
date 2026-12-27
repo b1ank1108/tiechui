@@ -1077,6 +1077,7 @@ fn follow_pill_tracks_unseen_activity_and_clears_on_return_paths() {
             started_at: 0,
             ended_at: None,
             error: None,
+            failure: None,
             model: None,
         },
     }));
@@ -1578,6 +1579,7 @@ fn esc_closes_help_before_returning_to_bottom_and_preserves_draft_and_running_tu
             started_at: 0,
             ended_at: None,
             error: None,
+            failure: None,
             model: None,
         },
     }));
@@ -1714,6 +1716,7 @@ fn empty_composer_plain_enter_returns_to_bottom_while_tab_and_alt_enter_stay_scr
             started_at: 0,
             ended_at: None,
             error: None,
+            failure: None,
             model: None,
         },
     }));
