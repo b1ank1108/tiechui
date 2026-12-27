@@ -778,6 +778,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         pending_turn_start: None,
         pending_completion: None,
         pending_steers: HashMap::new(),
+        withdrawn_steers: Vec::new(),
         approvals: Vec::new(),
         active_subagents: HashSet::new(),
         background_work: background_work.clone(),
@@ -1415,6 +1416,7 @@ struct Session {
     pending_turn_start: Option<PendingTurnStart>,
     pending_completion: Option<(TurnStatus, Option<String>)>,
     pending_steers: HashMap<u64, PendingSteer>,
+    withdrawn_steers: Vec<InputBatch>,
     approvals: Vec<(String, Option<TurnId>)>,
     active_subagents: HashSet<String>,
     background_work: BackgroundWork,
@@ -1566,6 +1568,7 @@ impl Session {
         }
         let cancelled = self.cancel_unsent_steers().await;
         self.cancel_approvals(ApprovalDecision::Cancel).await;
+        let settled = self.settle_stopped_steers(true, true).await;
         if let Some(message) = error.filter(|_| self.interrupt_at.is_none()) {
             self.turns.emit_error(message.to_owned());
             self.complete(TurnStatus::Failed, Some(message.to_owned()))
@@ -1574,8 +1577,7 @@ impl Session {
             self.complete(TurnStatus::Interrupted, None).await;
         }
         self.end_snapshots.wait().await;
-        self.backend.shutdown().await;
-        cancelled
+        cancelled.and(settled)
     }
 
     async fn append(&mut self, kind: EntryKind) -> Result<String, String> {
@@ -2098,9 +2100,16 @@ impl Session {
         }
     }
 
+    async fn flush_withdrawn_steers_best_effort(&mut self) {
+        if let Err(message) = self.flush_withdrawn_steers().await {
+            self.turns.emit_error(message);
+        }
+    }
+
     async fn complete(&mut self, status: TurnStatus, error: Option<String>) {
         self.abort_runtime_compaction();
         self.drain_session_started_best_effort().await;
+        self.flush_withdrawn_steers_best_effort().await;
         self.pending_completion = None;
         let keep_interrupt = self.turns.open_root()
             && status == TurnStatus::Completed
@@ -2506,27 +2515,142 @@ impl Session {
         Ok(())
     }
 
-    async fn resolve_steer(&mut self, id: u64, outcome: SteerOutcome) -> Result<(), String> {
-        let hash_map::Entry::Occupied(mut entry) = self.pending_steers.entry(id) else {
-            return Ok(());
+    async fn flush_withdrawn_steers(&mut self) -> Result<bool, String> {
+        if self.withdrawn_steers.is_empty() {
+            return Ok(false);
+        }
+        let batches = std::mem::take(&mut self.withdrawn_steers);
+        let mut message_ids = Vec::new();
+        for batch in &batches {
+            self.queue.release(batch, None);
+            message_ids.extend(batch.inputs().iter().map(|input| input.message_id.clone()));
+        }
+        let op = Op::Retract { message_ids };
+        let Some(change) = self.queue.apply(&op, None) else {
+            return Ok(false);
         };
-        if let SteerOutcome::Unconfirmed(error) = outcome {
-            entry.get_mut().unconfirmed = true;
-            self.turns.emit_error(error);
-            return self.drain_queue().await;
+        if let Some(entry) = self.queue.change_entry(&op, &change) {
+            self.append(entry).await?;
         }
-        let pending = entry.remove();
-        if let SteerOutcome::Rejected(reason) = outcome {
-            let explicit = pending.source == TurnSource::Queue;
-            self.release_inputs(&pending.batch, explicit.then_some(&reason))
-                .await?;
-            if explicit {
-                self.turns.emit_error(reason);
-            }
-        } else {
-            self.accept_steer(pending.turn_id, pending.batch).await?;
+        self.clear_empty_failure_pause().await?;
+        let Ok(QueueChange::Retracted(inputs)) = change else {
+            return Ok(false);
+        };
+        if inputs.is_empty() {
+            return Ok(false);
         }
+        self.turns.emit_input_retracted(inputs);
         self.publish_queue();
+        Ok(true)
+    }
+
+    async fn apply_rejected_steer(
+        &mut self,
+        pending: PendingSteer,
+        reason: String,
+        release_as_waiting: bool,
+    ) -> Result<bool, String> {
+        let explicit = !release_as_waiting && pending.source == TurnSource::Queue;
+        self.release_inputs(&pending.batch, explicit.then_some(&reason))
+            .await?;
+        if explicit {
+            self.turns.emit_error(reason);
+        }
+        Ok(true)
+    }
+
+    async fn apply_steer_outcome(
+        &mut self,
+        id: u64,
+        outcome: SteerOutcome,
+        release_as_waiting: bool,
+    ) -> Result<bool, String> {
+        let hash_map::Entry::Occupied(mut entry) = self.pending_steers.entry(id) else {
+            return Ok(false);
+        };
+        match outcome {
+            SteerOutcome::Unconfirmed(error) => {
+                entry.get_mut().unconfirmed = true;
+                self.turns.emit_error(error);
+                Ok(false)
+            }
+            SteerOutcome::Accepted => {
+                let pending = entry.remove();
+                self.accept_steer(pending.turn_id, pending.batch).await?;
+                Ok(true)
+            }
+            SteerOutcome::Rejected(reason) => {
+                let pending = entry.remove();
+                self.apply_rejected_steer(pending, reason, release_as_waiting)
+                    .await
+            }
+            SteerOutcome::Withdrawn => {
+                self.withdrawn_steers.push(entry.remove().batch);
+                Ok(false)
+            }
+        }
+    }
+
+    async fn stop_backend_and_drain_steers(&mut self, shutdown: bool) -> Vec<(u64, SteerOutcome)> {
+        let mut resolved = Vec::new();
+        let stop = async {
+            if shutdown {
+                self.backend.shutdown().await;
+            } else {
+                self.backend.abandon_turn().await;
+            }
+        };
+        tokio::pin!(stop);
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                () = &mut stop => break,
+                event = recv_backend_when(events_open, &mut self.backend_events) => match event {
+                    Some(BackendEvent::SteerResolved { id, outcome }) => {
+                        resolved.push((id, outcome));
+                    }
+                    Some(_) => {}
+                    None => events_open = false,
+                }
+            }
+        }
+        while let Ok(event) = self.backend_events.try_recv() {
+            if let BackendEvent::SteerResolved { id, outcome } = event {
+                resolved.push((id, outcome));
+            }
+        }
+        resolved
+    }
+
+    async fn settle_stopped_steers(
+        &mut self,
+        shutdown: bool,
+        release_as_waiting: bool,
+    ) -> Result<(), String> {
+        let resolved = self.stop_backend_and_drain_steers(shutdown).await;
+        let mut queue_changed = false;
+        for (id, outcome) in resolved {
+            queue_changed |= self
+                .apply_steer_outcome(id, outcome, release_as_waiting)
+                .await?;
+        }
+        let flushed = self.flush_withdrawn_steers().await?;
+        if queue_changed && !flushed {
+            self.publish_queue();
+        }
+        Ok(())
+    }
+
+    async fn resolve_steer(&mut self, id: u64, outcome: SteerOutcome) -> Result<(), String> {
+        let queue_changed = self.apply_steer_outcome(id, outcome, false).await?;
+        let flushed = if !self.awaiting_steers() {
+            self.flush_withdrawn_steers().await?
+        } else {
+            false
+        };
+        if queue_changed && !flushed {
+            self.publish_queue();
+        }
         self.drain_queue().await
     }
 
@@ -2723,7 +2847,7 @@ impl Session {
             ));
             self.cancel_approvals(ApprovalDecision::Cancel).await;
             self.cancel_unsent_steers().await?;
-            self.backend.abandon_turn().await;
+            self.settle_stopped_steers(false, false).await?;
             self.complete(TurnStatus::Interrupted, None).await;
             self.drain_queue().await?;
         }
@@ -6167,5 +6291,192 @@ mod tests {
         assert_eq!(header.origin, Some(origin));
         shutdown.cancel();
         let _ = opened.handle.task.await;
+    }
+
+    struct SeqSteerMock {
+        events: Option<mpsc::Receiver<BackendEvent>>,
+        next_id: u64,
+    }
+
+    #[async_trait]
+    impl Backend for SeqSteerMock {
+        async fn start(
+            &mut self,
+            _: StartParams,
+        ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            Ok((
+                Started {
+                    external_id: "ext-1".into(),
+                    resumed: false,
+                    model: options::model_without_options("claude", "default", 0),
+                    runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
+                },
+                self.events.take().unwrap(),
+            ))
+        }
+        async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+            Ok(TurnStart::Started)
+        }
+        async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+            self.next_id += 1;
+            Ok(Steered::Pending(self.next_id))
+        }
+        async fn interrupt(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn answer_approval(&mut self, _: &str, _: ApprovalDecision) -> Result<(), String> {
+            Ok(())
+        }
+        async fn shutdown(&mut self) {}
+    }
+
+    async fn collect_until_turn_completed(
+        events: &mut broadcast::Receiver<Event>,
+    ) -> Vec<EventKind> {
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let done = is_turn_completed(&ev);
+            seen.push(ev);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn assert_single_retract_before_queue_and_completion(seen: &[EventKind], expected: &[&str]) {
+        let retracted: Vec<&Vec<QueuedInput>> = seen
+            .iter()
+            .filter_map(|e| match e {
+                EventKind::InputRetracted { inputs } => Some(inputs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retracted.len(), 1, "{seen:?}");
+        let texts: Vec<_> = retracted[0].iter().map(|i| text(&i.content)).collect();
+        assert_eq!(texts, expected);
+        let retract_pos = seen
+            .iter()
+            .position(|e| matches!(e, EventKind::InputRetracted { .. }))
+            .unwrap();
+        let queue_pos = seen
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    EventKind::QueueUpdated { steering, follow_up, .. }
+                        if steering.is_empty() && follow_up.is_empty()
+                )
+            })
+            .unwrap();
+        assert!(
+            retract_pos < queue_pos && queue_pos < seen.len() - 1,
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_steer_withdrawn_batches_in_queue_order_before_turn_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (backend, rx) = mpsc::channel(32);
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "claude",
+            RuntimeCapabilities::minimal(),
+            Box::new(SeqSteerMock {
+                events: Some(rx),
+                next_id: 0,
+            }),
+            SessionConfig::new(
+                home,
+                Open::New {
+                    cwd,
+                    inline_visuals: false,
+                    origin: None,
+                },
+            ),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let thread = ThreadId(opened.id);
+        let mut events = opened.handle.events;
+        let send = |id: &str, body: &str, delivery: InputDelivery| Submission {
+            id: SubmissionId(id.into()),
+            thread_id: thread.clone(),
+            epoch: SessionEpoch(0),
+            op: Op::UserInput {
+                content: vec![InputContent::Text { text: body.into() }],
+                delivery,
+                client_id: None,
+            },
+        };
+        for (id, body, delivery) in [
+            ("s1", "go", InputDelivery::FollowUp),
+            ("s2", "first", InputDelivery::Steer),
+            ("s3", "second", InputDelivery::Steer),
+        ] {
+            opened
+                .handle
+                .submissions
+                .send(Box::new(send(id, body, delivery)))
+                .await
+                .unwrap();
+            if id == "s1" {
+                recv_matching(&mut events, started).await;
+            }
+        }
+        recv_matching(
+            &mut events,
+            |k| matches!(k, EventKind::QueueUpdated { steering, .. } if steering.len() == 2),
+        )
+        .await;
+
+        for event in [
+            BackendEvent::SteerResolved {
+                id: 2,
+                outcome: SteerOutcome::Withdrawn,
+            },
+            BackendEvent::SteerResolved {
+                id: 1,
+                outcome: SteerOutcome::Withdrawn,
+            },
+            BackendEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                error: None,
+                failure: None,
+            },
+        ] {
+            backend.send(event).await.unwrap();
+        }
+
+        let seen = collect_until_turn_completed(&mut events).await;
+        assert_single_retract_before_queue_and_completion(&seen, &["first", "second"]);
+
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
+
+        let store = SessionStore::open_read_only(&opened.path, &CancellationToken::new()).unwrap();
+        let updates: Vec<&str> = store
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Custom { kind, data } if kind == "queue.update" => {
+                    data["update"]["kind"].as_str()
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(updates.contains(&"remove"), "{updates:?}");
+        assert!(!updates.contains(&"release"), "{updates:?}");
+        assert!(InputQueue::restore(&store).unwrap().is_empty());
     }
 }

@@ -46,7 +46,10 @@ Codex 线程能响应 `thread/goal/get` 时，`goal` 命令可查询、设置、
 根回合的 `tiechui.runtime.activity` 区分运行、等待与空闲。等待 `sleep`、审批或回答时，
 仍可向该回合发送引导和中断，Codex 自行开始的根回合也遵循这条规则。
 
-Claude 在握手结束后通过控制请求应用选项。模型声明 `supportsEffort` 和 `xhigh`，
+Claude 在握手结束后通过控制请求应用选项。插话帧携带顶层 `uuid`，等 `command_lifecycle`
+报告 `started`（或 `completed`）才确认接收，`cancelled` 按撤回合并进单个 `InputRetracted`
+回到草稿；停止前对每条未读插话发 `cancel_async_message`，有未读插话时不因前轮错误收割进程，
+进程退出或关闭会话时按是否已中断分别撤回或退回待发队列。模型声明 `supportsEffort` 和 `xhigh`，
 会话的 `get_settings` 也确认可用时，目录才提供 `ultracode`。驱动用 `xhigh` 和
 `ultracode` 开关设置模式，离开时显式关闭。会话按 `applied` 的回执更新选中值，
 包括重启后还原的结果。内置 MCP 配置原子写入 `$TIECHUI_HOME/run/` 下的 `0600`

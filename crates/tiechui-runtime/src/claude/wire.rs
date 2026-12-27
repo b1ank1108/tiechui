@@ -11,6 +11,9 @@ pub struct Incoming {
     pub kind: String,
     pub subtype: Option<String>,
     pub uuid: Option<String>,
+    /// `command_lifecycle`: the inbound steer `uuid` and its lifecycle state.
+    pub command_uuid: Option<String>,
+    pub state: Option<String>,
     /// Set on every frame a sub-agent produced: the call that spawned the sub-agent.
     pub parent_tool_use_id: Option<String>,
     /// The sub-agent that produced the frame; the `task_*` frames call it `task_id`.
@@ -306,6 +309,13 @@ pub fn initialize_request(id: &str) -> Value {
 
 pub fn interrupt_request(id: &str) -> Value {
     control_request(id, json!({"subtype": "interrupt"}))
+}
+
+pub fn cancel_async_message_request(id: &str, message_uuid: &str) -> Value {
+    control_request(
+        id,
+        json!({"subtype": "cancel_async_message", "message_uuid": message_uuid}),
+    )
 }
 
 pub fn user_message(content: &[InputContent]) -> Value {

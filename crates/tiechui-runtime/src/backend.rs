@@ -130,6 +130,8 @@ pub enum SteerOutcome {
     Accepted,
     /// The runtime explicitly declined the input.
     Rejected(String),
+    /// The runtime cancelled the unread steer; return it to the draft.
+    Withdrawn,
     /// The request was dispatched but its receipt is still missing.
     Unconfirmed(String),
 }

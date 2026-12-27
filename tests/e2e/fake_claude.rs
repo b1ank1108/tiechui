@@ -9,7 +9,8 @@
 //! - `{"expect": {..}}`: read one inbound line; it must contain every key of the object
 //!   (objects match by subset). A mismatch is logged and exits with 3.
 //! - `{"emit": {..}}`: write the frame; any string `"$id"` takes the `request_id` of the last
-//!   inbound control request.
+//!   inbound control request, and `"$uuid"` takes the `uuid` of the last inbound user message or
+//!   `request.message_uuid` of the last inbound cancel request.
 //! - `{"sleep_ms": n}`, `{"hang": true}`, `{"exit": code}`, `{"stderr": "text"}`.
 //! - `{"self_pid": "<file>"}`: write this process's pid to the file.
 //! - `{"write": {"path": "<file>", "content": ".."}}`: write the file, relative to the working
@@ -66,13 +67,25 @@ fn launch_index() -> usize {
         .count()
 }
 
-fn replace_id(value: &mut Value, id: &Value) {
+fn replace_placeholders(value: &mut Value, id: &Value, uuid: &Value) {
     match value {
         Value::String(text) if text == "$id" => *value = id.clone(),
-        Value::Array(items) => items.iter_mut().for_each(|item| replace_id(item, id)),
-        Value::Object(fields) => fields.values_mut().for_each(|item| replace_id(item, id)),
+        Value::String(text) if text == "$uuid" => *value = uuid.clone(),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| replace_placeholders(item, id, uuid)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|item| replace_placeholders(item, id, uuid)),
         _ => {}
     }
+}
+
+fn inbound_uuid(frame: &Value) -> Option<&Value> {
+    frame
+        .get("uuid")
+        .or_else(|| frame.get("request").and_then(|req| req.get("message_uuid")))
+        .filter(|value| value.is_string())
 }
 
 fn serve(args: &[String]) {
@@ -99,6 +112,7 @@ fn serve(args: &[String]) {
     let mut inbound = stdin.lock().lines();
     let mut stdout = std::io::stdout();
     let mut last_id = Value::Null;
+    let mut last_uuid = Value::Null;
     for (index, line) in script.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -127,9 +141,12 @@ fn serve(args: &[String]) {
                 if let Some(id) = actual.get("request_id") {
                     last_id = id.clone();
                 }
+                if let Some(uuid) = inbound_uuid(&actual) {
+                    last_uuid = uuid.clone();
+                }
             }
             ClaudeStep::Emit(mut frame) => {
-                replace_id(&mut frame, &last_id);
+                replace_placeholders(&mut frame, &last_id, &last_uuid);
                 writeln!(stdout, "{frame}").unwrap();
                 stdout.flush().unwrap();
             }

@@ -665,9 +665,31 @@ impl ClaudeBackend {
         .await
     }
 
+    async fn close_run(&self, run: Run, force_withdrawn: bool, rejected_reason: &str) {
+        let shared = run.shared.clone();
+        run.close().await;
+        let interrupted = force_withdrawn || shared.interrupt_sent.load(Ordering::SeqCst);
+        let Some(events) = &self.events else {
+            return;
+        };
+        for steer in shared.take_all_unread_steers() {
+            let outcome = steer.exit_outcome(interrupted, || rejected_reason.to_owned());
+            if events
+                .send(BackendEvent::SteerResolved {
+                    id: steer.id,
+                    outcome,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     async fn restart(&mut self, start: SessionStart<'_>) -> Result<(), String> {
         if let Some(old) = self.run.take() {
-            old.close().await;
+            self.close_run(old, false, "claude restarted").await;
             self.invalidate_cache(IdleCompactionSkip::AccountChanged)
                 .await;
         }
@@ -682,7 +704,7 @@ impl ClaudeBackend {
             && let Err(error) = self.restore_effort(desired).await
         {
             if let Some(run) = self.run.take() {
-                run.close().await;
+                self.close_run(run, false, "claude restarted").await;
             }
             return Err(error);
         }
@@ -863,7 +885,7 @@ impl ClaudeBackend {
                 if !shared.approvals().is_empty() {
                     return Err("有待处理的审批，无法切换权限".into());
                 }
-                if shared.turn_active() || shared.claude_turn() {
+                if shared.turn_active() || shared.claude_turn_or_unread_steers() {
                     return Err("回合运行中无法切换权限".into());
                 }
                 if shared.live_agents.load(Ordering::SeqCst) > 0 {
@@ -1048,12 +1070,18 @@ impl Backend for ClaudeBackend {
             return Ok(Steered::Rejected("no turn is running".into()));
         }
         let input = self.catalogue.lock().dispatch(input);
+        let uuid = items::new_session_id();
         let mut message = wire::user_message(&input);
         message["priority"] = json!("next");
+        message["uuid"] = json!(uuid);
+        run.shared.push_unread_steer(id, uuid);
         Ok(
             match run.writer.enqueue(&message, Some(UserWrite::Steer(id))) {
                 Ok(()) => Steered::Pending(id),
-                Err(error) => Steered::Rejected(error),
+                Err(error) => {
+                    run.shared.take_steer_by_id(id);
+                    Steered::Rejected(error)
+                }
             },
         )
     }
@@ -1066,21 +1094,31 @@ impl Backend for ClaudeBackend {
     async fn abandon_turn(&mut self) {
         if let Some(run) = self.run.take() {
             run.shared.turn().take();
-            run.close().await;
+            self.close_run(run, true, "claude turn abandoned").await;
         }
     }
 
     async fn interrupt(&mut self) -> Result<(), String> {
-        let id = self.next_request_id();
-        let Ok(run) = self.running() else {
-            return Ok(());
+        let (writer, uuids) = {
+            let Ok(run) = self.running() else {
+                return Ok(());
+            };
+            let active = run.shared.turn_active() || run.shared.has_background_work();
+            if !active {
+                return Ok(());
+            }
+            run.shared.interrupt_sent.store(true, Ordering::SeqCst);
+            (
+                run.writer.clone(),
+                run.shared.mark_unread_steers_cancelled(),
+            )
         };
-        let active = run.shared.turn_active() || run.shared.has_background_work();
-        if !active {
-            return Ok(());
+        for uuid in uuids {
+            let cancel_id = self.next_request_id();
+            let _ = writer.send(&wire::cancel_async_message_request(&cancel_id, &uuid));
         }
-        run.shared.interrupt_sent.store(true, Ordering::SeqCst);
-        run.writer.send(&wire::interrupt_request(&id))
+        let interrupt_id = self.next_request_id();
+        writer.send(&wire::interrupt_request(&interrupt_id))
     }
 
     async fn answer_approval(
@@ -1170,10 +1208,10 @@ impl Backend for ClaudeBackend {
     }
 
     async fn shutdown(&mut self) {
-        self.events = None;
         if let Some(run) = self.run.take() {
-            run.close().await;
+            self.close_run(run, false, "claude exited").await;
         }
+        self.events = None;
     }
 }
 
