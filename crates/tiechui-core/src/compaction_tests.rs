@@ -2677,7 +2677,7 @@ async fn warm_summary_applies_cached_media_verdicts_and_stops_on_terminal_reject
     // 2. Warm summary hitting a terminal rejection ends compaction immediately without cold fallback.
     let terminal_err =
         ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
-            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit);
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::UsageLimit);
     let (_root2, mut actor2, _sub2, mut rx2) = warm_actor(
         vec![
             cached_answer("first answer", 40, 200),

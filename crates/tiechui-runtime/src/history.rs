@@ -21,7 +21,7 @@ use tiechui_core::queue::{UserItemIds, replay_users};
 use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
     DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item, ItemId, KnownItem,
-    RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnId, TurnStatus,
+    RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnFailure, TurnId, TurnStatus,
 };
 use tiechui_session::{Entry, EntryKind, Header, SessionStore};
 use tokio_util::sync::CancellationToken;
@@ -66,6 +66,8 @@ struct TurnEndData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<TurnFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_turn: Option<NativeTurn>,
@@ -77,6 +79,10 @@ pub fn turn_error(status: TurnStatus, error: Option<&str>) -> Option<String> {
         .flatten()
         .filter(|message| !message.is_empty())
         .map(str::to_owned)
+}
+
+pub fn turn_failure(status: TurnStatus, failure: Option<TurnFailure>) -> Option<TurnFailure> {
+    (status == TurnStatus::Failed).then_some(failure).flatten()
 }
 
 pub fn thread_entry(runtime: &str, external_id: &str) -> EntryKind {
@@ -102,6 +108,7 @@ pub fn turn_end_entry(
     turn: &TurnId,
     status: TurnStatus,
     error: Option<&str>,
+    failure: Option<TurnFailure>,
     model: Option<&str>,
     empty_started_at: Option<u64>,
     native_turn: Option<NativeTurn>,
@@ -113,6 +120,7 @@ pub fn turn_end_entry(
             status,
             empty_started_at,
             error: turn_error(status, error),
+            failure: turn_failure(status, failure),
             model: model.filter(|m| !m.is_empty()).map(str::to_owned),
             native_turn,
         })
@@ -803,6 +811,7 @@ impl TurnBuilder {
         let turn = &mut self.turns[pos].turn;
         turn.status = end.status;
         turn.error = turn_error(end.status, end.error.as_deref());
+        turn.failure = turn_failure(end.status, end.failure);
         if turn.model.is_none() {
             turn.model = end.model.filter(|m| !m.is_empty());
         }
@@ -908,6 +917,7 @@ fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
         started_at: at,
         ended_at: Some(at),
         error: None,
+        failure: None,
         model: None,
     }
 }
@@ -1173,6 +1183,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(native.clone()),
             ),
         );
@@ -1207,6 +1218,7 @@ mod tests {
             &TurnId("t1".into()),
             TurnStatus::Failed,
             Some("boom"),
+            None,
             Some("m1"),
             None,
             None,
@@ -1223,6 +1235,7 @@ mod tests {
             &TurnId("t2".into()),
             TurnStatus::Failed,
             Some(""),
+            None,
             Some(""),
             None,
             None,
@@ -1235,6 +1248,7 @@ mod tests {
             &TurnId("t3".into()),
             TurnStatus::Interrupted,
             Some("ignored"),
+            None,
             None,
             None,
             None,
@@ -1646,6 +1660,119 @@ mod tests {
             item,
             Item::Known(KnownItem::AssistantMessage { text, .. }) if text == "parent got result"
         )));
+    }
+
+    #[test]
+    fn runtime_failure_reads_back_through_turns() {
+        use tiechui_protocol::{TurnFailure, TurnFailureKind};
+
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("mock", "ext-1"));
+
+        let usage_failure = TurnFailure {
+            kind: TurnFailureKind::UsageLimit,
+            window_minutes: Some(300),
+            resets_at: Some(1_767_225_600_000),
+            login_command: None,
+        };
+        let billing_failure = TurnFailure {
+            kind: TurnFailureKind::Billing,
+            window_minutes: None,
+            resets_at: None,
+            login_command: None,
+        };
+        let login_failure = TurnFailure {
+            kind: TurnFailureKind::LoginRequired,
+            window_minutes: None,
+            resets_at: None,
+            login_command: Some("claude auth login".into()),
+        };
+        let rate_failure = TurnFailure {
+            kind: TurnFailureKind::RateLimit,
+            window_minutes: None,
+            resets_at: Some(1_767_225_700_000),
+            login_command: None,
+        };
+
+        for (prompt, status, error, failure) in [
+            ("usage", "failed", Some("quota reached"), &usage_failure),
+            (
+                "billing",
+                "failed",
+                Some("credit balance is too low"),
+                &billing_failure,
+            ),
+            ("login", "failed", Some("session expired"), &login_failure),
+            (
+                "completed ignores failure",
+                "completed",
+                None,
+                &billing_failure,
+            ),
+        ] {
+            let (id, _) = append(&mut store, text_user(prompt));
+            let mut data = json!({ "turn": id, "status": status, "failure": failure });
+            if let Some(error) = error {
+                data["error"] = error.into();
+            }
+            append(
+                &mut store,
+                EntryKind::Custom {
+                    kind: TURN_END_ENTRY.into(),
+                    data,
+                },
+            );
+        }
+
+        let (t_legacy, _) = append(&mut store, text_user("legacy failed"));
+        append(
+            &mut store,
+            raw_turn_end(&t_legacy, "failed", Some("old error")),
+        );
+
+        let (t_interrupted, _) = append(&mut store, text_user("interrupted ignores failure"));
+        append(
+            &mut store,
+            turn_end_entry(
+                &TurnId(t_interrupted),
+                TurnStatus::Interrupted,
+                Some("ignored"),
+                Some(usage_failure.clone()),
+                None,
+                None,
+                None,
+            ),
+        );
+
+        let (t_rate, _) = append(&mut store, text_user("rate limit via helper"));
+        append(
+            &mut store,
+            turn_end_entry(
+                &TurnId(t_rate),
+                TurnStatus::Failed,
+                Some("rate limited"),
+                Some(rate_failure.clone()),
+                None,
+                None,
+                None,
+            ),
+        );
+
+        let reopened =
+            SessionStore::open_read_only(store.path(), &CancellationToken::new()).unwrap();
+        let restored = crate::turns(&reopened);
+        assert_eq!(restored.len(), 7);
+        assert_eq!(restored[0].failure, Some(usage_failure));
+        assert_eq!(restored[1].failure, Some(billing_failure));
+        assert_eq!(restored[2].failure, Some(login_failure));
+        assert_eq!(restored[3].status, TurnStatus::Completed);
+        assert_eq!(restored[3].failure, None);
+        assert_eq!(restored[4].status, TurnStatus::Failed);
+        assert_eq!(restored[4].failure, None);
+        assert_eq!(restored[5].status, TurnStatus::Interrupted);
+        assert_eq!(restored[5].failure, None);
+        assert_eq!(restored[6].status, TurnStatus::Failed);
+        assert_eq!(restored[6].failure, Some(rate_failure));
     }
 }
 
@@ -2073,6 +2200,7 @@ mod proptests {
                                 &turn_id,
                                 TurnStatus::Completed,
                                 None,
+                                None,
                                 Some("m0"),
                                 None,
                                 native.clone(),
@@ -2112,6 +2240,7 @@ mod proptests {
                                 err,
                                 None,
                                 None,
+                                None,
                                 native.clone(),
                             ));
                         }
@@ -2131,6 +2260,7 @@ mod proptests {
                                 &turn_id,
                                 TurnStatus::Interrupted,
                                 Some("ignored"),
+                                None,
                                 None,
                                 None,
                                 None,

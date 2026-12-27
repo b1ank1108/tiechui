@@ -3607,10 +3607,52 @@ fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert_eq!(
         err.terminal_rejection,
-        Some(crate::TerminalRejection::SpendLimit)
+        Some(crate::TerminalRejection::Billing)
     );
     assert_eq!(err.retry_after, None);
     assert_eq!(err.code.as_deref(), Some("BILLING_DISABLED"));
+
+    let spend_limit = crate::gemini::stream::classify_error(
+        Some(429),
+        &json!({
+            "error": {
+                "code": 429,
+                "message": "Budget exceeded",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "BUDGET_EXCEEDED"
+                }]
+            }
+        }),
+        None,
+    );
+    assert_eq!(
+        spend_limit.terminal_rejection,
+        Some(crate::TerminalRejection::UsageLimit)
+    );
+
+    let daily_quota = crate::gemini::stream::classify_error(
+        Some(429),
+        &json!({
+            "error": {
+                "code": 429,
+                "message": "Daily quota reached",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{
+                        "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                    }]
+                }]
+            }
+        }),
+        None,
+    );
+    assert_eq!(
+        daily_quota.terminal_rejection,
+        Some(crate::TerminalRejection::UsageLimit)
+    );
 
     // Plain 403 permission denied without a billing/spend ErrorInfo stays Auth.
     let plain_403 = json!({

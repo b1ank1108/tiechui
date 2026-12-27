@@ -133,7 +133,7 @@ struct ErrorDetails {
     retry_delay: Option<Duration>,
     error_reason: Option<String>,
     has_invalid_api_key: bool,
-    has_terminal_reason: bool,
+    terminal_reason: Option<TerminalRejection>,
     has_daily_quota_failure: bool,
     has_rate_quota_failure: bool,
 }
@@ -192,12 +192,13 @@ fn apply_error_info(details: &mut ErrorDetails, item: &Value) {
     }
     match reason {
         "API_KEY_INVALID" => details.has_invalid_api_key = true,
-        "BILLING_DISABLED"
-        | "BILLING_NOT_ENABLED"
-        | "ACCOUNT_SUSPENDED"
-        | "SPEND_LIMIT_EXCEEDED"
-        | "BUDGET_EXCEEDED" => {
-            details.has_terminal_reason = true;
+        "BILLING_DISABLED" | "BILLING_NOT_ENABLED" | "ACCOUNT_SUSPENDED" => {
+            details.terminal_reason = Some(TerminalRejection::Billing);
+        }
+        "SPEND_LIMIT_EXCEEDED" | "BUDGET_EXCEEDED" => {
+            details
+                .terminal_reason
+                .get_or_insert(TerminalRejection::UsageLimit);
         }
         _ => {}
     }
@@ -260,21 +261,20 @@ fn classify_terminal(
     message: &str,
     details: &ErrorDetails,
 ) -> Option<TerminalRejection> {
-    let explicit_rate_quota = details.has_rate_quota_failure
-        && !details.has_daily_quota_failure
-        && !details.has_terminal_reason;
-    if details.has_terminal_reason
-        || details.has_daily_quota_failure
-        || status == Some(402)
-        || code == Some(402)
-    {
-        return Some(TerminalRejection::SpendLimit);
+    if let Some(reason) = details.terminal_reason {
+        return Some(reason);
+    }
+    if status == Some(402) || code == Some(402) {
+        return Some(TerminalRejection::Billing);
+    }
+    if details.has_daily_quota_failure {
+        return Some(TerminalRejection::UsageLimit);
     }
     let effective_status = status.or(code);
     if crate::error::classify_content_policy(effective_status, error, message) {
         return Some(TerminalRejection::ContentPolicy);
     }
-    if !explicit_rate_quota {
+    if !details.has_rate_quota_failure {
         return crate::error::classify_terminal_rejection(effective_status, error, message, false);
     }
     None
@@ -316,12 +316,8 @@ pub(crate) fn classify_error(
     if err_code.is_none() {
         err_code = details.error_reason.clone();
     }
-    let (kind, terminal_rejection, retry_after) = if details.has_terminal_reason {
-        (
-            ErrorKind::InvalidRequest,
-            Some(TerminalRejection::SpendLimit),
-            None,
-        )
+    let (kind, terminal_rejection, retry_after) = if let Some(terminal) = details.terminal_reason {
+        (ErrorKind::InvalidRequest, Some(terminal), None)
     } else if is_auth_error(status, code_num, rpc, &details) {
         (ErrorKind::Auth, None, retry_after.or(details.retry_delay))
     } else if let Some(terminal) = classify_terminal(status, code_num, error, &message, &details) {

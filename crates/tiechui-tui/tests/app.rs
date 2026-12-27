@@ -40,6 +40,7 @@ fn turn(status: TurnStatus) -> Turn {
         started_at: 0,
         ended_at: None,
         error: None,
+        failure: None,
         model: None,
         id: TurnId("turn".into()),
         status,
@@ -160,6 +161,7 @@ fn native_compaction_status_summary_and_resume() {
                 started_at: 0,
                 ended_at: None,
                 error: None,
+                failure: None,
                 model: None,
                 id: TurnId("saved".into()),
                 status: TurnStatus::Completed,
@@ -237,6 +239,7 @@ fn retry_wait_pauses_activity_and_resumes_when_request_starts() {
             max_retries: Some(3),
             delay_ms: Some(4000),
             message: "overloaded".into(),
+            failure: None,
         })
     };
     app.event_at(waiting(), at + Duration::from_secs(10));
@@ -254,6 +257,7 @@ fn retry_wait_pauses_activity_and_resumes_when_request_starts() {
             max_retries: Some(3),
             delay_ms: None,
             message: "overloaded".into(),
+            failure: None,
         }),
         at + Duration::from_secs(380),
     );
@@ -2045,6 +2049,7 @@ fn retry_is_a_control_command_with_no_arguments_and_separate_countdown() {
         max_retries: Some(3),
         delay_ms: Some(30_000),
         message: "busy".into(),
+        failure: None,
     }));
     let display = screen(&mut app);
     assert!(display.contains("Retrying request"));

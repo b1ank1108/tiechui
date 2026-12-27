@@ -180,6 +180,12 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BtwModelParams>();
         d.visit::<app::ApprovalParams>();
         d.visit::<tiechui_protocol::RuntimeInfo>();
+        d.visit::<tiechui_protocol::TurnFailureKind>();
+        d.visit::<tiechui_protocol::TurnFailure>();
+        d.visit::<tiechui_protocol::RuntimeLimitsParams>();
+        d.visit::<tiechui_protocol::RuntimeLimitStatus>();
+        d.visit::<tiechui_protocol::RuntimeLimitWindow>();
+        d.visit::<tiechui_protocol::RuntimeLimits>();
         d.visit::<app::RuntimeModelsParams>();
         d.visit::<app::RuntimeModelsResult>();
         d.visit::<tiechui_protocol::RuntimeUnsupported>();

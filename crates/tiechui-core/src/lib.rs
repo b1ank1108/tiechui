@@ -637,6 +637,7 @@ impl SessionActor {
                 started_at: entry.timestamp,
                 ended_at: Some(entry.timestamp),
                 error: None,
+                failure: None,
                 model: None,
             });
         }
@@ -668,6 +669,7 @@ impl SessionActor {
             started_at: entry.timestamp,
             ended_at: Some(entry.timestamp),
             error: None,
+            failure: None,
             model: None,
         });
     }
@@ -801,6 +803,7 @@ impl SessionActor {
                 started_at: entry.timestamp,
                 ended_at: None,
                 error: None,
+                failure: None,
                 model: None,
             });
         }
@@ -861,6 +864,7 @@ impl SessionActor {
                         started_at: entry.timestamp,
                         ended_at: Some(entry.timestamp),
                         error: None,
+                        failure: None,
                         model: None,
                     });
                     record_compaction_usage(*usage, turn_id, &mut branch_total, &mut turn_usage);
@@ -1038,7 +1042,7 @@ impl SessionActor {
     async fn run(mut self) -> Result<(), String> {
         let result = self.run_inner().await;
         if let Err(error) = &result {
-            self.fail_turn(error.clone()).await;
+            self.fail_turn(error.clone(), None).await;
         }
         self.quiesce().await;
         self.runtime(tiechui_module_api::RuntimeEvent::Shutdown)
@@ -1262,6 +1266,26 @@ impl SessionActor {
         Ok(())
     }
 
+    fn manual_compact_status(&mut self, outcome: compaction::CompactOutcome) -> TurnStatus {
+        if self.cancel.is_cancelled() {
+            return TurnStatus::Interrupted;
+        }
+        match outcome {
+            compaction::CompactOutcome::Compacted => TurnStatus::Completed,
+            compaction::CompactOutcome::Stopped(message) => {
+                self.emit(EventKind::Error { message });
+                TurnStatus::Failed
+            }
+            compaction::CompactOutcome::Terminal(_, failure) => {
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.failure = failure;
+                }
+                TurnStatus::Failed
+            }
+            compaction::CompactOutcome::NotCompacted => TurnStatus::Failed,
+        }
+    }
+
     async fn run_manual_compact(
         &mut self,
         submission_id: &SubmissionId,
@@ -1271,17 +1295,7 @@ impl SessionActor {
         let outcome = self
             .compact(CompactionReason::Manual, instructions, false)
             .await?;
-        let status = match outcome {
-            _ if self.cancel.is_cancelled() => TurnStatus::Interrupted,
-            compaction::CompactOutcome::Compacted => TurnStatus::Completed,
-            compaction::CompactOutcome::Stopped(message) => {
-                self.emit(EventKind::Error { message });
-                TurnStatus::Failed
-            }
-            compaction::CompactOutcome::NotCompacted | compaction::CompactOutcome::Terminal(_) => {
-                TurnStatus::Failed
-            }
-        };
+        let status = self.manual_compact_status(outcome);
         self.complete(status).await;
         if let Some(navigation) = self.navigation.take() {
             self.control(navigation).await?;
@@ -2052,6 +2066,7 @@ impl SessionActor {
                 max_retries: self.config.retry.max_retries(),
                 delay_ms: delay.map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
                 message: message.into(),
+                failure: None,
             });
         }
     }
@@ -3770,6 +3785,7 @@ impl SessionActor {
             started_at: tiechui_session::now_ms(),
             ended_at: None,
             error: None,
+            failure: None,
             model,
         };
         let guard = self.pending_notice_guard.take();
@@ -3846,6 +3862,7 @@ impl SessionActor {
             started_at: tiechui_session::now_ms(),
             ended_at: None,
             error: None,
+            failure: None,
             model: model_display_id(&self.model),
         };
         self.emit(EventKind::TurnStarted { turn: turn.clone() });
@@ -4072,11 +4089,12 @@ impl SessionActor {
         Ok(id)
     }
 
-    async fn fail_turn(&mut self, message: String) {
-        if let Some(turn) = self.turn.as_mut()
-            && !message.is_empty()
-        {
-            turn.error = Some(message.clone());
+    async fn fail_turn(&mut self, message: String, failure: Option<TurnFailure>) {
+        if let Some(turn) = self.turn.as_mut() {
+            if !message.is_empty() {
+                turn.error = Some(message.clone());
+            }
+            turn.failure = failure;
         }
         self.emit(EventKind::Error { message });
         self.complete(TurnStatus::Failed).await;
@@ -4091,6 +4109,11 @@ impl SessionActor {
         let mut data = serde_json::json!({ "turn": anchor, "status": turn.status });
         if let Some(error) = &turn.error {
             data["error"] = error.clone().into();
+        }
+        if let Some(failure) = &turn.failure
+            && let Ok(value) = serde_json::to_value(failure)
+        {
+            data["failure"] = value;
         }
         if let Some(model) = &turn.model {
             data["model"] = model.clone().into();
@@ -4131,6 +4154,7 @@ impl SessionActor {
             turn.ended_at = Some(tiechui_session::now_ms());
             if status != TurnStatus::Failed {
                 turn.error = None;
+                turn.failure = None;
             }
             let recorded_id = self
                 .turn_anchor

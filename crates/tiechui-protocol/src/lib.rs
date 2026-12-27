@@ -20,12 +20,14 @@ pub use project_tasks::*;
 mod context;
 pub mod rpc;
 mod runtime;
+mod runtime_limits;
 pub mod usage;
 pub mod workspace;
 pub use bot_grants::*;
 pub use bot_worktree::*;
 pub use context::*;
 pub use runtime::*;
+pub use runtime_limits::*;
 pub use usage::*;
 
 use schemars::JsonSchema;
@@ -546,6 +548,10 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub error: Option<String>,
+    /// Structured failure details when `status` is `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub failure: Option<TurnFailure>,
     /// Model id used for this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
@@ -689,7 +695,7 @@ impl TokenUsage {
     }
 }
 
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !value
 }
 
@@ -752,6 +758,9 @@ pub enum EventKind {
         max_retries: Option<u32>,
         delay_ms: Option<u64>,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typescript", ts(optional))]
+        failure: Option<TurnFailure>,
     },
     ItemStarted {
         turn_id: TurnId,

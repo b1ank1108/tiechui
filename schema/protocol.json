@@ -1083,6 +1083,16 @@
               "format": "uint64",
               "minimum": 0.0
             },
+            "failure": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TurnFailure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "kind": {
               "type": "string",
               "enum": [
@@ -4056,6 +4066,17 @@
             "null"
           ]
         },
+        "failure": {
+          "description": "Structured failure details when `status` is `Failed`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -4083,6 +4104,53 @@
           "$ref": "#/definitions/TurnStatus"
         }
       }
+    },
+    "TurnFailure": {
+      "description": "Structured failure details on a failed turn or failing retry attempt.",
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/TurnFailureKind"
+        },
+        "login_command": {
+          "description": "Command to run on the execution host to re-authenticate.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resets_at": {
+          "description": "Unix milliseconds when the limit resets.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "window_minutes": {
+          "description": "Length of the exhausted quota window in minutes.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "TurnFailureKind": {
+      "description": "Category of a failed turn or failing retry attempt.",
+      "type": "string",
+      "enum": [
+        "usage_limit",
+        "rate_limit",
+        "billing",
+        "login_required"
+      ]
     },
     "TurnPullRequest": {
       "type": "object",

@@ -235,25 +235,107 @@ fn retry_after_seconds_milliseconds_dates_and_invalid_headers() {
 #[test]
 fn terminal_spend_and_budget_limits_ignore_retry_after_even_on_429() {
     let cases = [
-        json!({"error":{"type":"rate_limit_error","message":"Key limit exceeded"}}),
-        json!({"error":{"type":"rate_limit_error","message":"API key spending limit reached"}}),
-        json!({"error":{"type":"rate_limit_error","code":"key_limit_exceeded","message":"limit hit"}}),
-        json!({"error":{"type":"rate_limit_error","message":"Project spend limit exceeded"}}),
-        json!({"error":{"type":"rate_limit_error","message":"Project limit exceeded for proj_123"}}),
-        json!({"error":{"type":"rate_limit_error","message":"Your organization has reached its monthly spend limit."}}),
-        json!({"error":{"type":"rate_limit_error","message":"Org spend limit exceeded"}}),
-        json!({"error":{"type":"rate_limit_error","message":"Organization limit exceeded"}}),
-        json!({"error":{"type":"rate_limit_error","code":"budget_exceeded","message":"Budget exceeded"}}),
-        json!({"error":{"type":"rate_limit_error","message":"You have reached your specified API usage limits."}}),
-        json!({"error":{"type":"rate_limit_error","message":"Your credit balance is too low to access the API."}}),
-        json!({"error":{"type":"rate_limit_error","message":"You exceeded your current quota, please check your plan."}}),
-        json!({"error":{"type":"rate_limit_error","message":"Hard limit has been reached for this account"}}),
-        json!({"error":{"type":"rate_limit_error","message":"API key has exceeded its monthly budget"}}),
+        (
+            Some(402),
+            json!({"error":{"type":"invalid_request_error","message":"Payment required"}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Key limit exceeded"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"API key spending limit reached"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","code":"key_limit_exceeded","message":"limit hit"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Project spend limit exceeded"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Project limit exceeded for proj_123"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Your organization has reached its monthly spend limit."}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Org spend limit exceeded"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Organization limit exceeded"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","code":"budget_exceeded","message":"Budget exceeded"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"You have reached your specified API usage limits."}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Your credit balance is too low to access the API."}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"You exceeded your current quota, please check your plan."}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","code":"insufficient_quota","message":"quota depleted"}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Insufficient balance in account"}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Available balance is zero"}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Billing is not active"}}),
+            TerminalRejection::Billing,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"Hard limit has been reached for this account"}}),
+            TerminalRejection::UsageLimit,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","message":"API key has exceeded its monthly budget"}}),
+            TerminalRejection::UsageLimit,
+        ),
     ];
-    for body in cases {
-        let error = classify(Some(429), &body, Some(Duration::from_secs(1)));
+    for (status, body, expected_rejection) in cases {
+        let error = classify(status, &body, Some(Duration::from_secs(1)));
         assert_eq!(error.kind, ErrorKind::InvalidRequest, "{body}");
         assert_eq!(error.retry_after, None, "{body}");
+        assert_eq!(error.terminal_rejection, Some(expected_rejection), "{body}");
     }
 }
 
@@ -329,7 +411,7 @@ async fn http_429_spend_limit_with_retry_after_header_clears_retry_after() {
     assert_eq!(error.retry_after, None);
     assert_eq!(
         error.terminal_rejection,
-        Some(TerminalRejection::SpendLimit)
+        Some(TerminalRejection::UsageLimit)
     );
 }
 
@@ -394,7 +476,7 @@ async fn plain_text_non_json_error_body_preserves_bounded_text_for_terminal_clas
     assert_eq!(error.retry_after, None);
     assert_eq!(
         error.terminal_rejection,
-        Some(TerminalRejection::SpendLimit)
+        Some(TerminalRejection::UsageLimit)
     );
     assert_eq!(error.message, "Project spend limit exceeded");
 }

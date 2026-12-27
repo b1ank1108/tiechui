@@ -116,6 +116,12 @@ fn settle(
                 .map(str::to_owned)
         })
         .flatten();
+    turn.failure = (status == TurnStatus::Failed)
+        .then(|| {
+            data.get("failure")
+                .and_then(|value| serde_json::from_value::<TurnFailure>(value.clone()).ok())
+        })
+        .flatten();
     turn.ended_at = Some(timestamp);
 }
 
@@ -202,6 +208,7 @@ fn new_turn(entry: &Entry, status: TurnStatus, items: Vec<Item>) -> Turn {
         started_at: entry.timestamp,
         ended_at: Some(entry.timestamp),
         error: None,
+        failure: None,
         model: None,
     }
 }

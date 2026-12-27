@@ -11,7 +11,7 @@ rollout 文件。执行模式和速度沿用运行时原始值。会话在调用
 重开时只恢复当前 runtime 的选择。某个值不再可用时优先采用线程报告的可用值，
 其次用模型默认值。切换模型时保留显式偏好，以便切回原模型后恢复。
 
-`runtime.turn_end` 的可选字段 `native_turn` 保存外部线程 ID 和该轮的原生标识。
+`runtime.turn_end` 的可选字段 `native_turn` 保存外部线程 ID 和该轮的原生标识，可选字段 `failure` 保存失败回合的结构化失败类别（`usage_limit`、`rate_limit`、`billing`、`login_required`）及可选窗口、恢复时间或登录命令。
 Codex 记录根线程的 turn ID，Claude Code 记录本轮最后一条根助手消息的 `uuid`。
 `native_turn_for` 按本地回合 ID 查询活动分支，旧记录没有标识时返回 `None`。
 `SessionHistory` 让持有外部线程的会话处理分叉和回滚。原生回合标识只在所属

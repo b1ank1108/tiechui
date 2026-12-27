@@ -19,7 +19,8 @@ pub enum ErrorKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalRejection {
-    SpendLimit,
+    Billing,
+    UsageLimit,
     ContentPolicy,
 }
 
@@ -86,13 +87,25 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-const STRONG_SPEND_LIMIT_PATTERNS: &[&str] = &[
-    "gousagelimiterror",
-    "freeusagelimiterror",
+const STRONG_BILLING_PATTERNS: &[&str] = &[
     "available balance",
     "insufficient_quota",
-    "out of budget",
     "billing",
+    "credit balance is too low",
+    "insufficient balance",
+    "insufficient credits",
+    "insufficient_credits",
+    "credits exhausted",
+    "credits_exhausted",
+    "out of credits",
+    "credit limit",
+    "exceeded your current quota",
+];
+
+const STRONG_USAGE_LIMIT_PATTERNS: &[&str] = &[
+    "gousagelimiterror",
+    "freeusagelimiterror",
+    "out of budget",
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_workplace_individual_usage_limit_exceeded",
     "spend limit",
@@ -128,15 +141,6 @@ const STRONG_SPEND_LIMIT_PATTERNS: &[&str] = &[
     "workspace budget",
     "monthly usage limit",
     "daily usage limit",
-    "credit balance is too low",
-    "insufficient balance",
-    "insufficient credits",
-    "insufficient_credits",
-    "credits exhausted",
-    "credits_exhausted",
-    "out of credits",
-    "credit limit",
-    "exceeded your current quota",
     "package quota has reached",
     "plan limit reached",
 ];
@@ -399,10 +403,11 @@ fn ambiguous_request(error: &Value) -> bool {
     })
 }
 
-/// Reports whether an error message matches a terminal spend/quota limit or content-policy rejection.
+/// Reports whether an error message matches a terminal billing/usage limit or content-policy rejection.
 pub fn is_terminal_rejection_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    classify_terminal_spend_text(&lower, true) || classify_content_policy_text(&lower, false)
+    classify_terminal_spend_text(&lower, true).is_some()
+        || classify_content_policy_text(&lower, false)
 }
 
 pub(crate) fn classify_content_policy(status: Option<u16>, error: &Value, message: &str) -> bool {
@@ -428,7 +433,7 @@ pub(crate) fn classify_terminal_rejection(
     allow_generic_quota_exceeded: bool,
 ) -> Option<TerminalRejection> {
     if status == Some(402) {
-        return Some(TerminalRejection::SpendLimit);
+        return Some(TerminalRejection::Billing);
     }
     if classify_content_policy(status, error, message) {
         return Some(TerminalRejection::ContentPolicy);
@@ -436,10 +441,7 @@ pub(crate) fn classify_terminal_rejection(
     let error_type = error.get("type").and_then(Value::as_str).unwrap_or("");
     let error_code = error.get("code").and_then(Value::as_str).unwrap_or("");
     let text = format!("{error_type} {error_code} {message}").to_ascii_lowercase();
-    if classify_terminal_spend_text(&text, allow_generic_quota_exceeded) {
-        return Some(TerminalRejection::SpendLimit);
-    }
-    None
+    classify_terminal_spend_text(&text, allow_generic_quota_exceeded)
 }
 
 fn has_short_rate_window(lower: &str) -> bool {
@@ -492,23 +494,33 @@ fn has_numeric_short_rate_window(lower: &str) -> bool {
     false
 }
 
-fn classify_terminal_spend_text(lower: &str, allow_generic_quota_exceeded: bool) -> bool {
-    if STRONG_SPEND_LIMIT_PATTERNS
+fn classify_terminal_spend_text(
+    lower: &str,
+    allow_generic_quota_exceeded: bool,
+) -> Option<TerminalRejection> {
+    if STRONG_BILLING_PATTERNS
         .iter()
         .any(|pattern| lower.contains(pattern))
     {
-        return true;
+        return Some(TerminalRejection::Billing);
+    }
+    if STRONG_USAGE_LIMIT_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return Some(TerminalRejection::UsageLimit);
     }
     if has_short_rate_window(lower) {
-        return false;
+        return None;
     }
     if SCOPED_LIMIT_PATTERNS
         .iter()
         .any(|pattern| lower.contains(pattern))
+        || (allow_generic_quota_exceeded && lower.contains("quota exceeded"))
     {
-        return true;
+        return Some(TerminalRejection::UsageLimit);
     }
-    allow_generic_quota_exceeded && lower.contains("quota exceeded")
+    None
 }
 
 fn has_content_policy_code(lower: &str) -> bool {

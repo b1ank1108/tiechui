@@ -7487,6 +7487,7 @@ pub(super) mod tests {
                     started_at: 1,
                     ended_at: None,
                     error: None,
+                    failure: None,
                     model: None,
                 },
             },
@@ -7511,6 +7512,7 @@ pub(super) mod tests {
                     started_at: 1,
                     ended_at: Some(2),
                     error: None,
+                    failure: None,
                     model: None,
                 },
             },
@@ -8646,6 +8648,7 @@ pub(super) mod tests {
                     started_at: 1,
                     ended_at: None,
                     error: None,
+                    failure: None,
                     model: None,
                 },
             }));

@@ -102,6 +102,7 @@ fn running_app() -> App {
             started_at: 0,
             ended_at: None,
             error: None,
+            failure: None,
             model: None,
         },
     }));

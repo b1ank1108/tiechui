@@ -49,6 +49,7 @@ fn make_turn(id: &str, status: TurnStatus) -> Turn {
         started_at: 1,
         ended_at: (status != TurnStatus::InProgress).then_some(2),
         error: None,
+        failure: None,
         model: None,
     }
 }

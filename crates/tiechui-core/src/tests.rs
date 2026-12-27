@@ -5057,7 +5057,7 @@ async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_a
             .with_code("content_policy_violation")
             .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy),
         ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
-            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit),
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::UsageLimit),
     ] {
         // FakeProvider context_window is 10_000; set reserve_tokens = 9_990 so
         // auto_compact(false) WILL trigger as soon as prior usage/history exceeds 10 tokens.
@@ -5119,7 +5119,7 @@ async fn terminal_rejection_skips_auto_compaction_even_when_compaction_enabled_a
 async fn turn_start_auto_compact_terminal_rejection_fails_without_sending_main_request() {
     for terminal in [
         ProviderError::new(ErrorKind::InvalidRequest, "Project spend limit exceeded")
-            .with_terminal_rejection(tiechui_providers::TerminalRejection::SpendLimit),
+            .with_terminal_rejection(tiechui_providers::TerminalRejection::UsageLimit),
         ProviderError::new(ErrorKind::InvalidRequest, "Policy blocked summary")
             .with_code("content_policy_violation")
             .with_terminal_rejection(tiechui_providers::TerminalRejection::ContentPolicy),
@@ -5627,4 +5627,339 @@ fn submission_channel_uses_boxed_submissions() {
     assert!(std::mem::size_of::<Box<Submission>>() < std::mem::size_of::<Submission>());
     let _assert_sender_type: fn(&SessionHandle) -> &mpsc::Sender<Box<Submission>> =
         |handle| &handle.submissions;
+}
+
+async fn next_turn_completed(h: &mut Harness) -> Turn {
+    let event = h
+        .until(|event| matches!(event, EventKind::TurnCompleted { .. }))
+        .await;
+    let EventKind::TurnCompleted { turn } = event.event else {
+        unreachable!()
+    };
+    turn
+}
+
+async fn resumed_turns(h: &mut Harness) -> Vec<Turn> {
+    let (mut resumed, shutdown, _rx) = h.resume(vec![], origin("a"), SessionEpoch(1)).await;
+    let turns = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), resumed.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let EventKind::ThreadStarted { thread, .. } = ev.event {
+            break thread.turns;
+        }
+    };
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), resumed.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    turns
+}
+
+fn assert_turn_failure(
+    label: &str,
+    actual: Option<&TurnFailure>,
+    expected_kind: Option<TurnFailureKind>,
+    expected_delay_ms: Option<u64>,
+    before_ms: u64,
+    after_ms: u64,
+) {
+    let Some(kind) = expected_kind else {
+        assert_eq!(actual, None, "{label}");
+        return;
+    };
+    let failure = actual.unwrap_or_else(|| panic!("{label}: expected TurnFailure"));
+    assert_eq!(failure.kind, kind, "{label}");
+    assert_eq!(failure.window_minutes, None, "{label}");
+    assert_eq!(failure.login_command, None, "{label}");
+    let Some(delay_ms) = expected_delay_ms else {
+        assert_eq!(failure.resets_at, None, "{label}");
+        return;
+    };
+    let resets_at = failure
+        .resets_at
+        .unwrap_or_else(|| panic!("{label}: expected resets_at"));
+    assert!(
+        resets_at >= before_ms.saturating_add(delay_ms)
+            && resets_at <= after_ms.saturating_add(delay_ms),
+        "{label}: resets_at {resets_at} outside [{}, {}]",
+        before_ms + delay_ms,
+        after_ms + delay_ms
+    );
+}
+
+async fn run_runtime_failure_case(
+    label: &str,
+    error: ProviderError,
+    expected_kind: Option<TurnFailureKind>,
+    expected_delay_ms: Option<u64>,
+) {
+    let retry_policy = Arc::new(BoundedRetry {
+        max_retries: 1,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::from_secs(60),
+    });
+    let script = |err: ProviderError| Script {
+        error: Some(err),
+        steps: VecDeque::new(),
+    };
+    let mut h = Harness::with_retry(vec![script(error.clone()), script(error)], retry_policy).await;
+
+    let before_ms = tiechui_session::now_ms();
+    h.input("hello", InputDelivery::FollowUp).await;
+    let _req = h.request().await;
+    let completed = next_turn_completed(&mut h).await;
+    let after_ms = tiechui_session::now_ms();
+
+    assert_eq!(completed.status, TurnStatus::Failed, "{label}");
+    assert!(
+        h.seen.iter().all(|ev| !matches!(
+            &ev.event,
+            EventKind::RequestRetry {
+                failure: Some(_),
+                ..
+            }
+        )),
+        "{label}: native retry must omit failure"
+    );
+    assert_turn_failure(
+        label,
+        completed.failure.as_ref(),
+        expected_kind,
+        expected_delay_ms,
+        before_ms,
+        after_ms,
+    );
+
+    let replayed = resumed_turns(&mut h).await;
+    assert_eq!(replayed.len(), 1, "{label}");
+    assert_eq!(replayed[0].status, TurnStatus::Failed, "{label}");
+    assert_eq!(replayed[0].failure, completed.failure, "{label}");
+}
+
+#[tokio::test]
+async fn runtime_failure_maps_provider_errors_clears_non_failed_and_survives_reopen() {
+    use tiechui_providers::TerminalRejection;
+
+    let rate_limit_with_after = ProviderError {
+        retry_after: Some(Duration::from_secs(120)),
+        ..ProviderError::new(ErrorKind::RateLimit, "too many requests")
+    };
+    let cases = [
+        (
+            "billing",
+            ProviderError::new(ErrorKind::InvalidRequest, "credit balance is too low")
+                .with_terminal_rejection(TerminalRejection::Billing),
+            Some(TurnFailureKind::Billing),
+            None,
+        ),
+        (
+            "usage_limit",
+            ProviderError::new(ErrorKind::InvalidRequest, "monthly spend limit reached")
+                .with_terminal_rejection(TerminalRejection::UsageLimit),
+            Some(TurnFailureKind::UsageLimit),
+            None,
+        ),
+        (
+            "content_policy",
+            ProviderError::new(ErrorKind::InvalidRequest, "blocked by safety")
+                .with_terminal_rejection(TerminalRejection::ContentPolicy),
+            None,
+            None,
+        ),
+        (
+            "rate_limit_with_retry_after",
+            rate_limit_with_after,
+            Some(TurnFailureKind::RateLimit),
+            Some(120_000),
+        ),
+        (
+            "rate_limit_without_retry_after",
+            ProviderError::new(ErrorKind::RateLimit, "slow down"),
+            Some(TurnFailureKind::RateLimit),
+            None,
+        ),
+        (
+            "auth",
+            ProviderError::new(ErrorKind::Auth, "invalid api key"),
+            None,
+            None,
+        ),
+        (
+            "overloaded",
+            ProviderError::new(ErrorKind::Overloaded, "overloaded"),
+            None,
+            None,
+        ),
+        (
+            "transient_network",
+            ProviderError::new(ErrorKind::TransientNetwork, "connection reset"),
+            None,
+            None,
+        ),
+        (
+            "context_overflow",
+            ProviderError::new(ErrorKind::ContextOverflow, "prompt too long"),
+            None,
+            None,
+        ),
+        (
+            "invalid_request",
+            ProviderError::new(ErrorKind::InvalidRequest, "bad schema"),
+            None,
+            None,
+        ),
+        (
+            "ambiguous_request",
+            ProviderError::new(ErrorKind::AmbiguousRequest, "invalid argument"),
+            None,
+            None,
+        ),
+    ];
+
+    for (label, error, expected_kind, expected_delay_ms) in cases {
+        run_runtime_failure_case(label, error, expected_kind, expected_delay_ms).await;
+    }
+
+    let mut completed_h = Harness::new(vec![answer("ok")]).await;
+    completed_h.input("hi", InputDelivery::FollowUp).await;
+    completed_h.request().await;
+    let done = next_turn_completed(&mut completed_h).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    assert_eq!(done.failure, None);
+    let replayed = resumed_turns(&mut completed_h).await;
+    assert_eq!(replayed[0].status, TurnStatus::Completed);
+    assert_eq!(replayed[0].failure, None);
+
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut interrupted_h = Harness::new(vec![Script {
+        error: None,
+        steps: VecDeque::from([Step::Wait(gate_rx)]),
+    }])
+    .await;
+    interrupted_h.input("wait", InputDelivery::FollowUp).await;
+    let turn_id = interrupted_h.started_turn().await;
+    interrupted_h.request().await;
+    interrupted_h.send(Op::Interrupt { turn_id }).await;
+    let stopped = next_turn_completed(&mut interrupted_h).await;
+    drop(gate_tx);
+    assert_eq!(stopped.status, TurnStatus::Interrupted);
+    assert_eq!(stopped.failure, None);
+    let replayed = resumed_turns(&mut interrupted_h).await;
+    assert_eq!(replayed[0].status, TurnStatus::Interrupted);
+    assert_eq!(replayed[0].failure, None);
+}
+
+async fn compaction_failure_harness(scripts: Vec<Script>, reserve_tokens: u64) -> Harness {
+    Harness::with_compaction(
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        |_| {},
+        tiechui_module_api::CompactionConfig {
+            enabled: true,
+            reserve_tokens,
+            keep_recent_tokens: 1,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn runtime_failure_survives_overflow_and_compaction_terminal_paths() {
+    use tiechui_providers::TerminalRejection;
+
+    let billing = ProviderError::new(ErrorKind::InvalidRequest, "credit balance is too low")
+        .with_terminal_rejection(TerminalRejection::Billing);
+    let usage_limit = ProviderError::new(ErrorKind::InvalidRequest, "monthly budget exceeded")
+        .with_terminal_rejection(TerminalRejection::UsageLimit);
+    let failure_of = |kind| {
+        Some(TurnFailure {
+            kind,
+            window_minutes: None,
+            resets_at: None,
+            login_command: None,
+        })
+    };
+    let error_script = |err: ProviderError| Script {
+        error: Some(err),
+        steps: VecDeque::new(),
+    };
+
+    let mut overflow = compaction_failure_harness(
+        vec![
+            answer("prior reply"),
+            Script::error(ErrorKind::ContextOverflow),
+            error_script(billing),
+        ],
+        100,
+    )
+    .await;
+    overflow.input("first", InputDelivery::FollowUp).await;
+    overflow.request().await;
+    overflow.end(TurnStatus::Completed).await;
+    overflow.input("second", InputDelivery::FollowUp).await;
+    overflow.request().await;
+    overflow.request().await;
+    let failed = next_turn_completed(&mut overflow).await;
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.failure, failure_of(TurnFailureKind::Billing));
+    assert_eq!(
+        resumed_turns(&mut overflow).await.last().unwrap().failure,
+        failure_of(TurnFailureKind::Billing)
+    );
+
+    let mut begin_compact = compaction_failure_harness(
+        vec![answer("prior reply"), error_script(usage_limit.clone())],
+        9_990,
+    )
+    .await;
+    let big_user = "context word ".repeat(80);
+    begin_compact.input(&big_user, InputDelivery::Steer).await;
+    begin_compact.request().await;
+    begin_compact.end(TurnStatus::Completed).await;
+    begin_compact.input("next", InputDelivery::Steer).await;
+    begin_compact.request().await;
+    let failed = next_turn_completed(&mut begin_compact).await;
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.failure, failure_of(TurnFailureKind::UsageLimit));
+    assert_eq!(
+        resumed_turns(&mut begin_compact)
+            .await
+            .last()
+            .unwrap()
+            .failure,
+        failure_of(TurnFailureKind::UsageLimit)
+    );
+
+    let mut manual_compact = compaction_failure_harness(
+        vec![
+            answer("first reply"),
+            answer("second reply"),
+            error_script(usage_limit),
+        ],
+        100,
+    )
+    .await;
+    for prompt in ["first", "second"] {
+        manual_compact.input(prompt, InputDelivery::FollowUp).await;
+        manual_compact.request().await;
+        manual_compact.end(TurnStatus::Completed).await;
+    }
+    manual_compact
+        .send(Op::Compact { instructions: None })
+        .await;
+    manual_compact.request().await;
+    let failed = next_turn_completed(&mut manual_compact).await;
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.failure, failure_of(TurnFailureKind::UsageLimit));
+    manual_compact.stop().await;
 }

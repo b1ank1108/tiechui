@@ -967,6 +967,7 @@ mod tests {
             started_at: 1,
             ended_at: None,
             error: None,
+            failure: None,
             model: None,
         }
     }
@@ -1368,6 +1369,7 @@ mod tests {
                     started_at: 1,
                     ended_at: None,
                     error: None,
+                    failure: None,
                     model: None,
                 },
             }));
@@ -1382,6 +1384,7 @@ mod tests {
                     started_at: 1,
                     ended_at: Some(2),
                     error: Some(message.into()),
+                    failure: None,
                     model: None,
                 },
             }));
@@ -1419,6 +1422,7 @@ mod tests {
             started_at: 1,
             ended_at: (status != TurnStatus::InProgress).then_some(2),
             error: None,
+            failure: None,
             model: None,
         };
         let model = ModelInfo {
@@ -1580,6 +1584,7 @@ mod tests {
             started_at: 1,
             ended_at: (status != TurnStatus::InProgress).then_some(2),
             error: None,
+            failure: None,
             model: None,
         };
         let model = ModelInfo {

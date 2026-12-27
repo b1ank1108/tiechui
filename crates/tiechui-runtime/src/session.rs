@@ -853,6 +853,7 @@ mod turn_state {
                 &self.turn.id,
                 self.turn.status,
                 self.turn.error.as_deref(),
+                self.turn.failure.clone(),
                 self.turn.model.as_deref(),
                 self.turn.items.is_empty().then_some(self.turn.started_at),
                 self.native_turn_id.as_ref().map(|id| history::NativeTurn {
@@ -983,6 +984,7 @@ mod turn_state {
                 started_at: tiechui_session::now_ms(),
                 ended_at: None,
                 error: None,
+                failure: None,
                 model: tiechui_core::model_display_id(&model_ref),
             };
             self.events.emit_then(
@@ -1070,6 +1072,7 @@ mod turn_state {
             turn.status = status;
             turn.ended_at = Some(tiechui_session::now_ms());
             turn.error = history::turn_error(status, error.as_deref());
+            turn.failure = history::turn_failure(status, turn.failure);
             Some(ClosingTurn {
                 turn,
                 derived: open.derived,

@@ -3836,6 +3836,7 @@ pub(super) mod tests {
                     started_at: 0,
                     ended_at: None,
                     error,
+                    failure: None,
                     model: None,
                 },
             },
