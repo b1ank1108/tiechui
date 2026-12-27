@@ -292,6 +292,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
         "branch",
         "fork",
         "rewind",
+        "retry",
         "commands",
         "runtime_options",
         "model",
@@ -299,7 +300,7 @@ async fn the_probe_runs_only_version_and_reports_the_version_and_path() {
     ] {
         assert_eq!(claude["capabilities"][gated], true, "{gated}");
     }
-    for gated in ["thinking", "retry", "compact", "side_chat", "shell"] {
+    for gated in ["thinking", "compact", "side_chat", "shell"] {
         assert_eq!(claude["capabilities"][gated], false, "{gated}");
     }
     let argv: Vec<_> = fixture

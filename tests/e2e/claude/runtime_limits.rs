@@ -1,7 +1,9 @@
 use super::runtime_limits_support::{
-    assert_compaction_pair, assert_no_limits_broadcast, assert_reopened_failure, completed_turn,
-    expect_limits_broadcast, limits_notifications, login_failure as shared_login_failure,
-    parse_limits, retries_in, run_compaction_turn, run_single_turn, simple_failure, start_daemon,
+    TEST_PNG_1X1, UnavailableRetryKind, assert_compaction_pair, assert_no_limits_broadcast,
+    assert_reopened_failure, completed_turn, expect_limits_broadcast, limits_notifications,
+    login_failure as shared_login_failure, parse_limits, retries_in, run_compaction_turn,
+    run_manual_retry_image_case, run_retry_unavailable_case, run_retry_waiting_queue_case,
+    run_single_turn, simple_failure, start_daemon,
 };
 use super::*;
 
@@ -645,5 +647,162 @@ async fn runtime_limits_claude() {
         )
         .await;
     daemon.kill().await.unwrap();
+    assert_script_followed(&fixture);
+}
+
+fn image_user_expect(text: &str) -> Value {
+    expect(json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": TEST_PNG_1X1}},
+                {"type": "text", "text": text},
+            ],
+        },
+    }))
+}
+
+fn claude_approval_turn_prefix(prompt: Value, perm_id: &str) -> Vec<Value> {
+    let input = json!({"command": "echo ok"});
+    let mut steps = vec![prompt, system("init", json!({})), message_start("msg_1")];
+    steps.extend(tool_use("msg_1", 0, "toolu_1", "Bash", &input));
+    steps.push(can_use_tool(perm_id, "Bash", &input, "toolu_1"));
+    steps
+}
+
+fn claude_approval_allow_tail(perm_id: &str, final_frame: Value) -> Vec<Value> {
+    let input = json!({"command": "echo ok"});
+    vec![
+        expect_permission_answer(perm_id, json!({"behavior": "allow", "updatedInput": input})),
+        tool_result("toolu_1", json!("ok"), false),
+        final_frame,
+    ]
+}
+
+fn claude_unavailable_script(kind: UnavailableRetryKind) -> Vec<Vec<Value>> {
+    match kind {
+        UnavailableRetryKind::Completed => {
+            let mut launch0 = handshake();
+            launch0.extend([user_message("go"), result_ok("done")]);
+            vec![launch0, handshake()]
+        }
+        UnavailableRetryKind::Interrupted => {
+            let mut launch0 = handshake();
+            launch0.extend(claude_approval_turn_prefix(user_message("go"), "perm-int"));
+            launch0.extend([
+                expect(json!({"type": "control_request", "request": {"subtype": "interrupt"}})),
+                emit(json!({"type": "control_response", "response": {
+                    "subtype": "success", "request_id": "$id", "response": {"still_queued": []}
+                }})),
+                frame(
+                    "result",
+                    json!({
+                        "subtype": "error_during_execution",
+                        "is_error": true,
+                        "terminal_reason": "aborted_tools",
+                        "stop_reason": "tool_use",
+                    }),
+                ),
+            ]);
+            vec![launch0, handshake()]
+        }
+        UnavailableRetryKind::RuntimeSwitch => {
+            let mut launch0 = handshake();
+            launch0.extend([user_message("go"), api_error_result(500, "boom")]);
+            vec![launch0, handshake(), handshake()]
+        }
+    }
+}
+
+#[tokio::test]
+async fn runtime_manual_retry_claude() {
+    for (name, reopen_before_retry) in [("live_image", false), ("reopen_image", true)] {
+        let fixture = Fixture::new();
+        let mut launch0 = handshake();
+        launch0.extend([
+            image_user_expect("retry me"),
+            api_error_result(500, "temporary failure"),
+        ]);
+        let mut launch1 = handshake();
+        launch1.extend(claude_approval_turn_prefix(
+            image_user_expect("retry me"),
+            "perm-retry",
+        ));
+        launch1.extend(claude_approval_allow_tail(
+            "perm-retry",
+            result_ok("retried"),
+        ));
+        fixture.script_for_launch(0, launch0);
+        fixture.script_for_launch(1, launch1);
+        fixture.script_for_launch(2, handshake());
+
+        let client =
+            run_manual_retry_image_case(&fixture, name, Some("manual"), reopen_before_retry).await;
+        let sent: Vec<_> = fixture
+            .received()
+            .into_iter()
+            .filter(|line| line["type"] == "user")
+            .collect();
+        assert_eq!(sent.len(), 2, "{name}: CLI must receive input twice");
+        assert_eq!(
+            sent[0]["message"]["content"], sent[1]["message"]["content"],
+            "{name}: retry must resend identical text and image"
+        );
+        assert!(client.finish().await.success());
+        assert_script_followed(&fixture);
+    }
+
+    for (name, kind) in [
+        ("completed", UnavailableRetryKind::Completed),
+        ("interrupted", UnavailableRetryKind::Interrupted),
+        ("runtime_switch", UnavailableRetryKind::RuntimeSwitch),
+    ] {
+        let fixture = Fixture::new();
+        for (idx, steps) in claude_unavailable_script(kind).into_iter().enumerate() {
+            fixture.script_for_launch(idx, steps);
+        }
+        let client =
+            run_retry_unavailable_case(&fixture, name, "claude", Some("manual"), kind).await;
+        assert!(client.finish().await.success());
+        assert_script_followed(&fixture);
+    }
+
+    let fixture = Fixture::new();
+    let mut launch0 = handshake();
+    launch0.extend(claude_approval_turn_prefix(user_message("first"), "perm-q"));
+    launch0.extend(claude_approval_allow_tail(
+        "perm-q",
+        api_error_result(500, "fail 1"),
+    ));
+    let mut launch1 = handshake();
+    launch1.extend([user_message("first"), api_error_result(500, "fail 2")]);
+    let mut launch2 = handshake();
+    launch2.extend([
+        user_message("first"),
+        result_ok("retried"),
+        user_message("wait-1"),
+        result_ok("done-1"),
+        user_message("wait-2"),
+        result_ok("done-2"),
+    ]);
+    fixture.script_for_launch(0, launch0);
+    fixture.script_for_launch(1, launch1);
+    fixture.script_for_launch(2, launch2);
+
+    let client = run_retry_waiting_queue_case(&fixture, Some("manual")).await;
+    let sent_texts: Vec<String> = fixture
+        .received()
+        .into_iter()
+        .filter(|line| line["type"] == "user")
+        .map(|line| {
+            line["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(sent_texts, ["first", "first", "first", "wait-1", "wait-2"]);
+    assert!(client.finish().await.success());
     assert_script_followed(&fixture);
 }

@@ -27,10 +27,10 @@ use tiechui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, BackgroundNotification,
     CLAUDE_PROJECT_SETTINGS_EVENT, CommandInfo, DerivedReason, IdleCompactionOutcome,
     IdleCompactionSkip, InputContent, InputDelivery, Item, ItemId, MessageId, ModelInfo,
-    NotificationItem, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueueTarget, QueuedInput,
-    RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch, SessionPlanView,
-    SessionStarted, SubagentItem, SubagentState, SubagentStatus, Submission, SubmissionId,
-    ThreadId, TokenUsage, TurnFailure, TurnId, TurnStatus,
+    NotificationItem, Op, PERMISSION_MODE_EVENT, PLAN_EVENT, QueueError, QueuePauseReason,
+    QueueTarget, QueuedInput, RuntimeCapabilities, RuntimeHandoff, RuntimeOptions, SessionEpoch,
+    SessionPlanView, SessionStarted, SubagentItem, SubagentState, SubagentStatus, Submission,
+    SubmissionId, ThreadId, TokenUsage, TurnFailure, TurnId, TurnStatus,
 };
 use tiechui_session::{EntryKind, ModelRef, SessionStore};
 #[cfg(test)]
@@ -770,6 +770,7 @@ fn spawn_opened_session(assembly: SessionAssembly) -> Opened {
         pending_handoff,
         in_flight_handoff: None,
         replay_on_start,
+        publishing: false,
         tracks_turn_end,
         turns: turn_state::TurnLog::new(ThreadId(id.clone()), config.epoch, events),
         last_turn: None,
@@ -835,9 +836,25 @@ mod turn_state {
 
     const ACTIVITY: &str = "tiechui.runtime.activity";
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum TurnKind {
+        Root { retry: bool },
+        Derived,
+    }
+
+    impl TurnKind {
+        pub(super) fn is_derived(self) -> bool {
+            matches!(self, Self::Derived)
+        }
+
+        pub(super) fn is_retry(self) -> bool {
+            matches!(self, Self::Root { retry: true })
+        }
+    }
+
     struct OpenTurn {
         turn: Turn,
-        derived: bool,
+        kind: TurnKind,
         native_turn_id: Option<String>,
         model_ref: ModelRef,
         runtime_options: RuntimeOptions,
@@ -846,7 +863,7 @@ mod turn_state {
 
     pub(super) struct ClosingTurn {
         turn: Turn,
-        derived: bool,
+        kind: TurnKind,
         native_turn_id: Option<String>,
     }
 
@@ -871,7 +888,11 @@ mod turn_state {
         }
 
         pub(super) fn is_derived(&self) -> bool {
-            self.derived
+            self.kind.is_derived()
+        }
+
+        pub(super) fn is_retry(&self) -> bool {
+            self.kind.is_retry()
         }
     }
 
@@ -942,17 +963,21 @@ mod turn_state {
         }
 
         pub(super) fn open_root(&self) -> bool {
-            self.turn.as_ref().is_some_and(|open| !open.derived)
+            self.turn
+                .as_ref()
+                .is_some_and(|open| !open.kind.is_derived())
         }
 
         pub(super) fn open_derived(&self) -> bool {
-            self.turn.as_ref().is_some_and(|open| open.derived)
+            self.turn
+                .as_ref()
+                .is_some_and(|open| open.kind.is_derived())
         }
 
         pub(super) fn receiving_turn(&self) -> Option<&TurnId> {
             self.turn
                 .as_ref()
-                .filter(|open| !open.derived || open.activity.is_some())
+                .filter(|open| !open.kind.is_derived() || open.activity.is_some())
                 .map(|open| &open.turn.id)
         }
 
@@ -968,17 +993,17 @@ mod turn_state {
         pub(super) fn start_turn(
             &mut self,
             id: TurnId,
-            derived: bool,
+            kind: TurnKind,
             model_ref: ModelRef,
             runtime_options: RuntimeOptions,
         ) {
-            self.start_turn_with_hook(id, derived, model_ref, runtime_options, || {});
+            self.start_turn_with_hook(id, kind, model_ref, runtime_options, || {});
         }
 
         pub(super) fn start_turn_with_hook(
             &mut self,
             id: TurnId,
-            derived: bool,
+            kind: TurnKind,
             model_ref: ModelRef,
             runtime_options: RuntimeOptions,
             after_apply: impl FnOnce(),
@@ -1005,7 +1030,7 @@ mod turn_state {
             );
             self.turn = Some(OpenTurn {
                 turn,
-                derived,
+                kind,
                 native_turn_id: None,
                 model_ref,
                 runtime_options,
@@ -1088,7 +1113,7 @@ mod turn_state {
             turn.failure = history::turn_failure(status, turn.failure);
             Some(ClosingTurn {
                 turn,
-                derived: open.derived,
+                kind: open.kind,
                 native_turn_id: open.native_turn_id,
             })
         }
@@ -1240,7 +1265,9 @@ struct StartingTurn {
 }
 
 enum StartKind {
-    Direct,
+    Direct {
+        retry: bool,
+    },
     Queue,
     Notice {
         notifications: Vec<NotificationItem>,
@@ -1252,11 +1279,16 @@ impl StartKind {
     fn is_queue(&self) -> bool {
         matches!(self, Self::Queue)
     }
+
+    fn is_retry(&self) -> bool {
+        matches!(self, Self::Direct { retry: true })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnSource {
     Direct,
+    Retry,
     Queue,
 }
 
@@ -1421,6 +1453,7 @@ struct Session {
     pending_handoff: Option<RuntimeHandoff>,
     in_flight_handoff: Option<RuntimeHandoff>,
     replay_on_start: bool,
+    publishing: bool,
     tracks_turn_end: bool,
     turns: turn_state::TurnLog,
     last_turn: Option<TurnId>,
@@ -1697,15 +1730,35 @@ impl Session {
         self.turns.emit_commands_updated(self.commands.clone());
         self.publish_queue();
         let pending = std::mem::take(&mut self.startup_events);
-        self.publish_pending_events(pending).await?;
+        self.publishing = true;
+        let published = self.publish_pending_events(pending).await;
+        self.publishing = false;
+        published?;
         if std::mem::take(&mut self.resume_failed) {
             self.turns.emit_error(format!(
                 "{} could not resume its thread; this session continues on a new one",
                 self.runtime
             ));
         }
-        self.turns.emit_retry_available(false);
+        self.turns.emit_retry_available(self.can_retry());
         Ok(())
+    }
+
+    fn retry_input(&self) -> Option<Vec<InputContent>> {
+        if !self.capabilities.retry {
+            return None;
+        }
+        self.store().ok().and_then(history::retryable_input)
+    }
+
+    fn can_retry(&self) -> bool {
+        !self.turns.is_open() && self.retry_input().is_some()
+    }
+
+    fn emit_retry_cleared(&self) {
+        if self.capabilities.retry && !self.publishing {
+            self.turns.emit_retry_available(false);
+        }
     }
 
     fn emit_project_settings(&self) {
@@ -1752,8 +1805,13 @@ impl Session {
         Ok(())
     }
 
-    async fn pause_queue_on_failure(&mut self) {
-        let Some(entry) = self.queue.pause_after_turn_failed() else {
+    async fn settle_turn_queue(&mut self, status: TurnStatus, retry: bool) {
+        let entry = match status {
+            TurnStatus::Failed => self.queue.pause_after_turn_failed(),
+            TurnStatus::Completed if retry => self.queue.clear_failure_pause(),
+            _ => None,
+        };
+        let Some(entry) = entry else {
             return;
         };
         if let Err(message) = self.append(entry).await {
@@ -1814,13 +1872,14 @@ impl Session {
         let input = starting.input.first();
         self.turns.set_submission(Some(input.submission_id.clone()));
         let turn_id = TurnId(starting.entry.clone());
+        let retry = starting.kind.is_retry();
         let notice_guard = match &mut starting.kind {
             StartKind::Notice { guard, .. } => guard.take(),
-            StartKind::Direct | StartKind::Queue => None,
+            StartKind::Direct { .. } | StartKind::Queue => None,
         };
         self.turns.start_turn_with_hook(
             turn_id.clone(),
-            false,
+            turn_state::TurnKind::Root { retry },
             self.model_ref.clone(),
             input.target.runtime_options.clone(),
             move || {
@@ -1829,8 +1888,9 @@ impl Session {
                 }
             },
         );
+        self.emit_retry_cleared();
         match &mut starting.kind {
-            StartKind::Direct => {
+            StartKind::Direct { .. } => {
                 for item in starting.input.items(UserItemIds::Indexed(&starting.entry)) {
                     self.turns.show_item(Item::Known(item));
                 }
@@ -1859,10 +1919,12 @@ impl Session {
     ) -> Result<(), String> {
         self.ensure_turn_end_tracking().await?;
         let (entry, kind) = match source {
-            TurnSource::Direct => (
+            TurnSource::Direct | TurnSource::Retry => (
                 self.append(user_entry(&input, InputDelivery::FollowUp, None))
                     .await?,
-                StartKind::Direct,
+                StartKind::Direct {
+                    retry: source == TurnSource::Retry,
+                },
             ),
             TurnSource::Queue => (tiechui_session::new_id(), StartKind::Queue),
         };
@@ -2088,10 +2150,11 @@ impl Session {
         let marker = history::marker_item(&entry, &from, reason);
         self.turns.start_turn(
             TurnId(entry),
-            true,
+            turn_state::TurnKind::Derived,
             self.model_ref.clone(),
             self.started.runtime_options.clone(),
         );
+        self.emit_retry_cleared();
         self.turns.show_item(marker);
         Ok(())
     }
@@ -2141,13 +2204,14 @@ impl Session {
                 self.tracks_turn_end = true;
             }
             if !closing.is_derived() {
-                if status == TurnStatus::Failed {
-                    self.pause_queue_on_failure().await;
-                }
+                self.settle_turn_queue(status, closing.is_retry()).await;
                 self.schedule_compaction(status);
                 self.spawn_end_snapshot(tiechui_module_rewind::end_anchor(&closing.turn_id().0));
             }
             self.sync_background_work();
+            if self.capabilities.retry && !self.publishing {
+                self.turns.emit_retry_available(self.can_retry());
+            }
             self.turns.finish_close(closing);
         } else {
             self.turns.set_submission(None);
@@ -2265,8 +2329,10 @@ impl Session {
         if let Op::RunCommand { name, arguments } = submission.op.clone() {
             return self.run_command(submission, name, arguments).await;
         }
+        let submission_id = submission.id.clone();
         let previous = self.turns.set_submission(Some(submission.id));
         let result = match submission.op {
+            Op::Retry => self.retry(submission_id).await,
             Op::CommandInput { name, data } => {
                 if let Err(message) = self.backend.command_input(&name, data).await {
                     self.turns.emit_error(message);
@@ -2283,6 +2349,38 @@ impl Session {
         };
         self.turns.set_submission(previous);
         result
+    }
+
+    fn retry_blocked(&self) -> Option<&'static str> {
+        if !self.approvals.is_empty() {
+            Some("Finish the current interaction before retrying.")
+        } else if !self.queue.is_empty()
+            && self.queue.pause_reason() != Some(QueuePauseReason::TurnFailed)
+        {
+            Some("Finish queued messages before retrying.")
+        } else if self.turns.is_open()
+            || self.starting_turn.is_some()
+            || self.compaction.in_flight()
+            || !self.pending_steers.is_empty()
+        {
+            Some("A request is already running.")
+        } else {
+            None
+        }
+    }
+
+    async fn retry(&mut self, submission_id: SubmissionId) -> Result<(), String> {
+        if let Some(message) = self.retry_blocked() {
+            self.turns.emit_error(message.into());
+            return Ok(());
+        }
+        let Some(content) = self.retry_input() else {
+            self.turns.emit_error("No failed request to retry.".into());
+            return Ok(());
+        };
+        self.cancel_compaction(IdleCompactionSkip::NewMessage);
+        let input = queued_input(submission_id, content, None, self.queue_target());
+        self.begin_root_turn(input.into(), TurnSource::Retry).await
     }
 
     async fn run_command(
@@ -5093,7 +5191,7 @@ mod tests {
 
         log.start_turn(
             TurnId("turn-1".into()),
-            false,
+            turn_state::TurnKind::Root { retry: false },
             ModelRef {
                 provider: "mock".into(),
                 model: ModelId("m".into()),
@@ -6702,5 +6800,322 @@ mod tests {
             )),
             "close() must keep dropping deferred events: {closed_events:?}"
         );
+    }
+
+    async fn retry_harness(steer: Steered) -> Harness {
+        let caps = RuntimeCapabilities {
+            retry: true,
+            branch: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        let mut h = harness(steer, caps, Duration::from_secs(5)).await;
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+        h
+    }
+
+    async fn assert_next_error(h: &mut Harness, expected: &str) {
+        let EventKind::Error { message } =
+            recv_matching(&mut h.events, |k| matches!(k, EventKind::Error { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(message, expected);
+    }
+
+    #[tokio::test]
+    async fn runtime_manual_retry_refusals_and_derived_turn() {
+        let mut h = retry_harness(Steered::Pending(7)).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text { text: "go".into() }],
+            delivery: InputDelivery::FollowUp,
+            client_id: None,
+        })
+        .await;
+        recv_matching(&mut h.events, started).await;
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "A request is already running.").await;
+
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "steer-wait".into(),
+            }],
+            delivery: InputDelivery::Steer,
+            client_id: None,
+        })
+        .await;
+        recv_matching(
+            &mut h.events,
+            |k| matches!(k, EventKind::QueueUpdated { steering, .. } if steering.len() == 1),
+        )
+        .await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some("err".into()),
+                failure: None,
+            })
+            .await
+            .unwrap();
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "Finish queued messages before retrying.").await;
+
+        h.backend
+            .send(BackendEvent::SteerResolved {
+                id: 7,
+                outcome: SteerOutcome::Accepted,
+            })
+            .await
+            .unwrap();
+        let failed_events = collect_until_turn_completed(&mut h.events).await;
+        assert!(
+            failed_events
+                .iter()
+                .any(|e| matches!(e, EventKind::RetryAvailable { available: true }))
+        );
+
+        h.submit(Op::SetQueuePaused { paused: true }).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "queued".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+            client_id: None,
+        })
+        .await;
+        recv_matching(
+            &mut h.events,
+            |k| matches!(k, EventKind::QueueUpdated { follow_up, paused: true, .. } if follow_up.len() == 1),
+        )
+        .await;
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "Finish queued messages before retrying.").await;
+
+        h.backend
+            .send(BackendEvent::Approval {
+                id: "ap-1".into(),
+                request: ApprovalRequest::Information {
+                    title: "t".into(),
+                    text: "x".into(),
+                },
+            })
+            .await
+            .unwrap();
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::ApprovalRequested { .. })
+        })
+        .await;
+        h.submit(Op::Retry).await;
+        assert_next_error(&mut h, "Finish the current interaction before retrying.").await;
+
+        h.shutdown.cancel();
+        let _ = h.task.await;
+    }
+
+    #[tokio::test]
+    async fn runtime_manual_retry_uses_last_read_steer() {
+        let mut h = retry_harness(Steered::Accepted).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "initial".into(),
+            }],
+            delivery: InputDelivery::FollowUp,
+            client_id: None,
+        })
+        .await;
+        recv_matching(&mut h.events, started).await;
+        h.submit(Op::UserInput {
+            content: vec![InputContent::Text {
+                text: "steered".into(),
+            }],
+            delivery: InputDelivery::Steer,
+            client_id: None,
+        })
+        .await;
+        recv_matching(&mut h.events, |k| {
+            matches!(
+                k,
+                EventKind::ItemCompleted {
+                    item: Item::Known(KnownItem::UserMessage { content, .. }),
+                    ..
+                } if content == &vec![InputContent::Text { text: "steered".into() }]
+            )
+        })
+        .await;
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some("boom".into()),
+                failure: None,
+            })
+            .await
+            .unwrap();
+        collect_until_turn_completed(&mut h.events).await;
+
+        h.submit(Op::Retry).await;
+        recv_matching(&mut h.events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+        assert_eq!(
+            h.calls.lock().unwrap().as_slice(),
+            &["turn initial", "steer steered", "turn steered"]
+        );
+        h.backend
+            .send(BackendEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                error: None,
+                failure: None,
+            })
+            .await
+            .unwrap();
+        collect_until_turn_completed(&mut h.events).await;
+        h.shutdown.cancel();
+        let _ = h.task.await;
+    }
+
+    struct NativeRevertMock(Option<mpsc::Receiver<BackendEvent>>);
+
+    #[async_trait]
+    impl Backend for NativeRevertMock {
+        async fn start(
+            &mut self,
+            _: StartParams,
+        ) -> Result<(Started, mpsc::Receiver<BackendEvent>), String> {
+            Ok((
+                Started {
+                    external_id: "rev-ext".into(),
+                    resumed: false,
+                    model: options::model_without_options("mock", "m", 0),
+                    runtime_options: RuntimeOptions::default(),
+                    held_project_settings: None,
+                },
+                self.0.take().unwrap(),
+            ))
+        }
+        async fn start_turn(&mut self, _: &[InputContent]) -> Result<TurnStart, String> {
+            Ok(TurnStart::Started)
+        }
+        async fn steer(&mut self, _: &[InputContent]) -> Result<Steered, String> {
+            Ok(Steered::Rejected("unused".into()))
+        }
+        async fn interrupt(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn answer_approval(&mut self, _: &str, _: ApprovalDecision) -> Result<(), String> {
+            Ok(())
+        }
+        async fn revert_thread(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<crate::NativeOutcome<()>, String> {
+            Ok(crate::NativeOutcome::Native(()))
+        }
+        async fn shutdown(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn runtime_manual_retry_rewind_publishes_retry_available_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        let shutdown = CancellationToken::new();
+        let caps = RuntimeCapabilities {
+            retry: true,
+            branch: true,
+            ..RuntimeCapabilities::minimal()
+        };
+        let opened = open_session(
+            "mock",
+            caps,
+            Box::new(NativeRevertMock(Some(rx))),
+            SessionConfig::new(
+                home,
+                Open::New {
+                    cwd,
+                    inline_visuals: false,
+                    origin: None,
+                },
+            ),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let thread = ThreadId(opened.id.clone());
+        let mut events = opened.handle.events;
+        recv_matching(&mut events, |k| {
+            matches!(k, EventKind::RetryAvailable { available: false })
+        })
+        .await;
+
+        send_mock_text(&opened.handle.submissions, &thread, "s1", "first").await;
+        recv_matching(&mut events, started).await;
+        tx.send(BackendEvent::NativeTurnId(Some("nt-1".into())))
+            .await
+            .unwrap();
+        tx.send(BackendEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            error: Some("fail".into()),
+            failure: None,
+        })
+        .await
+        .unwrap();
+        collect_until_turn_completed(&mut events).await;
+
+        let store = SessionStore::open_read_only(&opened.path, &CancellationToken::new()).unwrap();
+        let failed_end = store.current_leaf().unwrap().to_owned();
+        drop(store);
+        opened.end_snapshots.wait().await;
+
+        send_mock_text(&opened.handle.submissions, &thread, "s2", "second").await;
+        recv_matching(&mut events, started).await;
+        tx.send(BackendEvent::NativeTurnId(Some("nt-2".into())))
+            .await
+            .unwrap();
+        tx.send(BackendEvent::TurnCompleted {
+            status: TurnStatus::Completed,
+            error: None,
+            failure: None,
+        })
+        .await
+        .unwrap();
+        collect_until_turn_completed(&mut events).await;
+
+        let origin = opened
+            .history
+            .branch(failed_end, SubmissionId("rewind".into()))
+            .await
+            .unwrap();
+        assert!(origin.is_none());
+
+        let mut replayed = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            let done = matches!(ev, EventKind::RetryAvailable { .. });
+            replayed.push(ev);
+            if done {
+                break;
+            }
+        }
+        assert!(events.try_recv().is_err(), "RetryAvailable must come last");
+        assert!(matches!(
+            replayed.last(),
+            Some(EventKind::RetryAvailable { available: true })
+        ));
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
     }
 }

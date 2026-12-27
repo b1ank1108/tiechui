@@ -96,6 +96,7 @@ impl Driver for CodexDriver {
             branch: true,
             fork: true,
             rewind: true,
+            retry: true,
             model: true,
             runtime_options: true,
             commands: true,
@@ -108,6 +109,7 @@ impl Driver for CodexDriver {
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
             "branch",
+            "retry",
             "run_command",
             "command_input",
             "permissions",

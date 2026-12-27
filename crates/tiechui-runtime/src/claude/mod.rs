@@ -105,6 +105,7 @@ impl Driver for ClaudeDriver {
             branch: true,
             fork: true,
             rewind: true,
+            retry: true,
             model: true,
             runtime_options: true,
             commands: true,
@@ -117,6 +118,7 @@ impl Driver for ClaudeDriver {
     fn gated_ops(&self) -> &'static [&'static str] {
         &[
             "branch",
+            "retry",
             "set_model",
             "set_runtime_options",
             "run_command",

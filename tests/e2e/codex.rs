@@ -5875,6 +5875,7 @@ async fn codex_open_snapshot_and_session_list_carry_codex_runtime_and_capabiliti
         branch: true,
         fork: true,
         rewind: true,
+        retry: true,
         model: true,
         runtime_options: true,
         commands: true,

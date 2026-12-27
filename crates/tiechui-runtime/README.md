@@ -33,7 +33,12 @@ Claude Code 原生回退后，重开会话时从活动分支的 `session.branch`
 回执到达再结算，接受的输入归入原回合，拒绝的输入保留原 ID 和位置。
 根回合以 `failed` 结束且仍有待发消息时，会话自动以 `turn_failed` 暂停队列，
 用户主动暂停则保持 `user`；失败暂停期间空闲提交的新消息直接开轮，原队列
-保持停住，直到恢复或队列清空时解除。
+保持停住，直到恢复或队列清空时解除。`claude` 与 `codex` 声明 `retry` 能力并接受
+`Op::Retry`：当活动分支末轮为带用户消息的失败根回合且之后无 `runtime.switch` 时，
+会话通过 `RetryAvailable(true)` 告知可重试（开新轮或衍生轮时发出 `false`，重开和
+回退按同一规则重算）；`Op::Retry` 按当前模型与选项直接把该轮最后一条用户记录
+（含已读插话和图片）原样再开一轮，不入队，重试轮正常完成后解除 `turn_failed`
+暂停并继续出队。
 派出会话完成通知经 `SessionHandle.inbox` 在首条后 500 毫秒合并为根回合提交，等待快照、审批和未确认插话完成，队列暂停与草稿不阻塞送达；`record_started` 将 `runtime.session_started` 写入当前回合或独立衍生回合。
 
 Codex 每次 `turn/start` 用 `effort` 和 `serviceTier` 发送当前模型支持的选择。

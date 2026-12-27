@@ -8,12 +8,16 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tiechui_protocol::app::{SessionEvent, Snapshot};
 use tiechui_protocol::{
-    CompactionReason, EventKind, RuntimeLimitWindow, RuntimeLimits, Turn, TurnFailure,
-    TurnFailureKind, TurnStatus,
+    CompactionReason, EventKind, InputContent, Item, KnownItem, QueuePauseReason, QueuedInput,
+    RuntimeLimitWindow, RuntimeLimits, Turn, TurnFailure, TurnFailureKind, TurnStatus,
 };
 
 use crate::client::Client;
-use crate::runtime_e2e::{RuntimeFixture, is_completed, open, snapshot, submit, submit_op};
+use crate::runtime_e2e::{
+    RuntimeFixture, is_completed, next_approval, open, snapshot, submit, submit_op,
+};
+
+pub const TEST_PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RetryInfo {
@@ -249,4 +253,333 @@ pub async fn start_daemon(
     .await
     .expect("daemon socket");
     (dir, socket, daemon)
+}
+
+pub fn retry_available_of(view: &Snapshot) -> bool {
+    view.events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.event {
+            EventKind::RetryAvailable { available } => Some(*available),
+            _ => None,
+        })
+        .expect("missing retry_available in snapshot")
+}
+
+pub fn retry_events_in(events: &[SessionEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match &event.event.event {
+            EventKind::RetryAvailable { available } => Some(*available),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn user_messages_in_snapshot(view: &Snapshot) -> Vec<(Vec<InputContent>, Option<String>)> {
+    let EventKind::ThreadStarted { thread, .. } = &view.events[0].event else {
+        panic!("missing ThreadStarted in snapshot");
+    };
+    thread
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(|item| match item {
+            Item::Known(KnownItem::UserMessage {
+                content, client_id, ..
+            }) => Some((content.clone(), client_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn queue_snapshot_of(view: &Snapshot) -> (Vec<QueuedInput>, bool, Option<QueuePauseReason>) {
+    view.events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.event {
+            EventKind::QueueUpdated {
+                follow_up,
+                paused,
+                pause_reason,
+                ..
+            } => Some((follow_up.clone(), *paused, *pause_reason)),
+            _ => None,
+        })
+        .expect("missing queue_updated in snapshot")
+}
+
+pub fn image_text_content(text: &str) -> Vec<InputContent> {
+    vec![
+        InputContent::Image {
+            mime_type: "image/png".into(),
+            data: TEST_PNG_1X1.into(),
+        },
+        InputContent::Text {
+            text: text.to_owned(),
+        },
+    ]
+}
+
+pub fn image_text_json(text: &str) -> Value {
+    json!([
+        {"kind": "image", "mime_type": "image/png", "data": TEST_PNG_1X1},
+        {"kind": "text", "text": text},
+    ])
+}
+
+pub fn configure_native_provider_for_switch(fixture: &RuntimeFixture) {
+    std::fs::write(
+        fixture.path("home/config.toml"),
+        "model = \"fixture/model\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.path("home/providers.toml"),
+        "[fixture]\nwire = \"openai-completions\"\nbase_url = \"http://127.0.0.1:1\"\napi_key_env = \"TC_E2E_FAKE_KEY\"\nmodels = [{ id = \"model\", context_window = 200000, max_output = 4096 }]\n",
+    )
+    .unwrap();
+}
+
+pub async fn current_snapshot_of(client: &mut Client, thread: &str) -> Snapshot {
+    snapshot(
+        client
+            .ok("session/snapshot", json!({"thread_id": thread}))
+            .await,
+    )
+}
+
+pub async fn close_and_reopen_session(client: &mut Client, opened: &Snapshot) -> Snapshot {
+    client
+        .ok("session/close", json!({"thread_id": opened.thread_id}))
+        .await;
+    snapshot(
+        client
+            .ok("session/open", json!({"path": opened.path}))
+            .await,
+    )
+}
+
+pub async fn assert_retry_refused_no_failed(client: &mut Client, thread: &str, name: &str) {
+    submit_op(client, thread, json!({"kind": "retry"})).await;
+    let events = client
+        .until(|kind| matches!(kind, EventKind::Error { .. }))
+        .await;
+    let message = events
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.event.event {
+            EventKind::Error { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("missing Error event");
+    assert_eq!(message, "No failed request to retry.", "{name}");
+}
+
+async fn allow_once(client: &mut Client, thread: &str, approval_id: &str) {
+    submit_op(
+        client,
+        thread,
+        json!({
+            "kind": "approval_response",
+            "approval_id": approval_id,
+            "decision": {"kind": "allow_once"},
+        }),
+    )
+    .await;
+}
+
+pub async fn run_manual_retry_image_case(
+    fixture: &RuntimeFixture,
+    name: &str,
+    mode: Option<&str>,
+    reopen_before_retry: bool,
+) -> Client {
+    let mut client = fixture.client();
+    let opened = open(&mut client, fixture, mode).await;
+    let mut thread = opened.thread_id.0.clone();
+    submit_op(
+        &mut client,
+        &thread,
+        json!({
+            "kind": "user_input",
+            "delivery": "follow_up",
+            "client_id": "cid-1",
+            "content": image_text_json("retry me"),
+        }),
+    )
+    .await;
+    let failed = client.until(is_completed).await;
+    assert_eq!(completed_turn(&failed).status, TurnStatus::Failed, "{name}");
+    assert_eq!(retry_events_in(&failed).last(), Some(&true), "{name}");
+    let after_fail = current_snapshot_of(&mut client, &thread).await;
+    assert!(retry_available_of(&after_fail), "{name}");
+
+    if reopen_before_retry {
+        let reopened = close_and_reopen_session(&mut client, &opened).await;
+        assert!(retry_available_of(&reopened), "{name}: after reopen");
+        thread = reopened.thread_id.0.clone();
+    }
+
+    submit_op(&mut client, &thread, json!({"kind": "retry"})).await;
+    let (_, approval_id, _) = next_approval(&mut client).await;
+    let running = current_snapshot_of(&mut client, &thread).await;
+    assert!(
+        !retry_available_of(&running),
+        "{name}: retry_available must be false while running"
+    );
+
+    allow_once(&mut client, &thread, &approval_id).await;
+    let retried = client.until(is_completed).await;
+    assert_eq!(
+        completed_turn(&retried).status,
+        TurnStatus::Completed,
+        "{name}"
+    );
+    assert_eq!(retry_events_in(&retried).last(), Some(&false), "{name}");
+
+    let expected_content = image_text_content("retry me");
+    let expected_users = vec![
+        (expected_content.clone(), Some("cid-1".to_owned())),
+        (expected_content, None),
+    ];
+    let after_retry = current_snapshot_of(&mut client, &thread).await;
+    assert!(!retry_available_of(&after_retry), "{name}");
+    assert_eq!(
+        user_messages_in_snapshot(&after_retry),
+        expected_users,
+        "{name}"
+    );
+
+    let reopened_after = close_and_reopen_session(&mut client, &opened).await;
+    assert!(!retry_available_of(&reopened_after), "{name}: final reopen");
+    assert_eq!(
+        user_messages_in_snapshot(&reopened_after),
+        expected_users,
+        "{name}: reopened history"
+    );
+    client
+}
+
+#[derive(Clone, Copy)]
+pub enum UnavailableRetryKind {
+    Completed,
+    Interrupted,
+    RuntimeSwitch,
+}
+
+pub async fn run_retry_unavailable_case(
+    fixture: &RuntimeFixture,
+    name: &str,
+    runtime: &str,
+    mode: Option<&str>,
+    kind: UnavailableRetryKind,
+) -> Client {
+    let mut client = if matches!(kind, UnavailableRetryKind::RuntimeSwitch) {
+        configure_native_provider_for_switch(fixture);
+        fixture.client_with(&[("TC_E2E_FAKE_KEY", "fixture")])
+    } else {
+        fixture.client()
+    };
+    let opened = open(&mut client, fixture, mode).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "go", "follow_up").await;
+    match kind {
+        UnavailableRetryKind::Completed => {
+            let events = client.until(is_completed).await;
+            assert_eq!(
+                completed_turn(&events).status,
+                TurnStatus::Completed,
+                "{name}"
+            );
+        }
+        UnavailableRetryKind::Interrupted => {
+            let (seen, _, _) = next_approval(&mut client).await;
+            let EventKind::ApprovalRequested { turn_id, .. } = &seen.last().unwrap().event.event
+            else {
+                unreachable!()
+            };
+            let turn_id = turn_id.as_ref().expect("approval turn_id");
+            submit_op(
+                &mut client,
+                &thread,
+                json!({"kind": "interrupt", "turn_id": turn_id}),
+            )
+            .await;
+            let events = client.until(is_completed).await;
+            assert_eq!(
+                completed_turn(&events).status,
+                TurnStatus::Interrupted,
+                "{name}"
+            );
+        }
+        UnavailableRetryKind::RuntimeSwitch => {
+            let events = client.until(is_completed).await;
+            assert_eq!(completed_turn(&events).status, TurnStatus::Failed, "{name}");
+            let before = current_snapshot_of(&mut client, &thread).await;
+            assert!(retry_available_of(&before), "{name}: before switch");
+            for target in ["chui", runtime] {
+                submit_op(
+                    &mut client,
+                    &thread,
+                    json!({"kind": "switch_runtime", "runtime": target}),
+                )
+                .await;
+            }
+        }
+    }
+    let snap = current_snapshot_of(&mut client, &thread).await;
+    assert!(!retry_available_of(&snap), "{name}: live snapshot");
+    assert_retry_refused_no_failed(&mut client, &thread, name).await;
+    let reopened = close_and_reopen_session(&mut client, &opened).await;
+    assert!(!retry_available_of(&reopened), "{name}: reopened snapshot");
+    client
+}
+
+async fn assert_failed_with_paused_queue(
+    client: &mut Client,
+    thread: &str,
+    expected_waiting: usize,
+) {
+    let failed = client.until(is_completed).await;
+    assert_eq!(completed_turn(&failed).status, TurnStatus::Failed);
+    let snap = current_snapshot_of(client, thread).await;
+    assert!(retry_available_of(&snap));
+    let (follow_up, paused, reason) = queue_snapshot_of(&snap);
+    assert_eq!(follow_up.len(), expected_waiting);
+    assert!(paused);
+    assert_eq!(reason, Some(QueuePauseReason::TurnFailed));
+}
+
+pub async fn run_retry_waiting_queue_case(fixture: &RuntimeFixture, mode: Option<&str>) -> Client {
+    let mut client = fixture.client();
+    let opened = open(&mut client, fixture, mode).await;
+    let thread = opened.thread_id.0.clone();
+    submit(&mut client, &thread, "first", "follow_up").await;
+    let (_, approval_id, _) = next_approval(&mut client).await;
+    for msg in ["wait-1", "wait-2"] {
+        submit(&mut client, &thread, msg, "follow_up").await;
+    }
+    client
+        .until(|kind| matches!(kind, EventKind::QueueUpdated { follow_up, .. } if follow_up.len() == 2))
+        .await;
+    allow_once(&mut client, &thread, &approval_id).await;
+
+    assert_failed_with_paused_queue(&mut client, &thread, 2).await;
+
+    submit_op(&mut client, &thread, json!({"kind": "retry"})).await;
+    assert_failed_with_paused_queue(&mut client, &thread, 2).await;
+
+    submit_op(&mut client, &thread, json!({"kind": "retry"})).await;
+    for _ in 0..3 {
+        let done = client.until(is_completed).await;
+        assert_eq!(completed_turn(&done).status, TurnStatus::Completed);
+    }
+    let final_snap = current_snapshot_of(&mut client, &thread).await;
+    assert!(!retry_available_of(&final_snap));
+    let (follow_up, paused, reason) = queue_snapshot_of(&final_snap);
+    assert!(follow_up.is_empty());
+    assert!(!paused);
+    assert_eq!(reason, None);
+    client
 }

@@ -20,10 +20,10 @@ use serde_json::{Value, json};
 use tiechui_core::queue::{UserItemIds, replay_users};
 use tiechui_model::{Content, Message, Role, Usage};
 use tiechui_protocol::{
-    DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, Item, ItemId, KnownItem,
-    RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnFailure, TurnId, TurnStatus,
+    DEFAULT_RUNTIME, DerivedReason, DerivedTurnMarker, HANDOFF_KIND, InputContent, Item, ItemId,
+    KnownItem, RuntimeHandoff, RuntimeOptions, TokenUsage, Turn, TurnFailure, TurnId, TurnStatus,
 };
-use tiechui_session::{Entry, EntryKind, Header, SessionStore};
+use tiechui_session::{Entry, EntryKind, Header, RUNTIME_SWITCH_ENTRY, SessionStore};
 use tokio_util::sync::CancellationToken;
 
 pub const THREAD_ENTRY: &str = "runtime.thread";
@@ -545,16 +545,37 @@ pub fn turns(store: &SessionStore) -> Vec<Turn> {
 }
 
 pub fn turns_with_usage(store: &SessionStore) -> (Vec<Turn>, Vec<TurnUsage>) {
+    build_turns(store).finish()
+}
+
+pub fn retryable_input(store: &SessionStore) -> Option<Vec<InputContent>> {
+    build_turns(store).retryable_input()
+}
+
+fn build_turns(store: &SessionStore) -> TurnBuilder {
     let mut builder = TurnBuilder::new();
     for entry in on_branch(store) {
         builder.push_entry(entry);
     }
-    builder.finish()
+    builder
 }
 
 struct BuiltTurn {
     turn: Turn,
     fallback_model: Option<String>,
+    user_root: bool,
+    last_user_content: Option<Vec<InputContent>>,
+}
+
+impl BuiltTurn {
+    fn other(turn: Turn, fallback_model: Option<String>) -> Self {
+        Self {
+            turn,
+            fallback_model,
+            user_root: false,
+            last_user_content: None,
+        }
+    }
 }
 
 struct TurnBuilder {
@@ -565,6 +586,7 @@ struct TurnBuilder {
     tracks_turn_end: bool,
     active_model: Option<String>,
     seen_entry_ids: HashSet<String>,
+    switched_since_last_turn: bool,
 }
 
 impl TurnBuilder {
@@ -577,7 +599,24 @@ impl TurnBuilder {
             tracks_turn_end: false,
             active_model: None,
             seen_entry_ids: HashSet::new(),
+            switched_since_last_turn: false,
         }
+    }
+
+    fn push_turn(&mut self, built: BuiltTurn) {
+        self.switched_since_last_turn = false;
+        self.turns.push(built);
+    }
+
+    fn retryable_input(&self) -> Option<Vec<InputContent>> {
+        if self.switched_since_last_turn {
+            return None;
+        }
+        let last = self.turns.last()?;
+        (last.user_root && last.turn.status == TurnStatus::Failed)
+            .then(|| last.last_user_content.clone())
+            .flatten()
+            .filter(|content| !content.is_empty())
     }
 
     fn finish(self) -> (Vec<Turn>, Vec<TurnUsage>) {
@@ -604,8 +643,8 @@ impl TurnBuilder {
                 details,
                 ..
             } => {
-                self.turns.push(BuiltTurn {
-                    turn: new_turn(
+                self.push_turn(BuiltTurn::other(
+                    new_turn(
                         &entry.id,
                         entry.timestamp,
                         vec![Item::Known(KnownItem::Compaction {
@@ -615,8 +654,8 @@ impl TurnBuilder {
                             degraded: details["degraded"] == true,
                         })],
                     ),
-                    fallback_model: None,
-                });
+                    None,
+                ));
             }
             EntryKind::ModelChange { model } => {
                 self.active_model = tiechui_core::model_display_id(model);
@@ -626,15 +665,7 @@ impl TurnBuilder {
                 model,
                 details,
                 ..
-            } if push_message(
-                &mut self.turns,
-                entry,
-                message,
-                model.as_ref(),
-                details.as_ref(),
-                self.active_model.as_deref(),
-            ) =>
-            {
+            } if self.push_message_entry(entry, message, model.as_ref(), details.as_ref()) => {
                 self.mark_open();
             }
             EntryKind::Usage { usage, model, .. } => self.push_usage(usage, model.as_ref()),
@@ -682,26 +713,38 @@ impl TurnBuilder {
         let Some(turn) = tiechui_core::build_notification_turn(entry, details) else {
             return;
         };
-        self.turns.push(BuiltTurn {
-            turn,
-            fallback_model: self.active_model.clone(),
-        });
+        let fallback = self.active_model.clone();
+        self.push_turn(BuiltTurn::other(turn, fallback));
     }
 
     fn push_derived_entry(&mut self, entry: &Entry, data: &Value) {
-        if push_derived(&mut self.turns, entry, data, self.active_model.as_deref()) {
-            self.mark_open();
-        }
+        let Ok(derived) = serde_json::from_value::<DerivedData>(data.clone()) else {
+            return;
+        };
+        let fallback = self.active_model.clone();
+        self.push_turn(BuiltTurn::other(
+            new_turn(
+                &entry.id,
+                entry.timestamp,
+                vec![marker_item(
+                    &entry.id,
+                    &derived.derived_from,
+                    derived.reason,
+                )],
+            ),
+            fallback,
+        ));
+        self.mark_open();
     }
 
     fn push_handoff_entry(&mut self, entry: &Entry, data: &Value) {
         if let Ok(handoff) = serde_json::from_value::<RuntimeHandoff>(data.clone())
             && crate::handoff::handoff_valid_for_branch(&handoff, &self.seen_entry_ids)
         {
-            self.turns.push(BuiltTurn {
-                turn: new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
-                fallback_model: None,
-            });
+            self.push_turn(BuiltTurn::other(
+                new_turn(&entry.id, entry.timestamp, vec![handoff.into_item()]),
+                None,
+            ));
         }
     }
 
@@ -724,6 +767,7 @@ impl TurnBuilder {
                 }
             }
             HANDOFF_KIND => self.push_handoff_entry(entry, data),
+            RUNTIME_SWITCH_ENTRY => self.switched_since_last_turn = true,
             _ => {}
         }
     }
@@ -737,10 +781,8 @@ impl TurnBuilder {
             TURN_RETRY_ENTRY | NOTIFICATION_RETRY_ENTRY => {
                 let mut turn = new_turn(&entry.id, entry.timestamp, Vec::new());
                 turn.status = TurnStatus::Interrupted;
-                self.turns.push(BuiltTurn {
-                    turn,
-                    fallback_model: self.active_model.clone(),
-                });
+                let fallback = self.active_model.clone();
+                self.push_turn(BuiltTurn::other(turn, fallback));
             }
             DERIVED_ENTRY => self.push_derived_entry(entry, data),
             _ => self.push_custom_item(entry, kind, data),
@@ -755,10 +797,40 @@ impl TurnBuilder {
         }
     }
 
+    fn push_message_entry(
+        &mut self,
+        entry: &Entry,
+        message: &Message,
+        model: Option<&tiechui_session::ModelRef>,
+        details: Option<&Value>,
+    ) -> bool {
+        if replay_late_steer_built(&mut self.turns, entry, message, details) {
+            return false;
+        }
+        let steer = is_steered_message(details, &self.turns);
+        let user_root = message.role == Role::User && !steer;
+        let opened = self.turns.is_empty() || user_root;
+        if opened {
+            let fallback = self.active_model.clone();
+            self.push_turn(BuiltTurn {
+                turn: new_turn(&entry.id, entry.timestamp, vec![]),
+                fallback_model: fallback,
+                user_root,
+                last_user_content: None,
+            });
+        }
+        append_message_to_last(&mut self.turns, entry, message, model, details);
+        opened
+    }
+
     fn fold_unmarked_steers(&mut self, pos: usize) {
         // Older writers did not mark steers. The end record identifies their opening turn.
         let steers = self.turns.split_off(pos + 1);
         let steer_model = steers.iter().rev().find_map(|s| s.turn.model.clone());
+        let steer_user = steers
+            .iter()
+            .rev()
+            .find_map(|s| s.last_user_content.clone());
         if !steers.is_empty() {
             let target_id = self.turns[pos].turn.id.clone();
             let nested_ids: Vec<TurnId> = steers.iter().map(|s| s.turn.id.clone()).collect();
@@ -784,6 +856,9 @@ impl TurnBuilder {
         if let Some(model) = steer_model {
             self.turns[pos].turn.model = Some(model);
         }
+        if let Some(content) = steer_user {
+            self.turns[pos].last_user_content = Some(content);
+        }
         self.last_closed = Some(pos);
     }
 
@@ -793,10 +868,11 @@ impl TurnBuilder {
         };
         self.tracks_turn_end = true;
         if let Some(start) = end.empty_started_at {
-            self.turns.push(BuiltTurn {
-                turn: new_turn(&end.turn.0, start, Vec::new()),
-                fallback_model: self.active_model.clone(),
-            });
+            let fallback = self.active_model.clone();
+            self.push_turn(BuiltTurn::other(
+                new_turn(&end.turn.0, start, Vec::new()),
+                fallback,
+            ));
         }
         let Some(pos) = self
             .turns
@@ -817,30 +893,6 @@ impl TurnBuilder {
         }
         turn.ended_at = Some(entry.timestamp);
     }
-}
-
-fn push_derived(
-    turns: &mut Vec<BuiltTurn>,
-    entry: &Entry,
-    data: &Value,
-    active_model: Option<&str>,
-) -> bool {
-    let Ok(derived) = serde_json::from_value::<DerivedData>(data.clone()) else {
-        return false;
-    };
-    turns.push(BuiltTurn {
-        turn: new_turn(
-            &entry.id,
-            entry.timestamp,
-            vec![marker_item(
-                &entry.id,
-                &derived.derived_from,
-                derived.reason,
-            )],
-        ),
-        fallback_model: active_model.map(str::to_owned),
-    });
-    true
 }
 
 fn push_runtime_item(turns: &mut [BuiltTurn], entry: &Entry, data: &Value) {
@@ -876,37 +928,43 @@ fn message_items(entry: &Entry, message: &Message, details: Option<&Value>) -> V
     items
 }
 
-fn push_message(
-    turns: &mut Vec<BuiltTurn>,
+fn replay_late_steer_built(
+    turns: &mut [BuiltTurn],
+    entry: &Entry,
+    message: &Message,
+    details: Option<&Value>,
+) -> bool {
+    if !tiechui_core::queue::replay_late_steer(entry, turns.iter_mut().map(|built| &mut built.turn))
+    {
+        return false;
+    }
+    if let Some(anchor) = details.and_then(|d| d["runtime.steer_turn"].as_str())
+        && let Some(built) = turns.iter_mut().rev().find(|b| b.turn.id.0 == anchor)
+    {
+        built.last_user_content = Some(tiechui_core::input_content(&message.content));
+    }
+    true
+}
+
+fn append_message_to_last(
+    turns: &mut [BuiltTurn],
     entry: &Entry,
     message: &Message,
     model: Option<&tiechui_session::ModelRef>,
     details: Option<&Value>,
-    active_model: Option<&str>,
-) -> bool {
-    if tiechui_core::queue::replay_late_steer(entry, turns.iter_mut().map(|built| &mut built.turn))
-    {
-        return false;
-    }
-    let steer = is_steered_message(details, turns);
-    let opened = turns.is_empty() || (message.role == Role::User && !steer);
-    if opened {
-        turns.push(BuiltTurn {
-            turn: new_turn(&entry.id, entry.timestamp, vec![]),
-            fallback_model: active_model.map(str::to_owned),
-        });
-    }
+) {
     let items = message_items(entry, message, details);
     if let Some(built) = turns.last_mut() {
         built.turn.items.extend(items);
-        if message.role == Role::Assistant
+        if message.role == Role::User {
+            built.last_user_content = Some(tiechui_core::input_content(&message.content));
+        } else if message.role == Role::Assistant
             && let Some(model) = model.and_then(tiechui_core::model_display_id)
         {
             built.turn.model = Some(model);
         }
         built.turn.ended_at = Some(entry.timestamp);
     }
-    opened
 }
 
 fn new_turn(id: &str, at: u64, items: Vec<Item>) -> Turn {
@@ -1773,6 +1831,93 @@ mod tests {
         assert_eq!(restored[5].failure, None);
         assert_eq!(restored[6].status, TurnStatus::Failed);
         assert_eq!(restored[6].failure, Some(rate_failure));
+    }
+
+    fn user_with_image(text: &str, delivery: InputDelivery) -> EntryKind {
+        use tiechui_protocol::{QueueTarget, SubmissionId};
+        let input = tiechui_core::queue::queued_input(
+            SubmissionId("fixture".into()),
+            vec![
+                InputContent::Image {
+                    mime_type: "image/png".into(),
+                    data: "AQID".into(),
+                },
+                InputContent::Text { text: text.into() },
+            ],
+            None,
+            QueueTarget {
+                runtime: "mock".into(),
+                provider: "mock".into(),
+                model: "m".into(),
+                runtime_options: RuntimeOptions::default(),
+                thinking: None,
+            },
+        );
+        tiechui_core::queue::user_entry(&input.into(), delivery, None)
+    }
+
+    #[test]
+    fn runtime_manual_retry_history_rules() {
+        let (_dir, mut store) = new_store();
+        append(&mut store, thread_entry("mock", "ext-1"));
+        let (t1, _) = append(&mut store, text_user("root"));
+        append(&mut store, user_with_image("steer", InputDelivery::Steer));
+        let (t1_end, _) = append(&mut store, raw_turn_end(&t1, "failed", Some("boom")));
+        let expected_steer = vec![
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "AQID".into(),
+            },
+            InputContent::Text {
+                text: "steer".into(),
+            },
+        ];
+        assert_eq!(retryable_input(&store), Some(expected_steer.clone()));
+
+        append(
+            &mut store,
+            tiechui_session::runtime_switch_entry("mock", "other"),
+        );
+        assert_eq!(retryable_input(&store), None, "runtime.switch clears retry");
+
+        store.branch_to(&t1_end).unwrap();
+        append(
+            &mut store,
+            EntryKind::Custom {
+                kind: BRANCH_ENTRY.into(),
+                data: Value::Null,
+            },
+        );
+        assert_eq!(
+            retryable_input(&store),
+            Some(expected_steer),
+            "rewind to failed root restores retry"
+        );
+
+        let (derived, _) = append(
+            &mut store,
+            derived_entry(&TurnId(t1.clone()), DerivedReason::Subagent),
+        );
+        append(&mut store, raw_turn_end(&derived, "failed", Some("sub")));
+        assert_eq!(retryable_input(&store), None, "derived turn not retryable");
+
+        append(
+            &mut store,
+            turn_end_entry(
+                &TurnId("empty-turn".into()),
+                TurnStatus::Failed,
+                Some("rejected"),
+                None,
+                None,
+                Some(123),
+                None,
+            ),
+        );
+        assert_eq!(
+            retryable_input(&store),
+            None,
+            "empty failed turn has no user message"
+        );
     }
 }
 

@@ -1,7 +1,9 @@
 use super::runtime_limits_support::{
-    RetryInfo, assert_compaction_pair, assert_no_limits_broadcast, assert_reopened_failure,
-    completed_turn, expect_limits_broadcast, login_failure as shared_login_failure, parse_limits,
-    retries_in, run_compaction_turn, run_single_turn, simple_failure, start_daemon,
+    RetryInfo, TEST_PNG_1X1, UnavailableRetryKind, assert_compaction_pair,
+    assert_no_limits_broadcast, assert_reopened_failure, completed_turn, expect_limits_broadcast,
+    login_failure as shared_login_failure, parse_limits, retries_in, run_compaction_turn,
+    run_manual_retry_image_case, run_retry_unavailable_case, run_retry_waiting_queue_case,
+    run_single_turn, simple_failure, start_daemon,
 };
 use super::*;
 
@@ -676,5 +678,193 @@ async fn runtime_limits_codex() {
         .ok("session/close", json!({"thread_id": session.thread_id}))
         .await;
     daemon.kill().await.unwrap();
+    assert_script_followed(&fixture);
+}
+
+fn codex_image_turn_start(text: &str, turn_id: &str) -> Vec<Value> {
+    vec![
+        expect(json!({
+            "method": "turn/start",
+            "params": {
+                "threadId": THREAD,
+                "input": [
+                    {"type": "image", "url": format!("data:image/png;base64,{TEST_PNG_1X1}")},
+                    {"type": "text", "text": text, "text_elements": []},
+                ],
+            },
+        })),
+        answer(json!({"turn": {"id": turn_id, "items": [], "status": "inProgress"}})),
+    ]
+}
+
+fn codex_approval_step(turn_id: &str, request_id: u64) -> Vec<Value> {
+    vec![
+        notify(
+            "item/started",
+            json!({
+                "threadId": THREAD,
+                "turnId": turn_id,
+                "item": {
+                    "type": "commandExecution",
+                    "id": format!("exec-{request_id}"),
+                    "command": "/bin/bash -lc \"echo ok\"",
+                    "commandActions": [{"type": "unknown", "command": "echo ok"}],
+                    "cwd": "/x",
+                    "status": "inProgress",
+                },
+            }),
+        ),
+        emit(json!({
+            "id": request_id,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": THREAD,
+                "turnId": turn_id,
+                "itemId": format!("exec-{request_id}"),
+                "startedAtMs": 1,
+                "command": "/bin/bash -lc \"echo ok\"",
+                "commandActions": [{"type": "unknown", "command": "echo ok"}],
+                "cwd": "/x",
+            },
+        })),
+    ]
+}
+
+fn codex_approval_allow_tail(request_id: u64, turn_end: Value) -> Vec<Value> {
+    vec![
+        expect(json!({"id": request_id, "result": {"decision": "accept"}})),
+        notify(
+            "serverRequest/resolved",
+            json!({"threadId": THREAD, "requestId": request_id}),
+        ),
+        turn_end,
+    ]
+}
+
+fn codex_failed_turn(turn_id: &str, message: &str) -> Value {
+    notify(
+        "turn/completed",
+        json!({
+            "threadId": THREAD,
+            "turn": {
+                "id": turn_id,
+                "items": [],
+                "status": "failed",
+                "error": {
+                    "message": message,
+                    "codexErrorInfo": "other",
+                    "additionalDetails": null,
+                    "misalignment": null,
+                },
+            },
+        }),
+    )
+}
+
+fn codex_unavailable_script(kind: UnavailableRetryKind) -> Vec<Vec<Value>> {
+    match kind {
+        UnavailableRetryKind::Completed => {
+            let mut launch0 = handshake_with_provider("openai");
+            launch0.extend(turn_start("go", TURN));
+            launch0.push(turn_done(TURN, "completed"));
+            vec![launch0, resumed()]
+        }
+        UnavailableRetryKind::Interrupted => {
+            let mut launch0 = handshake_with_provider("openai");
+            launch0.extend(turn_start("go", TURN));
+            launch0.extend(codex_approval_step(TURN, 7));
+            launch0.extend([
+                expect(
+                    json!({"method": "turn/interrupt", "params": {"threadId": THREAD, "turnId": TURN}}),
+                ),
+                answer(json!({})),
+                turn_done(TURN, "interrupted"),
+            ]);
+            vec![launch0, resumed()]
+        }
+        UnavailableRetryKind::RuntimeSwitch => {
+            let mut launch0 = handshake_with_provider("openai");
+            launch0.extend(turn_start("go", TURN));
+            launch0.push(codex_failed_turn(TURN, "boom"));
+            vec![launch0, resumed(), resumed()]
+        }
+    }
+}
+
+#[tokio::test]
+async fn runtime_manual_retry_codex() {
+    for (name, reopen_before_retry) in [("live_image", false), ("reopen_image", true)] {
+        let fixture = Fixture::new();
+        let mut launch0 = handshake_with_provider("openai");
+        launch0.extend(codex_image_turn_start("retry me", "turn-1"));
+        launch0.push(codex_failed_turn("turn-1", "temporary failure"));
+        let mut retry_steps = codex_image_turn_start("retry me", "turn-2");
+        retry_steps.extend(codex_approval_step("turn-2", 7));
+        retry_steps.extend(codex_approval_allow_tail(
+            7,
+            turn_done("turn-2", "completed"),
+        ));
+        if reopen_before_retry {
+            let mut launch1 = resumed();
+            launch1.extend(retry_steps);
+            fixture.script_for_launch(0, launch0);
+            fixture.script_for_launch(1, launch1);
+            fixture.script_for_launch(2, resumed());
+        } else {
+            launch0.extend(retry_steps);
+            fixture.script_for_launch(0, launch0);
+            fixture.script_for_launch(1, resumed());
+        }
+
+        let client = run_manual_retry_image_case(&fixture, name, None, reopen_before_retry).await;
+        let starts = turn_starts(&fixture);
+        assert_eq!(starts.len(), 2, "{name}: CLI must receive turn/start twice");
+        assert_eq!(
+            starts[0]["input"], starts[1]["input"],
+            "{name}: retry must resend identical text and image"
+        );
+        assert!(client.finish().await.success());
+        assert_script_followed(&fixture);
+    }
+
+    for (name, kind) in [
+        ("completed", UnavailableRetryKind::Completed),
+        ("interrupted", UnavailableRetryKind::Interrupted),
+        ("runtime_switch", UnavailableRetryKind::RuntimeSwitch),
+    ] {
+        let fixture = Fixture::new();
+        for (idx, steps) in codex_unavailable_script(kind).into_iter().enumerate() {
+            fixture.script_for_launch(idx, steps);
+        }
+        let client = run_retry_unavailable_case(&fixture, name, "codex", None, kind).await;
+        assert!(client.finish().await.success());
+        assert_script_followed(&fixture);
+    }
+
+    let fixture = Fixture::new();
+    let mut steps = handshake_with_provider("openai");
+    steps.extend(turn_start("first", "turn-1"));
+    steps.extend(codex_approval_step("turn-1", 11));
+    steps.extend(codex_approval_allow_tail(
+        11,
+        codex_failed_turn("turn-1", "fail 1"),
+    ));
+    steps.extend(turn_start("first", "turn-2"));
+    steps.push(codex_failed_turn("turn-2", "fail 2"));
+    steps.extend(turn_start("first", "turn-3"));
+    steps.push(turn_done("turn-3", "completed"));
+    steps.extend(turn_start("wait-1", "turn-4"));
+    steps.push(turn_done("turn-4", "completed"));
+    steps.extend(turn_start("wait-2", "turn-5"));
+    steps.push(turn_done("turn-5", "completed"));
+    fixture.script(steps);
+
+    let client = run_retry_waiting_queue_case(&fixture, None).await;
+    let sent_texts: Vec<String> = turn_starts(&fixture)
+        .into_iter()
+        .map(|params| params["input"][0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(sent_texts, ["first", "first", "first", "wait-1", "wait-2"]);
+    assert!(client.finish().await.success());
     assert_script_followed(&fixture);
 }
