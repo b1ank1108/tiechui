@@ -196,7 +196,7 @@ async fn claude_visual_plugin_and_add_dir_follow_the_session_after_restart() {
     assert_script_followed(&fixture);
 }
 
-async fn native_server(fixture: &Fixture) -> MockServer {
+pub(super) async fn native_server(fixture: &Fixture) -> MockServer {
     let server = MockServer::start().await;
     let config = fixture.home.join("providers.toml");
     let settings = fs::read_to_string(&config).unwrap();

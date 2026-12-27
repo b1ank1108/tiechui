@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,7 +67,6 @@ fn expand_scope(home: &Path, root: &str, live_cwds: &[PathBuf]) -> SearchScope {
         return SearchScope {
             root: root.to_owned(),
             cwds: super::bots::bot_session_cwds(&bot.path, live_cwds),
-            is_bot: true,
         };
     }
     #[cfg(not(feature = "workspace"))]
@@ -77,7 +74,6 @@ fn expand_scope(home: &Path, root: &str, live_cwds: &[PathBuf]) -> SearchScope {
     SearchScope {
         root: root.to_owned(),
         cwds: super::project_session_cwds(home, path),
-        is_bot: false,
     }
 }
 
@@ -129,8 +125,8 @@ fn search_blocking(
     check_cancel(cancel)?;
     let more = hits.len() > max_hits;
     hits.sort_by(|a, b| {
-        Reverse(a.modified)
-            .cmp(&Reverse(b.modified))
+        b.modified
+            .cmp(&a.modified)
             .then_with(|| a.thread_id.0.cmp(&b.thread_id.0))
     });
     hits.truncate(max_hits);
@@ -174,7 +170,9 @@ fn match_candidate_file(
     else {
         return Ok(None);
     };
-    if !cand.is_bot && !super::is_non_bot_session_cwd(home, &store.header().cwd) {
+    if super::is_non_bot_session_cwd(home, Path::new(&cand.root))
+        && !super::is_non_bot_session_cwd(home, &store.header().cwd)
+    {
         return Ok(None);
     }
     let turns = tiechui_runtime::turns(&store);
@@ -225,8 +223,15 @@ struct MatchedMessage {
 fn find_latest_match(turns: &[Turn], query: &SearchQuery) -> Option<(u32, MatchedMessage)> {
     let mut count: u32 = 0;
     let mut latest = None;
+    let mut last_user_message_id = None;
     for turn in turns {
-        scan_turn_matches(turn, query, &mut count, &mut latest);
+        scan_turn_matches(
+            turn,
+            query,
+            &mut last_user_message_id,
+            &mut count,
+            &mut latest,
+        );
     }
     latest.map(|matched| (count, matched))
 }
@@ -234,71 +239,48 @@ fn find_latest_match(turns: &[Turn], query: &SearchQuery) -> Option<(u32, Matche
 fn scan_turn_matches(
     turn: &Turn,
     query: &SearchQuery,
+    last_user_message_id: &mut Option<MessageId>,
     count: &mut u32,
     latest: &mut Option<MatchedMessage>,
 ) {
-    let mut last_user_message_id: Option<MessageId> = None;
     for item in &turn.items {
         let Item::Known(known) = item else {
             continue;
         };
-        let candidate = match known {
+        let (role, text) = match known {
             KnownItem::UserMessage {
                 content,
                 message_id,
                 ..
             } => {
-                last_user_message_id = message_id.clone();
-                Some((SessionSearchRole::User, user_message_text(content)))
+                *last_user_message_id = message_id.clone();
+                (SessionSearchRole::User, user_message_text(content))
             }
             KnownItem::AssistantMessage { text, .. } => {
-                Some((SessionSearchRole::Assistant, Cow::Borrowed(text.as_str())))
+                (SessionSearchRole::Assistant, text.clone())
             }
-            _ => None,
+            _ => continue,
         };
-        if let Some((role, text)) = candidate
-            && !text.is_empty()
-            && query.matches(&text)
-        {
+        if !text.is_empty() && query.matches(&text) {
             *count = count.saturating_add(1);
             *latest = Some(MatchedMessage {
                 role,
                 turn_id: turn.id.clone(),
                 message_id: last_user_message_id.clone(),
-                text: text.into_owned(),
+                text,
             });
         }
     }
 }
 
-fn user_message_text(content: &[InputContent]) -> Cow<'_, str> {
-    let mut parts = content.iter().filter_map(|block| match block {
-        InputContent::Text { text } if !text.is_empty() => Some(text.as_str()),
-        _ => None,
-    });
-    let Some(first) = parts.next() else {
-        return Cow::Borrowed("");
-    };
-    let Some(second) = parts.next() else {
-        return Cow::Borrowed(strip_leading_pasted_attachments(first));
-    };
-    let sep = if first.starts_with("<pasted-text") {
-        "\n\n"
-    } else {
-        "\n"
-    };
-    let mut joined = String::with_capacity(first.len() + sep.len() + second.len());
-    joined.push_str(first);
-    joined.push_str(sep);
-    joined.push_str(second);
-    for part in parts {
-        joined.push_str(sep);
-        joined.push_str(part);
-    }
-    let stripped = strip_leading_pasted_attachments(&joined);
-    if stripped.len() == joined.len() {
-        Cow::Owned(joined)
-    } else {
-        Cow::Owned(stripped.to_owned())
-    }
+fn user_message_text(content: &[InputContent]) -> String {
+    let joined = content
+        .iter()
+        .filter_map(|block| match block {
+            InputContent::Text { text } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    strip_leading_pasted_attachments(&joined).to_owned()
 }

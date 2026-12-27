@@ -63,10 +63,9 @@ text joins their text. `preview` replays the current branch from the root
 as user, assistant, tool and notice parts, including messages a compaction replaced
 and its summary; thinking, signatures and image bytes are left out.
 
-`search.rs` 提供跨会话全文搜索的只读文件层能力：按修改时间从新到旧收集目录内
-会话文件并跳过缺失或不可读目录，先对原始 JSONL 行做角色与转义词粗筛以避开
-无关文件，再辅助剥离消息开头的粘贴附件内容、构造折叠空白的约 120 字符命中
-片段与合并后的 UTF-16 高亮区间；全程响应 `CancellationToken` 且不写索引。
+`search.rs` 提供跨会话全文搜索的只读文件层能力：按修改时间倒序收集目标目录内的会话
+文件，并对原始 JSONL 行做角色与转义词粗筛以跳过无关文件。匹配后负责构造约 120 字符
+的命中片段与 UTF-16 高亮区间，全程响应 `CancellationToken` 且不写索引。
 
 Appending a compaction entry captures the current system message. In
 `build_context`, the latest compaction on the active path contributes that system

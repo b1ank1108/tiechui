@@ -201,7 +201,7 @@ fn claude_call(id: &str, name: &str, input: Value, failed: bool) -> [Value; 2] {
     ]
 }
 
-fn claude_fixture(frames: Vec<Value>) -> RuntimeFixture {
+pub(super) fn claude_fixture(frames: Vec<Value>) -> RuntimeFixture {
     let fixture = RuntimeFixture::new(CLAUDE);
     let initialize = vec![
         expect(json!({"type":"control_request","request":{"subtype":"initialize"}})),
@@ -285,7 +285,7 @@ async fn claude_children_keep_their_own_plan_even_when_the_call_id_matches_the_p
     assert_script_followed(&fixture);
 }
 
-fn codex_fixture(frames: Vec<Value>) -> RuntimeFixture {
+pub(super) fn codex_fixture(frames: Vec<Value>) -> RuntimeFixture {
     let fixture = RuntimeFixture::new(CODEX);
     let reply = |result: Value| emit(json!({"id":"$id","result":result}));
     let turn = json!({"id":"active","items":[],"status":"inProgress"});
@@ -361,7 +361,7 @@ async fn codex_plan_updates_on_a_registered_child_thread_are_scoped_to_that_chil
     assert_script_followed(&fixture);
 }
 
-async fn agy_session(updates: Vec<Value>) -> (Fixture, Client, Snapshot) {
+pub(super) async fn agy_session(updates: Vec<Value>) -> (Fixture, Client, Snapshot) {
     let fixture = Fixture::new();
     let bin = fixture.root.path().join("bin");
     std::fs::create_dir(&bin).unwrap();

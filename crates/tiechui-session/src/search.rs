@@ -1,12 +1,10 @@
 //! Read-only full-text session search primitives: raw JSONL prefiltering,
-//! newest-first file collection, pasted-attachment stripping, and snippet building.
+//! newest-first file collection, and snippet building.
 
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Regex, RegexBuilder, bytes};
@@ -21,78 +19,59 @@ const SNIPPET_CONTEXT_BEFORE: usize = 40;
 pub struct SearchScope {
     pub root: String,
     pub cwds: Vec<PathBuf>,
-    pub is_bot: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct CandidateFile {
     pub path: PathBuf,
     pub root: String,
-    pub is_bot: bool,
     pub modified: SystemTime,
 }
 
 pub struct SearchQuery {
     words: Vec<Regex>,
     raw_words: Vec<bytes::Regex>,
-}
-
-fn json_escape_word(word: &str) -> String {
-    let encoded = serde_json::to_string(word).unwrap_or_else(|_| word.to_owned());
-    encoded
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(&encoded)
-        .to_owned()
-}
-
-fn role_marker_regex() -> Option<&'static bytes::Regex> {
-    static ROLE_RE: OnceLock<Option<bytes::Regex>> = OnceLock::new();
-    ROLE_RE
-        .get_or_init(|| bytes::Regex::new(r#""role":"(?:user|assistant)""#).ok())
-        .as_ref()
+    role_marker: bytes::Regex,
 }
 
 impl SearchQuery {
     /// Splits `query` on whitespace and builds case-insensitive matchers for each word.
     /// Returns `None` when `query` has no non-whitespace words.
     pub fn new(query: &str) -> Option<Self> {
-        let mut seen = HashSet::new();
-        let unique: Vec<&str> = query
-            .split_whitespace()
-            .filter(|word| seen.insert(*word))
-            .collect();
-        if unique.is_empty() {
-            return None;
-        }
-        let mut words = Vec::with_capacity(unique.len());
-        let mut raw_words = Vec::with_capacity(unique.len());
-        for word in unique {
+        let mut words = Vec::new();
+        let mut raw_words = Vec::new();
+        for word in query.split_whitespace() {
             let word_re = RegexBuilder::new(&regex::escape(word))
                 .case_insensitive(true)
                 .build()
                 .ok()?;
-            let escaped = json_escape_word(word);
-            let raw_re = bytes::RegexBuilder::new(&regex::escape(&escaped))
+            let encoded = serde_json::Value::from(word).to_string();
+            let escaped = &encoded[1..encoded.len() - 1];
+            let raw_re = bytes::RegexBuilder::new(&regex::escape(escaped))
                 .case_insensitive(true)
                 .build()
                 .ok()?;
             words.push(word_re);
             raw_words.push(raw_re);
         }
-        raw_words.sort_by_key(|re| Reverse(re.as_str().len()));
-        Some(Self { words, raw_words })
+        if words.is_empty() {
+            return None;
+        }
+        let role_marker = bytes::Regex::new(r#""role":"(?:user|assistant)""#).ok()?;
+        Some(Self {
+            words,
+            raw_words,
+            role_marker,
+        })
     }
 
     pub fn raw_bytes_may_match(&self, raw: &[u8]) -> bool {
         if !self.raw_words.iter().all(|re| re.is_match(raw)) {
             return false;
         }
-        let Some(role_re) = role_marker_regex() else {
-            return true;
-        };
-        raw.split(|&b| b == b'\n')
-            .any(|line| role_re.is_match(line) && self.raw_words.iter().all(|re| re.is_match(line)))
+        raw.split(|&b| b == b'\n').any(|line| {
+            self.role_marker.is_match(line) && self.raw_words.iter().all(|re| re.is_match(line))
+        })
     }
 
     /// Reads `path` into `buf` and checks whether any JSONL line may contain a matching user or
@@ -143,15 +122,6 @@ impl SearchQuery {
     }
 }
 
-/// Drops leading `<pasted-text...>` envelopes so pasted attachment contents are excluded from search.
-pub fn strip_leading_pasted_attachments(text: &str) -> &str {
-    let mut rest = text;
-    while let Some((_, next)) = crate::parse_leading_pasted_envelope(rest) {
-        rest = next;
-    }
-    rest
-}
-
 /// Collects deduplicated session `.jsonl` files across `scopes`, sorted by modification time
 /// newest first. Missing or unreadable directories are skipped; cancellation returns `Err`.
 pub fn collect_candidate_files(
@@ -167,8 +137,8 @@ pub fn collect_candidate_files(
         collect_scope_files(home, scope, cancel, &mut seen, &mut out)?;
     }
     out.sort_by(|a, b| {
-        Reverse(a.modified)
-            .cmp(&Reverse(b.modified))
+        b.modified
+            .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(out)
@@ -187,11 +157,10 @@ fn collect_scope_files(
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
     for dir in dirs {
-        if let Err(err) = browse::collect_dir_files(&dir, cancel, &mut files, &mut diagnostics) {
-            if cancel.is_cancelled() {
-                return Err(err);
-            }
-            continue;
+        if let Err(err) = browse::collect_dir_files(&dir, cancel, &mut files, &mut diagnostics)
+            && cancel.is_cancelled()
+        {
+            return Err(err);
         }
     }
     for (_raw, path) in files {
@@ -217,7 +186,6 @@ fn push_candidate(
     out.push(CandidateFile {
         path,
         root: scope.root.clone(),
-        is_bot: scope.is_bot,
         modified,
     });
 }
@@ -338,15 +306,5 @@ mod tests {
             .map(|&(s, e)| slice_utf16(&snippet, s, e))
             .collect();
         assert_eq!(matched, vec!["foobar", "主题", "FOO"]);
-    }
-
-    #[test]
-    fn session_search_strips_leading_pasted_attachments_only() {
-        let with_body = "<pasted-text label=\"粘贴文本 #1\">\nsecret\n</pasted-text>\n\nreal body";
-        assert_eq!(strip_leading_pasted_attachments(with_body), "real body");
-        let only_paste = "<pasted-text-2 label=\"#1\">\nsecret </pasted-text>\n</pasted-text-2>";
-        assert_eq!(strip_leading_pasted_attachments(only_paste), "");
-        let inline = "keep <pasted-text label=\"x\">\nsecret\n</pasted-text>";
-        assert_eq!(strip_leading_pasted_attachments(inline), inline);
     }
 }

@@ -941,6 +941,15 @@ pub fn parse_leading_pasted_envelope(input: &str) -> Option<(&str, &str)> {
     Some((inner, rest))
 }
 
+/// Drops leading `<pasted-text...>` envelopes, returning the remaining body text.
+pub fn strip_leading_pasted_attachments(text: &str) -> &str {
+    let mut rest = text;
+    while let Some((_, next)) = parse_leading_pasted_envelope(rest) {
+        rest = next;
+    }
+    rest
+}
+
 /// Strip leading `<pasted-text(-\d+)? label="...">...</pasted-text...>` envelopes when
 /// computing summaries and title inputs, preferring body text or inner text without XML tags.
 pub fn strip_pasted_text_envelopes(raw: &str) -> String {
@@ -1121,5 +1130,15 @@ mod tests {
         let (full, diags) = summaries_in(&home, &cwds, &cancel).unwrap();
         assert!(diags.is_empty());
         assert_eq!(full[0].text, "opening question");
+    }
+
+    #[test]
+    fn session_search_strips_leading_pasted_attachments_only() {
+        let with_body = "<pasted-text label=\"粘贴文本 #1\">\nsecret\n</pasted-text>\n\nreal body";
+        assert_eq!(strip_leading_pasted_attachments(with_body), "real body");
+        let only_paste = "<pasted-text-2 label=\"#1\">\nsecret </pasted-text>\n</pasted-text-2>";
+        assert_eq!(strip_leading_pasted_attachments(only_paste), "");
+        let inline = "keep <pasted-text label=\"x\">\nsecret\n</pasted-text>";
+        assert_eq!(strip_leading_pasted_attachments(inline), inline);
     }
 }

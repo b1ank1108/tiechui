@@ -123,9 +123,7 @@ pub(super) async fn dispatch(
         return server.worktree_cleanup_status().await.and_then(value);
     }
     if method == "fs/cancel_search" {
-        let params: CancelSearchParams = parse(params)?;
-        lock(&server.cancels).cancel_request_id(&params.request_id);
-        return Ok(Value::Null);
+        return super::textgen::cancel_search(server, params);
     }
     if method == "fs/search" {
         return dispatch_search(server, client_id, rpc_id, params).await;
