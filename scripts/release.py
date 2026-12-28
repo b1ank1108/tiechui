@@ -380,14 +380,30 @@ def ripgrep(host, destination):
     return destination / rg_name(host)
 
 
-def build(archive, destination, jobs=2):
+@contextmanager
+def build_export(ci):
+    if not ci:
+        with tempfile.TemporaryDirectory(prefix="dist-build-", dir=ROOT / ".local") as temporary:
+            yield Path(temporary)
+        return
+    export = ROOT / ".local/dist-ci-source"
+    if export.exists():
+        shutil.rmtree(export)
+    export.mkdir(parents=True)
+    try:
+        yield export
+    finally:
+        if export.exists():
+            shutil.rmtree(export)
+
+
+def build(archive, destination, jobs=2, ci=False):
     space()
-    with tempfile.TemporaryDirectory(prefix="dist-build-", dir=ROOT / ".local") as temporary:
-        export = Path(temporary)
+    with build_export(ci) as export:
         with tarfile.open(archive) as sources:
             # The archive is produced by git from the selected local tree.
             sources.extractall(export)
-        target = export / "target"
+        target = ROOT / "target" if ci else export / "target"
         rust = run(["rustc", "-vV"]).decode()
         host = re.search(r"^host: (.+)$", rust, re.M).group(1)
         run(["cargo", "build", "--release", "--locked", "--offline", "-p", "tiechui-cli", "--bins"],
@@ -439,9 +455,9 @@ def package(output, version, host, metadata, identical):
 
 
 def dist(archive, metadata, output, ci=False):
-    """CI builds once on every core; local runs compare two isolated builds on two jobs."""
+    """CI builds once on every core into the workspace target; local runs compare two isolated builds on two jobs."""
     output.mkdir(parents=True, exist_ok=True)
-    version, host, rust, lock = build(archive, output, (os.cpu_count() or 2) if ci else 2)
+    version, host, rust, lock = build(archive, output, (os.cpu_count() or 2) if ci else 2, ci=ci)
     ripgrep(host, output)
     identical = None
     if not ci:

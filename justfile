@@ -23,7 +23,7 @@ ts-check:
     @if command -v node >/dev/null 2>&1; then node --test tests/app-server/*.test.ts; else echo 'SKIP TypeScript tests: node is not installed'; fi
 
 pty *cases:
-    cargo build --locked -p tiechui-cli --bin chui
+    @if [ -z "${TIECHUI_BIN:-}" ]; then cargo build --locked -p tiechui-cli --bin chui; fi
     python3 -B -m unittest discover -s tests/pty -p 'test_*.py'
     python3 -B tests/pty/smoke.py {{cases}}
 

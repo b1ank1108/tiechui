@@ -2,10 +2,13 @@
 
 Run `just pty`, or select independent cases with `just pty resume approval`.
 `python3 -B tests/pty/smoke.py --list` lists the names. The harness uses Python
-3.9+ standard library facilities only. `TIECHUI_BIN` selects an already built
-executable (default `target/debug/chui`); the just recipe builds `chui` first, then
-runs emulator unit tests and the selected PTY cases. No Python/Node packages,
-production test switches, real credentials or external provider are needed.
+3.9+ standard library facilities only. `TIECHUI_BIN` selects an already built executable (default `target/debug/chui`).
+When `TIECHUI_BIN` is unset, the just recipe builds `chui` first, then runs the
+harness unit tests and the selected PTY cases. Setting `TIECHUI_BIN` skips the
+build step and tests that binary directly. Multiple cases run concurrently by
+default (`--jobs` / `-j`, default `min(4, cpu_count)`); pass `--jobs 1` to run
+sequentially. No Python/Node packages, production test switches, real credentials
+or external provider are needed.
 
 Each case owns a temporary home, generated provider config, fake environment
 key, Git working directory and scripted `http.server` on `127.0.0.1`. The mock's
@@ -24,9 +27,11 @@ deadline and failures dump the screen. Successful cases delete their temporary
 directories; failures print and retain the directory, raw terminal streams,
 screen dumps and provider requests. Cases can be rerun by name.
 
-CI runs `just pty --retries 1`, like the nextest `ci` profile: a failed case runs
-once more, a retried pass is reported as `FLAKY` with the first failure still
-printed, and two failures fail the run. Local runs do not retry by default.
+CI runs `just pty --retries 1` with `TIECHUI_BIN=target/debug/chui` (reusing the
+`--all-features` binary already compiled by `nextest`), like the nextest `ci`
+profile: a failed case runs once more, a retried pass is reported as `FLAKY` with
+the first failure still printed, and two failures fail the run. Local runs do not
+retry by default.
 
 This is a text/cell emulator, not a font or pixel renderer. Colors and styles
 are covered by Rust snapshots. It does not emulate native terminal width

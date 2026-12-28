@@ -2,7 +2,24 @@ name: CI
 
 on:
   push:
+    paths-ignore:
+      - 'docs/**'
+      - 'CONTRIBUTING.md'
+      - 'README.zh-CN.md'
+      - 'crates/*/README.md'
+      - 'modules/*/README.md'
+      - 'modules/*/CONTRACT.md'
+      - 'tests/*/README.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'CONTRIBUTING.md'
+      - 'README.zh-CN.md'
+      - 'crates/*/README.md'
+      - 'modules/*/README.md'
+      - 'modules/*/CONTRACT.md'
+      - 'tests/*/README.md'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,12 +32,8 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -39,14 +52,10 @@ jobs:
           python-version: '3.12'
       - name: Install complexity analyzer
         run: python -m pip install --disable-pip-version-check lizard==1.26.2
-      - name: Install search tools (Linux)
-        if: runner.os == 'Linux'
+      - name: Install search tools
         run: |
           sudo apt-get update
           sudo apt-get install -y ripgrep
-      - name: Install search tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ripgrep
       - name: Prepare offline checks
         run: |
           cargo fetch --locked
@@ -58,6 +67,34 @@ jobs:
       - run: just pty --retries 1
         env:
           CARGO_NET_OFFLINE: 'true'
+          TIECHUI_BIN: target/debug/chui
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install search tools
+        run: brew install ripgrep
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+      - run: just test
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          NEXTEST_PROFILE: ci
+      - run: just pty --retries 1
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          TIECHUI_BIN: target/debug/chui
 
   windows:
     runs-on: windows-latest
@@ -78,8 +115,6 @@ jobs:
         run: |
           python -B scripts/release.py ripgrep x86_64-pc-windows-msvc --output "$env:RUNNER_TEMP\rg"
           Add-Content -Path $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\rg"
-      - run: cargo build --workspace --all-features --locked
-      - if: ${{ !cancelled() }}
-        run: cargo nextest run --workspace --all-features --locked --profile ci
+      - run: cargo nextest run --workspace --all-features --locked --profile ci
       - if: ${{ !cancelled() }}
         run: cargo test --workspace --all-features --locked --doc

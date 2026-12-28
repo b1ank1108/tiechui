@@ -101,3 +101,30 @@ print_stdout = "deny"
 # Line tables keep backtraces readable while debug binaries stay small.
 # Use CARGO_PROFILE_DEV_DEBUG=full when a debugger needs locals.
 debug = "line-tables-only"
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+[profile.dev.package.image-webp]
+opt-level = 2
+
+[profile.dev.package.gif]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2

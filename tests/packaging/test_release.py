@@ -371,6 +371,63 @@ class Packaging(unittest.TestCase):
         self.assertTrue(exports)
         self.assertFalse(exports[0].exists())
 
+    def test_dist_reuses_workspace_target_only_in_ci(self):
+        (self.root / ".local").mkdir()
+        source = self.root / "source.tar"
+        with tarfile.open(source, "w") as archive:
+            for name, data in (
+                ("Cargo.toml", b'[workspace.package]\nversion = "0.1.0"\n'),
+                ("Cargo.lock", b"# lock\n"),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        calls = []
+
+        def fake_run(args, cwd=None, env=None):
+            if args[0] == "rustc":
+                return b"host: aarch64-apple-darwin\n"
+            calls.append((cwd, dict(env)))
+            release_dir = Path(env["CARGO_TARGET_DIR"]) / "release"
+            release_dir.mkdir(parents=True, exist_ok=True)
+            for name in release.NAMES:
+                (release_dir / name).write_bytes(name.encode())
+            return b""
+
+        def fake_ripgrep(_host, destination):
+            rg = destination / "rg"
+            rg.write_bytes(b"rg")
+            rg.chmod(0o755)
+            return rg
+
+        with patch.object(release, "ROOT", self.root), \
+                patch.object(release, "run", side_effect=fake_run), \
+                patch.object(release, "ripgrep", side_effect=fake_ripgrep), \
+                patch.object(release, "space"):
+            _, identical_ci_1 = release.dist(source, {"commit": "abc"}, self.root / "out-ci-1", ci=True)
+            _, identical_ci_2 = release.dist(source, {"commit": "abc"}, self.root / "out-ci-2", ci=True)
+            _, identical_local = release.dist(source, {"commit": "abc"}, self.root / "out-local", ci=False)
+
+        self.assertIsNone(identical_ci_1)
+        self.assertIsNone(identical_ci_2)
+        self.assertTrue(identical_local)
+        self.assertEqual(len(calls), 4)
+
+        ci_1, ci_2, local_1, local_2 = calls
+        for cwd, env in (ci_1, ci_2):
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(self.root / "target"))
+            self.assertEqual(env["RUSTFLAGS"], f"--remap-path-prefix={cwd}=/tiechui")
+            self.assertFalse(cwd.exists())
+        self.assertEqual(ci_1[0], ci_2[0])
+        self.assertEqual(ci_1[1]["RUSTFLAGS"], ci_2[1]["RUSTFLAGS"])
+        self.assertTrue((self.root / "target").exists())
+
+        for cwd, env in (local_1, local_2):
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(cwd / "target"))
+            self.assertNotEqual(env["CARGO_TARGET_DIR"], str(self.root / "target"))
+            self.assertFalse(cwd.exists())
+        self.assertNotEqual(local_1[0], local_2[0])
+
 
 if __name__ == "__main__":
     unittest.main()
