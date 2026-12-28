@@ -2788,6 +2788,15 @@ CASES = {
 }
 
 
+def format_case_failure(name, fixture, error):
+    lines = ["FAIL %s %s" % (name, error)]
+    if fixture.sessions and "--- screen ---" not in str(error):
+        lines.append("--- screen ---\n" + fixture.sessions[-1].screen.text())
+    if isinstance(error, subprocess.CalledProcessError):
+        lines.append("Child stderr: " + error.stderr.decode("utf-8", "replace"))
+    return lines
+
+
 def run_case(name, background, output, cancelled):
     if cancelled.is_set():
         return False
@@ -2795,8 +2804,8 @@ def run_case(name, background, output, cancelled):
     fixture = Fixture(name, replies(), background)
     with ACTIVE_LOCK:
         ACTIVE_FIXTURES.add(fixture)
-    failed = True
-    interrupted = False
+    passed = False
+    keep_artifacts = False
     try:
         if cancelled.is_set():
             return False
@@ -2804,25 +2813,19 @@ def run_case(name, background, output, cancelled):
         last = fixture.sessions[-1]
         last.check(not fixture.mock.errors, repr(fixture.mock.errors))
         last.check(len(fixture.mock.requests) == len(fixture.mock.replies), "Script not fully consumed")
-        failed = False
-    except KeyboardInterrupt:
-        interrupted = True
-        raise
+        passed = True
     except Exception as error:
         if not cancelled.is_set():
-            output.append("FAIL %s %s" % (name, error))
-            if fixture.sessions and "--- screen ---" not in str(error):
-                output.append("--- screen ---\n" + fixture.sessions[-1].screen.text())
-            if isinstance(error, subprocess.CalledProcessError):
-                output.append("Child stderr: " + error.stderr.decode("utf-8", "replace"))
+            keep_artifacts = True
+            output.extend(format_case_failure(name, fixture, error))
     finally:
         with ACTIVE_LOCK:
             ACTIVE_FIXTURES.discard(fixture)
-        keep_artifacts = failed and not interrupted and not cancelled.is_set()
-        fixture.close(keep_artifacts)
-        if keep_artifacts:
+        keep = keep_artifacts and not cancelled.is_set()
+        fixture.close(keep)
+        if keep:
             output.append("Kept failure artifacts: %s" % fixture.root)
-    return not failed
+    return passed
 
 
 def run_case_with_retries(name, background, retries, cancelled):
@@ -2878,7 +2881,7 @@ def run_selected(selected, background, retries, jobs):
     return failures, flaky
 
 
-def main(argv=None):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", help="case names (default: all)")
     parser.add_argument("--list", action="store_true")
@@ -2891,12 +2894,18 @@ def main(argv=None):
         parser.error("--retries must be non-negative")
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
+    if not args.list:
+        for name in args.cases:
+            if name not in CASES:
+                parser.error("Unknown case: " + name)
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     if args.list:
         print("\n".join(CASES))
         return 0
-    for name in args.cases:
-        if name not in CASES:
-            parser.error("Unknown case: " + name)
     selected = args.cases or list(CASES)
     try:
         failures, flaky = run_selected(selected, args.background, args.retries, args.jobs)

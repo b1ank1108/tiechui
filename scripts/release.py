@@ -18,6 +18,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -397,6 +398,27 @@ def build_export(ci):
             shutil.rmtree(export)
 
 
+def newest_mtime(path):
+    if not path.exists():
+        return 0.0
+    newest = 0.0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            info = os.lstat(os.path.join(dirpath, name))
+            if stat.S_ISREG(info.st_mode) and info.st_mtime > newest:
+                newest = info.st_mtime
+    return newest
+
+
+def refresh_export_mtimes(export, target):
+    stamp = max(time.time(), newest_mtime(target / "release") + 2.0)
+    for dirpath, _, filenames in os.walk(export):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                os.utime(path, (stamp, stamp))
+
+
 def build(archive, destination, jobs=2, ci=False):
     space()
     with build_export(ci) as export:
@@ -404,6 +426,8 @@ def build(archive, destination, jobs=2, ci=False):
             # The archive is produced by git from the selected local tree.
             sources.extractall(export)
         target = ROOT / "target" if ci else export / "target"
+        if ci:
+            refresh_export_mtimes(export, target)
         rust = run(["rustc", "-vV"]).decode()
         host = re.search(r"^host: (.+)$", rust, re.M).group(1)
         run(["cargo", "build", "--release", "--locked", "--offline", "-p", "tiechui-cli", "--bins"],
