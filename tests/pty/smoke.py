@@ -3,6 +3,7 @@
 import argparse
 import base64
 import codecs
+import concurrent.futures
 import errno
 import fcntl
 import hashlib
@@ -31,6 +32,20 @@ ESC = "\x1b"
 SGR_BOLD = 1
 SGR_REVERSE = 2
 FOLLOW_NOISE = ("Back to bottom", "New activity", "↓ Bottom", "esc latest", "pgup/pgdn")
+OPENPTY_LOCK = threading.Lock()
+ACTIVE_LOCK = threading.Lock()
+ACTIVE_FIXTURES = set()
+
+
+def default_jobs():
+    return min(4, os.cpu_count() or 1)
+
+
+def abort_active_fixtures():
+    with ACTIVE_LOCK:
+        active = list(ACTIVE_FIXTURES)
+    for fixture in active:
+        fixture.abort()
 
 
 class Screen:
@@ -317,7 +332,8 @@ class Session:
             background=fixture.background,
             alt_scroll_initial=alt_scroll_initial,
         )
-        self.master, slave = pty.openpty()
+        with OPENPTY_LOCK:
+            self.master, slave = pty.openpty()
         self.original_termios = termios.tcgetattr(slave)
         self.resize(columns, rows)
         self.process = subprocess.Popen([str(BIN), *args], cwd=fixture.cwd, env=fixture.env,
@@ -400,13 +416,23 @@ class Session:
         self.check(termios.tcgetattr(self.master) == self.original_termios,
                    "Exit did not restore terminal attributes")
 
+    def terminate(self):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
     def close(self):
         if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGTERM)
+            self.terminate()
             try:
                 self.process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 self.process.wait(timeout=3)
         os.close(self.master)
 
@@ -452,6 +478,12 @@ class Fixture:
                               stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
 
+    def abort(self):
+        for reply in self.mock.replies:
+            reply.release.set()
+        for session in list(self.sessions):
+            session.terminate()
+
     def close(self, failed):
         for i, session in enumerate(self.sessions):
             session.close()
@@ -461,7 +493,6 @@ class Fixture:
         self.mock.close()
         if failed:
             (self.root / "requests.json").write_text(json.dumps(self.mock.requests, indent=2), encoding="utf-8")
-            print("Kept failure artifacts:", self.root, flush=True)
         else:
             shutil.rmtree(self.root)
 
@@ -2757,51 +2788,129 @@ CASES = {
 }
 
 
-def run_case(name, background):
+def format_case_failure(name, fixture, error):
+    lines = ["FAIL %s %s" % (name, error)]
+    if fixture.sessions and "--- screen ---" not in str(error):
+        lines.append("--- screen ---\n" + fixture.sessions[-1].screen.text())
+    if isinstance(error, subprocess.CalledProcessError):
+        lines.append("Child stderr: " + error.stderr.decode("utf-8", "replace"))
+    return lines
+
+
+def run_case(name, background, output, cancelled):
+    if cancelled.is_set():
+        return False
     case, replies = CASES[name]
     fixture = Fixture(name, replies(), background)
-    failed = True
+    with ACTIVE_LOCK:
+        ACTIVE_FIXTURES.add(fixture)
+    passed = False
+    keep_artifacts = False
     try:
+        if cancelled.is_set():
+            return False
         case(fixture)
         last = fixture.sessions[-1]
         last.check(not fixture.mock.errors, repr(fixture.mock.errors))
         last.check(len(fixture.mock.requests) == len(fixture.mock.replies), "Script not fully consumed")
-        failed = False
+        passed = True
     except Exception as error:
-        print("FAIL", name, str(error), flush=True)
-        if fixture.sessions and "--- screen ---" not in str(error):
-            print("--- screen ---\n" + fixture.sessions[-1].screen.text(), flush=True)
-        if isinstance(error, subprocess.CalledProcessError):
-            print("Child stderr:", error.stderr.decode("utf-8", "replace"), flush=True)
+        if not cancelled.is_set():
+            keep_artifacts = True
+            output.extend(format_case_failure(name, fixture, error))
     finally:
-        fixture.close(failed)
-    return not failed
+        with ACTIVE_LOCK:
+            ACTIVE_FIXTURES.discard(fixture)
+        keep = keep_artifacts and not cancelled.is_set()
+        fixture.close(keep)
+        if keep:
+            output.append("Kept failure artifacts: %s" % fixture.root)
+    return passed
 
 
-def main():
+def run_case_with_retries(name, background, retries, cancelled):
+    logs = []
+    for attempt in range(retries + 1):
+        if cancelled.is_set():
+            return name, None, logs
+        if run_case(name, background, logs, cancelled):
+            return name, attempt, logs
+    return name, None, logs
+
+
+def report_result(name, attempt, logs, failures, flaky):
+    if logs:
+        print("\n".join(logs), flush=True)
+    if attempt is None:
+        failures.append(name)
+    elif attempt:
+        flaky.append(name)
+        print("FLAKY", name, flush=True)
+    else:
+        print("PASS", name, flush=True)
+
+
+def run_selected(selected, background, retries, jobs):
+    failures, flaky = [], []
+    cancelled = threading.Event()
+    workers = min(jobs, len(selected))
+    if workers <= 1:
+        for name in selected:
+            case_name, attempt, logs = run_case_with_retries(name, background, retries, cancelled)
+            report_result(case_name, attempt, logs, failures, flaky)
+        return failures, flaky
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [
+            executor.submit(run_case_with_retries, name, background, retries, cancelled)
+            for name in selected
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            case_name, attempt, logs = future.result()
+            report_result(case_name, attempt, logs, failures, flaky)
+    except KeyboardInterrupt:
+        cancelled.set()
+        abort_active_fixtures()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        executor.shutdown(wait=True)
+    order = {name: i for i, name in enumerate(selected)}
+    failures.sort(key=order.__getitem__)
+    flaky.sort(key=order.__getitem__)
+    return failures, flaky
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", help="case names (default: all)")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--background", choices=["dark", "light"], default="dark")
     parser.add_argument("--retries", type=int, default=0, help="reruns of a failed case (default: 0)")
-    args = parser.parse_args()
+    parser.add_argument("-j", "--jobs", type=int, default=default_jobs(),
+                        help="concurrent case workers (default: min(4, cpu_count))")
+    args = parser.parse_args(argv)
+    if args.retries < 0:
+        parser.error("--retries must be non-negative")
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    if not args.list:
+        for name in args.cases:
+            if name not in CASES:
+                parser.error("Unknown case: " + name)
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     if args.list:
         print("\n".join(CASES))
         return 0
-    for name in args.cases:
-        if name not in CASES:
-            parser.error("Unknown case: " + name)
-    failures, flaky = [], []
     selected = args.cases or list(CASES)
-    for name in selected:
-        attempt = next((n for n in range(args.retries + 1) if run_case(name, args.background)), None)
-        if attempt is None:
-            failures.append(name)
-        elif attempt:
-            flaky.append(name)
-            print("FLAKY", name, flush=True)
-        else:
-            print("PASS", name, flush=True)
+    try:
+        failures, flaky = run_selected(selected, args.background, args.retries, args.jobs)
+    except KeyboardInterrupt:
+        return 130
     if flaky:
         print("SUMMARY: %d/%d flaky: %s" % (len(flaky), len(selected), ", ".join(flaky)), flush=True)
     if failures:

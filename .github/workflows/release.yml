@@ -51,6 +51,8 @@ jobs:
           PY
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
       - name: Check native target and prepare offline builds
         shell: bash
         env:

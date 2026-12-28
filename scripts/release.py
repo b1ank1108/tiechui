@@ -18,6 +18,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -380,14 +381,53 @@ def ripgrep(host, destination):
     return destination / rg_name(host)
 
 
-def build(archive, destination, jobs=2):
+@contextmanager
+def build_export(ci):
+    if not ci:
+        with tempfile.TemporaryDirectory(prefix="dist-build-", dir=ROOT / ".local") as temporary:
+            yield Path(temporary)
+        return
+    export = ROOT / ".local/dist-ci-source"
+    if export.exists():
+        shutil.rmtree(export)
+    export.mkdir(parents=True)
+    try:
+        yield export
+    finally:
+        if export.exists():
+            shutil.rmtree(export)
+
+
+def newest_mtime(path):
+    if not path.exists():
+        return 0.0
+    newest = 0.0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            info = os.lstat(os.path.join(dirpath, name))
+            if stat.S_ISREG(info.st_mode) and info.st_mtime > newest:
+                newest = info.st_mtime
+    return newest
+
+
+def refresh_export_mtimes(export, target):
+    stamp = max(time.time(), newest_mtime(target / "release") + 2.0)
+    for dirpath, _, filenames in os.walk(export):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                os.utime(path, (stamp, stamp))
+
+
+def build(archive, destination, jobs=2, ci=False):
     space()
-    with tempfile.TemporaryDirectory(prefix="dist-build-", dir=ROOT / ".local") as temporary:
-        export = Path(temporary)
+    with build_export(ci) as export:
         with tarfile.open(archive) as sources:
             # The archive is produced by git from the selected local tree.
             sources.extractall(export)
-        target = export / "target"
+        target = ROOT / "target" if ci else export / "target"
+        if ci:
+            refresh_export_mtimes(export, target)
         rust = run(["rustc", "-vV"]).decode()
         host = re.search(r"^host: (.+)$", rust, re.M).group(1)
         run(["cargo", "build", "--release", "--locked", "--offline", "-p", "tiechui-cli", "--bins"],
@@ -439,9 +479,9 @@ def package(output, version, host, metadata, identical):
 
 
 def dist(archive, metadata, output, ci=False):
-    """CI builds once on every core; local runs compare two isolated builds on two jobs."""
+    """CI builds once on every core into the workspace target; local runs compare two isolated builds on two jobs."""
     output.mkdir(parents=True, exist_ok=True)
-    version, host, rust, lock = build(archive, output, (os.cpu_count() or 2) if ci else 2)
+    version, host, rust, lock = build(archive, output, (os.cpu_count() or 2) if ci else 2, ci=ci)
     ripgrep(host, output)
     identical = None
     if not ci:

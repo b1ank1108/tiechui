@@ -371,6 +371,132 @@ class Packaging(unittest.TestCase):
         self.assertTrue(exports)
         self.assertFalse(exports[0].exists())
 
+    def test_dist_reuses_workspace_target_only_in_ci(self):
+        (self.root / ".local").mkdir()
+        source = self.root / "source.tar"
+        with tarfile.open(source, "w") as archive:
+            for name, data in (
+                ("Cargo.toml", b'[workspace.package]\nversion = "0.1.0"\n'),
+                ("Cargo.lock", b"# lock\n"),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        calls = []
+
+        def fake_run(args, cwd=None, env=None):
+            if args[0] == "rustc":
+                return b"host: aarch64-apple-darwin\n"
+            calls.append((cwd, dict(env)))
+            release_dir = Path(env["CARGO_TARGET_DIR"]) / "release"
+            release_dir.mkdir(parents=True, exist_ok=True)
+            for name in release.NAMES:
+                (release_dir / name).write_bytes(name.encode())
+            return b""
+
+        def fake_ripgrep(_host, destination):
+            rg = destination / "rg"
+            rg.write_bytes(b"rg")
+            rg.chmod(0o755)
+            return rg
+
+        with patch.object(release, "ROOT", self.root), \
+                patch.object(release, "run", side_effect=fake_run), \
+                patch.object(release, "ripgrep", side_effect=fake_ripgrep), \
+                patch.object(release, "space"):
+            _, identical_ci_1 = release.dist(source, {"commit": "abc"}, self.root / "out-ci-1", ci=True)
+            _, identical_ci_2 = release.dist(source, {"commit": "abc"}, self.root / "out-ci-2", ci=True)
+            _, identical_local = release.dist(source, {"commit": "abc"}, self.root / "out-local", ci=False)
+
+        self.assertIsNone(identical_ci_1)
+        self.assertIsNone(identical_ci_2)
+        self.assertTrue(identical_local)
+        self.assertEqual(len(calls), 4)
+
+        ci_1, ci_2, local_1, local_2 = calls
+        for cwd, env in (ci_1, ci_2):
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(self.root / "target"))
+            self.assertEqual(env["RUSTFLAGS"], f"--remap-path-prefix={cwd}=/tiechui")
+            self.assertFalse(cwd.exists())
+        self.assertEqual(ci_1[0], ci_2[0])
+        self.assertEqual(ci_1[1]["RUSTFLAGS"], ci_2[1]["RUSTFLAGS"])
+        self.assertTrue((self.root / "target").exists())
+
+        for cwd, env in (local_1, local_2):
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(cwd / "target"))
+            self.assertNotEqual(env["CARGO_TARGET_DIR"], str(self.root / "target"))
+            self.assertFalse(cwd.exists())
+        self.assertNotEqual(local_1[0], local_2[0])
+
+    def _extract_chui(self, artifact, destination):
+        destination.mkdir(parents=True, exist_ok=True)
+        if artifact.suffix == ".zip":
+            name = "chui.exe"
+            with zipfile.ZipFile(artifact) as archive:
+                data = archive.read(name)
+        else:
+            name = "chui"
+            data = release.unpack(artifact)[1][name]
+        binary = destination / name
+        binary.write_bytes(data)
+        binary.chmod(0o755)
+        return binary
+
+    def test_ci_dist_recompiles_when_commit_changes_at_same_version(self):
+        repository = self.root / "rust-repo"
+        (repository / "src/bin").mkdir(parents=True)
+        git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                       GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=repository, env=git_env,
+                                  capture_output=True, check=True).stdout.decode().strip()
+
+        (repository / ".gitignore").write_text("/.local/\n/target/\n", encoding="utf-8")
+        (repository / "Cargo.toml").write_text(
+            '[package]\nname = "tiechui-cli"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[[bin]]\nname = "chui"\npath = "src/bin/chui.rs"\n\n'
+            '[[bin]]\nname = "tiechui"\npath = "src/bin/tiechui.rs"\n',
+            encoding="utf-8",
+        )
+        (repository / "src/bin/chui.rs").write_text('fn main() { println!("COMMIT_1"); }\n', encoding="utf-8")
+        (repository / "src/bin/tiechui.rs").write_text('fn main() { println!("TIECHUI_1"); }\n', encoding="utf-8")
+        if os.name != "nt":
+            (repository / "dangling.link").symlink_to("nonexistent")
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repository, check=True, capture_output=True)
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-q", "-m", "commit 1")
+        commit_1 = git("rev-parse", "HEAD")
+
+        (repository / "src/bin/chui.rs").write_text('fn main() { println!("COMMIT_2_UPDATED"); }\n', encoding="utf-8")
+        git("add", "src/bin/chui.rs")
+        git("commit", "-q", "-m", "commit 2")
+        commit_2 = git("rev-parse", "HEAD")
+
+        def fake_ripgrep(host, destination):
+            rg = destination / release.rg_name(host)
+            rg.write_bytes(b"rg")
+            rg.chmod(0o755)
+            return rg
+
+        with patch.object(release, "ROOT", repository), \
+                patch.object(release, "ripgrep", side_effect=fake_ripgrep), \
+                patch.object(release, "space"):
+            with release.source(commit_1) as (archive_1, meta_1):
+                artifact_1, _ = release.dist(archive_1, meta_1, self.root / "dist-1", ci=True)
+            with release.source(commit_2) as (archive_2, meta_2):
+                artifact_2, _ = release.dist(archive_2, meta_2, self.root / "dist-2", ci=True)
+
+        bin_1 = self._extract_chui(artifact_1, self.root / "run-1")
+        bin_2 = self._extract_chui(artifact_2, self.root / "run-2")
+        out_1 = subprocess.run([str(bin_1)], capture_output=True, text=True, check=True).stdout.strip()
+        out_2 = subprocess.run([str(bin_2)], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out_1, "COMMIT_1")
+        self.assertEqual(out_2, "COMMIT_2_UPDATED")
+        self.assertTrue((repository / "target").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
