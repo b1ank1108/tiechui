@@ -595,16 +595,16 @@ just session-model                          # seeded app-server session lifecycl
 - The PTY suite is described in [tests/pty](tests/pty/README.md).
 
 **CI** (`.github/workflows/ci.yml`) runs `just check` with `NEXTEST_PROFILE=ci`
-and `just pty --retries 1` on Linux and macOS. On Windows, it builds the
-workspace (`--all-features`) and runs the full workspace nextest suite
-(`--profile ci`) plus doc tests.
+and `just pty --retries 1` on Linux, and `just test` with `NEXTEST_PROFILE=ci`
+and `just pty --retries 1` on macOS. On Windows, it runs the full workspace
+nextest suite (`--all-features --profile ci`) plus doc tests.
 
 **Release** (`.github/workflows/release.yml`) runs on a `v*` tag that must match
 the workspace version:
 
 - it builds tarballs on native Linux x86_64 and aarch64 and macOS arm64 and x86_64 runners, and a zip for Windows x86_64;
 - it attaches them and a combined `SHA256SUMS` to a **draft** release, which you publish by hand;
-- the annotated tag message (`git tag -a v0.7.0 -F notes.md`) becomes the release notes;
+- the annotated tag message (`git tag -a v0.8.0 -F notes.md`) becomes the release notes;
 - publishing the release runs `.github/workflows/npm.yml`, which publishes `@tiechui/cli`.
 
 ### Layout

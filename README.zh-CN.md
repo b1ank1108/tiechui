@@ -515,15 +515,16 @@ just session-model                          # 种子驱动的 app-server 会话�
 - 磁盘较小时设置 `CARGO_INCREMENTAL=0`。
 - PTY 测试见 [tests/pty](tests/pty/README.md)。
 
-**CI**（`.github/workflows/ci.yml`）在 Linux 和 macOS 上以 `NEXTEST_PROFILE=ci` 运行
-`just check`，并运行 `just pty --retries 1`；在 Windows 上以 `--all-features` 构建整个工作区，
-并运行完整工作区 nextest 测试套件（`--profile ci`）与文档测试。
+**CI**（`.github/workflows/ci.yml`）在 Linux 上以 `NEXTEST_PROFILE=ci` 运行
+`just check` 和 `just pty --retries 1`，在 macOS 上以 `NEXTEST_PROFILE=ci` 运行
+`just test` 和 `just pty --retries 1`；在 Windows 上运行完整工作区 nextest
+测试套件（`--all-features --profile ci`）与文档测试。
 
 **发布**（`.github/workflows/release.yml`）由与 workspace 版本一致的 `v*` tag 触发：
 
 - 在原生 Linux x86_64 与 aarch64、macOS arm64 与 x86_64 runner 上构建 tarball，并为 Windows x86_64 构建 zip；
 - 把它们和合并的 `SHA256SUMS` 附加到**草稿** release，由你手动发布；
-- 带注释 tag 的说明（`git tag -a v0.7.0 -F notes.md`）就是 release 说明；
+- 带注释 tag 的说明（`git tag -a v0.8.0 -F notes.md`）就是 release 说明；
 - 发布 release 后，`.github/workflows/npm.yml` 发布 `@tiechui/cli`。
 
 ### 目录结构
