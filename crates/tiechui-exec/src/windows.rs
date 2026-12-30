@@ -4,12 +4,18 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ptr::NonNull;
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::{Child, Command};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_HANDLE, FALSE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Globalization::{CP_UTF8 as WIN32_CP_UTF8, GetACP, MultiByteToWideChar};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_TYPE_PIPE, FileNameInfo, GetFileInformationByHandleEx, GetFileType,
 };
@@ -83,19 +89,67 @@ pub fn resolve_shell() -> io::Result<PathBuf> {
     crate::git_bash::resolve_git_bash()
 }
 
+struct PipeSecurityDescriptor(NonNull<std::ffi::c_void>);
+
+impl PipeSecurityDescriptor {
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = crate::encode_windows_sddl_wide(sddl)?;
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `descriptor` receives a LocalAlloc buffer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(descriptor)
+            .ok_or_else(|| io::Error::other("security descriptor conversion returned null"))?;
+        Ok(Self(ptr))
+    }
+
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.as_ptr(),
+            bInheritHandle: FALSE,
+        }
+    }
+}
+
+impl Drop for PipeSecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated via `LocalAlloc` and is freed exactly once on drop.
+        unsafe {
+            LocalFree(self.0.as_ptr());
+        }
+    }
+}
+
 /// A named pipe carries merged stdout/stderr; the child gets a synchronous write handle.
 pub(crate) async fn output_pipe() -> io::Result<(NamedPipeServer, File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = OsString::from(format!(
-        r"\\.\pipe\tiechui-exec-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .access_outbound(false)
-        .create(&name)?;
+    let name = OsString::from(crate::next_windows_output_pipe_name()?);
+    let server = {
+        let security = PipeSecurityDescriptor::from_sddl(crate::WINDOWS_OUTPUT_PIPE_SDDL)?;
+        let mut attrs = security.security_attributes();
+        // SAFETY: `attrs` points to a valid `SECURITY_ATTRIBUTES` whose descriptor stays live
+        // through `CreateNamedPipeW`; `security` drops before `.await` so the future stays `Send`.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .max_instances(1)
+                .reject_remote_clients(true)
+                .access_outbound(false)
+                .create_with_security_attributes_raw(
+                    &name,
+                    (&raw mut attrs).cast::<std::ffi::c_void>(),
+                )?
+        }
+    };
     let writer = std::fs::OpenOptions::new().write(true).open(&name)?;
     server.connect().await?;
     Ok((server, writer))
@@ -495,5 +549,91 @@ mod tests {
             python_io_entries(&removed),
             vec![(OsStr::new("PYTHONIOENCODING"), None)]
         );
+    }
+
+    fn descriptor_dacl_sddl(sd: PSECURITY_DESCRIPTOR) -> String {
+        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        let mut raw_str: *mut u16 = std::ptr::null_mut();
+        let mut len: u32 = 0;
+        // SAFETY: `sd` is a valid security descriptor and `raw_str` receives a LocalAlloc UTF-16 string.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut raw_str,
+                &mut len,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW failed: {}",
+            io::Error::last_os_error()
+        );
+        let _guard = PipeSecurityDescriptor(NonNull::new(raw_str.cast()).unwrap());
+        // SAFETY: `raw_str` is valid for `len` UTF-16 code units allocated by Windows.
+        let units = unsafe { std::slice::from_raw_parts(raw_str, len as usize) };
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        String::from_utf16(&units[..end]).unwrap()
+    }
+
+    #[test]
+    fn pipe_security_descriptor_parses_sddl_and_rejects_invalid_input() {
+        let security = PipeSecurityDescriptor::from_sddl(crate::WINDOWS_OUTPUT_PIPE_SDDL).unwrap();
+        let attrs = security.security_attributes();
+        assert_eq!(
+            attrs.nLength,
+            std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32
+        );
+        assert!(!attrs.lpSecurityDescriptor.is_null());
+        assert_eq!(attrs.bInheritHandle, FALSE);
+        assert_eq!(
+            descriptor_dacl_sddl(attrs.lpSecurityDescriptor),
+            crate::WINDOWS_OUTPUT_PIPE_SDDL
+        );
+        assert!(PipeSecurityDescriptor::from_sddl("not-a-valid-sddl").is_err());
+    }
+
+    #[tokio::test]
+    async fn output_pipe_applies_protected_dacl_and_streams_bytes() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        fn assert_send<T: Send>(value: T) -> T {
+            value
+        }
+
+        let (mut server, mut writer) = assert_send(output_pipe()).await.unwrap();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `server` holds a valid kernel pipe handle with READ_CONTROL access.
+        let status = unsafe {
+            GetSecurityInfo(
+                server.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, 0, "GetSecurityInfo failed with error {status}");
+        let owned_sd = PipeSecurityDescriptor(NonNull::new(sd).unwrap());
+        assert_eq!(
+            descriptor_dacl_sddl(owned_sd.0.as_ptr()),
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"
+        );
+
+        writer.write_all(b"hello-pipe").unwrap();
+        drop(writer);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"hello-pipe");
     }
 }
