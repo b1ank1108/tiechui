@@ -1581,12 +1581,10 @@ mod tests {
         let call = tool_call("shell_output", json!({"task_id": "sh1"}));
         let tail = shell_output_result("sh1", "running", 5, "hello");
 
-        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
-        assert!(guard.pending_reminder().is_none());
-        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
-        assert!(guard.pending_reminder().is_none());
-        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
-        assert!(guard.pending_reminder().is_none());
+        for _ in 0..3 {
+            guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
+            assert!(guard.pending_reminder().is_none());
+        }
         guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
         let reminder = guard.pending_reminder().expect(
             "third repeated cursorless shell_output at constant cursor must trigger reminder",
