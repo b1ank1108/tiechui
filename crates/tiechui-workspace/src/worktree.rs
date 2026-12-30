@@ -1310,6 +1310,49 @@ fn with_optional_lock<T>(lock_path: Option<&Path>, work: impl FnOnce() -> Result
     }
 }
 
+pub(crate) struct LazyFileLock<'a> {
+    path: &'a Path,
+    file: Option<fs::File>,
+}
+
+impl LazyFileLock<'_> {
+    pub(crate) fn ensure_locked(&mut self) -> Result<()> {
+        if self.file.is_none() {
+            let file = tiechui_config::private::open_lock(self.path)?;
+            file.lock()?;
+            self.file = Some(file);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LazyFileLock<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+pub(crate) fn with_existing_file_lock<T>(
+    lock_path: &Path,
+    work: impl FnOnce(&mut LazyFileLock<'_>) -> Result<T>,
+) -> Result<T> {
+    let key = crate::win_path::path_key(&resolve_existing_prefix(lock_path));
+    let mutex = process_mutex(&key);
+    let _guard = lock(&mutex);
+    let mut file_lock = LazyFileLock {
+        path: lock_path,
+        file: None,
+    };
+    match fs::symlink_metadata(lock_path) {
+        Ok(_) => file_lock.ensure_locked()?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    work(&mut file_lock)
+}
+
 pub(crate) fn with_file_lock<T>(lock_path: &Path, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let key = crate::win_path::path_key(&resolve_existing_prefix(lock_path));
     let mutex = process_mutex(&key);

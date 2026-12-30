@@ -15,6 +15,7 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
     generator.subschema_for::<tiechui_protocol::ClaudeProjectSettingsEvent>();
     generator.subschema_for::<tiechui_protocol::QueueError>();
     generator.subschema_for::<tiechui_protocol::app::VisualReadError>();
+    generator.subschema_for::<tiechui_protocol::app::BotMemoryConsolidatedData>();
     generator.subschema_for::<tiechui_protocol::workspace::TurnPullRequest>();
     generator.subschema_for::<tiechui_protocol::workspace::CiResult>();
     let protocol = generator.into_root_schema_for::<tiechui_protocol::ProtocolMessage>();

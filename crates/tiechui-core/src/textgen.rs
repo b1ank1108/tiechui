@@ -160,6 +160,18 @@ fn extract_text(response: &Response) -> String {
         .join("")
 }
 
+pub async fn generate_text(
+    provider: &dyn ModelProvider,
+    model: ModelId,
+    system: &str,
+    user: String,
+    desired_max: u64,
+    cancel: CancellationToken,
+) -> Result<String, TextGenError> {
+    let request = build_request(provider, model, system, user, desired_max);
+    collect_stream_text(provider, request, cancel).await
+}
+
 pub async fn generate_session_title(
     provider: &dyn ModelProvider,
     model: ModelId,

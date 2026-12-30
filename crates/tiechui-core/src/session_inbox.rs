@@ -4,7 +4,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tiechui_protocol::{Item, ItemId, NotificationItem, SESSION_STARTED_KIND, SessionStarted};
+use tiechui_protocol::{
+    BOT_MEMORY_CONSOLIDATED_KIND, BotMemoryConsolidatedData, EventKind, Item, ItemId,
+    NotificationItem, SESSION_STARTED_KIND, SessionStarted, Turn, TurnId, TurnStatus,
+};
 use tiechui_session::EntryKind;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
@@ -23,12 +26,53 @@ struct PendingNotice {
     started: oneshot::Sender<()>,
 }
 
+pub struct PendingMemoryConsolidated {
+    pub data: BotMemoryConsolidatedData,
+    pub done: oneshot::Sender<Result<(), String>>,
+}
+
+impl PendingMemoryConsolidated {
+    pub async fn persist_events<F, Fut>(
+        &self,
+        existing_turn_id: Option<TurnId>,
+        append: F,
+    ) -> Result<Vec<EventKind>, String>
+    where
+        F: FnOnce(EntryKind) -> Fut,
+        Fut: std::future::Future<Output = Result<String, String>>,
+    {
+        let (entry, item) = prepare_memory_consolidated(&self.data)?;
+        let entry_id = append(entry).await?;
+        Ok(memory_consolidated_events(entry_id, existing_turn_id, item))
+    }
+
+    pub fn complete_with(
+        self,
+        events: Result<Vec<EventKind>, String>,
+        mut emit: impl FnMut(EventKind),
+    ) -> Result<(), String> {
+        let result = events.map(|list| {
+            for event in list {
+                emit(event);
+            }
+        });
+        let _ = self.done.send(result.clone());
+        result
+    }
+}
+
+pub enum SessionInboxItem {
+    Started(SessionStarted),
+    MemoryConsolidated(PendingMemoryConsolidated),
+}
+
 #[derive(Default)]
 struct InboxState {
     notices: Vec<PendingNotice>,
     first_notice_at: Option<Instant>,
     in_flight: usize,
     started: VecDeque<SessionStarted>,
+    memory_consolidated: VecDeque<PendingMemoryConsolidated>,
     closed: bool,
 }
 
@@ -46,7 +90,10 @@ impl Shared {
     fn has_pending(&self) -> bool {
         let state = self.lock();
         !state.closed
-            && (!state.notices.is_empty() || !state.started.is_empty() || state.in_flight > 0)
+            && (!state.notices.is_empty()
+                || !state.started.is_empty()
+                || !state.memory_consolidated.is_empty()
+                || state.in_flight > 0)
     }
 }
 
@@ -90,6 +137,7 @@ impl Drop for SessionInboxReceiver {
         state.first_notice_at = None;
         state.in_flight = 0;
         state.started.clear();
+        state.memory_consolidated.clear();
     }
 }
 
@@ -136,6 +184,23 @@ impl SessionInbox {
         state.started.push_back(started);
         drop(state);
         self.shared.started_notify.notify_waiters();
+    }
+
+    pub fn record_memory_consolidated(
+        &self,
+        data: BotMemoryConsolidatedData,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (done, rx) = oneshot::channel();
+        let mut state = self.shared.lock();
+        if state.closed {
+            return rx;
+        }
+        state
+            .memory_consolidated
+            .push_back(PendingMemoryConsolidated { data, done });
+        drop(state);
+        self.shared.started_notify.notify_waiters();
+        rx
     }
 
     pub fn hold(&self) -> NoticeInFlight {
@@ -226,6 +291,21 @@ impl SessionInboxReceiver {
         self.shared.lock().started.pop_front()
     }
 
+    fn try_recv_item(
+        &self,
+        started_enabled: bool,
+        memory_enabled: bool,
+    ) -> Option<SessionInboxItem> {
+        let mut state = self.shared.lock();
+        if started_enabled && let Some(started) = state.started.pop_front() {
+            return Some(SessionInboxItem::Started(started));
+        }
+        if memory_enabled && let Some(mc) = state.memory_consolidated.pop_front() {
+            return Some(SessionInboxItem::MemoryConsolidated(mc));
+        }
+        None
+    }
+
     pub async fn recv_started(&self) -> SessionStarted {
         loop {
             let notified = self.shared.started_notify.notified();
@@ -238,13 +318,109 @@ impl SessionInboxReceiver {
         }
     }
 
-    pub async fn recv_started_when(&self, enabled: bool) -> SessionStarted {
-        if !enabled {
-            std::future::pending::<SessionStarted>().await
-        } else {
-            self.recv_started().await
+    pub async fn recv_item_when(
+        &self,
+        started_enabled: bool,
+        memory_enabled: bool,
+    ) -> SessionInboxItem {
+        if !started_enabled && !memory_enabled {
+            return std::future::pending::<SessionInboxItem>().await;
+        }
+        loop {
+            let notified = self.shared.started_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.try_recv_item(started_enabled, memory_enabled) {
+                return item;
+            }
+            notified.await;
         }
     }
+}
+
+pub fn is_memory_consolidation_turn(turn: &Turn) -> bool {
+    turn.items.len() == 1
+        && matches!(
+            &turn.items[0],
+            Item::Custom { kind, .. } if kind == BOT_MEMORY_CONSOLIDATED_KIND
+        )
+}
+
+fn prepare_memory_consolidated(
+    data: &BotMemoryConsolidatedData,
+) -> Result<(EntryKind, Item), String> {
+    let encoded = serde_json::to_value(data).map_err(|error| error.to_string())?;
+    let entry = EntryKind::Custom {
+        kind: BOT_MEMORY_CONSOLIDATED_KIND.into(),
+        data: encoded,
+    };
+    Ok((entry, data.into_item()))
+}
+
+fn memory_consolidated_events(
+    entry_id: String,
+    existing_turn_id: Option<TurnId>,
+    item: Item,
+) -> Vec<EventKind> {
+    if let Some(turn_id) = existing_turn_id {
+        return vec![EventKind::ItemCompleted { turn_id, item }];
+    }
+    let ts = tiechui_session::now_ms();
+    let turn_id = TurnId(entry_id);
+    vec![
+        EventKind::TurnStarted {
+            turn: Turn {
+                id: turn_id.clone(),
+                status: TurnStatus::InProgress,
+                items: vec![item.clone()],
+                started_at: ts,
+                ended_at: None,
+                error: None,
+                failure: None,
+                model: None,
+            },
+        },
+        EventKind::TurnCompleted {
+            turn: Turn {
+                id: turn_id,
+                status: TurnStatus::Completed,
+                items: vec![item],
+                started_at: ts,
+                ended_at: Some(ts),
+                error: None,
+                failure: None,
+                model: None,
+            },
+        },
+    ]
+}
+
+pub fn upsert_memory_consolidated_turn(
+    turns: &mut Vec<Turn>,
+    entry_id: &str,
+    timestamp: u64,
+    data: &BotMemoryConsolidatedData,
+) {
+    let item = data.into_item();
+    for turn in turns.iter_mut().rev() {
+        if let Some(slot) = turn.items.iter_mut().find(|existing| {
+            BotMemoryConsolidatedData::from_item(existing)
+                .is_some_and(|prev| prev.consolidation_id == data.consolidation_id)
+        }) {
+            *slot = item;
+            return;
+        }
+    }
+    turns.push(Turn {
+        id: TurnId(entry_id.to_owned()),
+        status: TurnStatus::Completed,
+        items: vec![item],
+        started_at: timestamp,
+        ended_at: Some(timestamp),
+        error: None,
+        failure: None,
+        model: None,
+    });
 }
 
 pub fn session_notice_entry(

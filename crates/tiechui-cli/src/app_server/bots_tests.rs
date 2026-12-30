@@ -2,13 +2,14 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tiechui_protocol::app::{
-    BOTS_DISABLED_CODE, BotDeleteResult, BotRecord, BotResetHomeResult, BotsChanged, ConfigValues,
-    DaemonStatus, LiveState, SessionSummary, Snapshot, TrashResult,
+    BOTS_DISABLED_CODE, BotDeleteResult, BotMemoryUndoResult, BotMemoryUndoStatus, BotRecord,
+    BotResetHomeResult, BotsChanged, ConfigValues, DaemonStatus, LiveState, SessionSummary,
+    Snapshot, TrashResult,
 };
 use tiechui_protocol::workspace::WorktreeEntry;
 use tiechui_protocol::{
-    BotGrant, BotGrantsResult, BotProjectEntry, BotWorktreeAdoptResult, InputContent,
-    InputDelivery, Op,
+    ApprovalDecision, ApprovalId, BotGrant, BotGrantsResult, BotProjectEntry,
+    BotWorktreeAdoptResult, EventKind, InputContent, InputDelivery, Op, ThreadId,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1354,5 +1355,1281 @@ async fn bot_grants_session_trash_cleans_session_grants_and_tolerates_corrupt_fi
         .await;
     assert!(trashed2.trashed);
     assert_eq!(std::fs::read_to_string(&grants_path).unwrap(), "{broken");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_memory_manual_delete_via_fs_write_records_forgotten_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let mut client = TestClient::new(super::Server::new(home.clone()));
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Manual Forget Bot" }))
+        .await;
+    std::fs::write(
+        bot.path.join("MEMORY.md"),
+        "# 长期记忆\n\n- 保留事实\n- 手动删除的旧事实\n",
+    )
+    .unwrap();
+
+    let _: Value = client
+        .call_ok(
+            "fs/write",
+            json!({
+                "root": bot.path,
+                "path": "MEMORY.md",
+                "text": "# 长期记忆\n\n- 保留事实\n"
+            }),
+        )
+        .await;
+
+    let state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    assert_eq!(state.forgotten_facts.len(), 1);
+    assert_eq!(state.forgotten_facts[0].normalized, "手动删除的旧事实");
+    assert_eq!(
+        state.forgotten_facts[0].source,
+        tiechui_workspace::ForgottenFactSource::ManualDelete
+    );
+
+    client.close().await;
+}
+
+async fn attach_custom_lightweight_mock(
+    client: &mut TestClient,
+    light: &MockServer,
+    idle_secs: u64,
+    cooldown_secs: u64,
+) {
+    let _: Value = client
+        .call_ok(
+            "providers/save",
+            json!({
+                "name": "light",
+                "wire": "openai-completions",
+                "base_url": light.uri(),
+                "api_key": "sk-light"
+            }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "providers/save_model",
+            json!({
+                "provider": "light",
+                "previous": null,
+                "model": {
+                    "id": "fast",
+                    "context_window": 64000,
+                    "max_output": 4096,
+                    "levels": ["off"],
+                    "mapping": {},
+                    "images": false
+                }
+            }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "lightweight_model", "value": "light/fast" }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.memory.idle_secs", "value": idle_secs }),
+        )
+        .await;
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.memory.cooldown_secs", "value": cooldown_secs }),
+        )
+        .await;
+}
+
+fn find_memory_consolidated_in_events(
+    events: &[tiechui_protocol::Event],
+) -> Vec<tiechui_protocol::BotMemoryConsolidatedData> {
+    let mut out = Vec::new();
+    for event in events {
+        if let tiechui_protocol::EventKind::ThreadStarted { thread, .. } = &event.event {
+            for turn in &thread.turns {
+                for item in &turn.items {
+                    if let Some(data) = tiechui_protocol::BotMemoryConsolidatedData::from_item(item)
+                    {
+                        out.push(data);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn wait_memory_consolidated_event(
+    client: &mut TestClient,
+    thread_id: &tiechui_protocol::ThreadId,
+) -> tiechui_protocol::BotMemoryConsolidatedData {
+    client
+        .wait_matching("bot.memory_consolidated", |msg| {
+            if msg.get("method") != Some(&json!("session/event")) {
+                return None;
+            }
+            let ev: tiechui_protocol::app::SessionEvent =
+                serde_json::from_value(msg["params"].clone()).ok()?;
+            if &ev.event.thread_id != thread_id {
+                return None;
+            }
+            let tiechui_protocol::EventKind::TurnCompleted { turn } = &ev.event.event else {
+                return None;
+            };
+            turn.items
+                .iter()
+                .find_map(tiechui_protocol::BotMemoryConsolidatedData::from_item)
+        })
+        .await
+}
+
+#[tokio::test]
+async fn bot_memory_auto_consolidate_skips_disabled_and_paused_and_rejects_manual_rpc() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_SKIP_HOME",
+        "app_server::bots_tests::bot_memory_auto_consolidate_skips_disabled_and_paused_and_rejects_manual_rpc",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("reply a"), sse_chat("reply b")]).await;
+
+    let light = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                sse_chat(
+                    &json!({
+                        "changed": true,
+                        "memory_md": "# 长期记忆\n\n- should never run\n",
+                        "added": 1,
+                        "merged": 0,
+                        "removed": 0,
+                        "summary": "never"
+                    })
+                    .to_string(),
+                ),
+                "text/event-stream",
+            ),
+        )
+        .mount(&light)
+        .await;
+    attach_custom_lightweight_mock(&mut client, &light, 1, 1).await;
+
+    assert!(
+        client
+            .call(
+                "config/update",
+                json!({ "key": "bots.memory.idle_secs", "value": 0 }),
+            )
+            .await
+            .is_err()
+    );
+    for forbidden in ["bots/memory_consolidate", "bots/consolidate"] {
+        let err = client
+            .call(forbidden, json!({ "bot_id": "any" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], -32601);
+    }
+
+    let disabled_bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Disabled Bot" }))
+        .await;
+    assert!(!disabled_bot.memory_auto_consolidate);
+    let paused_bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Paused Bot" }))
+        .await;
+    let paused_bot: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({
+                "bot_id": paused_bot.id,
+                "memory_auto_consolidate": true,
+                "paused": true
+            }),
+        )
+        .await;
+    assert!(paused_bot.memory_auto_consolidate && paused_bot.paused);
+
+    let s_disabled: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": disabled_bot.path }))
+        .await;
+    let _ = run_user_turn(&mut client, &s_disabled.thread_id, "禁用开关的会话").await;
+    let s_paused: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": paused_bot.path }))
+        .await;
+    let _ = run_user_turn(&mut client, &s_paused.thread_id, "暂停态 Bot 的会话").await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let consolidation_requests: Vec<_> = light
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|req| String::from_utf8_lossy(&req.body).contains("<current_memory>"))
+        .collect();
+    assert!(
+        consolidation_requests.is_empty(),
+        "disabled/paused bots must trigger zero consolidation requests"
+    );
+    assert!(
+        tiechui_workspace::load_bot_memory_state(&disabled_bot.path)
+            .unwrap()
+            .last_snapshot
+            .is_none()
+    );
+    assert!(
+        tiechui_workspace::load_bot_memory_state(&paused_bot.path)
+            .unwrap()
+            .last_snapshot
+            .is_none()
+    );
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_memory_auto_consolidate_end_to_end_live_replay_baseline_hotsync_and_doctor() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_E2E_HOME",
+        "app_server::bots_tests::bot_memory_auto_consolidate_end_to_end_live_replay_baseline_hotsync_and_doctor",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_tool_calls(&[(
+                "call-forget",
+                "bot_memory_forget",
+                json!({ "fact": "旧端口 3000" }),
+            )]),
+            sse_chat("已忘记旧端口"),
+            sse_chat("收到 staging-v2 环境变更"),
+            sse_chat("Worktree 任务完成"),
+            sse_chat("后续回合已收到热同步记忆"),
+        ],
+    )
+    .await;
+
+    let light = MockServer::start().await;
+    let consolidated_json = json!({
+        "changed": true,
+        "memory_md": "# 长期记忆\n\n- 保持零警告\n- 部署环境升级为 staging-v2\n- 旧端口 3000\n- 手删旧偏好\n",
+        "added": 1,
+        "merged": 1,
+        "removed": 2,
+        "summary": "新增 staging-v2 环境并清理旧条目"
+    })
+    .to_string();
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_chat(&consolidated_json), "text/event-stream"),
+        )
+        .mount(&light)
+        .await;
+    attach_custom_lightweight_mock(&mut client, &light, 1, 1).await;
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "记忆整理官" }))
+        .await;
+    std::fs::write(
+        bot.path.join("MEMORY.md"),
+        "# 长期记忆\n\n- 保持零警告\n- 旧端口 3000\n- 手删旧偏好\n- 待归并旧条目\n",
+    )
+    .unwrap();
+
+    let main_snap: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": "yolo" }))
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "chat_session_id": main_snap.thread_id }),
+        )
+        .await;
+
+    let _ = run_user_turn(&mut client, &main_snap.thread_id, "忘掉旧端口 3000").await;
+    let _: Value = client
+        .call_ok(
+            "fs/write",
+            json!({
+                "root": bot.path,
+                "path": "MEMORY.md",
+                "text": "# 长期记忆\n\n- 保持零警告\n- 待归并旧条目\n"
+            }),
+        )
+        .await;
+
+    let extra_snap: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": "yolo" }))
+        .await;
+    let _ = run_user_turn(
+        &mut client,
+        &extra_snap.thread_id,
+        "部署环境升级为 staging-v2",
+    )
+    .await;
+
+    let repo = home.parent().unwrap().join("wt-repo");
+    init_repo(&repo);
+    let wt: WorktreeEntry = client
+        .call_ok("worktree/create", json!({ "root": repo }))
+        .await;
+    let wt_snap: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": wt.path, "mode": "yolo" }))
+        .await;
+    let _ = run_user_turn(&mut client, &wt_snap.thread_id, "DISPATCHED_WORKTREE_ONLY").await;
+    client.drain_title_tasks().await;
+
+    client.drain_notices();
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "memory_auto_consolidate": true }),
+        )
+        .await;
+
+    let card = wait_memory_consolidated_event(&mut client, &main_snap.thread_id).await;
+    assert_eq!(card.bot_id, bot.id);
+    assert_eq!(card.added, 1);
+    assert_eq!(card.merged, 1);
+    assert_eq!(card.removed, 2);
+    assert_eq!(card.summary, "新增 staging-v2 环境并清理旧条目");
+    assert_eq!(card.model, "light/fast");
+    assert!(!card.undone);
+
+    let light_reqs: Vec<String> = light
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|body| body.contains("<current_memory>"))
+        .collect();
+    assert_eq!(light_reqs.len(), 1);
+    assert!(light_reqs[0].contains("忘掉旧端口 3000"));
+    assert!(light_reqs[0].contains("部署环境升级为 staging-v2"));
+    assert!(light_reqs[0].contains("旧端口 3000"));
+    assert!(light_reqs[0].contains("手删旧偏好"));
+    assert!(!light_reqs[0].contains("DISPATCHED_WORKTREE_ONLY"));
+
+    let mem_after = std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap();
+    assert!(mem_after.contains("保持零警告"), "{mem_after}");
+    assert!(
+        mem_after.contains("部署环境升级为 staging-v2"),
+        "{mem_after}"
+    );
+    assert!(!mem_after.contains("旧端口 3000"), "{mem_after}");
+    assert!(!mem_after.contains("手删旧偏好"), "{mem_after}");
+    assert!(!mem_after.contains("待归并旧条目"), "{mem_after}");
+
+    #[cfg(unix)]
+    assert_mode(&tiechui_workspace::bot_memory_state_path(&bot.path), 0o600);
+    let state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    let snap = state.last_snapshot.as_ref().expect("snapshot persisted");
+    assert_eq!(snap.consolidation_id, card.consolidation_id);
+    assert_eq!(
+        snap.after_hash,
+        tiechui_workspace::memory_content_hash(mem_after.as_bytes())
+    );
+    assert!(state.cursors.contains_key(&main_snap.thread_id.0));
+    assert!(state.cursors.contains_key(&extra_snap.thread_id.0));
+
+    let _ = run_user_turn(&mut client, &main_snap.thread_id, "检查热同步与防误删基线").await;
+    let last_main_req =
+        String::from_utf8_lossy(&mock.received_requests().await.unwrap().last().unwrap().body)
+            .into_owned();
+    assert!(
+        last_main_req.contains("<bot_context_update"),
+        "{last_main_req}"
+    );
+    assert!(
+        last_main_req.contains("部署环境升级为 staging-v2"),
+        "{last_main_req}"
+    );
+    let mem_after_next_turn = std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap();
+    assert_eq!(mem_after_next_turn, mem_after);
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": main_snap.thread_id }))
+        .await;
+    let reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": main_snap.path }))
+        .await;
+    let replayed = find_memory_consolidated_in_events(&reopened.events);
+    assert_eq!(replayed, vec![card]);
+
+    client.close().await;
+    assert_doctor_ok(&home).await;
+}
+
+#[tokio::test]
+async fn bot_memory_hash_conflict_aborts_write_and_noop_skips_silently() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_CONFLICT_NOOP_HOME",
+        "app_server::bots_tests::bot_memory_hash_conflict_aborts_write_and_noop_skips_silently",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("reply 1"), sse_chat("reply 2")]).await;
+
+    struct DelayedNotifyResponder {
+        started: std::sync::Arc<tokio::sync::Notify>,
+        body: String,
+    }
+    impl wiremock::Respond for DelayedNotifyResponder {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            if String::from_utf8_lossy(&req.body).contains("<current_memory>") {
+                self.started.notify_one();
+                return ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(350))
+                    .set_body_raw(self.body.clone(), "text/event-stream");
+            }
+            ResponseTemplate::new(200).set_body_raw(sse_chat("标题"), "text/event-stream")
+        }
+    }
+
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let light = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(DelayedNotifyResponder {
+            started: std::sync::Arc::clone(&started),
+            body: sse_chat(
+                &json!({
+                    "changed": true,
+                    "memory_md": "# 长期记忆\n\n- 过期的整理结果\n",
+                    "added": 1,
+                    "merged": 0,
+                    "removed": 0,
+                    "summary": "should abort"
+                })
+                .to_string(),
+            ),
+        })
+        .mount(&light)
+        .await;
+    attach_custom_lightweight_mock(&mut client, &light, 1, 1).await;
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Conflict Bot" }))
+        .await;
+    std::fs::write(bot.path.join("MEMORY.md"), "# 长期记忆\n\n- 初始事实\n").unwrap();
+    let main_snap: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path }))
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "chat_session_id": main_snap.thread_id }),
+        )
+        .await;
+    let _ = run_user_turn(&mut client, &main_snap.thread_id, "触发冲突测试").await;
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "memory_auto_consolidate": true }),
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("consolidation request started");
+
+    let manual_text = "# 长期记忆\n\n- 初始事实\n- 并发人工编辑优先\n";
+    let _: Value = client
+        .call_ok(
+            "fs/write",
+            json!({
+                "root": bot.path,
+                "path": "MEMORY.md",
+                "text": manual_text
+            }),
+        )
+        .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        manual_text
+    );
+    assert!(
+        tiechui_workspace::load_bot_memory_state(&bot.path)
+            .unwrap()
+            .last_snapshot
+            .is_none()
+    );
+
+    light.reset().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                sse_chat(
+                    &json!({
+                        "changed": false,
+                        "memory_md": "",
+                        "added": 0,
+                        "merged": 0,
+                        "removed": 0,
+                        "summary": ""
+                    })
+                    .to_string(),
+                ),
+                "text/event-stream",
+            ),
+        )
+        .mount(&light)
+        .await;
+
+    let _ = run_user_turn(&mut client, &main_snap.thread_id, "无新事实的闲聊").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+        if state.last_consolidation_at.is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no-op consolidation should advance cursors and last_consolidation_at"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        manual_text
+    );
+    let state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    assert!(state.last_snapshot.is_none());
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": main_snap.thread_id }))
+        .await;
+    let reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": main_snap.path }))
+        .await;
+    assert!(find_memory_consolidated_in_events(&reopened.events).is_empty());
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_memory_undo_not_found_and_unknown_bot_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let mut client = TestClient::new(super::Server::new(home.clone()));
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Undo Missing Bot" }))
+        .await;
+
+    let empty_res: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({ "bot_id": bot.id, "consolidation_id": "mc-missing" }),
+        )
+        .await;
+    assert_eq!(empty_res.status, BotMemoryUndoStatus::NotFound);
+    assert_eq!(empty_res.bot_id, bot.id);
+    assert_eq!(empty_res.consolidation_id, "mc-missing");
+    assert!(empty_res.message.is_some());
+    assert_eq!(empty_res.current_hash, None);
+    assert_eq!(empty_res.expected_hash, None);
+    assert_eq!(empty_res.undone_at, None);
+
+    let before_hash = tiechui_workspace::memory_content_hash(b"before\n");
+    let after_hash = tiechui_workspace::memory_content_hash(b"after\n");
+    let state = tiechui_workspace::BotMemoryState {
+        last_snapshot: Some(tiechui_workspace::MemoryConsolidationSnapshot {
+            consolidation_id: "mc-actual".into(),
+            session_id: None,
+            before_memory: "before\n".into(),
+            before_hash,
+            after_hash,
+            created_at: 1_700_000_000_000,
+            undone: false,
+            undone_at: None,
+            added: 1,
+            merged: 0,
+            removed: 0,
+            summary: "测试快照".into(),
+            model: "light/fast".into(),
+        }),
+        ..Default::default()
+    };
+    tiechui_workspace::save_bot_memory_state(&bot.path, &state).unwrap();
+
+    let mismatch: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({ "bot_id": bot.id, "consolidation_id": "mc-other" }),
+        )
+        .await;
+    assert_eq!(mismatch.status, BotMemoryUndoStatus::NotFound);
+    assert_eq!(mismatch.consolidation_id, "mc-other");
+    let after_state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    assert!(!after_state.last_snapshot.unwrap().undone);
+
+    let unknown_bot = client
+        .call(
+            "bots/memory_undo",
+            json!({ "bot_id": "bot-does-not-exist", "consolidation_id": "mc-actual" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_bot["code"], -32602);
+
+    client.close().await;
+}
+
+fn last_user_message_text(req: &wiremock::Request) -> String {
+    let payload: Value = serde_json::from_slice(&req.body).unwrap();
+    let msg = payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .unwrap();
+    match &msg["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+async fn wait_memory_consolidated_item_update(
+    client: &mut TestClient,
+    thread_id: &ThreadId,
+) -> tiechui_protocol::BotMemoryConsolidatedData {
+    client
+        .wait_matching("bot.memory_consolidated item_completed", |msg| {
+            if msg.get("method") != Some(&json!("session/event")) {
+                return None;
+            }
+            let ev: tiechui_protocol::app::SessionEvent =
+                serde_json::from_value(msg["params"].clone()).ok()?;
+            if &ev.event.thread_id != thread_id {
+                return None;
+            }
+            let EventKind::ItemCompleted { item, .. } = &ev.event.event else {
+                return None;
+            };
+            tiechui_protocol::BotMemoryConsolidatedData::from_item(item)
+        })
+        .await
+}
+
+async fn wait_approval_requested(client: &mut TestClient, thread_id: &ThreadId) -> ApprovalId {
+    loop {
+        if let EventKind::ApprovalRequested { approval_id, .. } = client.next_event(thread_id).await
+        {
+            return approval_id;
+        }
+    }
+}
+
+async fn wait_turn_completed(client: &mut TestClient, thread_id: &ThreadId) {
+    loop {
+        if matches!(
+            client.next_event(thread_id).await,
+            EventKind::TurnCompleted { .. }
+        ) {
+            return;
+        }
+    }
+}
+
+async fn setup_consolidated_bot_fixture(
+    client: &mut TestClient,
+    bot_name: &str,
+    mode: &str,
+    before_memory: &str,
+    consolidated_memory: &str,
+) -> (
+    MockServer,
+    BotRecord,
+    Snapshot,
+    tiechui_protocol::BotMemoryConsolidatedData,
+) {
+    let light = MockServer::start().await;
+    let payload = json!({
+        "changed": true,
+        "memory_md": consolidated_memory,
+        "added": 1,
+        "merged": 1,
+        "removed": 1,
+        "summary": "新增整理条目并合并旧记录"
+    })
+    .to_string();
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_chat(&payload), "text/event-stream"),
+        )
+        .mount(&light)
+        .await;
+    attach_custom_lightweight_mock(client, &light, 1, 1).await;
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": bot_name }))
+        .await;
+    std::fs::write(bot.path.join("MEMORY.md"), before_memory).unwrap();
+
+    let main_snap: Snapshot = client
+        .call_ok("session/open", json!({ "cwd": bot.path, "mode": mode }))
+        .await;
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "chat_session_id": main_snap.thread_id }),
+        )
+        .await;
+
+    let _ = run_user_turn(client, &main_snap.thread_id, "记录新的长期偏好").await;
+    client.drain_title_tasks().await;
+    client.drain_notices();
+
+    let _: BotRecord = client
+        .call_ok(
+            "bots/update",
+            json!({ "bot_id": bot.id, "memory_auto_consolidate": true }),
+        )
+        .await;
+    let card = wait_memory_consolidated_event(client, &main_snap.thread_id).await;
+    (light, bot, main_snap, card)
+}
+
+#[tokio::test]
+async fn bot_memory_undo_restores_snapshot_updates_live_and_replay_and_is_idempotent() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_UNDO_HAPPY_HOME",
+        "app_server::bots_tests::bot_memory_undo_restores_snapshot_updates_live_and_replay_and_is_idempotent",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("第一轮回复"), sse_chat("撤销后回复")])
+            .await;
+
+    let before_memory = "# 长期记忆\n\n- 保持零警告\n- 整理前原有事实\n";
+    let consolidated_memory = "# 长期记忆\n\n- 保持零警告\n- 整理新增事实\n";
+    let (_light, bot, main_snap, card) = setup_consolidated_bot_fixture(
+        &mut client,
+        "撤销演示官",
+        "yolo",
+        before_memory,
+        consolidated_memory,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        consolidated_memory
+    );
+
+    client.drain_notices();
+    let undone: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({ "bot_id": bot.id, "consolidation_id": card.consolidation_id }),
+        )
+        .await;
+    assert_eq!(undone.status, BotMemoryUndoStatus::Restored);
+    assert_eq!(undone.bot_id, bot.id);
+    assert_eq!(undone.consolidation_id, card.consolidation_id);
+    assert_eq!(undone.message, None);
+    assert_eq!(undone.current_hash, None);
+    assert_eq!(undone.expected_hash, None);
+    let undone_at = undone.undone_at.expect("undone_at set");
+
+    let live_updated =
+        wait_memory_consolidated_item_update(&mut client, &main_snap.thread_id).await;
+    assert_eq!(live_updated.consolidation_id, card.consolidation_id);
+    assert!(live_updated.undone);
+    assert_eq!(live_updated.undone_at, Some(undone_at));
+
+    let restored_bytes = std::fs::read(bot.path.join("MEMORY.md")).unwrap();
+    assert_eq!(restored_bytes, before_memory.as_bytes());
+    #[cfg(unix)]
+    assert_mode(&tiechui_workspace::bot_memory_state_path(&bot.path), 0o600);
+    let state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    let snap = state.last_snapshot.as_ref().expect("snapshot persisted");
+    assert!(snap.undone);
+    assert_eq!(snap.undone_at, Some(undone_at));
+
+    let live_snap: Snapshot = client
+        .call_ok(
+            "session/snapshot",
+            json!({ "thread_id": main_snap.thread_id }),
+        )
+        .await;
+    assert_eq!(
+        find_memory_consolidated_in_events(&live_snap.events),
+        vec![live_updated.clone()]
+    );
+
+    let _ = run_user_turn(&mut client, &main_snap.thread_id, "确认恢复后的记忆").await;
+    let last_user = last_user_message_text(mock.received_requests().await.unwrap().last().unwrap());
+    assert!(last_user.contains("<bot_context_update"), "{last_user}");
+    assert!(last_user.contains("整理前原有事实"), "{last_user}");
+    assert!(!last_user.contains("整理新增事实"), "{last_user}");
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        before_memory
+    );
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": main_snap.thread_id }))
+        .await;
+    let reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": main_snap.path }))
+        .await;
+    assert_eq!(
+        find_memory_consolidated_in_events(&reopened.events),
+        vec![live_updated]
+    );
+
+    let newer_edit = "# 长期记忆\n\n- 保持零警告\n- 整理前原有事实\n- 撤销后手动新增\n";
+    let _: Value = client
+        .call_ok(
+            "fs/write",
+            json!({ "root": bot.path, "path": "MEMORY.md", "text": newer_edit }),
+        )
+        .await;
+    let repeat: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({
+                "bot_id": bot.id,
+                "consolidation_id": card.consolidation_id,
+                "force": true
+            }),
+        )
+        .await;
+    assert_eq!(repeat.status, BotMemoryUndoStatus::Restored);
+    assert_eq!(repeat.undone_at, Some(undone_at));
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        newer_edit
+    );
+
+    client.close().await;
+    assert_doctor_ok(&home).await;
+}
+
+#[tokio::test]
+async fn bot_memory_undo_conflict_force_overwrite_and_active_turn_baseline_refresh() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_UNDO_CONFLICT_HOME",
+        "app_server::bots_tests::bot_memory_undo_conflict_force_overwrite_and_active_turn_baseline_refresh",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (mock, mut client) = setup_mock_server_and_client(
+        &home,
+        vec![
+            sse_chat("首轮完成"),
+            sse_tool_calls(&[(
+                "call-probe",
+                "bash",
+                json!({ "command": "printf ok > probe.txt" }),
+            )]),
+            sse_chat("工具回合完成"),
+        ],
+    )
+    .await;
+
+    let before_memory = "# 长期记忆\n\n- 保持零警告\n- 整理前原有事实\n";
+    let consolidated_memory = "# 长期记忆\n\n- 保持零警告\n- 整理新增事实\n";
+    let (_light, bot, main_snap, card) = setup_consolidated_bot_fixture(
+        &mut client,
+        "冲突覆盖官",
+        "rules",
+        before_memory,
+        consolidated_memory,
+    )
+    .await;
+    let expected_hash = tiechui_workspace::memory_content_hash(consolidated_memory.as_bytes());
+
+    let manual_edit = "# 长期记忆\n\n- 保持零警告\n- 整理新增事实\n- 整理后人工追加\n";
+    let _: Value = client
+        .call_ok(
+            "fs/write",
+            json!({ "root": bot.path, "path": "MEMORY.md", "text": manual_edit }),
+        )
+        .await;
+    let manual_hash = tiechui_workspace::memory_content_hash(manual_edit.as_bytes());
+
+    let conflict: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({ "bot_id": bot.id, "consolidation_id": card.consolidation_id }),
+        )
+        .await;
+    assert_eq!(conflict.status, BotMemoryUndoStatus::Conflict);
+    assert_eq!(conflict.current_hash.as_deref(), Some(manual_hash.as_str()));
+    assert_eq!(
+        conflict.expected_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert!(conflict.message.is_some());
+    assert_eq!(conflict.undone_at, None);
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        manual_edit
+    );
+    assert!(
+        !tiechui_workspace::load_bot_memory_state(&bot.path)
+            .unwrap()
+            .last_snapshot
+            .unwrap()
+            .undone
+    );
+
+    client.drain_notices();
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": main_snap.thread_id,
+                "op": Op::UserInput {
+                    content: vec![InputContent::Text { text: "执行受检命令".into() }],
+                    delivery: InputDelivery::FollowUp,
+                    client_id: None,
+                }
+            }),
+        )
+        .await;
+    let approval_id = wait_approval_requested(&mut client, &main_snap.thread_id).await;
+
+    let forced: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({
+                "bot_id": bot.id,
+                "consolidation_id": card.consolidation_id,
+                "force": true
+            }),
+        )
+        .await;
+    assert_eq!(forced.status, BotMemoryUndoStatus::Restored);
+    let undone_at = forced.undone_at.expect("forced undone_at set");
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        before_memory
+    );
+
+    let _: Value = client
+        .call_ok(
+            "session/submit",
+            json!({
+                "thread_id": main_snap.thread_id,
+                "op": Op::ApprovalResponse {
+                    approval_id,
+                    turn_id: None,
+                    decision: ApprovalDecision::AllowOnce,
+                }
+            }),
+        )
+        .await;
+    wait_turn_completed(&mut client, &main_snap.thread_id).await;
+    let deferred_card =
+        wait_memory_consolidated_item_update(&mut client, &main_snap.thread_id).await;
+    assert!(deferred_card.undone);
+    assert_eq!(deferred_card.undone_at, Some(undone_at));
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        before_memory
+    );
+
+    let last_user = last_user_message_text(mock.received_requests().await.unwrap().last().unwrap());
+    assert!(last_user.contains("<bot_context_update"), "{last_user}");
+    assert!(last_user.contains("整理前原有事实"), "{last_user}");
+    assert!(!last_user.contains("整理新增事实"), "{last_user}");
+    assert!(!last_user.contains("整理后人工追加"), "{last_user}");
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": main_snap.thread_id }))
+        .await;
+    let reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": main_snap.path }))
+        .await;
+    assert_eq!(
+        find_memory_consolidated_in_events(&reopened.events),
+        vec![deferred_card]
+    );
+
+    client.close().await;
+    assert_doctor_ok(&home).await;
+}
+
+#[tokio::test]
+async fn bot_memory_undo_updates_closed_main_chat_on_disk() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_UNDO_CLOSED_HOME",
+        "app_server::bots_tests::bot_memory_undo_updates_closed_main_chat_on_disk",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("第一轮完成")]).await;
+
+    let before_memory = "# 长期记忆\n\n- 离线撤销前事实\n";
+    let consolidated_memory = "# 长期记忆\n\n- 离线撤销前事实\n- 整理后新增事实\n";
+    let (_light, bot, main_snap, card) = setup_consolidated_bot_fixture(
+        &mut client,
+        "离线撤销官",
+        "yolo",
+        before_memory,
+        consolidated_memory,
+    )
+    .await;
+
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": main_snap.thread_id }))
+        .await;
+
+    let undone: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({ "bot_id": bot.id, "consolidation_id": card.consolidation_id }),
+        )
+        .await;
+    assert_eq!(undone.status, BotMemoryUndoStatus::Restored);
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        before_memory
+    );
+
+    let reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": main_snap.path }))
+        .await;
+    let cards = find_memory_consolidated_in_events(&reopened.events);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].consolidation_id, card.consolidation_id);
+    assert!(cards[0].undone);
+    assert_eq!(cards[0].undone_at, undone.undone_at);
+
+    client.close().await;
+}
+
+fn seed_memory_snapshot_state(
+    bot_dir: &Path,
+    consolidation_id: &str,
+    before_memory: &str,
+    after_memory: &str,
+) {
+    std::fs::write(bot_dir.join("MEMORY.md"), after_memory).unwrap();
+    let state = tiechui_workspace::BotMemoryState {
+        last_snapshot: Some(tiechui_workspace::MemoryConsolidationSnapshot {
+            consolidation_id: consolidation_id.into(),
+            session_id: None,
+            before_memory: before_memory.into(),
+            before_hash: tiechui_workspace::memory_content_hash(before_memory.as_bytes()),
+            after_hash: tiechui_workspace::memory_content_hash(after_memory.as_bytes()),
+            created_at: 1_700_000_000_000,
+            undone: false,
+            undone_at: None,
+            added: 1,
+            merged: 0,
+            removed: 0,
+            summary: "测试快照".into(),
+            model: "light/fast".into(),
+        }),
+        ..Default::default()
+    };
+    tiechui_workspace::save_bot_memory_state(bot_dir, &state).unwrap();
+}
+
+fn new_memory_undo_client() -> (tempfile::TempDir, TestClient) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    (dir, TestClient::new(super::Server::new(home)))
+}
+
+#[tokio::test]
+async fn bot_memory_undo_rejected_when_bots_disabled() {
+    let (_dir, mut client) = new_memory_undo_client();
+
+    let bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "Disabled Undo Bot" }))
+        .await;
+    let before_memory = "# 长期记忆\n\n- 禁用前原始事实\n";
+    let after_memory = "# 长期记忆\n\n- 整理后事实\n";
+    seed_memory_snapshot_state(&bot.path, "mc-disabled", before_memory, after_memory);
+
+    let _: Value = client
+        .call_ok(
+            "config/update",
+            json!({ "key": "bots.enabled", "value": false }),
+        )
+        .await;
+
+    let err = client
+        .call(
+            "bots/memory_undo",
+            json!({
+                "bot_id": bot.id,
+                "consolidation_id": "mc-disabled",
+                "force": true
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], json!(BOTS_DISABLED_CODE));
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        after_memory
+    );
+    let after_state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    assert!(!after_state.last_snapshot.unwrap().undone);
+    let sessions: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": bot.path }))
+        .await;
+    assert!(sessions.is_empty());
+
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bot_memory_undo_targets_original_session_after_reset_home_and_never_creates_session() {
+    let Some(home) = isolated_home_child(
+        "TC_BOTS_MEMORY_UNDO_RESET_HOME",
+        "app_server::bots_tests::bot_memory_undo_targets_original_session_after_reset_home_and_never_creates_session",
+    ) else {
+        return;
+    };
+    tiechui_config::private::create_dir_all(&home).unwrap();
+    let (_mock, mut client) =
+        setup_mock_server_and_client(&home, vec![sse_chat("第一轮完成")]).await;
+
+    let before_memory = "# 长期记忆\n\n- S1 整理前事实\n";
+    let consolidated_memory = "# 长期记忆\n\n- S1 整理前事实\n- S1 新增事实\n";
+    let (_light, bot, s1_snap, card) = setup_consolidated_bot_fixture(
+        &mut client,
+        "重开主对话撤销官",
+        "yolo",
+        before_memory,
+        consolidated_memory,
+    )
+    .await;
+    let persisted_state = tiechui_workspace::load_bot_memory_state(&bot.path).unwrap();
+    assert_eq!(
+        persisted_state
+            .last_snapshot
+            .as_ref()
+            .and_then(|s| s.session_id.as_deref()),
+        Some(s1_snap.thread_id.0.as_str())
+    );
+
+    let reset: BotResetHomeResult = client
+        .call_ok("bots/reset_home", json!({ "bot_id": bot.id }))
+        .await;
+    assert_eq!(reset.previous_session_id, Some(s1_snap.thread_id.clone()));
+    assert_ne!(reset.session.thread_id, s1_snap.thread_id);
+    let s2_snap: Snapshot = client
+        .call_ok("session/open", json!({ "path": reset.session.path }))
+        .await;
+
+    let undone: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({ "bot_id": bot.id, "consolidation_id": card.consolidation_id }),
+        )
+        .await;
+    assert_eq!(undone.status, BotMemoryUndoStatus::Restored);
+    let undone_at = undone.undone_at.expect("undone_at set");
+    assert_eq!(
+        std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap(),
+        before_memory
+    );
+
+    let s2_live: Snapshot = client
+        .call_ok(
+            "session/snapshot",
+            json!({ "thread_id": s2_snap.thread_id }),
+        )
+        .await;
+    assert!(
+        find_memory_consolidated_in_events(&s2_live.events).is_empty(),
+        "undo must not inject an orphan card into S2"
+    );
+    let _: Value = client
+        .call_ok("session/close", json!({ "thread_id": s2_snap.thread_id }))
+        .await;
+    let s2_reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": s2_snap.path }))
+        .await;
+    assert!(find_memory_consolidated_in_events(&s2_reopened.events).is_empty());
+
+    let s1_reopened: Snapshot = client
+        .call_ok("session/open", json!({ "path": s1_snap.path }))
+        .await;
+    let s1_cards = find_memory_consolidated_in_events(&s1_reopened.events);
+    assert_eq!(s1_cards.len(), 1);
+    assert_eq!(s1_cards[0].consolidation_id, card.consolidation_id);
+    assert!(s1_cards[0].undone);
+    assert_eq!(s1_cards[0].undone_at, Some(undone_at));
+
+    let headless_bot: BotRecord = client
+        .call_ok("bots/create", json!({ "name": "无会话撤销官" }))
+        .await;
+    assert_eq!(headless_bot.chat_session_id, None);
+    let headless_before = "# 长期记忆\n\n- 旧事实\n";
+    let headless_after = "# 长期记忆\n\n- 新事实\n";
+    seed_memory_snapshot_state(
+        &headless_bot.path,
+        "mc-no-session",
+        headless_before,
+        headless_after,
+    );
+
+    let headless_undone: BotMemoryUndoResult = client
+        .call_ok(
+            "bots/memory_undo",
+            json!({
+                "bot_id": headless_bot.id,
+                "consolidation_id": "mc-no-session"
+            }),
+        )
+        .await;
+    assert_eq!(headless_undone.status, BotMemoryUndoStatus::Restored);
+    assert_eq!(
+        std::fs::read_to_string(headless_bot.path.join("MEMORY.md")).unwrap(),
+        headless_before
+    );
+    let listed_bots: Vec<BotRecord> = client.call_ok("bots/list", json!({})).await;
+    let reloaded_bot = listed_bots
+        .iter()
+        .find(|b| b.id == headless_bot.id)
+        .unwrap();
+    assert_eq!(reloaded_bot.chat_session_id, None);
+    let headless_sessions: Vec<SessionSummary> = client
+        .call_ok("session/list", json!({ "cwd": headless_bot.path }))
+        .await;
+    assert!(headless_sessions.is_empty());
+
     client.close().await;
 }

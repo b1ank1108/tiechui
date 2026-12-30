@@ -390,6 +390,68 @@
         }
       }
     },
+    "BotMemoryConsolidatedData": {
+      "description": "Typed payload of a `bot.memory_consolidated` summary card in a Bot's main chat.",
+      "type": "object",
+      "required": [
+        "added",
+        "bot_id",
+        "consolidation_id",
+        "created_at",
+        "merged",
+        "model",
+        "removed",
+        "summary"
+      ],
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "bot_id": {
+          "type": "string"
+        },
+        "consolidation_id": {
+          "type": "string"
+        },
+        "created_at": {
+          "description": "Unix milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "merged": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "model": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "summary": {
+          "type": "string"
+        },
+        "undone": {
+          "default": false,
+          "type": "boolean"
+        },
+        "undone_at": {
+          "description": "Unix milliseconds when this consolidation was undone.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
     "CacheDiagnostics": {
       "type": "object",
       "required": [

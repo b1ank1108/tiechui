@@ -230,6 +230,29 @@
         "auto"
       ]
     },
+    "BotMemoryConfig": {
+      "description": "User configuration only: idle and cooldown timings for automatic Bot memory consolidation.",
+      "type": "object",
+      "properties": {
+        "cooldown_secs": {
+          "description": "Minimum seconds between consecutive automatic memory consolidations for a Bot (1..=86400; default: 1800).",
+          "default": 1800,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 86400.0,
+          "minimum": 1.0
+        },
+        "idle_secs": {
+          "description": "Seconds a Bot's sessions must remain idle before automatic memory consolidation runs (1..=86400; default: 1800).",
+          "default": 1800,
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 86400.0,
+          "minimum": 1.0
+        }
+      },
+      "additionalProperties": false
+    },
     "BotsConfig": {
       "description": "User configuration only: host-wide Bot controls.",
       "type": "object",
@@ -238,6 +261,18 @@
           "description": "Enable Bot runtime operations on this execution host (default: true).",
           "default": true,
           "type": "boolean"
+        },
+        "memory": {
+          "description": "Automatic Bot memory consolidation timings.",
+          "default": {
+            "cooldown_secs": 1800,
+            "idle_secs": 1800
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/BotMemoryConfig"
+            }
+          ]
         }
       },
       "additionalProperties": false

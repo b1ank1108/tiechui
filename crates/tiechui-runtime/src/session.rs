@@ -20,7 +20,8 @@ use tiechui_core::queue::{
     InputBatch, InputQueue, QueueChange, UserAnchor, UserItemIds, queued_input, user_entry,
 };
 use tiechui_core::{
-    EventBus, NoticeInFlight, SessionHandle, SessionInbox, SessionInboxReceiver, SubmissionReceipt,
+    EventBus, NoticeInFlight, SessionHandle, SessionInbox, SessionInboxItem, SessionInboxReceiver,
+    SubmissionReceipt,
 };
 use tiechui_model::ModelId;
 use tiechui_protocol::{
@@ -981,6 +982,14 @@ mod turn_state {
                 .map(|open| &open.turn.id)
         }
 
+        pub(super) fn find_memory_consolidation_turn_id(
+            &self,
+            consolidation_id: &str,
+        ) -> Option<TurnId> {
+            self.events
+                .find_memory_consolidation_turn_id(consolidation_id)
+        }
+
         pub(super) fn emit(&self, event: EventKind) {
             self.events.emit(Event {
                 submission_id: self.submission.clone(),
@@ -1309,7 +1318,7 @@ enum TurnOptions {
 
 enum InboxStep {
     McpPlan(McpPlanRequest),
-    SessionStarted(SessionStarted),
+    SessionItem(SessionInboxItem),
     SessionNotice,
 }
 
@@ -1519,7 +1528,7 @@ impl Session {
                 Some(request) = self.history_requests.recv() => DriveStep::History(request),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
                 Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::Inbox(InboxStep::McpPlan(request)),
-                started = self.session_inbox.recv_started_when(can_read_backend) => DriveStep::Inbox(InboxStep::SessionStarted(started)),
+                item = self.session_inbox.recv_item_when(can_read_backend, can_read_backend && !self.turns.is_open()) => DriveStep::Inbox(InboxStep::SessionItem(item)),
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
@@ -1579,7 +1588,18 @@ impl Session {
                 let _ = request.reply.send(result.clone());
                 result
             }
-            InboxStep::SessionStarted(started) => self.record_session_started(started).await,
+            InboxStep::SessionItem(SessionInboxItem::Started(started)) => {
+                self.record_session_started(started).await
+            }
+            InboxStep::SessionItem(SessionInboxItem::MemoryConsolidated(pending)) => {
+                let existing = self
+                    .turns
+                    .find_memory_consolidation_turn_id(&pending.data.consolidation_id);
+                let events = pending
+                    .persist_events(existing, |entry| self.append(entry))
+                    .await;
+                pending.complete_with(events, |event| self.turns.emit(event))
+            }
             InboxStep::SessionNotice => self.deliver_session_notices().await,
         }
     }

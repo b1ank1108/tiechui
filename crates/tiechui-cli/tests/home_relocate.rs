@@ -147,6 +147,7 @@ fn write_bot_fixture(home: &Path, id: &str, slug: &str, name: &str) -> PathBuf {
         runtime_options: None,
         permission_mode: None,
         paused: false,
+        memory_auto_consolidate: false,
         first_run: false,
         chat_session_id: None,
         sidebar_order: 0,

@@ -129,24 +129,7 @@ pub(super) async fn dispatch(
         return dispatch_search(server, client_id, rpc_id, params).await;
     }
     if method == "fs/write" {
-        let params: WriteParams = parse(params)?;
-        let bot_root = params.root.clone();
-        let bot_path = params.path.clone();
-        let reply = tokio::task::spawn_blocking(move || {
-            let root = ws::root(&params.root).map_err(|error| internal(error.0))?;
-            ws::write(
-                &root,
-                &params.path,
-                &params.text,
-                params.expected.as_deref(),
-            )
-            .map_err(|error| internal(error.0))
-            .and_then(value)
-        })
-        .await
-        .map_err(internal)??;
-        notify_bot_file_written(server, &bot_root, &bot_path);
-        return Ok(reply);
+        return dispatch_fs_write(server, params).await;
     }
     if method == "git/run" {
         return dispatch_git_run(server, params).await;
@@ -232,6 +215,89 @@ async fn dispatch_search(
     .await
 }
 
+async fn dispatch_fs_write(server: &Server, params: Value) -> Reply {
+    let params: WriteParams = parse(params)?;
+    let bot_root = params.root.clone();
+    let bot_path = params.path.clone();
+    let home = server.home.clone();
+    let bot_sessions = Arc::clone(&server.bot_sessions);
+    let reply = tokio::task::spawn_blocking(move || write_file_sync(&home, &bot_sessions, &params))
+        .await
+        .map_err(internal)??;
+    notify_bot_file_written(server, &bot_root, &bot_path);
+    Ok(reply)
+}
+
+fn normalize_rel_bot_file(rel_path: &str) -> &str {
+    rel_path
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+}
+
+fn same_bot_root(root: &Path, bot_dir: &Path) -> bool {
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let bot_canon = bot_dir
+        .canonicalize()
+        .unwrap_or_else(|_| bot_dir.to_path_buf());
+    root_canon == bot_canon
+}
+
+fn bot_for_memory_write(
+    home: &Path,
+    root: &Path,
+    rel_path: &str,
+) -> Option<tiechui_protocol::app::BotRecord> {
+    if !normalize_rel_bot_file(rel_path).eq_ignore_ascii_case("MEMORY.md") {
+        return None;
+    }
+    let bot = ws::bot_for_cwd(home, root)?;
+    same_bot_root(root, &bot.path).then_some(bot)
+}
+
+fn write_file_sync(
+    home: &Path,
+    bot_sessions: &super::bot_sessions::BotSessionHub,
+    params: &WriteParams,
+) -> Reply {
+    let root = ws::root(&params.root).map_err(|error| internal(error.0))?;
+    if let Some(bot) = bot_for_memory_write(home, &root, &params.path) {
+        return write_bot_memory_sync(&bot, &root, bot_sessions, params);
+    }
+    ws::write(
+        &root,
+        &params.path,
+        &params.text,
+        params.expected.as_deref(),
+    )
+    .map_err(|error| internal(error.0))
+    .and_then(value)
+}
+
+fn write_bot_memory_sync(
+    bot: &tiechui_protocol::app::BotRecord,
+    root: &Path,
+    bot_sessions: &super::bot_sessions::BotSessionHub,
+    params: &WriteParams,
+) -> Reply {
+    let written = ws::with_bot_memory_lock(&bot.path, || {
+        let before = std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap_or_default();
+        let written = ws::write(root, &params.path, &params.text, params.expected.as_deref())
+            .map_err(|error| ws::BotError::internal(error.0))?;
+        bot_sessions.refresh_memory_baseline_from_text(&bot.id, &params.text);
+        if let Err(err) = ws::record_manual_memory_changes_locked(&bot.path, &before, &params.text)
+        {
+            eprintln!(
+                "chui: failed to record manual MEMORY.md deletions: {}",
+                err.message
+            );
+        }
+        Ok(written)
+    })
+    .map_err(|error| internal(error.message))?;
+    value(written)
+}
+
 fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {
     let Ok(root_path) = ws::root(root) else {
         return;
@@ -239,18 +305,15 @@ fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {
     let Some(bot) = ws::bot_for_cwd(&server.home, &root_path) else {
         return;
     };
-    let normalized = rel_path
-        .trim()
-        .trim_start_matches("./")
-        .trim_start_matches('/');
+    if !same_bot_root(&root_path, &bot.path) {
+        return;
+    }
+    let normalized = normalize_rel_bot_file(rel_path);
     if normalized.eq_ignore_ascii_case("SOUL.md") {
         server
             .bot_sessions
             .mark_context_dirty(&bot.id, super::bot_sessions::BotContextChange::Soul);
     } else if normalized.eq_ignore_ascii_case("MEMORY.md") {
-        server
-            .bot_sessions
-            .refresh_memory_baseline_for_bot(&bot.id, &bot.path);
         server
             .bot_sessions
             .mark_context_dirty(&bot.id, super::bot_sessions::BotContextChange::Memory);

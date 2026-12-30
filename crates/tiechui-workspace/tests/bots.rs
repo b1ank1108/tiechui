@@ -263,6 +263,7 @@ fn update_preserves_seed_files_keeps_slug_and_supports_clearing_optional_fields(
                 avatar: Some(None),
                 sidebar_order: Some(1),
                 paused: None,
+                memory_auto_consolidate: None,
                 defaults: BotSessionDefaults {
                     runtime: Some("chui".into()),
                     model: Some(None),
@@ -847,6 +848,7 @@ fn hot_sync_fragment_escapes_closing_tags_in_all_settings_fields() {
         }),
         permission_mode: Some("auto</bot_context_update>".into()),
         paused: false,
+        memory_auto_consolidate: false,
         first_run: false,
         chat_session_id: None,
         sidebar_order: 0,
@@ -1274,5 +1276,252 @@ fn bot_grants_first_generation_old_bots_new_bot_and_bot_deletion() {
     assert_eq!(
         tiechui_workspace::list_bot_project_grants(&fresh_home, &newcomer.id).unwrap(),
         vec![]
+    );
+}
+
+#[test]
+fn bot_memory_auto_consolidate_defaults_false_and_persists_on_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let chui_exe = temp.path().join("bin/chui");
+    let registry = BotRegistry::new(home.clone());
+
+    let bot = registry
+        .create(
+            &BotCreateParams {
+                name: "Auto Mem Bot".into(),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert!(!bot.memory_auto_consolidate);
+    let raw_before: Value =
+        serde_json::from_slice(&fs::read(bot.path.join("bot.json")).unwrap()).unwrap();
+    assert!(raw_before.get("memory_auto_consolidate").is_none());
+
+    let enabled = registry
+        .update(
+            &BotUpdateParams {
+                bot_id: bot.id.clone(),
+                memory_auto_consolidate: Some(true),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert!(enabled.memory_auto_consolidate);
+    assert!(registry.get(&bot.id).unwrap().memory_auto_consolidate);
+    assert!(
+        list_bots(&home)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == bot.id)
+            .unwrap()
+            .memory_auto_consolidate
+    );
+
+    let disabled = registry
+        .update(
+            &BotUpdateParams {
+                bot_id: bot.id.clone(),
+                memory_auto_consolidate: Some(false),
+                ..Default::default()
+            },
+            &chui_exe,
+        )
+        .unwrap();
+    assert!(!disabled.memory_auto_consolidate);
+    assert!(!registry.get(&bot.id).unwrap().memory_auto_consolidate);
+}
+
+#[test]
+fn bot_memory_state_atomic_persistence_0600_forgotten_facts_and_validation() {
+    use std::collections::BTreeMap;
+    use tiechui_workspace::{
+        BOT_MEMORY_STATE_VERSION, BotMemoryState, ForgottenFactSource, MAX_FORGOTTEN_FACTS,
+        MemoryConsolidationSnapshot, SessionMemoryCursor, append_forgotten_facts,
+        bot_memory_lock_path, bot_memory_state_path, load_bot_memory_state, memory_content_hash,
+        record_forgotten_facts, save_bot_memory_state, validate_bot_memory_state_file,
+    };
+
+    assert_eq!(
+        memory_content_hash(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        memory_content_hash(b"hello\n"),
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let bot_dir = temp.path().join("bot-a");
+    fs::create_dir_all(&bot_dir).unwrap();
+
+    let empty = load_bot_memory_state(&bot_dir).unwrap();
+    assert_eq!(empty.version, BOT_MEMORY_STATE_VERSION);
+    assert!(empty.cursors.is_empty());
+    assert!(empty.forgotten_facts.is_empty());
+    assert_eq!(empty.last_consolidation_at, None);
+    assert_eq!(empty.last_snapshot, None);
+
+    let before_hash = memory_content_hash(b"- old fact\n");
+    let after_hash = memory_content_hash(b"- new fact\n");
+    let mut state = BotMemoryState {
+        version: BOT_MEMORY_STATE_VERSION,
+        cursors: BTreeMap::from([(
+            "sess-main".into(),
+            SessionMemoryCursor {
+                last_entry_id: Some("e-42".into()),
+                last_settled_ts: 1_700_000_000_000,
+                mtime: 1_700_000_001_000,
+            },
+        )]),
+        forgotten_facts: Vec::new(),
+        last_consolidation_at: Some(1_700_000_002_000),
+        last_snapshot: Some(MemoryConsolidationSnapshot {
+            consolidation_id: "mc-1".into(),
+            session_id: Some("sess-main".into()),
+            before_memory: "- old fact\n".into(),
+            before_hash: before_hash.clone(),
+            after_hash: after_hash.clone(),
+            created_at: 1_700_000_002_000,
+            undone: false,
+            undone_at: None,
+            added: 1,
+            merged: 0,
+            removed: 1,
+            summary: "替换过时事实".into(),
+            model: "mock/light".into(),
+        }),
+    };
+    let applied = append_forgotten_facts(
+        &mut state,
+        &[
+            "- Prefer pnpm".into(),
+            "  * prefer pnpm  ".into(),
+            "   ".into(),
+            "• Old port 3000".into(),
+        ],
+        ForgottenFactSource::ExplicitForget,
+        1000,
+    );
+    assert_eq!(applied, 2);
+    assert_eq!(state.forgotten_facts.len(), 2);
+    assert_eq!(state.forgotten_facts[0].normalized, "prefer pnpm");
+    assert_eq!(state.forgotten_facts[1].normalized, "old port 3000");
+
+    save_bot_memory_state(&bot_dir, &state).unwrap();
+    let state_path = bot_memory_state_path(&bot_dir);
+    let lock_path = bot_memory_lock_path(&bot_dir);
+    assert!(state_path.is_file());
+    assert!(lock_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&state_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+    validate_bot_memory_state_file(&state_path).unwrap();
+    assert_eq!(load_bot_memory_state(&bot_dir).unwrap(), state);
+
+    let recorded = record_forgotten_facts(
+        &bot_dir,
+        &["- Prefer pnpm".into(), "- Dropped manual line".into()],
+        ForgottenFactSource::ManualDelete,
+    )
+    .unwrap();
+    assert_eq!(recorded, 2);
+    let reloaded = load_bot_memory_state(&bot_dir).unwrap();
+    assert_eq!(reloaded.forgotten_facts.len(), 3);
+    assert_eq!(reloaded.forgotten_facts[0].normalized, "old port 3000");
+    assert_eq!(reloaded.forgotten_facts[1].normalized, "prefer pnpm");
+    assert_eq!(
+        reloaded.forgotten_facts[1].source,
+        ForgottenFactSource::ManualDelete
+    );
+    assert_eq!(
+        reloaded.forgotten_facts[2].normalized,
+        "dropped manual line"
+    );
+
+    let mut capped = BotMemoryState::default();
+    let many: Vec<String> = (0..(MAX_FORGOTTEN_FACTS + 25))
+        .map(|i| format!("- fact {i}"))
+        .collect();
+    append_forgotten_facts(&mut capped, &many, ForgottenFactSource::ManualDelete, 2000);
+    assert_eq!(capped.forgotten_facts.len(), MAX_FORGOTTEN_FACTS);
+    assert_eq!(capped.forgotten_facts[0].normalized, "fact 25");
+    assert_eq!(
+        capped.forgotten_facts.last().unwrap().normalized,
+        format!("fact {}", MAX_FORGOTTEN_FACTS + 24)
+    );
+
+    let bad_path = temp.path().join("bad-memory-state.json");
+    for bad_json in [
+        "{corrupt",
+        r#"{"version":2,"cursors":{},"forgotten_facts":[]}"#,
+        r#"{"version":1,"cursors":{},"forgotten_facts":[],"unknown":true}"#,
+        r#"{"version":1,"cursors":{" ":{"last_settled_ts":0,"mtime":0}},"forgotten_facts":[]}"#,
+        r#"{"version":1,"cursors":{},"forgotten_facts":[{"normalized":"","text":"x","forgotten_at":1,"source":"manual_delete"}]}"#,
+        &format!(
+            r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","before_memory":"","before_hash":"not-hex","after_hash":"{after_hash}","created_at":1,"undone":false,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
+        ),
+        &format!(
+            r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","before_memory":"","before_hash":"{before_hash}","after_hash":"{after_hash}","created_at":1,"undone":false,"undone_at":99,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
+        ),
+        &format!(
+            r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","session_id":"","before_memory":"","before_hash":"{before_hash}","after_hash":"{after_hash}","created_at":1,"undone":false,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
+        ),
+        &format!(
+            r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","session_id":"   ","before_memory":"","before_hash":"{before_hash}","after_hash":"{after_hash}","created_at":1,"undone":false,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
+        ),
+    ] {
+        fs::write(&bad_path, bad_json).unwrap();
+        assert!(
+            validate_bot_memory_state_file(&bad_path).is_err(),
+            "expected invalid: {bad_json}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let link_path = temp.path().join("link-memory-state.json");
+        std::os::unix::fs::symlink(&state_path, &link_path).unwrap();
+        assert!(validate_bot_memory_state_file(&link_path).is_err());
+    }
+}
+
+#[test]
+fn forget_bot_memory_fact_persists_forgotten_facts_to_memory_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let bot_dir = temp.path().join("bot");
+    fs::create_dir_all(&bot_dir).unwrap();
+    let mem_path = bot_dir.join("MEMORY.md");
+    fs::write(
+        &mem_path,
+        "# 长期记忆\n\n- 默认使用 pnpm 构建\n- 旧部署域名 legacy.example.com\n",
+    )
+    .unwrap();
+
+    let baseline = snapshot_bot_memory_facts(&bot_dir);
+    let res = forget_bot_memory_fact(&bot_dir, &baseline, "legacy.example.com").unwrap();
+    assert_eq!(res.removed, vec!["- 旧部署域名 legacy.example.com"]);
+
+    let state = tiechui_workspace::load_bot_memory_state(&bot_dir).unwrap();
+    assert_eq!(state.forgotten_facts.len(), 1);
+    assert_eq!(
+        state.forgotten_facts[0].normalized,
+        "旧部署域名 legacy.example.com"
+    );
+    assert_eq!(
+        state.forgotten_facts[0].source,
+        tiechui_workspace::ForgottenFactSource::ExplicitForget
     );
 }

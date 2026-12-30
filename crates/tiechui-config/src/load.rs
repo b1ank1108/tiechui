@@ -852,7 +852,31 @@ fn validate_compaction_overrides(
 fn validate_layer_semantics(layer: &Layer, path: &Path) -> Result<(), ConfigError> {
     validate_models_and_permissions(layer, path)?;
     validate_worktrees(&layer.worktrees, path)?;
-    validate_retention(layer.retention.as_ref(), path)
+    validate_retention(layer.retention.as_ref(), path)?;
+    validate_bots(layer.bots.as_ref(), path)
+}
+
+fn validate_bots(bots: Option<&crate::BotsConfig>, path: &Path) -> Result<(), ConfigError> {
+    let Some(bots) = bots else {
+        return Ok(());
+    };
+    for (key, value) in [
+        ("bots.memory.idle_secs", bots.memory.idle_secs),
+        ("bots.memory.cooldown_secs", bots.memory.cooldown_secs),
+    ] {
+        if !(crate::MIN_BOT_MEMORY_SECS..=crate::MAX_BOT_MEMORY_SECS).contains(&value) {
+            return Err(ConfigError::new(
+                path,
+                key,
+                format!(
+                    "must be between {} and {}",
+                    crate::MIN_BOT_MEMORY_SECS,
+                    crate::MAX_BOT_MEMORY_SECS
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_retention(

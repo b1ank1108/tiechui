@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    ApprovalDecision, ApprovalId, Event, InputContent, ItemId, ModelInfo, Op, RuntimeCapabilities,
-    RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
+    ApprovalDecision, ApprovalId, Event, InputContent, Item, ItemId, ModelInfo, Op,
+    RuntimeCapabilities, RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
 };
 
 pub use crate::bot_worktree::*;
@@ -322,6 +322,8 @@ pub struct BotRecord {
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub memory_auto_consolidate: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub first_run: bool,
     pub chat_session_id: Option<ThreadId>,
     /// Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
@@ -421,6 +423,9 @@ pub struct BotUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub memory_auto_consolidate: Option<bool>,
     #[serde(flatten)]
     #[cfg_attr(feature = "typescript", ts(flatten))]
     pub defaults: BotSessionDefaults,
@@ -471,6 +476,100 @@ pub struct BotDeleteResult {
     pub path: PathBuf,
 }
 
+/// Custom entry / `Item::Custom` kind for an automatic Bot memory consolidation summary.
+pub const BOT_MEMORY_CONSOLIDATED_KIND: &str = "bot.memory_consolidated";
+
+/// Parameters for `bots/memory_undo`.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryUndoParams {
+    pub bot_id: String,
+    pub consolidation_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "typescript", ts(optional, as = "Option<bool>"))]
+    pub force: bool,
+}
+
+/// Outcome of a `bots/memory_undo` request.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMemoryUndoStatus {
+    Restored,
+    Conflict,
+    NotFound,
+}
+
+/// Result of a `bots/memory_undo` request.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryUndoResult {
+    pub status: BotMemoryUndoStatus,
+    pub bot_id: String,
+    pub consolidation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub current_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub expected_hash: Option<String>,
+    /// Unix milliseconds when this consolidation was undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub undone_at: Option<u64>,
+}
+
+/// Typed payload of a `bot.memory_consolidated` summary card in a Bot's main chat.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryConsolidatedData {
+    pub consolidation_id: String,
+    pub bot_id: String,
+    pub added: u32,
+    pub merged: u32,
+    pub removed: u32,
+    pub summary: String,
+    pub model: String,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    #[serde(default)]
+    pub undone: bool,
+    /// Unix milliseconds when this consolidation was undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional))]
+    pub undone_at: Option<u64>,
+}
+
+impl BotMemoryConsolidatedData {
+    pub fn item_id(&self) -> ItemId {
+        ItemId(format!("memory-consolidation-{}", self.consolidation_id))
+    }
+
+    pub fn into_item(&self) -> Item {
+        let mut payload = match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        payload.insert("id".into(), Value::String(self.item_id().0));
+        Item::Custom {
+            kind: BOT_MEMORY_CONSOLIDATED_KIND.into(),
+            payload,
+        }
+    }
+
+    pub fn from_item(item: &Item) -> Option<Self> {
+        let Item::Custom { kind, payload } = item else {
+            return None;
+        };
+        (kind == BOT_MEMORY_CONSOLIDATED_KIND)
+            .then(|| serde_json::from_value(Value::Object(payload.clone())).ok())
+            .flatten()
+    }
+}
+
 /// The `bots/changed` notification.
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -507,6 +606,8 @@ pub struct BotDiskRecord {
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub memory_auto_consolidate: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub first_run: bool,
     pub chat_session_id: Option<ThreadId>,
     #[serde(default)]
@@ -528,6 +629,7 @@ impl BotDiskRecord {
             runtime_options: record.runtime_options.clone(),
             permission_mode: record.permission_mode.clone(),
             paused: record.paused,
+            memory_auto_consolidate: record.memory_auto_consolidate,
             first_run: record.first_run,
             chat_session_id: record.chat_session_id.clone(),
             sidebar_order: record.sidebar_order,
@@ -549,6 +651,7 @@ impl BotDiskRecord {
             runtime_options: self.runtime_options,
             permission_mode: self.permission_mode,
             paused: self.paused,
+            memory_auto_consolidate: self.memory_auto_consolidate,
             first_run: self.first_run,
             chat_session_id: self.chat_session_id,
             sidebar_order: self.sidebar_order,
@@ -1495,9 +1598,15 @@ pub struct ApprovalParams {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use serde_json::json;
 
-    use super::InitializeResult;
+    use super::{
+        BOT_MEMORY_CONSOLIDATED_KIND, BotDiskRecord, BotMemoryConsolidatedData,
+        BotMemoryUndoParams, BotMemoryUndoResult, BotMemoryUndoStatus, BotRecord, BotUpdateParams,
+        InitializeResult,
+    };
 
     #[test]
     fn initialize_result_defaults_missing_min_compatible_version_to_v1() {
@@ -1510,5 +1619,114 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.protocol_version, 3);
         assert_eq!(parsed.min_compatible_version, 1);
+    }
+
+    #[test]
+    fn bot_memory_consolidation_protocol_types_round_trip() {
+        let legacy_disk: BotDiskRecord = serde_json::from_value(json!({
+            "id": "bot-1",
+            "name": "Alpha",
+            "slug": "alpha",
+            "avatar": null,
+            "runtime": "chui",
+            "model": null,
+            "thinking": null,
+            "permission_mode": null,
+            "chat_session_id": null,
+            "created_at": 100,
+            "updated_at": 100,
+        }))
+        .unwrap();
+        assert!(!legacy_disk.memory_auto_consolidate);
+        let serialized_false = serde_json::to_value(&legacy_disk).unwrap();
+        assert!(serialized_false.get("memory_auto_consolidate").is_none());
+
+        let mut record: BotRecord = legacy_disk.into_record(PathBuf::from("/tmp/bots/alpha"));
+        assert!(!record.memory_auto_consolidate);
+        record.memory_auto_consolidate = true;
+        let round_trip_disk = BotDiskRecord::from_record(&record);
+        assert!(round_trip_disk.memory_auto_consolidate);
+        assert_eq!(
+            serde_json::to_value(&round_trip_disk).unwrap()["memory_auto_consolidate"],
+            json!(true)
+        );
+        assert!(
+            round_trip_disk
+                .into_record(PathBuf::from("/tmp/bots/alpha"))
+                .memory_auto_consolidate
+        );
+
+        let update_omit: BotUpdateParams =
+            serde_json::from_value(json!({ "bot_id": "bot-1" })).unwrap();
+        assert_eq!(update_omit.memory_auto_consolidate, None);
+        assert!(
+            serde_json::to_value(&update_omit)
+                .unwrap()
+                .get("memory_auto_consolidate")
+                .is_none()
+        );
+        let update_set: BotUpdateParams = serde_json::from_value(json!({
+            "bot_id": "bot-1",
+            "memory_auto_consolidate": true,
+        }))
+        .unwrap();
+        assert_eq!(update_set.memory_auto_consolidate, Some(true));
+
+        let undo_params: BotMemoryUndoParams = serde_json::from_value(json!({
+            "bot_id": "bot-1",
+            "consolidation_id": "mc-1",
+        }))
+        .unwrap();
+        assert!(!undo_params.force);
+        let undo_force: BotMemoryUndoParams = serde_json::from_value(json!({
+            "bot_id": "bot-1",
+            "consolidation_id": "mc-1",
+            "force": true,
+        }))
+        .unwrap();
+        assert!(undo_force.force);
+
+        let undo_res = BotMemoryUndoResult {
+            status: BotMemoryUndoStatus::Conflict,
+            bot_id: "bot-1".into(),
+            consolidation_id: "mc-1".into(),
+            message: Some("MEMORY.md modified since consolidation".into()),
+            current_hash: Some("aaa".into()),
+            expected_hash: Some("bbb".into()),
+            undone_at: None,
+        };
+        let undo_json = serde_json::to_value(&undo_res).unwrap();
+        assert_eq!(undo_json["status"], json!("conflict"));
+        assert!(undo_json.get("undone_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<BotMemoryUndoResult>(undo_json).unwrap(),
+            undo_res
+        );
+        assert_eq!(
+            serde_json::to_value(BotMemoryUndoStatus::Restored).unwrap(),
+            json!("restored")
+        );
+        assert_eq!(
+            serde_json::to_value(BotMemoryUndoStatus::NotFound).unwrap(),
+            json!("not_found")
+        );
+
+        assert_eq!(BOT_MEMORY_CONSOLIDATED_KIND, "bot.memory_consolidated");
+        let summary: BotMemoryConsolidatedData = serde_json::from_value(json!({
+            "consolidation_id": "mc-1",
+            "bot_id": "bot-1",
+            "added": 2,
+            "merged": 1,
+            "removed": 1,
+            "summary": "新增 2 条偏好并归并 1 条重复记录",
+            "model": "mock/light",
+            "created_at": 1_700_000_000_000u64,
+        }))
+        .unwrap();
+        assert!(!summary.undone);
+        assert_eq!(summary.undone_at, None);
+        let summary_json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(summary_json["undone"], json!(false));
+        assert!(summary_json.get("undone_at").is_none());
     }
 }

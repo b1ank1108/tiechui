@@ -724,17 +724,49 @@ pub struct WorktreesConfig {
     pub auto_clean_on_session_delete: bool,
 }
 
+pub const DEFAULT_BOT_MEMORY_IDLE_SECS: u64 = 1800;
+pub const DEFAULT_BOT_MEMORY_COOLDOWN_SECS: u64 = 1800;
+pub const MIN_BOT_MEMORY_SECS: u64 = 1;
+pub const MAX_BOT_MEMORY_SECS: u64 = 86_400;
+
+/// User configuration only: idle and cooldown timings for automatic Bot memory consolidation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct BotMemoryConfig {
+    /// Seconds a Bot's sessions must remain idle before automatic memory consolidation runs (1..=86400; default: 1800).
+    #[schemars(range(min = 1, max = 86400))]
+    pub idle_secs: u64,
+    /// Minimum seconds between consecutive automatic memory consolidations for a Bot (1..=86400; default: 1800).
+    #[schemars(range(min = 1, max = 86400))]
+    pub cooldown_secs: u64,
+}
+
+impl Default for BotMemoryConfig {
+    fn default() -> Self {
+        Self {
+            idle_secs: DEFAULT_BOT_MEMORY_IDLE_SECS,
+            cooldown_secs: DEFAULT_BOT_MEMORY_COOLDOWN_SECS,
+        }
+    }
+}
+
 /// User configuration only: host-wide Bot controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BotsConfig {
     /// Enable Bot runtime operations on this execution host (default: true).
     pub enabled: bool,
+    /// Automatic Bot memory consolidation timings.
+    #[serde(default)]
+    pub memory: BotMemoryConfig,
 }
 
 impl Default for BotsConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            memory: BotMemoryConfig::default(),
+        }
     }
 }
 

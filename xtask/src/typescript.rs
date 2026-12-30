@@ -54,6 +54,10 @@ pub fn run(root: &Path, check: bool) -> Result<()> {
         d.visit::<app::BotResetHomeResult>();
         d.visit::<app::BotDeleteParams>();
         d.visit::<app::BotDeleteResult>();
+        d.visit::<app::BotMemoryUndoParams>();
+        d.visit::<app::BotMemoryUndoStatus>();
+        d.visit::<app::BotMemoryUndoResult>();
+        d.visit::<app::BotMemoryConsolidatedData>();
         d.visit::<app::BotsChanged>();
         d.visit::<tiechui_protocol::BotProjectEntry>();
         d.visit::<tiechui_protocol::BotSyncProjectsParams>();

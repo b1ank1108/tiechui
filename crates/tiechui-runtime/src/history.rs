@@ -748,23 +748,52 @@ impl TurnBuilder {
         }
     }
 
+    fn push_memory_consolidated_entry(&mut self, entry: &Entry, data: &Value) {
+        let Ok(parsed) =
+            serde_json::from_value::<tiechui_protocol::BotMemoryConsolidatedData>(data.clone())
+        else {
+            return;
+        };
+        let item = parsed.into_item();
+        for built in self.turns.iter_mut().rev() {
+            if let Some(slot) = built.turn.items.iter_mut().find(|existing| {
+                tiechui_protocol::BotMemoryConsolidatedData::from_item(existing)
+                    .is_some_and(|prev| prev.consolidation_id == parsed.consolidation_id)
+            }) {
+                *slot = item;
+                return;
+            }
+        }
+        self.push_turn(BuiltTurn::other(
+            new_turn(&entry.id, entry.timestamp, vec![item]),
+            None,
+        ));
+    }
+
+    fn push_plan_entry(&mut self, entry: &Entry, data: &Value) {
+        if let Some(built) = self.turns.last_mut() {
+            built
+                .turn
+                .items
+                .push(tiechui_protocol::plan_item(entry.id.clone(), data.clone()));
+        }
+    }
+
+    fn push_session_started_entry(&mut self, entry: &Entry, data: &Value) {
+        if let Some(built) = self.turns.last_mut()
+            && let Some(item) = tiechui_core::session_started_item(&entry.id, data)
+        {
+            built.turn.items.push(item);
+        }
+    }
+
     fn push_custom_item(&mut self, entry: &Entry, kind: &str, data: &Value) {
         match kind {
             ITEM_ENTRY => push_runtime_item(&mut self.turns, entry, data),
-            tiechui_protocol::PLAN_EVENT => {
-                if let Some(built) = self.turns.last_mut() {
-                    built
-                        .turn
-                        .items
-                        .push(tiechui_protocol::plan_item(entry.id.clone(), data.clone()));
-                }
-            }
-            tiechui_protocol::SESSION_STARTED_KIND => {
-                if let Some(built) = self.turns.last_mut()
-                    && let Some(item) = tiechui_core::session_started_item(&entry.id, data)
-                {
-                    built.turn.items.push(item);
-                }
+            tiechui_protocol::PLAN_EVENT => self.push_plan_entry(entry, data),
+            tiechui_protocol::SESSION_STARTED_KIND => self.push_session_started_entry(entry, data),
+            tiechui_protocol::BOT_MEMORY_CONSOLIDATED_KIND => {
+                self.push_memory_consolidated_entry(entry, data);
             }
             HANDOFF_KIND => self.push_handoff_entry(entry, data),
             RUNTIME_SWITCH_ENTRY => self.switched_since_last_turn = true,

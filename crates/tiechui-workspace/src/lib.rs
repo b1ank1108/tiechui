@@ -2,6 +2,7 @@
 //! of the agent: each call names its root, and notifications go to a [`Sink`].
 
 mod bot_grants;
+mod bot_memory;
 mod bot_projects;
 mod bots;
 mod fs;
@@ -35,6 +36,16 @@ pub use bot_grants::{
     init_bot_grants, list_bot_project_grants, set_bot_project_grant, set_bot_session_grant,
     validate_bot_grants_file,
 };
+pub use bot_memory::{
+    BOT_MEMORY_LOCK_FILENAME, BOT_MEMORY_STATE_FILENAME, BOT_MEMORY_STATE_VERSION, BotMemoryState,
+    ForgottenFactEntry, ForgottenFactSource, MAX_FORGOTTEN_FACTS, MemoryConsolidationSnapshot,
+    SessionMemoryCursor, append_forgotten_facts, bot_memory_lock_path, bot_memory_state_path,
+    load_bot_memory_state, memory_content_hash, record_forgotten_facts,
+    record_manual_memory_changes_locked, save_bot_memory_state, save_bot_memory_state_locked,
+    strip_forgotten_memory_lines, update_bot_memory_state, validate_bot_memory_state,
+    validate_bot_memory_state_file, with_bot_memory_lock, with_bot_memory_read_lock,
+    write_bot_memory_file_locked,
+};
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
     resolve_registered_bot_project, sync_bot_projects,
@@ -42,9 +53,10 @@ pub use bot_projects::{
 pub use bots::{
     BotError, BotErrorKind, BotMemoryForgetResult, BotPromptContext, BotRegistry, BotResult,
     MEMORY_PROMPT_MAX_LINES, bot_for_cwd, collect_missing_memory_facts, extract_memory_fact_lines,
-    forget_bot_memory_fact, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
-    render_bot_memory_guidelines, render_first_run_fragment, render_hot_sync_fragment,
-    restore_missing_memory_facts, slice_memory_lines, snapshot_bot_memory_facts,
+    forget_bot_memory_fact, forget_bot_memory_fact_locked, is_path_within, is_under_bots_root,
+    list_bots, load_bot_prompt_context, normalize_memory_fact_key, render_bot_memory_guidelines,
+    render_first_run_fragment, render_hot_sync_fragment, restore_missing_memory_facts,
+    restore_missing_memory_facts_guarded, slice_memory_lines, snapshot_bot_memory_facts,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
