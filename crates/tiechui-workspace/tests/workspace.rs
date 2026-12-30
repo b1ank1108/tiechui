@@ -2586,7 +2586,6 @@ fn git_marker_reads_are_bounded_and_do_not_follow_symlinks() {
     std::fs::create_dir_all(&seq_dir).unwrap();
     let todo_path = seq_dir.join("todo");
 
-    // Oversized sequencer/todo (> 4 KiB) must be refused without reading full file.
     let oversized_todo = format!("pick {sha} first\n{}", "# pad\n".repeat(1024));
     assert!(oversized_todo.len() > 4096);
     std::fs::write(&todo_path, oversized_todo).unwrap();
@@ -2611,7 +2610,6 @@ fn git_marker_reads_are_bounded_and_do_not_follow_symlinks() {
         std::fs::remove_file(&todo_path).unwrap();
     }
 
-    // Managed worktree HEAD: oversized and symlinked HEAD must not be followed/read.
     let home = tempfile::tempdir().unwrap();
     let wt = ws::create_worktree_with_env(home.path(), root, None, &env).unwrap();
     let wt_path = std::path::PathBuf::from(&wt.path);
@@ -2648,7 +2646,6 @@ fn git_marker_reads_are_bounded_and_do_not_follow_symlinks() {
     }
     std::fs::write(&head_path, orig_head).unwrap();
 
-    // Linked worktree .git and commondir used by ws::tree -> linked_worktree_info_exclude.
     let exclude_path = root.join(".git/info/exclude");
     let mut exclude = std::fs::read_to_string(&exclude_path).unwrap_or_default();
     exclude.push_str("\nsecret-excluded.txt\n");
@@ -2664,7 +2661,6 @@ fn git_marker_reads_are_bounded_and_do_not_follow_symlinks() {
         "baseline linked worktree should apply info/exclude"
     );
 
-    // Oversized commondir (> 4 KiB) must be rejected.
     let commondir_path = wt_git_dir.join("commondir");
     let orig_commondir = std::fs::read(&commondir_path).unwrap();
     let padded_commondir = format!("{}../..\n", " ".repeat(4500));
@@ -2697,7 +2693,6 @@ fn git_marker_reads_are_bounded_and_do_not_follow_symlinks() {
     }
     std::fs::write(&commondir_path, orig_commondir).unwrap();
 
-    // Oversized and symlinked .git marker file.
     let dot_git_path = wt_path.join(".git");
     let orig_dot_git = std::fs::read(&dot_git_path).unwrap();
     let padded_dot_git = format!("gitdir: {}{}\n", wt_git_dir.display(), " ".repeat(4500));
@@ -2859,7 +2854,6 @@ fn worktree_remove_and_cleanup_refuse_autostash_including_reftable() {
     let env = BTreeMap::new();
     let head_sha = oid(root, "HEAD");
 
-    // 1. rebase-merge/autostash, rebase-apply/autostash, and files-backend MERGE_AUTOSTASH
     for marker in [
         "rebase-merge/autostash",
         "rebase-apply/autostash",
@@ -3018,7 +3012,6 @@ fn worktree_remove_and_cleanup_protect_unreferenced_detached_head_commits() {
     write(&wt_orphan_path, "orphan.txt", "unreferenced commit\n");
     git(&wt_orphan_path, &["add", "orphan.txt"]);
     git(&wt_orphan_path, &["commit", "-q", "-m", "detached orphan"]);
-    // Hidden checkpoint refs must not hide an unreferenced detached commit.
     git(
         &wt_orphan_path,
         &["update-ref", "refs/tiechui/checkpoints/test", "HEAD"],
@@ -3048,7 +3041,6 @@ fn worktree_remove_and_cleanup_protect_unreferenced_detached_head_commits() {
     ws::remove_worktree_with_env(home.path(), &wt_orphan_path, true, &env).unwrap();
     assert!(!wt_orphan_path.exists());
 
-    // Reachable detached HEAD (pointing to main) can still be removed without force.
     let wt_reachable = ws::create_worktree_with_env(home.path(), root, None, &env).unwrap();
     let wt_reachable_path = std::path::PathBuf::from(&wt_reachable.path);
     git(&wt_reachable_path, &["switch", "-q", "--detach", "main"]);
@@ -3117,7 +3109,6 @@ fn worktree_remove_and_cleanup_catch_same_size_edit_under_minimal_checkstat() {
     )]
     std::fs::rename(&replacement, &target).unwrap();
 
-    // Confirm plain `git status --porcelain` misses this edit under core.checkStat=minimal.
     assert_eq!(
         git(&wt_path, &["status", "--porcelain"]),
         "",
@@ -3227,6 +3218,101 @@ fn worktree_remove_unforced_refuses_toctou_untracked_file_without_force_fallback
     assert!(!wt_path.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn worktree_remove_unforced_forces_c_locale_for_dirty_refusal_detection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = repo();
+    let root = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let env = BTreeMap::new();
+    let wt = ws::create_worktree_with_env(home.path(), root, None, &env).unwrap();
+    let wt_path = std::path::PathBuf::from(&wt.path);
+
+    let real_git = String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let wrapper_git = wrapper_dir.path().join("git");
+    let locale_log = wrapper_dir.path().join("remove-locale.txt");
+    std::fs::write(
+        &wrapper_git,
+        format!(
+            concat!(
+                "#!/bin/sh\n",
+                "for arg in \"$@\"; do\n",
+                "  if [ \"$arg\" = \"remove\" ]; then\n",
+                "    printf 'LC_ALL=%s\\nLANGUAGE=%s\\n' \"$LC_ALL\" \"$LANGUAGE\" > '{locale_log}'\n",
+                "    printf 'raced-content\\n' > '{wt}/raced.txt'\n",
+                "    if [ \"$LC_ALL\" != \"C\" ]; then\n",
+                "      printf 'fatal: 工作区包含修改或未跟踪的文件\\n' >&2\n",
+                "      exit 128\n",
+                "    fi\n",
+                "    break\n",
+                "  fi\n",
+                "done\n",
+                "exec '{real_git}' \"$@\"\n",
+            ),
+            locale_log = locale_log.display(),
+            wt = wt_path.display(),
+            real_git = real_git,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper_git, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let race_env = BTreeMap::from([
+        (
+            "PATH".into(),
+            format!("{}:{orig_path}", wrapper_dir.path().display()),
+        ),
+        ("LC_ALL".into(), "zh_CN.UTF-8".into()),
+        ("LANG".into(), "zh_CN.UTF-8".into()),
+        ("LANGUAGE".into(), "zh_CN:zh".into()),
+    ]);
+
+    let err = ws::remove_worktree_with_env(home.path(), &wt_path, false, &race_env)
+        .unwrap_err()
+        .0;
+    assert!(
+        err.starts_with("worktree has uncommitted changes: ")
+            && err.contains("modified or untracked files"),
+        "expected DIRTY_REFUSAL_PREFIX with English git message, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&locale_log).unwrap(),
+        "LC_ALL=C\nLANGUAGE=\n"
+    );
+
+    std::fs::remove_file(wt_path.join("raced.txt")).unwrap();
+    let cleanup = ws::cleanup_worktrees_with_env(
+        home.path(),
+        ws::WorktreeCleanupPolicy {
+            auto_clean_idle_days: Some(1),
+            auto_clean_on_session_delete: false,
+        },
+        &[],
+        wt.created_at.saturating_add(2 * 86_400_000),
+        &race_env,
+    )
+    .unwrap();
+    assert!(cleanup.removed.is_empty());
+    assert!(
+        cleanup
+            .skipped
+            .iter()
+            .any(|s| s.path == wt.path && s.reason.contains("modified or untracked files")),
+        "expected cleanup to record skipped worktree under localized env, got: {:?}",
+        cleanup.skipped
+    );
+
+    ws::remove_worktree_with_env(home.path(), &wt_path, true, &env).unwrap();
+    assert!(!wt_path.exists());
+}
+
 #[test]
 fn search_single_directory_include_preserves_gitignore_and_falls_back_for_typed_ignored_dirs() {
     let dir = repo();
@@ -3291,7 +3377,6 @@ fn search_single_directory_include_preserves_gitignore_and_falls_back_for_typed_
         "exclude must still apply during ignored fallback"
     );
 
-    // Even when files inside dist are matched by `**/dist/**`, a typed subdir falls back once.
     write(root, ".gitignore", "node_modules/\ntarget/\n**/dist/**\n");
     assert_eq!(
         paths("only_in_dist", &["packages/app/dist"], &[]),
@@ -3307,7 +3392,6 @@ fn search_single_directory_include_preserves_gitignore_and_falls_back_for_typed_
     #[cfg(unix)]
     assert!(paths("needle", &["packages/link/**"], &[]).is_empty());
 
-    // Inside a linked worktree, subdir include still applies the worktree's own .gitignore.
     let wt_parent = tempfile::tempdir().unwrap();
     let wt_root = wt_parent.path().join("wt-sub");
     git(
@@ -3345,6 +3429,104 @@ fn search_single_directory_include_preserves_gitignore_and_falls_back_for_typed_
 }
 
 #[test]
+fn search_linked_worktree_subdir_honors_anchored_ancestor_ignores_and_negation() {
+    let dir = repo();
+    let root = dir.path();
+    let wt_parent = tempfile::tempdir().unwrap();
+    write(wt_parent.path(), ".gitignore", "own.rs\n");
+    let wt_root = wt_parent.path().join("wt-anchored");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-anchored",
+            wt_root.to_str().unwrap(),
+        ],
+    );
+
+    write(
+        &wt_root,
+        ".gitignore",
+        concat!(
+            "packages/app/node_modules/\n",
+            "/packages/app/dist/\n",
+            "packages/app/logs/*.log\n",
+            "packages/app/re-included.txt\n",
+        ),
+    );
+    write(
+        &wt_root,
+        "packages/.gitignore",
+        "app/generated/\napp/same-dir-keep.txt\n!app/re-included.txt\n",
+    );
+    write(&wt_root, "packages/.ignore", "!app/same-dir-keep.txt\n");
+    write(&wt_root, "packages/app/.gitignore", "!logs/keep.log\n");
+
+    let exclude_path = root.join(".git/info/exclude");
+    let mut exclude = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    exclude.push_str("\npackages/app/local-secret.txt\n");
+    std::fs::write(&exclude_path, exclude).unwrap();
+
+    write(&wt_root, "packages/app/own.rs", "anchored_needle\n");
+    write(
+        &wt_root,
+        "packages/app/node_modules/pkg/index.js",
+        "anchored_needle\n",
+    );
+    write(&wt_root, "packages/app/dist/bundle.js", "anchored_needle\n");
+    write(
+        &wt_root,
+        "packages/app/generated/out.rs",
+        "anchored_needle\n",
+    );
+    write(
+        &wt_root,
+        "packages/app/local-secret.txt",
+        "anchored_needle\n",
+    );
+    write(&wt_root, "packages/app/logs/drop.log", "anchored_needle\n");
+    write(&wt_root, "packages/app/logs/keep.log", "anchored_needle\n");
+    write(
+        &wt_root,
+        "packages/app/re-included.txt",
+        "anchored_needle\n",
+    );
+    write(
+        &wt_root,
+        "packages/app/same-dir-keep.txt",
+        "anchored_needle\n",
+    );
+
+    let search_paths = |include: &[&str]| -> Vec<String> {
+        ws::search(
+            &wt_root,
+            &SearchParams {
+                query: "anchored_needle".into(),
+                include: include.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|g| g.path)
+        .collect()
+    };
+
+    let expected = vec![
+        "packages/app/logs/keep.log",
+        "packages/app/own.rs",
+        "packages/app/re-included.txt",
+        "packages/app/same-dir-keep.txt",
+    ];
+    assert_eq!(search_paths(&["packages/app/**"]), expected);
+    assert_eq!(search_paths(&[]), expected);
+}
+
+#[test]
 fn search_skips_nested_non_managed_linked_worktrees_unless_explicitly_included() {
     let dir = repo();
     let root = dir.path();
@@ -3374,12 +3556,10 @@ fn search_skips_nested_non_managed_linked_worktrees_unless_explicitly_included()
         "shared_needle\nwt_rel_only\n",
     );
 
-    // A stale deleted worktree entry reused as an ordinary folder must NOT be excluded.
     git(root, &["worktree", "add", "-q", "-b", "stale-wt", "reused"]);
     std::fs::remove_dir_all(root.join("reused")).unwrap();
     write(root, "reused/keep.rs", "shared_needle\n");
 
-    // Oversized or symlinked admin markers must be skipped safely.
     write(root, ".git/worktrees/oversized/gitdir", &"a".repeat(8192));
     #[cfg(unix)]
     {

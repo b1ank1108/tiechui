@@ -1257,6 +1257,9 @@ fn delete_checkout_unforced(
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
     let wt_str = path_str(wt_path)?;
+    let mut remove_env = env.clone();
+    remove_env.insert("LC_ALL".into(), "C".into());
+    remove_env.insert("LANGUAGE".into(), String::new());
     match git::git(
         anchor,
         &[
@@ -1271,7 +1274,7 @@ fn delete_checkout_unforced(
             "--",
             wt_str,
         ],
-        env,
+        &remove_env,
     ) {
         Ok(_) => Ok(()),
         Err(_) if !wt_path.exists() => {

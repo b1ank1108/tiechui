@@ -130,26 +130,25 @@ impl Drop for PipeSecurityDescriptor {
     }
 }
 
+fn create_output_pipe_server(name: &OsString) -> io::Result<NamedPipeServer> {
+    let security = PipeSecurityDescriptor::from_sddl(crate::WINDOWS_OUTPUT_PIPE_SDDL)?;
+    let mut attrs = security.security_attributes();
+    // SAFETY: `attrs` points to a valid `SECURITY_ATTRIBUTES` whose descriptor stays live
+    // through `CreateNamedPipeW`.
+    unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .access_outbound(false)
+            .create_with_security_attributes_raw(name, (&raw mut attrs).cast::<std::ffi::c_void>())
+    }
+}
+
 /// A named pipe carries merged stdout/stderr; the child gets a synchronous write handle.
 pub(crate) async fn output_pipe() -> io::Result<(NamedPipeServer, File)> {
     let name = OsString::from(crate::next_windows_output_pipe_name()?);
-    let server = {
-        let security = PipeSecurityDescriptor::from_sddl(crate::WINDOWS_OUTPUT_PIPE_SDDL)?;
-        let mut attrs = security.security_attributes();
-        // SAFETY: `attrs` points to a valid `SECURITY_ATTRIBUTES` whose descriptor stays live
-        // through `CreateNamedPipeW`; `security` drops before `.await` so the future stays `Send`.
-        unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(true)
-                .max_instances(1)
-                .reject_remote_clients(true)
-                .access_outbound(false)
-                .create_with_security_attributes_raw(
-                    &name,
-                    (&raw mut attrs).cast::<std::ffi::c_void>(),
-                )?
-        }
-    };
+    let server = create_output_pipe_server(&name)?;
     let writer = std::fs::OpenOptions::new().write(true).open(&name)?;
     server.connect().await?;
     Ok((server, writer))

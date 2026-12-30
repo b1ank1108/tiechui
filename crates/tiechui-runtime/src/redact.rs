@@ -1,6 +1,3 @@
-//! Secret redaction for external runtime command presentation, approval cards, and persisted
-//! session JSONL items. Never alters commands sent to child processes for execution.
-
 use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
@@ -25,7 +22,6 @@ const EXTRA_WORD_CHARS: &[char] = &[
     '\u{FE4D}', '\u{FE4E}', '\u{FE4F}', '\u{FF3F}',
 ];
 
-/// Redacts recognized credentials and secret assignments from a command string.
 pub(crate) fn redact_command(text: &str) -> String {
     let step = replace_all(text, match_bearer);
     let step = replace_all(&step, match_sk_key);

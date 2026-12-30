@@ -15,7 +15,6 @@ use super::wire::{
 };
 use crate::tool_output;
 
-/// The inner command when Codex reports a single action, otherwise the outer command, unredacted.
 pub(super) fn raw_command_text<'a>(command: &'a str, actions: &'a [CommandAction]) -> &'a str {
     match actions {
         [only] => only
@@ -28,7 +27,7 @@ pub(super) fn raw_command_text<'a>(command: &'a str, actions: &'a [CommandAction
 }
 
 /// The command a user reads. Codex runs `/bin/bash -lc "<command>"`; when it reports the inner
-/// command as the only action, that is what is shown, with secrets redacted.
+/// command as the only action, that is what is shown.
 pub fn command_text(command: &str, actions: &[CommandAction]) -> String {
     crate::redact::redact_command(raw_command_text(command, actions))
 }

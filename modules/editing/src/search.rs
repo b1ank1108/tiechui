@@ -218,17 +218,19 @@ fn escape_rg_glob_segment(segment: &str) -> String {
     out
 }
 
-fn format_rg_exclude_dir_glob(rel: &Path) -> String {
-    let escaped = rel
+fn format_rg_exclude_dir_glob(rel: &Path) -> Option<String> {
+    let segments = rel
         .components()
-        .filter_map(|comp| comp.as_os_str().to_str())
-        .map(escape_rg_glob_segment)
-        .collect::<Vec<_>>()
-        .join("/");
-    match escaped.strip_suffix(' ') {
+        .map(|comp| comp.as_os_str().to_str().map(escape_rg_glob_segment))
+        .collect::<Option<Vec<_>>>()?;
+    if segments.is_empty() {
+        return None;
+    }
+    let escaped = segments.join("/");
+    Some(match escaped.strip_suffix(' ') {
         Some(prefix) => format!("!/{prefix}\\ "),
         None => format!("!/{escaped}"),
-    }
+    })
 }
 
 fn resolve_rg_path(root: &Path, file: &str) -> PathBuf {
@@ -250,7 +252,9 @@ fn finalize_grep_command(
     if directory {
         let mut budget = 0usize;
         for rel in excluded_worktrees_for_glob(root, user_glob) {
-            let glob = format_rg_exclude_dir_glob(&rel);
+            let Some(glob) = format_rg_exclude_dir_glob(&rel) else {
+                continue;
+            };
             let cost = glob.len() + 10;
             if budget + cost > MAX_EXCLUDE_GLOB_CHARS {
                 break;
@@ -1187,8 +1191,25 @@ mod tests {
     #[test]
     fn format_rg_exclude_dir_glob_escapes_metacharacters_and_trailing_space() {
         assert_eq!(
-            format_rg_exclude_dir_glob(Path::new("sub/wt[1] ")),
-            "!/sub/wt\\[1\\]\\ "
+            format_rg_exclude_dir_glob(Path::new("sub/wt[1] ")).as_deref(),
+            Some("!/sub/wt\\[1\\]\\ ")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_rg_exclude_dir_glob_rejects_non_utf8_segments() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let nested_non_utf8 = Path::new("sub").join(OsStr::from_bytes(b"wt-\xff"));
+        let root_non_utf8 = Path::new(OsStr::from_bytes(b"wt-\xff"));
+        assert_eq!(format_rg_exclude_dir_glob(&nested_non_utf8), None);
+        assert_eq!(format_rg_exclude_dir_glob(root_non_utf8), None);
+        assert_eq!(format_rg_exclude_dir_glob(Path::new("")), None);
+        assert_eq!(
+            format_rg_exclude_dir_glob(Path::new("sub/wt-rel")).as_deref(),
+            Some("!/sub/wt-rel")
         );
     }
 }

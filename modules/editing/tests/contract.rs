@@ -1337,13 +1337,11 @@ async fn find_and_grep_skip_nested_linked_worktrees_unless_explicitly_targeted()
     )
     .unwrap();
 
-    // Stale worktree entry whose directory was reused as an ordinary folder stays searchable.
     git(cwd, &["worktree", "add", "-q", "-b", "stale-wt", "reused"]);
     fs::remove_dir_all(cwd.join("reused")).unwrap();
     fs::create_dir_all(cwd.join("reused")).unwrap();
     fs::write(cwd.join("reused/keep.rs"), "nested_needle\n").unwrap();
 
-    // Oversized or symlinked gitdir markers are ignored safely.
     fs::create_dir_all(cwd.join(".git/worktrees/oversized")).unwrap();
     fs::write(
         cwd.join(".git/worktrees/oversized/gitdir"),

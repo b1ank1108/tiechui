@@ -415,7 +415,7 @@ pub fn search_with_home_cancellable(
         .filter(|dir| !dir.from_folder_glob && result.total == 0 && !result.truncated)
         .and(real_subdir.as_deref());
     if let Some(subdir) = fallback_subdir {
-        let walker = fs::workspace_walk_ignored(root, subdir, &excluded_wt);
+        let walker = fs::workspace_walk_without_gitignore(root, subdir, &excluded_wt);
         return run_search_walk(
             walker,
             exclude_overrides.as_ref(),

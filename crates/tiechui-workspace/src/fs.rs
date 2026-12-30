@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob as IgnoreGlob};
+use ignore::{Match, WalkBuilder};
 use sha2::{Digest, Sha256};
 use tiechui_protocol::workspace::{FileContent, FileEntry, FileTree, WriteResult};
 
@@ -12,8 +14,6 @@ const MAX_ENTRIES: usize = 20_000;
 const MAX_READ: u64 = 10 << 20;
 pub(crate) const MAX_GIT_MARKER_BYTES: usize = 4 * 1024;
 
-/// Reads a regular UTF-8 file up to `max_bytes` without following symlinks or
-/// blocking on non-regular entries such as FIFOs.
 pub(crate) fn read_bounded_no_follow(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     let (file, stat) = tiechui_config::private::open_regular_read_nonblocking(path)?;
     let limit = max_bytes as u64;
@@ -133,7 +133,6 @@ fn verified_linked_worktree_root(admin_entry: &Path, root_res: &Path) -> Option<
     crate::win_path::paths_equal(&back_res, &admin_res).then_some(wt_res)
 }
 
-/// Discovers non-managed linked worktree checkouts nested strictly inside `root`.
 pub(crate) fn nested_linked_worktrees(root: &Path) -> Vec<PathBuf> {
     let Some(git_dir) = locate_git_dir(root) else {
         return Vec::new();
@@ -227,9 +226,38 @@ pub(crate) fn is_worktrees_holder(root: &Path, path: &Path) -> bool {
     path == root.join(".tiechui") && path.join("worktrees").exists()
 }
 
-fn add_ancestor_ignores(builder: &mut WalkBuilder, root: &Path, walk_root: &Path) {
+struct DirIgnores {
+    ignore: Option<Gitignore>,
+    gitignore: Option<Gitignore>,
+}
+
+struct LinkedWorktreeIgnores {
+    walk_root: PathBuf,
+    ancestor_ignore: Vec<Gitignore>,
+    ancestor_gitignore: Vec<Gitignore>,
+    info_exclude: Option<Gitignore>,
+    deeper_cache: Mutex<HashMap<PathBuf, Arc<DirIgnores>>>,
+}
+
+fn load_gitignore(anchor_dir: &Path, file: &Path) -> Option<Gitignore> {
+    if !file.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(anchor_dir);
+    let _ = builder.add(file);
+    builder.build().ok().filter(|gi| !gi.is_empty())
+}
+
+fn load_dir_ignores(dir: &Path) -> DirIgnores {
+    DirIgnores {
+        ignore: load_gitignore(dir, &dir.join(".ignore")),
+        gitignore: load_gitignore(dir, &dir.join(".gitignore")),
+    }
+}
+
+fn ancestor_dirs_deepest_first(root: &Path, walk_root: &Path) -> Vec<PathBuf> {
     let Ok(rel) = walk_root.strip_prefix(root) else {
-        return;
+        return Vec::new();
     };
     let mut current = root.to_path_buf();
     let mut dirs = vec![current.clone()];
@@ -238,25 +266,134 @@ fn add_ancestor_ignores(builder: &mut WalkBuilder, root: &Path, walk_root: &Path
         dirs.push(current.clone());
     }
     dirs.pop();
-    for dir in dirs {
-        for name in [".gitignore", ".ignore"] {
-            let file = dir.join(name);
-            if file.is_file() {
-                let _ = builder.add_ignore(file);
+    dirs.reverse();
+    dirs
+}
+
+fn first_gitignore_match<'a>(
+    matchers: impl Iterator<Item = &'a Gitignore>,
+    path: &Path,
+    is_dir: bool,
+) -> Match<&'a IgnoreGlob> {
+    for matcher in matchers {
+        let matched = matcher.matched(path, is_dir);
+        if !matched.is_none() {
+            return matched;
+        }
+    }
+    Match::None
+}
+
+impl LinkedWorktreeIgnores {
+    fn build(root: &Path, walk_root: &Path) -> Option<Self> {
+        let mut ancestor_ignore = Vec::new();
+        let mut ancestor_gitignore = Vec::new();
+        for dir in ancestor_dirs_deepest_first(root, walk_root) {
+            let loaded = load_dir_ignores(&dir);
+            if let Some(gi) = loaded.ignore {
+                ancestor_ignore.push(gi);
+            }
+            if let Some(gi) = loaded.gitignore {
+                ancestor_gitignore.push(gi);
             }
         }
+        let info_exclude =
+            linked_worktree_info_exclude(root).and_then(|file| load_gitignore(root, &file));
+        if ancestor_ignore.is_empty() && ancestor_gitignore.is_empty() && info_exclude.is_none() {
+            return None;
+        }
+        Some(Self {
+            walk_root: walk_root.to_path_buf(),
+            ancestor_ignore,
+            ancestor_gitignore,
+            info_exclude,
+            deeper_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn dir_ignores(&self, dir: &Path) -> Arc<DirIgnores> {
+        if let Some(cached) = crate::lock(&self.deeper_cache).get(dir) {
+            return Arc::clone(cached);
+        }
+        let loaded = Arc::new(load_dir_ignores(dir));
+        let mut cache = crate::lock(&self.deeper_cache);
+        Arc::clone(cache.entry(dir.to_path_buf()).or_insert(loaded))
+    }
+
+    fn deeper_dirs(&self, path: &Path) -> Vec<Arc<DirIgnores>> {
+        let mut result = Vec::new();
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if !dir.starts_with(&self.walk_root) {
+                break;
+            }
+            result.push(self.dir_ignores(dir));
+            if dir == self.walk_root {
+                break;
+            }
+            current = dir.parent();
+        }
+        result
+    }
+
+    fn deeper_whitelists(&self, path: &Path, is_dir: bool, allow_gitignore: bool) -> bool {
+        let deeper = self.deeper_dirs(path);
+        let ignore_match = first_gitignore_match(
+            deeper.iter().filter_map(|d| d.ignore.as_ref()),
+            path,
+            is_dir,
+        );
+        if !ignore_match.is_none() {
+            return ignore_match.is_whitelist();
+        }
+        allow_gitignore
+            && first_gitignore_match(
+                deeper.iter().filter_map(|d| d.gitignore.as_ref()),
+                path,
+                is_dir,
+            )
+            .is_whitelist()
+    }
+
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        let anc_ignore = first_gitignore_match(self.ancestor_ignore.iter(), path, is_dir);
+        if !anc_ignore.is_none() {
+            return anc_ignore.is_ignore() && !self.deeper_whitelists(path, is_dir, false);
+        }
+        let anc_gi = first_gitignore_match(self.ancestor_gitignore.iter(), path, is_dir);
+        if !anc_gi.is_none() {
+            return anc_gi.is_ignore() && !self.deeper_whitelists(path, is_dir, true);
+        }
+        self.info_exclude
+            .as_ref()
+            .is_some_and(|gi| gi.matched(path, is_dir).is_ignore())
+            && !self.deeper_whitelists(path, is_dir, true)
     }
 }
 
-fn apply_workspace_entry_filter(builder: &mut WalkBuilder, root: &Path, excluded_wt: &[PathBuf]) {
+fn apply_workspace_entry_filter(
+    builder: &mut WalkBuilder,
+    root: &Path,
+    excluded_wt: &[PathBuf],
+    linked_ignores: Option<LinkedWorktreeIgnores>,
+) {
     let filter_root = root.to_owned();
     let filter_wt = excluded_wt.to_vec();
     builder.filter_entry(move |entry| {
-        entry.depth() == 0 || !should_skip_workspace_entry(&filter_root, entry.path(), &filter_wt)
+        if entry.depth() == 0 {
+            return true;
+        }
+        if should_skip_workspace_entry(&filter_root, entry.path(), &filter_wt) {
+            return false;
+        }
+        let Some(ignores) = &linked_ignores else {
+            return true;
+        };
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        !ignores.is_ignored(entry.path(), is_dir)
     });
 }
 
-/// Walks `walk_root` (inside `root`) without the entries `should_skip_workspace_entry` hides.
 pub(crate) fn workspace_walk(
     root: &Path,
     walk_root: &Path,
@@ -264,23 +401,21 @@ pub(crate) fn workspace_walk(
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(walk_root);
     builder.hidden(false);
-    if root
+    let linked_ignores = if root
         .join(".git")
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
     {
         builder.parents(false).require_git(false).git_exclude(false);
-        if let Some(exclude) = linked_worktree_info_exclude(root) {
-            let _ = builder.add_ignore(exclude);
-        }
-        add_ancestor_ignores(&mut builder, root, walk_root);
-    }
-    apply_workspace_entry_filter(&mut builder, root, excluded_wt);
+        LinkedWorktreeIgnores::build(root, walk_root)
+    } else {
+        None
+    };
+    apply_workspace_entry_filter(&mut builder, root, excluded_wt, linked_ignores);
     builder
 }
 
-/// Walks `walk_root` (inside `root`) without `.gitignore` while still skipping internal entries.
-pub(crate) fn workspace_walk_ignored(
+pub(crate) fn workspace_walk_without_gitignore(
     root: &Path,
     walk_root: &Path,
     excluded_wt: &[PathBuf],
@@ -293,7 +428,7 @@ pub(crate) fn workspace_walk_ignored(
         .git_global(false)
         .git_exclude(false)
         .parents(false);
-    apply_workspace_entry_filter(&mut builder, root, excluded_wt);
+    apply_workspace_entry_filter(&mut builder, root, excluded_wt, None);
     builder
 }
 
