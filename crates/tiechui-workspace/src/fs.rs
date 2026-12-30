@@ -98,6 +98,64 @@ pub(crate) fn excluded_managed_worktrees(home: Option<&Path>, root: &Path) -> Ve
         .collect()
 }
 
+fn locate_git_dir(root: &Path) -> Option<PathBuf> {
+    let (anc, meta) = root.ancestors().find_map(|anc| {
+        std::fs::symlink_metadata(anc.join(".git"))
+            .ok()
+            .map(|meta| (anc, meta))
+    })?;
+    if meta.file_type().is_dir() {
+        Some(anc.join(".git"))
+    } else if meta.file_type().is_file() {
+        parse_gitdir_file(anc)
+    } else {
+        None
+    }
+}
+
+fn verified_linked_worktree_root(admin_entry: &Path, root_res: &Path) -> Option<PathBuf> {
+    let raw = read_bounded_no_follow(&admin_entry.join("gitdir"), MAX_GIT_MARKER_BYTES).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let dot_git = resolve_marker_path(admin_entry, trimmed);
+    let wt_canon = dot_git.parent()?.canonicalize().ok()?;
+    let wt_res = crate::ports::resolve_existing_prefix(&wt_canon);
+    if crate::win_path::paths_equal(&wt_res, root_res)
+        || !crate::win_path::path_starts_with(&wt_res, root_res)
+    {
+        return None;
+    }
+    let back_ref = parse_gitdir_file(&wt_canon)?;
+    let back_res = crate::ports::resolve_existing_prefix(&back_ref);
+    let admin_res = crate::ports::resolve_existing_prefix(admin_entry);
+    crate::win_path::paths_equal(&back_res, &admin_res).then_some(wt_res)
+}
+
+/// Discovers non-managed linked worktree checkouts nested strictly inside `root`.
+pub(crate) fn nested_linked_worktrees(root: &Path) -> Vec<PathBuf> {
+    let Some(git_dir) = locate_git_dir(root) else {
+        return Vec::new();
+    };
+    // Bare repository layouts have no `index` of their own; their worktrees hold the files.
+    if std::fs::symlink_metadata(git_dir.join("index")).is_err() {
+        return Vec::new();
+    }
+    let Some(common_dir) = resolve_common_dir(&git_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(common_dir.join("worktrees")) else {
+        return Vec::new();
+    };
+    let root_res = crate::ports::resolve_existing_prefix(root);
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+        .filter_map(|entry| verified_linked_worktree_root(&entry.path(), &root_res))
+        .collect()
+}
+
 pub(crate) fn should_skip_workspace_entry(
     root: &Path,
     entry_path: &Path,
@@ -169,9 +227,42 @@ pub(crate) fn is_worktrees_holder(root: &Path, path: &Path) -> bool {
     path == root.join(".tiechui") && path.join("worktrees").exists()
 }
 
-/// Walks `root` without the entries `should_skip_workspace_entry` hides.
-pub(crate) fn workspace_walk(root: &Path, excluded_wt: &[PathBuf]) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(root);
+fn add_ancestor_ignores(builder: &mut WalkBuilder, root: &Path, walk_root: &Path) {
+    let Ok(rel) = walk_root.strip_prefix(root) else {
+        return;
+    };
+    let mut current = root.to_path_buf();
+    let mut dirs = vec![current.clone()];
+    for comp in rel.components() {
+        current.push(comp);
+        dirs.push(current.clone());
+    }
+    dirs.pop();
+    for dir in dirs {
+        for name in [".gitignore", ".ignore"] {
+            let file = dir.join(name);
+            if file.is_file() {
+                let _ = builder.add_ignore(file);
+            }
+        }
+    }
+}
+
+fn apply_workspace_entry_filter(builder: &mut WalkBuilder, root: &Path, excluded_wt: &[PathBuf]) {
+    let filter_root = root.to_owned();
+    let filter_wt = excluded_wt.to_vec();
+    builder.filter_entry(move |entry| {
+        entry.depth() == 0 || !should_skip_workspace_entry(&filter_root, entry.path(), &filter_wt)
+    });
+}
+
+/// Walks `walk_root` (inside `root`) without the entries `should_skip_workspace_entry` hides.
+pub(crate) fn workspace_walk(
+    root: &Path,
+    walk_root: &Path,
+    excluded_wt: &[PathBuf],
+) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(walk_root);
     builder.hidden(false);
     if root
         .join(".git")
@@ -182,12 +273,27 @@ pub(crate) fn workspace_walk(root: &Path, excluded_wt: &[PathBuf]) -> WalkBuilde
         if let Some(exclude) = linked_worktree_info_exclude(root) {
             let _ = builder.add_ignore(exclude);
         }
+        add_ancestor_ignores(&mut builder, root, walk_root);
     }
-    let filter_root = root.to_owned();
-    let filter_wt = excluded_wt.to_vec();
-    builder.filter_entry(move |entry| {
-        entry.depth() == 0 || !should_skip_workspace_entry(&filter_root, entry.path(), &filter_wt)
-    });
+    apply_workspace_entry_filter(&mut builder, root, excluded_wt);
+    builder
+}
+
+/// Walks `walk_root` (inside `root`) without `.gitignore` while still skipping internal entries.
+pub(crate) fn workspace_walk_ignored(
+    root: &Path,
+    walk_root: &Path,
+    excluded_wt: &[PathBuf],
+) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(walk_root);
+    builder
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false);
+    apply_workspace_entry_filter(&mut builder, root, excluded_wt);
     builder
 }
 
@@ -215,7 +321,7 @@ fn collect_walk_entries(
     let mut entries = Vec::new();
     let mut listed = HashSet::new();
     let mut dirs = vec![root.to_owned()];
-    let walk = workspace_walk(root, excluded_wt).build();
+    let walk = workspace_walk(root, root, excluded_wt).build();
     for entry in walk {
         let entry = entry?;
         let Some(path) = relative(root, entry.path()) else {
