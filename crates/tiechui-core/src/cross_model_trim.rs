@@ -19,12 +19,15 @@ pub(crate) fn trim_outbound_history(
     context_window: u64,
     reserve_tokens: u64,
 ) -> usize {
-    if is_prefix_bound_target(target_model, provider, prepared) {
+    if is_prefix_bound_target(target_model, provider) {
         return 0;
     }
     let Some(switch_index) = find_switch_index(prepared, target_model) else {
         return 0;
     };
+    if has_signed_target_history(&prepared[..=switch_index], target_model) {
+        return 0;
+    }
     let Some((high_watermark, target_watermark)) = watermarks(context_window, reserve_tokens)
     else {
         return 0;
@@ -36,7 +39,7 @@ pub(crate) fn trim_outbound_history(
         return 0;
     }
 
-    let (older, recent) = partition_trim_candidates(prepared, switch_index);
+    let trim_end = trimmable_prefix_len(prepared, switch_index);
     let mut state = TrimState {
         prepared,
         tokens,
@@ -44,21 +47,13 @@ pub(crate) fn trim_outbound_history(
         target_watermark,
         trimmed_count: 0,
     };
-    state.run_pass(&older);
-    if state.remaining_tokens > high_watermark {
-        state.run_pass(&recent);
-    }
+    state.run_pass(trim_end);
     state.trimmed_count
 }
 
-fn is_prefix_bound_target(
-    target_model: &ModelRef,
-    provider: Option<&dyn ModelProvider>,
-    prepared: &[(Message, Option<ModelRef>)],
-) -> bool {
+fn is_prefix_bound_target(target_model: &ModelRef, provider: Option<&dyn ModelProvider>) -> bool {
     provider.is_some_and(|p| p.warm_cache_preserves_thinking(&target_model.model))
         || is_prefix_bound_model_id(target_model)
-        || has_signed_target_history(prepared, target_model)
 }
 
 fn is_prefix_bound_model_id(target_model: &ModelRef) -> bool {
@@ -71,10 +66,10 @@ fn is_prefix_bound_model_id(target_model: &ModelRef) -> bool {
 }
 
 fn has_signed_target_history(
-    prepared: &[(Message, Option<ModelRef>)],
+    pre_switch: &[(Message, Option<ModelRef>)],
     target_model: &ModelRef,
 ) -> bool {
-    prepared.iter().any(|(message, origin)| {
+    pre_switch.iter().any(|(message, origin)| {
         message.role == Role::Assistant
             && origin.as_ref() == Some(target_model)
             && has_signed_replay_block(message)
@@ -148,28 +143,11 @@ fn measure_pre_switch(prepared: &[(Message, Option<ModelRef>)], switch_index: us
 
 fn price_pre_switch_message(message: &Message) -> u64 {
     match message.role {
-        Role::Assistant | Role::Tool => tiechui_providers::estimate::messages([message]),
-        Role::User => price_user_media_blocks(message),
+        Role::User | Role::Assistant | Role::Tool => {
+            tiechui_providers::estimate::messages([message])
+        }
         Role::System => 0,
     }
-}
-
-fn price_user_media_blocks(message: &Message) -> u64 {
-    let images: Vec<Content> = message
-        .content
-        .iter()
-        .filter(|block| matches!(block, Content::Image { .. }))
-        .cloned()
-        .collect();
-    if images.is_empty() {
-        return 0;
-    }
-    let media_only = Message {
-        role: Role::User,
-        content: images,
-        opaque: None,
-    };
-    tiechui_providers::estimate::messages([&media_only])
 }
 
 fn is_tool_call_assistant(message: &Message) -> bool {
@@ -180,24 +158,18 @@ fn is_tool_call_assistant(message: &Message) -> bool {
             .any(|block| matches!(block, Content::ToolCall(_)))
 }
 
-fn partition_trim_candidates(
-    prepared: &[(Message, Option<ModelRef>)],
-    switch_index: usize,
-) -> (Vec<usize>, Vec<usize>) {
+fn trimmable_prefix_len(prepared: &[(Message, Option<ModelRef>)], switch_index: usize) -> usize {
     let tool_assistants: Vec<usize> = (0..=switch_index)
         .filter(|&index| is_tool_call_assistant(&prepared[index].0))
         .collect();
-    let protected_start = if tool_assistants.is_empty() {
+    if tool_assistants.is_empty() {
         switch_index + 1
     } else {
         let keep_from = tool_assistants
             .len()
             .saturating_sub(PROTECTED_RECENT_TOOL_ROUNDS);
         tool_assistants[keep_from]
-    };
-    let older = (0..protected_start).collect();
-    let recent = (protected_start..=switch_index).collect();
-    (older, recent)
+    }
 }
 
 struct TrimState<'a> {
@@ -209,8 +181,8 @@ struct TrimState<'a> {
 }
 
 impl TrimState<'_> {
-    fn run_pass(&mut self, indices: &[usize]) {
-        for &index in indices {
+    fn run_pass(&mut self, trim_end: usize) {
+        for index in 0..trim_end {
             if self.remaining_tokens <= self.target_watermark {
                 return;
             }
@@ -218,7 +190,7 @@ impl TrimState<'_> {
                 self.apply_replacement(index, candidate);
             }
         }
-        for &index in indices {
+        for index in 0..trim_end {
             if self.remaining_tokens <= self.target_watermark {
                 return;
             }
@@ -410,10 +382,19 @@ mod tests {
         }
     }
 
+    const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
     fn unparseable_fallback_image() -> Content {
         Content::Image {
             mime_type: "image/png".into(),
             data: "FALLBACK_LARGE_IMAGE_PAYLOAD".into(),
+        }
+    }
+
+    fn small_1x1_png() -> Content {
+        Content::Image {
+            mime_type: "image/png".into(),
+            data: PNG_1X1_B64.into(),
         }
     }
 
@@ -609,7 +590,20 @@ mod tests {
         );
         assert_eq!(same_model, snapshot);
 
-        let mut under_high = vec![(text_msg(Role::User, &"user prompt ".repeat(5_000)), None)];
+        let mut under_high = vec![(
+            Message {
+                role: Role::User,
+                content: vec![
+                    Content::Text {
+                        text: "short prompt".into(),
+                        opaque: None,
+                    },
+                    unparseable_fallback_image(),
+                ],
+                opaque: None,
+            },
+            None,
+        )];
         under_high.extend(tool_round("c1", &model_a, "y".repeat(3_500), false));
         let under_snapshot = under_high.clone();
         assert_eq!(
@@ -628,11 +622,11 @@ mod tests {
     }
 
     #[test]
-    fn cross_model_trim_spills_into_recent_only_when_still_above_high_watermark() {
+    fn cross_model_trim_always_protects_recent_five_tool_rounds_even_above_high_watermark() {
         let model_a = model("mock", "alpha");
         let model_b = model("mock", "beta");
 
-        let mut stays_protected = vec![(
+        let mut with_older_user = vec![(
             Message {
                 role: Role::User,
                 content: vec![unparseable_fallback_image()],
@@ -641,35 +635,256 @@ mod tests {
             None,
         )];
         for i in 1..=5 {
-            let body = format!("KEEP{i}-{}-TAIL{i}", "k".repeat(7_600));
-            stays_protected.extend(tool_round(&format!("c{i}"), &model_a, body, false));
+            let body = format!("KEEP{i}-{}-TAIL{i}", "k".repeat(14_000));
+            with_older_user.extend(tool_round(&format!("c{i}"), &model_a, body, i <= 2));
         }
-        let recent_before = stays_protected[1..].to_vec();
+        let recent_before = with_older_user[1..].to_vec();
         assert_eq!(
-            trim_outbound_history(&mut stays_protected, &model_b, None, 20_000, 0),
+            trim_outbound_history(&mut with_older_user, &model_b, None, 20_000, 0),
             1
         );
-        assert!(!has_image(&stays_protected[0].0));
-        assert_eq!(stays_protected[1..], recent_before);
+        assert!(!has_image(&with_older_user[0].0));
+        assert_eq!(with_older_user[1..], recent_before);
 
-        let mut spills_recent = Vec::new();
+        let mut only_recent = Vec::new();
         for i in 1..=5 {
-            let body = format!("SPILL{i}-{}-TAIL{i}", "s".repeat(14_000));
-            spills_recent.extend(tool_round(&format!("c{i}"), &model_a, body, i <= 2));
+            let body = format!("KEEP{i}-{}-TAIL{i}", "s".repeat(14_000));
+            only_recent.extend(tool_round(&format!("c{i}"), &model_a, body, i <= 2));
         }
-        let trimmed = trim_outbound_history(&mut spills_recent, &model_b, None, 20_000, 0);
-        assert!(trimmed >= 3);
-        assert!(!has_image(&spills_recent[1].0));
-        assert!(!has_image(&spills_recent[3].0));
-        let remaining: u64 = spills_recent
-            .iter()
-            .map(|(m, _)| price_pre_switch_message(m))
-            .sum();
-        assert!(remaining <= 10_000, "remaining {remaining} > target 10_000");
+        let only_recent_before = only_recent.clone();
         assert_eq!(
-            tool_result_text(&spills_recent[9].0),
-            format!("SPILL5-{}-TAIL5", "s".repeat(14_000))
+            trim_outbound_history(&mut only_recent, &model_b, None, 20_000, 0),
+            0
         );
+        assert_eq!(only_recent, only_recent_before);
+    }
+
+    #[test]
+    fn cross_model_trim_stays_consistent_across_signed_post_switch_turns_and_skips_return_to_signed_model()
+     {
+        let model_a = model("mock", "alpha");
+        let model_b = model("mock", "beta");
+        let model_c = model("mock", "gamma");
+        let non_prefix_bound_provider = StubProvider {
+            preserves_thinking: false,
+        };
+
+        let mut pre_switch = vec![(
+            Message {
+                role: Role::User,
+                content: vec![unparseable_fallback_image()],
+                opaque: None,
+            },
+            None,
+        )];
+        pre_switch.extend(tool_round("c1", &model_a, "x".repeat(21_000), false));
+        for i in 2..=6 {
+            pre_switch.extend(tool_round(
+                &format!("c{i}"),
+                &model_a,
+                "ok".repeat(50),
+                false,
+            ));
+        }
+        pre_switch.push((
+            text_msg(Role::Assistant, "done on a"),
+            Some(model_a.clone()),
+        ));
+
+        let mut step1 = pre_switch.clone();
+        step1.push((text_msg(Role::User, "start on b"), None));
+        assert_eq!(
+            trim_outbound_history(
+                &mut step1,
+                &model_b,
+                Some(&non_prefix_bound_provider),
+                10_000,
+                0,
+            ),
+            2
+        );
+        assert!(!has_image(&step1[0].0));
+        assert!(tool_result_text(&step1[2].0).contains(CROSS_MODEL_TOOL_OMITTED_MARKER));
+
+        let b_signed_assistant = Message {
+            role: Role::Assistant,
+            content: vec![
+                Content::Thinking {
+                    text: "encrypted b reasoning".into(),
+                    redacted: false,
+                    opaque: Some(OpaqueData("enc-sig-from-b".into())),
+                },
+                Content::ToolCall(ToolCall {
+                    id: "b_call_1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "b.rs"}),
+                    opaque: Some(OpaqueData(
+                        r#"{"google":{"thought_signature":"sig-b-1"}}"#.into(),
+                    )),
+                }),
+            ],
+            opaque: Some(OpaqueData("resp-opaque-b".into())),
+        };
+        let b_tool_result = Message {
+            role: Role::Tool,
+            content: vec![Content::ToolResult(ToolResult {
+                call_id: "b_call_1".into(),
+                content: vec![Content::Text {
+                    text: "b result".into(),
+                    opaque: None,
+                }],
+                is_error: false,
+            })],
+            opaque: None,
+        };
+
+        let mut step2 = pre_switch;
+        step2.push((text_msg(Role::User, "start on b"), None));
+        step2.push((b_signed_assistant.clone(), Some(model_b.clone())));
+        step2.push((b_tool_result, None));
+        step2.push((text_msg(Role::User, "continue on b"), None));
+        assert_eq!(
+            trim_outbound_history(
+                &mut step2,
+                &model_b,
+                Some(&non_prefix_bound_provider),
+                10_000,
+                0,
+            ),
+            2
+        );
+        assert_eq!(step2[..14], step1[..14]);
+        assert_eq!(step2[15].0, b_signed_assistant);
+
+        let mut return_to_signed_a = vec![(
+            Message {
+                role: Role::User,
+                content: vec![unparseable_fallback_image()],
+                opaque: None,
+            },
+            None,
+        )];
+        return_to_signed_a.extend(tool_round("c1", &model_c, "x".repeat(21_000), false));
+        for i in 2..=6 {
+            return_to_signed_a.extend(tool_round(
+                &format!("c{i}"),
+                &model_c,
+                "ok".repeat(50),
+                false,
+            ));
+        }
+        return_to_signed_a.push((
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Content::Thinking {
+                        text: "signed a thought".into(),
+                        redacted: false,
+                        opaque: Some(OpaqueData("sig-from-a".into())),
+                    },
+                    Content::Text {
+                        text: "reply from a".into(),
+                        opaque: None,
+                    },
+                ],
+                opaque: None,
+            },
+            Some(model_a.clone()),
+        ));
+        return_to_signed_a.push((text_msg(Role::Assistant, "from b"), Some(model_b)));
+        return_to_signed_a.push((text_msg(Role::User, "return to a"), None));
+        let return_snapshot = return_to_signed_a.clone();
+        assert_eq!(
+            trim_outbound_history(&mut return_to_signed_a, &model_a, None, 10_000, 0),
+            0
+        );
+        assert_eq!(return_to_signed_a, return_snapshot);
+    }
+
+    #[test]
+    fn cross_model_trim_counts_user_text_toward_watermarks_and_refuses_to_grow_small_user_images() {
+        let model_a = model("mock", "alpha");
+        let model_b = model("mock", "beta");
+
+        let mut user_text_triggers = vec![
+            (
+                Message {
+                    role: Role::User,
+                    content: vec![
+                        Content::Text {
+                            text: "user context ".repeat(1_000),
+                            opaque: None,
+                        },
+                        unparseable_fallback_image(),
+                    ],
+                    opaque: None,
+                },
+                None,
+            ),
+            (text_msg(Role::Assistant, "ack"), Some(model_a.clone())),
+        ];
+        assert_eq!(
+            trim_outbound_history(&mut user_text_triggers, &model_b, None, 10_000, 0),
+            1
+        );
+        assert!(!has_image(&user_text_triggers[0].0));
+
+        let mut user_text_drives_target = vec![(
+            Message {
+                role: Role::User,
+                content: vec![
+                    Content::Text {
+                        text: "user context ".repeat(1_000),
+                        opaque: None,
+                    },
+                    unparseable_fallback_image(),
+                ],
+                opaque: None,
+            },
+            None,
+        )];
+        user_text_drives_target.extend(tool_round("c1", &model_a, "x".repeat(14_000), false));
+        for i in 2..=6 {
+            user_text_drives_target.extend(tool_round(
+                &format!("c{i}"),
+                &model_a,
+                "z".repeat(100),
+                false,
+            ));
+        }
+        assert_eq!(
+            trim_outbound_history(&mut user_text_drives_target, &model_b, None, 12_000, 0),
+            2
+        );
+        assert!(!has_image(&user_text_drives_target[0].0));
+        assert!(
+            tool_result_text(&user_text_drives_target[2].0)
+                .contains(CROSS_MODEL_TOOL_OMITTED_MARKER)
+        );
+
+        let mut small_user_image = vec![
+            (
+                Message {
+                    role: Role::User,
+                    content: vec![
+                        Content::Text {
+                            text: "prompt context ".repeat(1_600),
+                            opaque: None,
+                        },
+                        small_1x1_png(),
+                    ],
+                    opaque: None,
+                },
+                None,
+            ),
+            (text_msg(Role::Assistant, "ack"), Some(model_a)),
+        ];
+        let small_snapshot = small_user_image.clone();
+        assert_eq!(
+            trim_outbound_history(&mut small_user_image, &model_b, None, 10_000, 0),
+            0
+        );
+        assert_eq!(small_user_image, small_snapshot);
     }
 
     fn c_a_b_history(
@@ -828,6 +1043,14 @@ mod tests {
             None,
         )];
         prepared.extend(tool_round("c_old", &model_a, utf8_body, false));
+        for i in 1..=5 {
+            prepared.extend(tool_round(
+                &format!("c_recent_{i}"),
+                &model_a,
+                "ok".repeat(40),
+                false,
+            ));
+        }
         prepared.push((
             Message {
                 role: Role::User,
@@ -857,8 +1080,8 @@ mod tests {
         assert!(old_text.ends_with("尾部🎯"));
         assert!(old_text.contains(CROSS_MODEL_TOOL_OMITTED_MARKER));
 
-        assert!(has_image(&prepared[3].0));
-        assert!(has_image(&prepared[5].0));
-        assert_eq!(tool_result_text(&prepared[5].0), post_switch_body);
+        assert!(has_image(&prepared[13].0));
+        assert!(has_image(&prepared[15].0));
+        assert_eq!(tool_result_text(&prepared[15].0), post_switch_body);
     }
 }

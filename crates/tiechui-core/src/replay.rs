@@ -124,27 +124,6 @@ pub fn prepare(
     error_images: bool,
     foreign_call_opaque: Option<&OpaqueData>,
     normalize: impl Fn(&str) -> String,
-) -> Vec<Message> {
-    prepare_with_origins(
-        history,
-        current,
-        images,
-        error_images,
-        foreign_call_opaque,
-        normalize,
-    )
-    .into_iter()
-    .map(|(message, _)| message)
-    .collect()
-}
-
-pub fn prepare_with_origins(
-    history: Vec<(Message, Option<ModelRef>, Option<StopReason>)>,
-    current: &ModelRef,
-    images: bool,
-    error_images: bool,
-    foreign_call_opaque: Option<&OpaqueData>,
-    normalize: impl Fn(&str) -> String,
 ) -> Vec<(Message, Option<ModelRef>)> {
     let mut ids = HashMap::new();
     let mut used_ids = HashSet::new();
@@ -431,7 +410,7 @@ mod tests {
         );
         let mut expected = assistant();
         expected.content.remove(2);
-        assert_eq!(out, [expected, result()]);
+        assert_eq!(out, [(expected, Some(current)), (result(), None)]);
     }
 
     #[test]
@@ -448,7 +427,7 @@ mod tests {
             normalize,
         );
         assert_eq!(
-            out[0],
+            out[0].0,
             message(
                 Role::Assistant,
                 vec![
@@ -462,7 +441,7 @@ mod tests {
                 ],
             )
         );
-        let Content::ToolResult(tool_res) = &out[1].content[0] else {
+        let Content::ToolResult(tool_res) = &out[1].0.content[0] else {
             panic!("tool result expected");
         };
         assert_eq!(tool_res.call_id, "call_1");
@@ -480,7 +459,7 @@ mod tests {
             normalize,
         );
         assert_eq!(
-            marked[0].content[1],
+            marked[0].0.content[1],
             Content::ToolCall(ToolCall {
                 id: "call_1".into(),
                 name: "read".into(),
@@ -500,12 +479,12 @@ mod tests {
         ];
         let current = model("a");
         assert_eq!(
-            prepare(history.clone(), &current, true, true, None, normalize)[0],
+            prepare(history.clone(), &current, true, true, None, normalize)[0].0,
             user
         );
         let out = prepare(history, &current, false, true, None, normalize);
-        assert_eq!(out[0].content, [text(USER_IMAGE), text("look")]);
-        let Content::ToolResult(result) = &out[2].content[0] else {
+        assert_eq!(out[0].0.content, [text(USER_IMAGE), text("look")]);
+        let Content::ToolResult(result) = &out[2].0.content[0] else {
             panic!("tool result expected");
         };
         assert_eq!(
@@ -568,16 +547,16 @@ mod tests {
         let out = prepare(history, &model("local"), true, true, None, normalize);
         // Empty thinking-only assistant was dropped; remaining 4 messages are 2 call+result pairs.
         assert_eq!(out.len(), 4);
-        let Content::ToolCall(first_call) = &out[0].content[0] else {
+        let Content::ToolCall(first_call) = &out[0].0.content[0] else {
             panic!("first call expected");
         };
-        let Content::ToolResult(first_res) = &out[1].content[0] else {
+        let Content::ToolResult(first_res) = &out[1].0.content[0] else {
             panic!("first result expected");
         };
-        let Content::ToolCall(second_call) = &out[2].content[0] else {
+        let Content::ToolCall(second_call) = &out[2].0.content[0] else {
             panic!("second call expected");
         };
-        let Content::ToolResult(second_res) = &out[3].content[0] else {
+        let Content::ToolResult(second_res) = &out[3].0.content[0] else {
             panic!("second result expected");
         };
         assert_eq!(first_call.name, "tool");
@@ -588,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_with_origins_keeps_assistant_origins_and_marks_synthetic_entries_none() {
+    fn prepare_keeps_assistant_origins_and_marks_synthetic_entries_none() {
         let model_a = model("a");
         let model_b = model("b");
         let call_msg = message(
@@ -619,7 +598,7 @@ mod tests {
         );
         let cancelled = message(Role::Assistant, vec![text("cancelled")]);
 
-        let out = prepare_with_origins(
+        let out = prepare(
             vec![
                 (message(Role::User, vec![text("hi")]), None, None),
                 (call_msg, Some(model_a.clone()), Some(StopReason::ToolUse)),

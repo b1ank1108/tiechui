@@ -6706,14 +6706,22 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
         },
         finish(StopReason::EndTurn),
     ]);
-    let scripts = vec![
-        blob_call_script("c1", "r1", 21_000, true),
+    let mut scripts = vec![blob_call_script("c1", "r1", 21_000, true)];
+    for i in 2..=6 {
+        scripts.push(blob_call_script(
+            &format!("c{i}"),
+            &format!("r{i}"),
+            100,
+            false,
+        ));
+    }
+    scripts.extend([
         answer("from c"),
         signed_a_reply,
         answer("from b"),
         answer("back on a"),
         answer("on signed wire"),
-    ];
+    ]);
     let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
         max_retries: 0,
         initial_delay: Duration::ZERO,
@@ -6730,7 +6738,7 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
             Arc::new(CrossModelProvider {
                 scripts: Mutex::new(scripts.into()),
                 requests,
-                window_for_model: |_| 15_000,
+                window_for_model: |_| 10_000,
                 preserves_thinking: |id| id == "signed_wire",
             })
         },
@@ -6757,8 +6765,9 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
         client_id: None,
     })
     .await;
-    h.request().await;
-    h.request().await;
+    for _ in 0..7 {
+        h.request().await;
+    }
     h.end(TurnStatus::Completed).await;
 
     switch_fake_model(&mut h, "a").await;
@@ -6772,6 +6781,7 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
     h.end(TurnStatus::Completed).await;
     assert_eq!(req_b.model, ModelId("b".into()));
     assert!(!request_has_image(&req_b));
+    assert!(request_tool_text(&req_b, "c1").contains("bytes omitted"));
 
     switch_fake_model(&mut h, "a").await;
     h.input("return to a", InputDelivery::Steer).await;

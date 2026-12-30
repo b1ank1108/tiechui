@@ -67,18 +67,16 @@ Replay also filters persisted failed/aborted assistants, synthesizes missing too
 results, defers interleaved system messages and drops orphaned results, so a crash
 before the audit marker or tool completion remains resumable. Anthropic error
 images follow all tool results in their user message.
-When a session switches models and the pre-switch active history (excluding
-plain-text user messages) exceeds 65% of the target model's automatic compaction
-trigger (`context_window - reserve_tokens`), outbound request assembly runs a
-stateless request-only trim on the prepared copy: it protects the last 5 tool
-rounds first, replaces earlier images with placeholders, and then truncates
-oversized earlier tool-result bodies (keeping head/tail previews and omitted
-byte counts) down to 50% of the trigger, spilling into the protected rounds only
-if the pre-switch footprint remains above 65%. Thinking-signature prefix-bound
-targets (providers preserving thinking prefixes, `claude` model ids, or targets
-with signed/redacted thinking or opaque replay signatures in active history)
-skip stateless trimming to keep their prefix intact. Durable `.jsonl` history
-and cached projections are never mutated.
+When a session switches models and the pre-switch active history exceeds 65% of
+the target model's automatic compaction trigger (`context_window - reserve_tokens`),
+outbound request assembly runs a stateless request-only trim on the prepared
+copy: it always protects the last 5 tool rounds, replaces earlier images with
+placeholders, and then truncates oversized earlier tool-result bodies (keeping
+head/tail previews and omitted byte counts) down to 50% of the trigger.
+Thinking-signature prefix-bound targets (providers preserving thinking prefixes,
+`claude` model ids, or targets with signed/redacted thinking or opaque replay
+signatures in pre-switch active history) skip stateless trimming to keep their
+prefix intact. Durable `.jsonl` history and cached projections are never mutated.
 Successful tool batches remain in context during retries and are never replayed
 by the retry loop. Each model request gets its own bounded retry budget.
 Rate-limit, overload and transient-network errors are eligible unless the

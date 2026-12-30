@@ -2580,7 +2580,7 @@ impl SessionActor {
             )
             .await?;
         let mut prepared = if let Some(provider) = provider.as_ref() {
-            replay::prepare_with_origins(
+            replay::prepare(
                 history,
                 target_model,
                 provider.capabilities(&target_model.model).images,
