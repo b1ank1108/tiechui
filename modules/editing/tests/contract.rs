@@ -200,7 +200,7 @@ async fn observed_recovery_is_fresh_unique_visible_and_literal() {
             &registry,
             &ctx,
             "edit",
-            json!({"path":"a","edits":[{"oldText":"2\thidden","newText":"bad"}]})
+            json!({"path":"a","edits":[{"oldText":"2\thidden\n3\tend","newText":"bad"}]})
         )
         .await
         .is_err()
@@ -208,7 +208,7 @@ async fn observed_recovery_is_fresh_unique_visible_and_literal() {
     run(&registry, &ctx, "read", json!({"path":"a"}))
         .await
         .unwrap();
-    let error=run(&registry,&ctx,"edit",json!({"path":"a","edits":[{"oldText":"1\tvisible","newText":"a"},{"oldText":"visible\nhidden","newText":"b"}]})).await.unwrap_err();
+    let error=run(&registry,&ctx,"edit",json!({"path":"a","edits":[{"oldText":"1\tvisible\n2\thidden","newText":"a"},{"oldText":"hidden\nend","newText":"b"}]})).await.unwrap_err();
     assert!(error.0.contains("overlap"));
     assert_eq!(fs::read_to_string(&path).unwrap(), "visible\nhidden\nend\n");
     state.retain_visible_reads(&Default::default());
@@ -217,7 +217,7 @@ async fn observed_recovery_is_fresh_unique_visible_and_literal() {
             &registry,
             &ctx,
             "edit",
-            json!({"path":"a","edits":[{"oldText":"1\tvisible","newText":"bad"}]})
+            json!({"path":"a","edits":[{"oldText":"1\tvisible\n2\thidden","newText":"bad"}]})
         )
         .await
         .is_err()
@@ -1149,4 +1149,70 @@ async fn recreated_file_with_identical_content_loses_overwrite_eligibility() {
     .await
     .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "v2\n");
+}
+
+#[tokio::test]
+async fn line_prefix_recovery_protects_tsv_rows_and_strips_matching_new_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let mut registry = ToolRegistry::default();
+    register(&mut registry).unwrap();
+    let ctx = context(cwd);
+
+    let tsv = cwd.join("rows.tsv");
+    fs::write(&tsv, "42\tAlice\nAlice\n").unwrap();
+    run(&registry, &ctx, "read", json!({"path":"rows.tsv"}))
+        .await
+        .unwrap();
+    let err = run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"rows.tsv","edits":[{"oldText":"99\tAlice","newText":"99\tAlicia"}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.0.contains("Could not find"), "{}", err.0);
+    assert_eq!(fs::read_to_string(&tsv).unwrap(), "42\tAlice\nAlice\n");
+
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"rows.tsv","edits":[{"oldText":"42\tAlice","newText":"42\tAlicia"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&tsv).unwrap(), "42\tAlicia\nAlice\n");
+
+    let code = cwd.join("code.rs");
+    fs::write(&code, "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+    run(&registry, &ctx, "read", json!({"path":"code.rs"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"code.rs","edits":[{"oldText":"1\tfn a() {}\n2\tfn b() {}","newText":"1\tfn alpha() {}\n2\tfn beta() {}"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&code).unwrap(),
+        "fn alpha() {}\nfn beta() {}\nfn c() {}\n"
+    );
+
+    run(&registry, &ctx, "read", json!({"path":"code.rs"}))
+        .await
+        .unwrap();
+    run(
+        &registry,
+        &ctx,
+        "edit",
+        json!({"path":"code.rs","edits":[{"oldText":"1\tfn alpha() {}\n2\tfn beta() {}","newText":"99\tBob"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(&code).unwrap(), "99\tBob\nfn c() {}\n");
 }
