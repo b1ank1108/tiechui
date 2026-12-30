@@ -6808,3 +6808,363 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
     h.valid_transcript().await;
     h.stop().await;
 }
+
+struct SequenceTool {
+    spec: ToolSpec,
+    outputs: Mutex<VecDeque<Result<ToolOutput, ToolError>>>,
+}
+
+impl SequenceTool {
+    fn new(name: &str, outputs: Vec<Result<ToolOutput, ToolError>>) -> Arc<Self> {
+        Arc::new(Self {
+            spec: ToolSpec {
+                name: name.into(),
+                description: format!("Deterministic test tool {name}"),
+                input_schema: json!({"type": "object"}),
+            },
+            outputs: Mutex::new(outputs.into()),
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for SequenceTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        self.outputs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected tool call")
+    }
+}
+
+fn tool_call_content(id: &str, name: &str, arguments: serde_json::Value) -> Content {
+    Content::ToolCall(ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+        opaque: None,
+    })
+}
+
+fn ephemeral_tail_text(request: &ModelRequest) -> String {
+    let start = request
+        .messages
+        .len()
+        .saturating_sub(request.temporary_tail);
+    serde_json::to_string(&request.messages[start..]).unwrap()
+}
+
+#[tokio::test]
+async fn runaway_guard_injects_one_shot_ephemeral_reminder_without_stopping_turn_or_polluting_transcript()
+ {
+    let tool = SequenceTool::new(
+        "flaky",
+        (0..4)
+            .map(|_| Err(ToolError("connection refused".into())))
+            .collect(),
+    );
+    let mut h = Harness::with_contributions(
+        vec![
+            reply(vec![tool_call_content(
+                "c1",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            reply(vec![tool_call_content(
+                "c2",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            reply(vec![tool_call_content(
+                "c3",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            reply(vec![tool_call_content(
+                "c4",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            answer("switched strategy"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        move |registry| {
+            registry.register_tool(tool).unwrap();
+        },
+    )
+    .await;
+
+    h.input("fix db", InputDelivery::Steer).await;
+    let [r1, r2, r3, r4, r5] = h.finish_completed_requests().await;
+    assert_event_items(&h.seen);
+
+    assert_eq!(r1.temporary_tail, 0);
+    assert_eq!(r2.temporary_tail, 0);
+    assert_eq!(r3.temporary_tail, 0);
+    assert_eq!(r4.temporary_tail, 1);
+    let r4_tail = ephemeral_tail_text(&r4);
+    assert!(r4_tail.contains("[runaway guard]"), "{r4_tail}");
+    assert!(r4_tail.contains("`flaky`"), "{r4_tail}");
+
+    assert_eq!(r4.messages[..r3.messages.len()], r3.messages[..]);
+    assert_eq!(r5.temporary_tail, 0);
+    assert!(
+        !serde_json::to_string(&r5.messages)
+            .unwrap()
+            .contains("[runaway guard]")
+    );
+
+    let persisted = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!persisted.contains("[runaway guard]"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn runaway_guard_penetrates_run_code_swallowed_failures_and_exempts_search_no_match() {
+    use tiechui_module_api::Module;
+
+    let mut ptc_h = Harness::with_contributions(
+        vec![
+            reply(vec![tool_call_content(
+                "p1",
+                "run_code",
+                json!({"code": "try { await tools.read({path:'missing.txt'}); } catch (e) { return 'caught 1'; }"}),
+            )]),
+            reply(vec![tool_call_content(
+                "p2",
+                "run_code",
+                json!({"code": "try { await tools.read({path:'missing.txt'}); } catch (e) { return 'caught 2'; }"}),
+            )]),
+            reply(vec![tool_call_content(
+                "p3",
+                "run_code",
+                json!({"code": "try { await tools.read({path:'missing.txt'}); } catch (e) { return 'caught 3'; }"}),
+            )]),
+            answer("done after hint"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        |registry| {
+            tiechui_module_editing::EditingModule
+                .register_child(registry, &tiechui_module_api::ModuleConfig::default())
+                .unwrap();
+            tiechui_module_ptc::PtcModule::default()
+                .register(registry, &tiechui_module_api::ModuleConfig::default())
+                .unwrap();
+        },
+    )
+    .await;
+
+    ptc_h.input("inspect file", InputDelivery::Steer).await;
+    let [r1, r2, r3, r4] = ptc_h.finish_completed_requests().await;
+    assert_eq!(
+        [r1.temporary_tail, r2.temporary_tail, r3.temporary_tail],
+        [0, 0, 0]
+    );
+    assert_eq!(r4.temporary_tail, 1);
+    let r4_tail = ephemeral_tail_text(&r4);
+    assert!(r4_tail.contains("[runaway guard]"), "{r4_tail}");
+    assert!(r4_tail.contains("`read`"), "{r4_tail}");
+    assert!(
+        !std::fs::read_to_string(&ptc_h.path)
+            .unwrap()
+            .contains("[runaway guard]")
+    );
+    ptc_h.stop().await;
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().to_path_buf();
+    std::fs::write(cwd.join("sample.txt"), "hello world\n").unwrap();
+    let mut search_h = Harness::with_workspace(
+        root,
+        home,
+        cwd,
+        vec![
+            reply(vec![tool_call_content(
+                "g1",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "g2",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "g3",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "g4",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b1",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b2",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b3",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b4",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            answer("not found"),
+        ],
+        |registry| {
+            tiechui_module_editing::EditingModule
+                .register_child(registry, &tiechui_module_api::ModuleConfig::default())
+                .unwrap();
+            registry
+                .register_tool(Arc::new(tiechui_tools::BashTool::default()))
+                .unwrap();
+        },
+    )
+    .await;
+
+    search_h.input("search repo", InputDelivery::Steer).await;
+    let reqs: [ModelRequest; 9] = search_h.finish_completed_requests().await;
+    for req in reqs {
+        assert_eq!(req.temporary_tail, 0);
+        assert!(
+            !serde_json::to_string(&req.messages)
+                .unwrap()
+                .contains("[runaway guard]")
+        );
+    }
+    search_h.stop().await;
+}
+
+#[tokio::test]
+async fn runaway_guard_detects_cross_turn_shell_output_polling_and_preserves_hint_across_retry() {
+    let poll_out = |cursor: u64, output: &str| {
+        Ok(ToolOutput {
+            details: Some(json!({
+                "shell": { "task_id": "sh1", "state": "running", "new_output": !output.is_empty() }
+            })),
+            structured_content: Some(json!({
+                "task_id": "sh1",
+                "state": "running",
+                "cursor": cursor,
+                "output": output,
+            })),
+            ..ToolOutput::text(format!(
+                "{}\n\n[sh1 · running · cursor {cursor}]",
+                if output.is_empty() {
+                    "(no new output)"
+                } else {
+                    output
+                }
+            ))
+        })
+    };
+    let tool = SequenceTool::new(
+        "shell_output",
+        vec![
+            poll_out(0, ""),
+            poll_out(0, ""),
+            poll_out(0, ""),
+            poll_out(24, "progress line\n"),
+            poll_out(24, ""),
+            poll_out(24, ""),
+        ],
+    );
+    let mut h = Harness::with_contributions(
+        vec![
+            reply(vec![tool_call_content(
+                "s1",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            reply(vec![tool_call_content(
+                "s2",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            reply(vec![tool_call_content(
+                "s3",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            Script::error(ErrorKind::TransientNetwork),
+            reply(vec![tool_call_content(
+                "s4",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            reply(vec![tool_call_content(
+                "s5",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 24}),
+            )]),
+            reply(vec![tool_call_content(
+                "s6",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 24}),
+            )]),
+            answer("waiting for notification"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        move |registry| {
+            registry.register_tool(tool).unwrap();
+        },
+    )
+    .await;
+
+    h.input("watch build", InputDelivery::Steer).await;
+    let [r1, r2, r3, r4_fail, r4_retry, r5, r6, r7] = h.finish_completed_requests().await;
+    assert_eq!(
+        [r1.temporary_tail, r2.temporary_tail, r3.temporary_tail],
+        [0, 0, 0]
+    );
+    assert_eq!(r4_fail.temporary_tail, 1);
+    assert_eq!(r4_retry.temporary_tail, 1);
+    let retry_tail = ephemeral_tail_text(&r4_retry);
+    assert!(retry_tail.contains("[runaway guard]"), "{retry_tail}");
+    assert!(retry_tail.contains("sh1"), "{retry_tail}");
+    assert!(
+        retry_tail.contains("completion notification"),
+        "{retry_tail}"
+    );
+    assert_eq!(
+        [r5.temporary_tail, r6.temporary_tail, r7.temporary_tail],
+        [0, 0, 0]
+    );
+    h.stop().await;
+}

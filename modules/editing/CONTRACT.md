@@ -14,7 +14,7 @@ Tool descriptions and input schemas are declared in `src/specs.json`.
 | edit | path | Required string, relative or absolute |
 | edit | edits | Required array, nonempty at execution; original-file matching, all or nothing |
 | edit | edits[].oldText | Required string, unique, nonempty, no overlapping ranges |
-| edit | edits[].newText | Required string, literal replacement; only EOL normalization |
+| edit | edits[].newText | Required string, literal replacement with EOL normalization; strips matching consecutive line-number prefixes only when oldText recovered via read_line_prefix |
 | edit | legacy oldText/newText | Prepared into an appended edits[] entry, not declared in schema |
 | edit | string/object edits | JSON string or single edit object prepared into array |
 | grep | pattern | Required regex string |
@@ -83,8 +83,11 @@ raw-byte SHA-256 content, and partial observations compare identity, size, mtime
 and ctime. `write` also implements `Tool::preflight` so interactive policy gates
 reject blind overwrites before prompting without revealing protected or
 out-of-workspace paths. Recovery uses only unique, freshly observed representations
-of line prefixes/escapes. Replacement strings are never unescaped. Normal
-exact/fuzzy matching and uniqueness checks always take precedence.
+of line prefixes/escapes (`N\t` requires at least two consecutive 1-indexed lines;
+`N: ` allows one or more consecutive 1-indexed lines). When `oldText` recovers via
+`read_line_prefix`, `newText` strips matching consecutive line-number prefixes of the
+same format while preserving plain data verbatim. Replacement strings are never
+unescaped. Normal exact/fuzzy matching and uniqueness checks always take precedence.
 
 Failure diagnostics are bounded suggestions, never match authorization.
 Every edit is validated against the original file, overlap is rejected, and

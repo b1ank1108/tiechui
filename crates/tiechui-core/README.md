@@ -175,3 +175,5 @@ bundled license text.
 missing-tool, truncated-call and failure texts. Replay closes a dangling call
 with `No result provided`. Cancellation uses `Operation aborted`; execution
 failures preserve the tool's error message.
+
+原生回合循环内置轻量提醒版跨轮工具失控检测：按工具步追踪连续重复失败家族（含穿透 `run_code` 的 `ProgramRun` 结构化子调用失败记录）与无进展状态轮询（`shell_output`/`shell_list`/`subagent_result`/`subagent_list` 及 `run_code` 内的 `TASK_POLLING_NO_PROGRESS`），连续达到 3 轮时在下一轮出站请求的临时尾部（`temporary_tail`）注入一次性换思路提醒并重置计数，不硬停回合、不改写既有提示词缓存前缀、不落盘写入会话 `.jsonl`；`grep`/`find` 及 `bash`/`sh`/`zsh`/`shell` 运行简单 `rg`/`grep`/`git grep`/`find`/`fd` 的预期无匹配退出，以及产生实际进展的非轮询调用或游标推进均不误触发。
