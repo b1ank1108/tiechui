@@ -16,7 +16,7 @@ use tiechui_model::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::error::retry_after;
+use crate::error::{RetryHeaders, retry_headers};
 use crate::transport::Transport;
 use crate::{ErrorKind, ModelProvider, ProviderError};
 
@@ -362,17 +362,17 @@ async fn race_cancel<T>(
 async fn fetch_json(
     outgoing: RequestBuilder,
     cancel: &CancellationToken,
-) -> Result<(StatusCode, Option<Duration>, Value), ProviderError> {
+) -> Result<(StatusCode, RetryHeaders, Value), ProviderError> {
     let response = race_cancel(cancel, outgoing.send()).await?;
     let status = response.status();
-    let delay = retry_after(response.headers(), SystemTime::now());
+    let hints = retry_headers(response.headers(), SystemTime::now());
     let bytes = race_cancel(cancel, response.bytes()).await?;
     let body = if status.is_success() {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     } else {
         crate::transport::parse_error_body(&bytes)
     };
-    Ok((status, delay, body))
+    Ok((status, hints, body))
 }
 
 struct ModelListPage {
@@ -435,9 +435,9 @@ async fn fetch_model_page(
     let outgoing = client
         .get(url)
         .header(auth.header_name(), header_value.clone());
-    let (status, delay, body) = fetch_json(outgoing, cancel).await?;
+    let (status, hints, body) = fetch_json(outgoing, cancel).await?;
     if !status.is_success() {
-        return Err(stream::classify_error(Some(status.as_u16()), &body, delay));
+        return Err(stream::classify_error(Some(status.as_u16()), &body, hints));
     }
     parse_model_list_page(&body)
 }
@@ -474,15 +474,15 @@ async fn read_bounded_json(
 async fn send_stream(
     outgoing: RequestBuilder,
     cancel: &CancellationToken,
-) -> Result<(Response, Option<Duration>), ProviderError> {
+) -> Result<(Response, RetryHeaders), ProviderError> {
     let mut response = race_cancel(cancel, outgoing.send()).await?;
-    let delay = retry_after(response.headers(), SystemTime::now());
+    let hints = retry_headers(response.headers(), SystemTime::now());
     if !response.status().is_success() || is_json_response(&response) {
         let status = response.status().as_u16();
         let body = read_bounded_json(&mut response, cancel).await?;
-        return Err(stream::classify_error(Some(status), &body, delay));
+        return Err(stream::classify_error(Some(status), &body, hints));
     }
-    Ok((response, delay))
+    Ok((response, hints))
 }
 
 fn collect_call_ids(messages: &[Message]) -> BTreeSet<String> {
@@ -602,11 +602,11 @@ impl ModelProvider for Gemini {
         let body = request::encode(&request, model)?;
         let existing_call_ids = collect_call_ids(&request.messages);
         let outgoing = self.build_stream_request(&model.id, &body)?;
-        let (response, delay) = send_stream(outgoing, &cancel).await?;
+        let (response, hints) = send_stream(outgoing, &cancel).await?;
         Ok(crate::transport::stream(
             response,
             stream::State::new(existing_call_ids),
-            delay,
+            hints,
             cancel,
         ))
     }

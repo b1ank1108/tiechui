@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usage};
 
+use crate::error::{RetryHeaders, body_retry_hint, parse_retry_delay, resolve_retry_after};
 use crate::transport::Decoder;
 use crate::{ErrorKind, ProviderError, TerminalRejection};
 
@@ -136,41 +137,6 @@ struct ErrorDetails {
     terminal_reason: Option<TerminalRejection>,
     has_daily_quota_failure: bool,
     has_rate_quota_failure: bool,
-}
-
-fn parse_nanos(frac: &str) -> Option<u32> {
-    if frac.is_empty() {
-        return Some(0);
-    }
-    if !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut nanos = 0u32;
-    let mut scale = 100_000_000u32;
-    for byte in frac.bytes().take(9) {
-        nanos += u32::from(byte - b'0') * scale;
-        scale /= 10;
-    }
-    Some(nanos)
-}
-
-fn parse_seconds_duration(raw: &str) -> Option<Duration> {
-    let (whole, frac) = raw.split_once('.').unwrap_or((raw, ""));
-    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let secs: u64 = whole.parse().ok()?;
-    let nanos = parse_nanos(frac)?;
-    Some(Duration::new(secs, nanos))
-}
-
-fn parse_retry_delay(raw: &str) -> Option<Duration> {
-    let trimmed = raw.trim();
-    if let Some(ms) = trimmed.strip_suffix("ms") {
-        let millis: u64 = ms.trim().parse().ok()?;
-        return Some(Duration::from_millis(millis));
-    }
-    parse_seconds_duration(trimmed.strip_suffix('s')?.trim())
 }
 
 fn violation_matches(violation: &Value, markers: &[&str]) -> bool {
@@ -305,7 +271,7 @@ fn classify_non_terminal_kind(
 pub(crate) fn classify_error(
     status: Option<u16>,
     body: &Value,
-    retry_after: Option<Duration>,
+    headers: RetryHeaders,
 ) -> ProviderError {
     let error = unwrap_error(body);
     let message = extract_message(error, status);
@@ -316,18 +282,22 @@ pub(crate) fn classify_error(
     if err_code.is_none() {
         err_code = details.error_reason.clone();
     }
+    let body_hint = details
+        .retry_delay
+        .or_else(|| body_retry_hint(error, &message));
     let (kind, terminal_rejection, retry_after) = if let Some(terminal) = details.terminal_reason {
         (ErrorKind::InvalidRequest, Some(terminal), None)
     } else if is_auth_error(status, code_num, rpc, &details) {
-        (ErrorKind::Auth, None, retry_after.or(details.retry_delay))
+        (
+            ErrorKind::Auth,
+            None,
+            resolve_retry_after(ErrorKind::Auth, headers, body_hint),
+        )
     } else if let Some(terminal) = classify_terminal(status, code_num, error, &message, &details) {
         (ErrorKind::InvalidRequest, Some(terminal), None)
     } else {
-        (
-            classify_non_terminal_kind(status, code_num, rpc, error, &message),
-            None,
-            retry_after.or(details.retry_delay),
-        )
+        let kind = classify_non_terminal_kind(status, code_num, rpc, error, &message);
+        (kind, None, resolve_retry_after(kind, headers, body_hint))
     };
     ProviderError {
         kind,
@@ -336,6 +306,7 @@ pub(crate) fn classify_error(
             .take(MAX_ERROR_MESSAGE_CHARS)
             .collect(),
         retry_after,
+        should_retry: headers.should_retry,
         terminal_rejection,
         code: err_code,
         param,
@@ -767,11 +738,11 @@ impl State {
     }
 }
 
-fn parse_chunk(data: &str, delay: Option<Duration>) -> Result<Chunk, ProviderError> {
+fn parse_chunk(data: &str, hints: RetryHeaders) -> Result<Chunk, ProviderError> {
     let value: Value =
         serde_json::from_str(data).map_err(|_| ProviderError::stream("invalid SSE event JSON"))?;
     if is_error_payload(&value) {
-        return Err(classify_error(None, &value, delay));
+        return Err(classify_error(None, &value, hints));
     }
     serde_json::from_value(value).map_err(|_| ProviderError::stream("invalid gemini stream chunk"))
 }
@@ -785,9 +756,9 @@ impl Decoder for State {
         &mut self,
         _name: &str,
         data: &str,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
-        let chunk = parse_chunk(data, delay)?;
+        let chunk = parse_chunk(data, hints)?;
         let chunk_has_candidates_usage = chunk
             .usage_metadata
             .as_ref()

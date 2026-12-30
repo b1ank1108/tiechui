@@ -1060,17 +1060,13 @@ impl SessionActor {
         ambiguous: &mut bool,
         operation: &mut Operation,
     ) -> Result<bool, String> {
-        let retryable = matches!(
-            error.kind,
-            ErrorKind::RateLimit
-                | ErrorKind::Overloaded
-                | ErrorKind::TransientNetwork
-                | ErrorKind::AmbiguousRequest
-        ) && !(*ambiguous && error.kind == ErrorKind::AmbiguousRequest);
-        let delay = retryable
-            .then(|| self.config.retry.delay(error, operation.retries))
-            .flatten();
-        let Some(delay) = delay else {
+        let Some(delay) = turn::decide_retry_delay(
+            error,
+            operation.retries,
+            false,
+            *ambiguous,
+            self.config.retry.as_ref(),
+        ) else {
             return Ok(false);
         };
         *ambiguous |= error.kind == ErrorKind::AmbiguousRequest;

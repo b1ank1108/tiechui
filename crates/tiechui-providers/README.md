@@ -71,8 +71,14 @@ are terminal even on HTTP 429. Native context overflow shares the generic
 `invalid_request_error` type, so HTTP 400 with that type and a message containing
 `prompt is too long` or `prompt too long` (case insensitive) is also classified
 as overflow. The status/type guard avoids classifying unrelated messages by
-wording. Retry hints support `retry-after-ms`, seconds, and
-HTTP dates, with milliseconds taking precedence. No sleeping or retrying occurs.
+wording. Retry delays are extracted in precedence order: `retry-after-ms` and
+`retry-after` (seconds, HTTP dates, or RFC 3339 timestamps), then error-body
+retry hints (such as `retry in Xm Ys` and Google `retryDelay`), then
+rate-limit reset headers (`x-ratelimit-reset-ms`, `x-ratelimit-reset-*`,
+`*-ratelimit-*-reset` in seconds, milliseconds, Go compound durations, Unix
+timestamps, HTTP dates, or RFC 3339 timestamps) on rate-limit errors.
+`x-should-retry` (`true`/`false`) is propagated on `ProviderError.should_retry`.
+Terminal rejections clear `retry_after`. No sleeping or retrying occurs.
 String-valued `error` fields are accepted; bodies without a usable message use
 `HTTP <status>`.
 

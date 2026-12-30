@@ -336,7 +336,10 @@ impl SessionActor {
                     .foreign_tool_call_opaque(&self.model.model)
                     .as_ref(),
                 |id| provider.normalize_tool_call_id(id),
-            ))
+            )
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect())
         } else {
             Ok(self.store()?.build_context_excluding(&self.excluded))
         }
