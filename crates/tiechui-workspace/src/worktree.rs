@@ -18,6 +18,9 @@ const LOCK_FILENAME: &str = "tiechui-worktree.lock";
 const REGISTRY_FILENAME: &str = "registry.json";
 const REGISTRY_LOCK_FILENAME: &str = "registry.lock";
 const GIT_INFO_EXCLUDE_ENTRY: &str = "/.tiechui/worktrees/";
+const REFTABLE_HEAD_PLACEHOLDER: &str = "ref: refs/heads/.invalid";
+const DIRTY_REFUSAL_PREFIX: &str = "worktree has uncommitted changes: ";
+const SAFETY_REFUSAL_PREFIX: &str = "cannot remove worktree safely: ";
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateWorktreeOptions {
@@ -87,7 +90,11 @@ impl Record {
     }
 
     pub(crate) fn live_branch(&self) -> String {
-        read_head_branch(Path::new(&self.path)).unwrap_or_else(|| self.branch.clone())
+        self.live_branch_with_env(&BTreeMap::new())
+    }
+
+    pub(crate) fn live_branch_with_env(&self, env: &BTreeMap<String, String>) -> String {
+        read_head_branch(Path::new(&self.path), env).unwrap_or_else(|| self.branch.clone())
     }
 }
 
@@ -181,7 +188,7 @@ fn create_worktree_inner(
         }
     }
     let dirty = is_worktree_dirty(&wt_path, env).unwrap_or(false);
-    let branch = record.live_branch();
+    let branch = record.live_branch_with_env(env);
     Ok(WorktreeEntry {
         name: record.name,
         path: record.path,
@@ -312,7 +319,7 @@ pub fn list_worktrees_with_env(
         if !wt_path.is_dir() {
             continue;
         }
-        let branch = record.live_branch();
+        let branch = record.live_branch_with_env(env);
         let dirty = is_worktree_dirty(wt_path, env)?;
         entries.push(WorktreeEntry {
             name: record.name,
@@ -372,10 +379,10 @@ fn remove_locked(
     let wt_path = Path::new(&record.path);
     let project_path = Path::new(&record.project_root);
     if wt_path.exists() {
-        if !force && is_worktree_dirty(wt_path, env)? {
-            return fail("worktree has uncommitted changes");
+        if !force && let Some(reason) = worktree_dirty_summary(wt_path, env)? {
+            return fail(format_removal_refusal(&reason));
         }
-        delete_checkout(wt_path, project_path, env)?;
+        delete_checkout(wt_path, project_path, force, env)?;
     }
     prune_empty_worktree_container(wt_path, project_path);
     if !has_referencing_disk_session(home, wt_path) {
@@ -622,7 +629,7 @@ pub fn managed_worktree_with_env(
     } else {
         false
     };
-    let branch = record.live_branch();
+    let branch = record.live_branch_with_env(env);
     Ok(Some(WorktreeEntry {
         name: record.name,
         path: record.path,
@@ -951,17 +958,189 @@ fn branch_exists(project_root: &Path, branch: &str, env: &BTreeMap<String, Strin
     .is_ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadState {
+    Attached,
+    ReftablePlaceholder,
+    Detached,
+}
+
 fn is_worktree_dirty(wt_path: &Path, env: &BTreeMap<String, String>) -> Result<bool> {
     worktree_dirty_summary(wt_path, env).map(|summary| summary.is_some())
+}
+
+fn format_removal_refusal(reason: &str) -> String {
+    if reason.starts_with("存在未提交改动") {
+        format!("{DIRTY_REFUSAL_PREFIX}{reason}")
+    } else {
+        format!("{SAFETY_REFUSAL_PREFIX}{reason}")
+    }
+}
+
+pub(crate) fn extract_removal_refusal_reason(err: &crate::Error) -> Option<String> {
+    if let Some(reason) = err
+        .0
+        .strip_prefix(DIRTY_REFUSAL_PREFIX)
+        .or_else(|| err.0.strip_prefix(SAFETY_REFUSAL_PREFIX))
+    {
+        return Some(reason.to_owned());
+    }
+    err.0
+        .contains("uncommitted changes")
+        .then(|| "存在未提交改动".into())
 }
 
 pub(crate) fn worktree_dirty_summary(
     wt_path: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<Option<String>> {
+    let git_dir = resolve_git_dir_no_follow(wt_path)
+        .ok_or_else(|| crate::Error("无法校验 worktree 的 Git 目录状态".into()))?;
+    let head_state = inspect_head_state(&git_dir)?;
+    let is_reftable = head_state == HeadState::ReftablePlaceholder;
+    if let Some(reason) = check_autostash_state(wt_path, &git_dir, is_reftable, env)? {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = check_in_progress_operation(wt_path, &git_dir, is_reftable, env)? {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = check_status_dirty(wt_path, env)? {
+        return Ok(Some(reason));
+    }
+    check_detached_head_orphan(wt_path, head_state, env)
+}
+
+fn inspect_head_state(git_dir: &Path) -> Result<HeadState> {
+    let head =
+        crate::fs::read_bounded_no_follow(&git_dir.join("HEAD"), crate::fs::MAX_GIT_MARKER_BYTES)
+            .map_err(|_| crate::Error("无法校验 worktree 的 HEAD 状态".into()))?;
+    let trimmed = head.trim();
+    if trimmed == REFTABLE_HEAD_PLACEHOLDER {
+        Ok(HeadState::ReftablePlaceholder)
+    } else if trimmed.starts_with("ref: ") {
+        Ok(HeadState::Attached)
+    } else {
+        Ok(HeadState::Detached)
+    }
+}
+
+fn reftable_ref_exists(
+    wt_path: &Path,
+    ref_name: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<bool> {
+    let out = git::command("git", wt_path, &["show-ref", "--exists", ref_name], env).output()?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    if out.status.code() == Some(2) {
+        return Ok(false);
+    }
+    Err(
+        git::decode_status_bytes(out.status, &out.stdout, &out.stderr)
+            .err()
+            .unwrap_or_else(|| crate::Error(format!("无法校验引用 {ref_name}"))),
+    )
+}
+
+fn check_autostash_state(
+    wt_path: &Path,
+    git_dir: &Path,
+    is_reftable: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    const MARKERS: &[&str] = &[
+        "rebase-merge/autostash",
+        "rebase-apply/autostash",
+        "MERGE_AUTOSTASH",
+    ];
+    for &marker in MARKERS {
+        match crate::fs::read_bounded_no_follow(
+            &git_dir.join(marker),
+            crate::fs::MAX_GIT_MARKER_BYTES,
+        ) {
+            Ok(_) => return Ok(Some(format!("存在未恢复的 autostash（{marker}）"))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(Some(format!("无法校验 autostash 标记（{marker}）"))),
+        }
+    }
+    if is_reftable && reftable_ref_exists(wt_path, "MERGE_AUTOSTASH", env)? {
+        return Ok(Some("存在未恢复的 autostash（MERGE_AUTOSTASH）".into()));
+    }
+    Ok(None)
+}
+
+fn check_in_progress_operation(
+    wt_path: &Path,
+    git_dir: &Path,
+    is_reftable: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    if let Some(reason) = in_progress_dir_marker(git_dir) {
+        return Ok(Some(reason));
+    }
+    in_progress_ref_marker(wt_path, git_dir, is_reftable, env)
+}
+
+fn in_progress_dir_marker(git_dir: &Path) -> Option<String> {
+    if git_dir.join("rebase-merge").symlink_metadata().is_ok() {
+        return Some("存在进行中的变基操作（rebase）".into());
+    }
+    let apply = git_dir.join("rebase-apply");
+    if apply.symlink_metadata().is_ok() {
+        let msg = if apply.join("applying").symlink_metadata().is_ok() {
+            "存在进行中的 git am 操作"
+        } else {
+            "存在进行中的变基操作（rebase）"
+        };
+        return Some(msg.into());
+    }
+    if git_dir.join("sequencer/todo").symlink_metadata().is_ok() {
+        let msg = match git::sequencer_operation_in_dir(git_dir) {
+            Some(tiechui_protocol::workspace::GitOperation::CherryPick) => {
+                "存在进行中的 cherry-pick 操作"
+            }
+            Some(tiechui_protocol::workspace::GitOperation::Revert) => "存在进行中的 revert 操作",
+            _ => "存在进行中的 cherry-pick/revert 操作",
+        };
+        return Some(msg.into());
+    }
+    None
+}
+
+fn in_progress_ref_marker(
+    wt_path: &Path,
+    git_dir: &Path,
+    is_reftable: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    const REF_OPS: &[(&str, &str)] = &[
+        ("MERGE_HEAD", "存在进行中的合并操作（merge）"),
+        ("CHERRY_PICK_HEAD", "存在进行中的 cherry-pick 操作"),
+        ("REVERT_HEAD", "存在进行中的 revert 操作"),
+    ];
+    for &(ref_name, reason) in REF_OPS {
+        if git_dir.join(ref_name).symlink_metadata().is_ok()
+            || (is_reftable && reftable_ref_exists(wt_path, ref_name, env)?)
+        {
+            return Ok(Some(reason.into()));
+        }
+    }
+    Ok(None)
+}
+
+fn check_status_dirty(wt_path: &Path, env: &BTreeMap<String, String>) -> Result<Option<String>> {
     let out = git::git(
         wt_path,
-        &["status", "--porcelain", "--untracked-files=all"],
+        &[
+            "-c",
+            "core.checkStat=default",
+            "-c",
+            "core.trustctime=true",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
         env,
     )?;
     let lines: Vec<&str> = out.lines().filter(|line| !line.trim().is_empty()).collect();
@@ -971,6 +1150,37 @@ pub(crate) fn worktree_dirty_summary(
     let untracked = lines.iter().filter(|line| line.starts_with("?? ")).count();
     let tracked = lines.len().saturating_sub(untracked);
     Ok(Some(format_dirty_reason(tracked, untracked)))
+}
+
+fn is_reftable_head_detached(wt_path: &Path, env: &BTreeMap<String, String>) -> Result<bool> {
+    let out = git::command("git", wt_path, &["symbolic-ref", "--quiet", "HEAD"], env).output()?;
+    if out.status.success() {
+        return Ok(false);
+    }
+    if out.status.code() == Some(1) {
+        return Ok(true);
+    }
+    Err(
+        git::decode_status_bytes(out.status, &out.stdout, &out.stderr)
+            .err()
+            .unwrap_or_else(|| crate::Error("无法校验 worktree 的 HEAD 分支状态".into())),
+    )
+}
+
+fn check_detached_head_orphan(
+    wt_path: &Path,
+    head_state: HeadState,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    let detached = match head_state {
+        HeadState::Attached => false,
+        HeadState::Detached => true,
+        HeadState::ReftablePlaceholder => is_reftable_head_detached(wt_path, env)?,
+    };
+    if detached && git::has_unreferenced_detached_head_commits(wt_path, env)? {
+        return Ok(Some("分离 HEAD 上有不属于任何分支或标签的孤立提交".into()));
+    }
+    Ok(None)
 }
 
 fn format_dirty_reason(tracked: usize, untracked: usize) -> String {
@@ -984,46 +1194,96 @@ fn format_dirty_reason(tracked: usize, untracked: usize) -> String {
     }
 }
 
+#[cfg(windows)]
 fn delete_checkout(
+    wt_path: &Path,
+    project_path: &Path,
+    _force: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    remove_worktree_dir_safely(wt_path)?;
+    if project_path.is_dir() {
+        let removed = wt_path.to_str().is_some_and(|wt_str| {
+            git::git(
+                project_path,
+                &["worktree", "remove", "--force", "--force", "--", wt_str],
+                env,
+            )
+            .is_ok()
+        });
+        if !removed {
+            let _ = git::git(project_path, &["worktree", "prune"], env);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn delete_checkout(
+    wt_path: &Path,
+    project_path: &Path,
+    force: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let anchor = if project_path.is_dir() {
+        project_path
+    } else {
+        wt_path
+    };
+    if !force {
+        return delete_checkout_unforced(anchor, wt_path, project_path, env);
+    }
+    if let Some(wt_str) = wt_path.to_str() {
+        let _ = git::git(
+            anchor,
+            &["worktree", "remove", "--force", "--", wt_str],
+            env,
+        );
+    }
+    if wt_path.exists() {
+        remove_worktree_dir_safely(wt_path)?;
+        if project_path.is_dir() {
+            let _ = git::git(project_path, &["worktree", "prune"], env);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn delete_checkout_unforced(
+    anchor: &Path,
     wt_path: &Path,
     project_path: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<()> {
-    #[cfg(windows)]
-    {
-        remove_worktree_dir_safely(wt_path)?;
-        if project_path.is_dir() {
-            let removed = wt_path.to_str().is_some_and(|wt_str| {
-                git::git(
-                    project_path,
-                    &["worktree", "remove", "--force", "--force", "--", wt_str],
-                    env,
-                )
-                .is_ok()
-            });
-            if !removed {
-                let _ = git::git(project_path, &["worktree", "prune"], env);
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let anchor = if project_path.is_dir() {
-            project_path
-        } else {
-            wt_path
-        };
-        if let Some(wt_str) = wt_path.to_str() {
-            let _ = git::git(anchor, &["worktree", "remove", "--force", wt_str], env);
-        }
-        if wt_path.exists() {
-            remove_worktree_dir_safely(wt_path)?;
+    let wt_str = path_str(wt_path)?;
+    match git::git(
+        anchor,
+        &[
+            "-c",
+            "core.checkStat=default",
+            "-c",
+            "core.trustctime=true",
+            "-c",
+            "status.showUntrackedFiles=normal",
+            "worktree",
+            "remove",
+            "--",
+            wt_str,
+        ],
+        env,
+    ) {
+        Ok(_) => Ok(()),
+        Err(_) if !wt_path.exists() => {
             if project_path.is_dir() {
                 let _ = git::git(project_path, &["worktree", "prune"], env);
             }
+            Ok(())
         }
-        Ok(())
+        Err(err) if err.0.contains("modified or untracked files") => {
+            fail(format!("{DIRTY_REFUSAL_PREFIX}{}", err.0))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1169,7 +1429,7 @@ fn rollback_checkout(
     branch: &str,
     env: &BTreeMap<String, String>,
 ) {
-    let _ = delete_checkout(wt_path, project_root, env);
+    let _ = delete_checkout(wt_path, project_root, true, env);
     let _ = git::git(project_root, &["branch", "-D", branch], env);
 }
 
@@ -1283,23 +1543,37 @@ fn save_registry_file(wt_dir: &Path, records: &[Record]) -> Result<()> {
     Ok(())
 }
 
-fn read_head_branch(wt_path: &Path) -> Option<String> {
+fn resolve_git_dir_no_follow(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
-    let git_dir = if dot_git.is_file() {
-        let text = fs::read_to_string(&dot_git).ok()?;
-        let raw = text.trim().strip_prefix("gitdir:")?.trim();
-        let path = Path::new(raw);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            wt_path.join(path)
-        }
-    } else {
-        dot_git
-    };
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    head.trim()
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    crate::fs::parse_gitdir_file(wt_path)
+}
+
+fn read_head_branch(wt_path: &Path, env: &BTreeMap<String, String>) -> Option<String> {
+    let git_dir = resolve_git_dir_no_follow(wt_path)?;
+    let head =
+        crate::fs::read_bounded_no_follow(&git_dir.join("HEAD"), crate::fs::MAX_GIT_MARKER_BYTES)
+            .ok()?;
+    let trimmed = head.trim();
+    if trimmed == REFTABLE_HEAD_PLACEHOLDER {
+        return git::git(
+            wt_path,
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            env,
+        )
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != ".invalid");
+    }
+    trimmed
         .strip_prefix("ref: refs/heads/")
+        .filter(|s| !s.is_empty() && *s != ".invalid")
         .map(str::to_owned)
 }
 
