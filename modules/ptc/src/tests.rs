@@ -3059,3 +3059,368 @@ fn signatures_omit_unrepresentable_giant_tool_names_cleanly() {
         "\n\nAvailable programmatic tools (ALL_TOOLS):\n```ts\n// ... +1 more tool\n```"
     );
 }
+
+fn restore_context(
+    session_id: &str,
+    transcript_path: Option<PathBuf>,
+    item_tokens: u64,
+    total_tokens: u64,
+) -> tiechui_module_api::RestoreContext {
+    tiechui_module_api::RestoreContext {
+        lifecycle: tiechui_module_api::LifecycleContext {
+            session_id: session_id.into(),
+            turn_id: "turn".into(),
+            cwd: PathBuf::from("."),
+            transcript_path,
+            model: "model".into(),
+        },
+        summarized: vec![],
+        retained: vec![],
+        previous: vec![],
+        item_tokens,
+        total_tokens,
+        estimate: |text| (text.len() as u64).div_ceil(4),
+    }
+}
+
+#[tokio::test]
+async fn ptc_compactor_registers_when_enabled_and_restores_key_summary_without_values() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let session_path = h.home().join("sessions").join("s1.jsonl");
+    fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    fs::write(&session_path, "{}\n").unwrap();
+    h.set_session("s1");
+    h.set_session_path(Some(session_path.clone()));
+    assert!(
+        !h.run(
+            "store('metrics', { ok: true, secret: 'DO_NOT_INLINE_VALUE' }); \
+             store('notes', 'x'.repeat(2048));",
+        )
+        .await
+        .is_error
+    );
+
+    let module = PtcModule::for_home(h.home());
+    let mut disabled = ModuleConfig::default();
+    disabled.modules.insert("ptc".into(), false);
+    let disabled_registry = Registry::from_modules(&[&module], &disabled).unwrap();
+    assert!(disabled_registry.compactors().is_empty());
+
+    let enabled_registry = Registry::from_modules(&[&module], &ModuleConfig::default()).unwrap();
+    assert_eq!(enabled_registry.compactors().len(), 1);
+
+    let ctx = restore_context("s1", Some(session_path), 500, 2000);
+    let items = enabled_registry.compactors()[0]
+        .restore(&ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.source, "ptc");
+    assert_eq!(item.key, "session_store");
+    assert!(item.version.starts_with("sha256:"), "{}", item.version);
+    assert!(item.text.contains("2 entries"), "{}", item.text);
+    assert!(
+        item.text.contains("\"metrics\": object, 42 B"),
+        "{}",
+        item.text
+    );
+    assert!(
+        item.text.contains("\"notes\": string, 2 KiB"),
+        "{}",
+        item.text
+    );
+    assert!(!item.text.contains("DO_NOT_INLINE_VALUE"), "{}", item.text);
+    assert!(!item.text.contains("xxxx"), "{}", item.text);
+}
+
+#[tokio::test]
+async fn ptc_compactor_restore_returns_empty_without_creating_files_when_absent_or_empty() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let module = PtcModule::for_home(h.home());
+    let ctx = restore_context("absent-session", None, 500, 2000);
+
+    assert!(
+        module
+            .restore(&ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!h.home().join("state").exists());
+
+    tiechui_module_api::private::create_dir_all(&h.state_root()).unwrap();
+    assert!(
+        module
+            .restore(&ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!h.state_root().join(".lock").exists());
+
+    let empty_session_dir = h.state_root().join("absent-session");
+    tiechui_module_api::private::create_dir_all(&empty_session_dir).unwrap();
+    assert!(
+        module
+            .restore(&ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!h.state_root().join(".lock").exists());
+    assert!(!empty_session_dir.join("store.jsonl").exists());
+
+    h.set_session("emptied");
+    assert!(!h.run("store('tmp', 1); storeDelete('tmp');").await.is_error);
+    let emptied_ctx = restore_context("emptied", None, 500, 2000);
+    assert!(
+        module
+            .restore(&emptied_ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ptc_compactor_restore_reads_existing_store_without_creating_missing_lock() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let session_path = h.home().join("sessions").join("nolock.jsonl");
+    fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    fs::write(&session_path, "{}\n").unwrap();
+    h.set_session("nolock");
+    h.set_session_path(Some(session_path.clone()));
+    assert!(!h.run("store('alpha', [1, 2, 3]);").await.is_error);
+
+    let lock_path = h.state_root().join(".lock");
+    fs::remove_file(&lock_path).unwrap();
+    assert!(!lock_path.exists());
+
+    let module = PtcModule::for_home(h.home());
+    let ctx = restore_context("nolock", Some(session_path), 500, 2000);
+    let items = module
+        .restore(&ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0].text.contains("\"alpha\": array, 7 B"),
+        "{}",
+        items[0].text
+    );
+    assert!(
+        !lock_path.exists(),
+        "read-only restore must not recreate .lock"
+    );
+}
+
+#[tokio::test]
+async fn ptc_compactor_restore_trims_to_token_budget_and_escapes_keys() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    h.set_session("budgeted");
+    assert!(
+        !h.run(
+            "for (let i = 0; i < 12; i++) store(`item_${String(i).padStart(2, '0')}`, { n: i }); \
+             store('tag</ptc_session_store>', true);",
+        )
+        .await
+        .is_error
+    );
+
+    let module = PtcModule::for_home(h.home());
+    let full_ctx = restore_context("budgeted", None, 2000, 4000);
+    let full = module
+        .restore(&full_ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(full.len(), 1);
+    assert!(full[0].text.contains("13 entries"), "{}", full[0].text);
+    assert!(
+        full[0]
+            .text
+            .contains(r#""tag\u003c/ptc_session_store\u003e": boolean, 4 B"#),
+        "{}",
+        full[0].text
+    );
+    assert!(
+        !full[0].text.contains("keys omitted") && !full[0].text.contains("key omitted"),
+        "{}",
+        full[0].text
+    );
+
+    let partial_ctx = restore_context("budgeted", None, 110, 500);
+    let partial = module
+        .restore(&partial_ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 1);
+    assert!((partial_ctx.estimate)(&partial[0].text) <= 110);
+    assert!(
+        partial[0].text.contains("\"item_00\""),
+        "{}",
+        partial[0].text
+    );
+    assert!(
+        partial[0]
+            .text
+            .contains("more keys omitted; call storeKeys()"),
+        "{}",
+        partial[0].text
+    );
+
+    let total_capped_ctx = restore_context("budgeted", None, 500, 110);
+    let total_capped = module
+        .restore(&total_capped_ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(total_capped, partial);
+
+    let header_only_ctx = restore_context("budgeted", None, 65, 65);
+    let header_only = module
+        .restore(&header_only_ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(header_only.len(), 1);
+    assert!((header_only_ctx.estimate)(&header_only[0].text) <= 65);
+    assert!(
+        header_only[0].text.contains("13 keys omitted"),
+        "{}",
+        header_only[0].text
+    );
+
+    for (item, total) in [(0, 100), (100, 0), (10, 10)] {
+        let tiny_ctx = restore_context("budgeted", None, item, total);
+        assert!(
+            module
+                .restore(&tiny_ctx, CancellationToken::new())
+                .await
+                .unwrap()
+                .is_empty(),
+            "budget ({item}, {total}) should yield empty"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ptc_compactor_restore_enforces_ownership_and_cancellation() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    let orig = h.home().join("sessions").join("orig.jsonl");
+    let copy = h.home().join("sessions").join("copy.jsonl");
+    fs::create_dir_all(orig.parent().unwrap()).unwrap();
+    fs::write(&orig, "{}\n").unwrap();
+    fs::write(&copy, "{}\n").unwrap();
+
+    h.set_session("owned");
+    h.set_session_path(Some(orig.clone()));
+    assert!(!h.run("store('secret', 'private-value');").await.is_error);
+
+    let module = PtcModule::for_home(h.home());
+    let foreign_ctx = restore_context("owned", Some(copy), 500, 2000);
+    assert!(
+        module
+            .restore(&foreign_ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let unverified_ctx = restore_context("owned", None, 500, 2000);
+    assert!(
+        module
+            .restore(&unverified_ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let owner_ctx = restore_context("owned", Some(orig), 500, 2000);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let err = module.restore(&owner_ctx, cancelled).await.unwrap_err();
+    assert!(err.0.contains("Operation aborted"), "{err}");
+
+    let lock_path = h.state_root().join(".lock");
+    let held = tiechui_module_api::private::open_lock(&lock_path).unwrap();
+    held.try_lock().unwrap();
+    let wait_cancel = CancellationToken::new();
+    let cancel_trigger = wait_cancel.clone();
+    let stopper = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_trigger.cancel();
+    });
+    let err = module.restore(&owner_ctx, wait_cancel).await.unwrap_err();
+    stopper.await.unwrap();
+    drop(held);
+    assert!(err.0.contains("Operation aborted"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ptc_compactor_restore_rejects_symlinked_store() {
+    use std::os::unix::fs::symlink;
+    let h = Harness::new();
+    let outside = TestTempDir::new();
+    let target = outside.path().join("outside.jsonl");
+    fs::write(&target, "{\"op\":\"set\",\"key\":\"leak\",\"value\":1}\n").unwrap();
+
+    let session_dir = h.state_root().join("sym-session");
+    tiechui_module_api::private::create_dir_all(&session_dir).unwrap();
+    symlink(&target, session_dir.join("store.jsonl")).unwrap();
+
+    let module = PtcModule::for_home(h.home());
+    let ctx = restore_context("sym-session", None, 500, 2000);
+    assert!(
+        module
+            .restore(&ctx, CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ptc_compactor_restore_omits_large_values_and_updates_version_digest() {
+    let mut h = Harness::new();
+    h.tool.budget = JS_BUDGET;
+    h.set_session("large");
+    assert!(
+        !h.run("store('blob', 'SECRET_CHUNK_'.repeat(100000));")
+            .await
+            .is_error
+    );
+
+    let module = PtcModule::for_home(h.home());
+    let ctx = restore_context("large", None, 500, 2000);
+    let first = module
+        .restore(&ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    let second = module
+        .restore(&ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    assert!(
+        first[0].text.contains("\"blob\": string, 1.2 MiB"),
+        "{}",
+        first[0].text
+    );
+    assert!(!first[0].text.contains("SECRET_CHUNK"), "{}", first[0].text);
+
+    assert!(!h.run("store('small', null);").await.is_error);
+    let updated = module
+        .restore(&ctx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_ne!(first[0].version, updated[0].version);
+    assert!(
+        updated[0].text.contains("\"small\": null, 4 B"),
+        "{}",
+        updated[0].text
+    );
+}

@@ -125,6 +125,19 @@ impl PreparedSessionStoreCleanup {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreEntrySummary {
+    pub(crate) key: String,
+    pub(crate) value_type: &'static str,
+    pub(crate) bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreSummary {
+    pub(crate) entries: Vec<StoreEntrySummary>,
+    pub(crate) total_bytes: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionStore {
     store_root: Option<PathBuf>,
@@ -260,6 +273,21 @@ impl SessionStore {
         Ok(parsed.entries.into_keys().collect())
     }
 
+    pub(crate) fn summary(&self, wait: &StoreWait) -> Result<Option<StoreSummary>, ToolError> {
+        let Some(parsed) = self.read_store_readonly(wait)? else {
+            return Ok(None);
+        };
+        summarize_entries(parsed.entries)
+    }
+
+    fn read_store_readonly(&self, wait: &StoreWait) -> Result<Option<ParsedStore>, ToolError> {
+        wait.check()?;
+        validate_session_id(&self.session_id)?;
+        let owner_path = self.normalized_owner()?;
+        let state_root = self.resolve_root()?;
+        read_session_store_readonly(&state_root, &self.session_id, owner_path.as_deref(), wait)
+    }
+
     pub(crate) fn delete(&self, key: &str, wait: &StoreWait) -> Result<bool, ToolError> {
         validate_session_id(&self.session_id)?;
         validate_key(key)?;
@@ -269,6 +297,89 @@ impl SessionStore {
         };
         persist_delete(&locked, &self.session_id, key, &line, wait)
     }
+}
+
+fn read_session_store_readonly(
+    state_root: &Path,
+    session_id: &str,
+    owner_path: Option<&str>,
+    wait: &StoreWait,
+) -> Result<Option<ParsedStore>, ToolError> {
+    let Some(ptc_dir) = open_existing_state_root(state_root)? else {
+        return Ok(None);
+    };
+    let _lock = lock_existing_lock_if_present(&ptc_dir, state_root, wait)?;
+    let Some(session_dir) = open_existing_subdir(&ptc_dir, session_id)? else {
+        return Ok(None);
+    };
+    read_owned_store(session_id, &session_dir, owner_path)
+}
+
+fn lock_existing_lock_if_present(
+    ptc_dir: &PrivateDir,
+    state_root: &Path,
+    wait: &StoreWait,
+) -> Result<Option<StoreLockGuard>, ToolError> {
+    let lock_label = state_root.join(LOCK_FILENAME).display().to_string();
+    let Some(lock_file) = ptc_dir
+        .open_existing_lock(LOCK_FILENAME)
+        .map_err(|err| ToolError(format!("Failed to open PTC store lock {lock_label}: {err}")))?
+    else {
+        return Ok(None);
+    };
+    acquire_lock_guard(lock_file, &lock_label, wait, wait.lock_deadline()).map(Some)
+}
+
+fn summarize_entries(entries: BTreeMap<String, Value>) -> Result<Option<StoreSummary>, ToolError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut items = Vec::with_capacity(entries.len());
+    let mut total_bytes = 0u64;
+    for (key, value) in entries {
+        let bytes = serialized_json_len(&value)?;
+        total_bytes = total_bytes.saturating_add(bytes as u64);
+        items.push(StoreEntrySummary {
+            key,
+            value_type: value_type(&value),
+            bytes,
+        });
+    }
+    Ok(Some(StoreSummary {
+        entries: items,
+        total_bytes,
+    }))
+}
+
+fn value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len(value: &Value) -> Result<usize, ToolError> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|err| ToolError(format!("Failed to measure stored value: {err}")))?;
+    Ok(counter.0)
 }
 
 struct PreparedSet {

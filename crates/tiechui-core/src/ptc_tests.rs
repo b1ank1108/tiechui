@@ -929,3 +929,231 @@ async fn post_tool_use_hook_additional_context_is_preserved_on_structured_mcp_ca
         })
     );
 }
+
+async fn ptc_compaction_harness(scripts: Vec<Script>, enable_ptc: bool) -> (Harness, PathBuf) {
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().to_path_buf();
+    let ptc_home = home.clone();
+    let h = Harness::with_workspace_inner(
+        root,
+        home.clone(),
+        cwd,
+        scripts,
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        move |registry, _| {
+            if enable_ptc {
+                PtcModule::for_home(&ptc_home)
+                    .register(registry, &ModuleConfig::default())
+                    .unwrap();
+            }
+        },
+        tiechui_module_api::CompactionConfig {
+            enabled: false,
+            reserve_tokens: 1000,
+            keep_recent_tokens: 10,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+    (h, home)
+}
+
+fn restored_message(request: &ModelRequest) -> Option<String> {
+    users(request)
+        .into_iter()
+        .find(|msg| msg.starts_with("Context restored after the summary, as of the checkpoint:"))
+}
+
+fn run_code_reply(id: &str, code: &str) -> Script {
+    reply(vec![Content::ToolCall(call_tool(
+        id,
+        "run_code",
+        json!({"code": code}),
+    ))])
+}
+
+async fn compact_and_reload(h: &mut Harness) {
+    h.send(Op::Compact { instructions: None }).await;
+    let _summary_req = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    h.send(Op::Reload).await;
+    let event = h
+        .until(|event| matches!(event, EventKind::ThreadStarted { .. }))
+        .await;
+    h.epoch = event.epoch;
+}
+
+#[tokio::test]
+async fn ptc_compaction_restores_store_keys_keeps_prefix_stable_and_loads_values() {
+    let (mut h, _home) = ptc_compaction_harness(
+        vec![
+            run_code_reply(
+                "store-call",
+                "store('metrics', { ok: true, token: 'DO_NOT_INLINE_SECRET' }); return 'stored';",
+            ),
+            answer("stored metrics"),
+            answer("recent ack"),
+            answer("CHECKPOINT_ONE"),
+            run_code_reply(
+                "load-call",
+                "const loaded = load('metrics'); store('after_compact', { extra: 1 }); return loaded;",
+            ),
+            answer("loaded metrics"),
+            answer("prefix still stable"),
+            answer("CHECKPOINT_TWO"),
+            answer("after second compact"),
+        ],
+        true,
+    )
+    .await;
+
+    h.input(&"old history ".repeat(40), InputDelivery::FollowUp)
+        .await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    h.input(&"recent input ".repeat(10), InputDelivery::FollowUp)
+        .await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    compact_and_reload(&mut h).await;
+
+    h.input("load metrics now", InputDelivery::FollowUp).await;
+    let turn3_req = h.request().await;
+    let restored_after_c1 = restored_message(&turn3_req).expect("PTC store should be restored");
+    assert!(
+        restored_after_c1.contains("<ptc_session_store"),
+        "{restored_after_c1}"
+    );
+    assert!(restored_after_c1.contains("1 entry"), "{restored_after_c1}");
+    assert!(
+        restored_after_c1.contains("\"metrics\": object, 42 B"),
+        "{restored_after_c1}"
+    );
+    assert!(
+        !restored_after_c1.contains("DO_NOT_INLINE_SECRET")
+            && !restored_after_c1.contains("\"ok\""),
+        "{restored_after_c1}"
+    );
+
+    let turn3_after_load = h.request().await;
+    let tool_results = results(&turn3_after_load);
+    let load_result = tool_results
+        .iter()
+        .find(|res| res.call_id == "load-call")
+        .expect("load-call tool result must be present");
+    assert!(!load_result.is_error, "{load_result:?}");
+    let load_text = match &load_result.content[0] {
+        Content::Text { text, .. } => text.as_str(),
+        other => panic!("unexpected load result: {other:?}"),
+    };
+    assert!(
+        load_text.contains("\"ok\": true") && load_text.contains("DO_NOT_INLINE_SECRET"),
+        "{load_text}"
+    );
+    h.end(TurnStatus::Completed).await;
+
+    h.input(&"follow up ".repeat(20), InputDelivery::FollowUp)
+        .await;
+    let turn4_req = h.request().await;
+    let restored_turn4 = restored_message(&turn4_req).expect("restored block must persist");
+    assert_eq!(restored_turn4, restored_after_c1);
+    assert!(!restored_turn4.contains("after_compact"));
+    h.end(TurnStatus::Completed).await;
+
+    compact_and_reload(&mut h).await;
+
+    h.input("after second compaction", InputDelivery::FollowUp)
+        .await;
+    let turn5_req = h.request().await;
+    let restored_after_c2 = restored_message(&turn5_req).expect("updated store should be restored");
+    assert!(
+        restored_after_c2.contains("2 entries"),
+        "{restored_after_c2}"
+    );
+    assert!(
+        restored_after_c2.contains("\"after_compact\": object, 11 B"),
+        "{restored_after_c2}"
+    );
+    assert!(
+        restored_after_c2.contains("\"metrics\": object, 42 B"),
+        "{restored_after_c2}"
+    );
+    assert!(!restored_after_c2.contains("DO_NOT_INLINE_SECRET"));
+    h.end(TurnStatus::Completed).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn ptc_compaction_injects_nothing_when_store_is_empty_or_ptc_disabled() {
+    let (mut enabled_empty, home_empty) = ptc_compaction_harness(
+        vec![
+            answer("first"),
+            answer("second"),
+            answer("CHECKPOINT_EMPTY"),
+            answer("after"),
+        ],
+        true,
+    )
+    .await;
+    for msg in ["old history ".repeat(40), "recent input ".repeat(10)] {
+        enabled_empty.input(&msg, InputDelivery::FollowUp).await;
+        enabled_empty.request().await;
+        enabled_empty.end(TurnStatus::Completed).await;
+    }
+    compact_and_reload(&mut enabled_empty).await;
+    enabled_empty.input("after", InputDelivery::FollowUp).await;
+    let req = enabled_empty.request().await;
+    assert!(restored_message(&req).is_none(), "{:?}", users(&req));
+    assert!(!home_empty.join("state").exists());
+    enabled_empty.end(TurnStatus::Completed).await;
+    enabled_empty.stop().await;
+
+    let (mut disabled, home_disabled) = ptc_compaction_harness(
+        vec![
+            answer("first"),
+            answer("second"),
+            answer("CHECKPOINT_DISABLED"),
+            answer("after"),
+        ],
+        false,
+    )
+    .await;
+    let session_dir = home_disabled
+        .join("state")
+        .join("ptc")
+        .join(&disabled.thread.0);
+    tiechui_module_api::private::create_dir_all(&session_dir).unwrap();
+    let owner = std::fs::canonicalize(&disabled.path).unwrap();
+    let store_body = format!(
+        "{}\n{}\n",
+        json!({"op": "owner", "path": owner.to_string_lossy()}),
+        json!({"op": "set", "key": "metrics", "value": {"ok": true}})
+    );
+    {
+        use std::io::Write;
+        let mut f =
+            tiechui_module_api::private::open_lock(&session_dir.join("store.jsonl")).unwrap();
+        f.write_all(store_body.as_bytes()).unwrap();
+    }
+    for msg in ["old history ".repeat(40), "recent input ".repeat(10)] {
+        disabled.input(&msg, InputDelivery::FollowUp).await;
+        disabled.request().await;
+        disabled.end(TurnStatus::Completed).await;
+    }
+    compact_and_reload(&mut disabled).await;
+    disabled.input("after", InputDelivery::FollowUp).await;
+    let req = disabled.request().await;
+    assert!(restored_message(&req).is_none(), "{:?}", users(&req));
+    disabled.end(TurnStatus::Completed).await;
+    disabled.stop().await;
+}

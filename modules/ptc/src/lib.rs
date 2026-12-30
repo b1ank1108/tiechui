@@ -12,26 +12,29 @@ pub use store::{
     validate_session_id, validate_store_file,
 };
 
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiechui_module_api::{
-    Concurrency, Module, ModuleConfig, Registry, Tool, ToolContext, ToolError, ToolOutput,
-    async_trait,
+    CancellationToken, Compactor, Concurrency, Module, ModuleConfig, Registry, RestoreContext,
+    RestoredContext, Tool, ToolContext, ToolError, ToolOutput, async_trait,
     futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered},
     model::{ToolCall, ToolSpec},
     protocol::{ProgramCall, ProgramCallState, ProgramRun},
-    serde_json::{Value, json},
+    serde_json::{self, Value, json},
     tools::ToolUpdate,
 };
 use tokio::sync::{Semaphore, mpsc};
 
 const DESCRIPTION: &str = include_str!("description.txt");
+const SOURCE: &str = "ptc";
+const RESTORE_KEY: &str = "session_store";
 const JS_BUDGET: Duration = Duration::from_secs(30);
 const MAX_CALLS: usize = 200;
 const MAX_RESULT: usize = 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PtcModule {
     store_root: Option<PathBuf>,
 }
@@ -50,6 +53,7 @@ impl Module for PtcModule {
     }
     fn register(&self, registry: &mut Registry, _: &ModuleConfig) -> Result<(), ToolError> {
         registry.register_tool_transform(Arc::new(signatures::SignaturesTransform));
+        registry.register_compactor(Arc::new(self.clone()));
         registry.register_tool(Arc::new(RunCode {
             spec: ToolSpec {
                 name: "run_code".into(),
@@ -65,6 +69,158 @@ impl Module for PtcModule {
             budget: JS_BUDGET,
             store_root: self.store_root.clone(),
         }))
+    }
+}
+
+#[async_trait]
+impl Compactor for PtcModule {
+    async fn restore(
+        &self,
+        context: &RestoreContext,
+        cancel: CancellationToken,
+    ) -> Result<Vec<RestoredContext>, ToolError> {
+        if cancel.is_cancelled() {
+            return Err(ToolError("Operation aborted".into()));
+        }
+        let limit = context.item_tokens.min(context.total_tokens);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(summary) = read_store_summary(self.store_root.clone(), context, &cancel).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(text) = fit_store_summary(&summary, limit, context.estimate) else {
+            return Ok(Vec::new());
+        };
+        let version = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
+        Ok(vec![RestoredContext {
+            source: SOURCE.into(),
+            key: RESTORE_KEY.into(),
+            version,
+            text,
+        }])
+    }
+}
+
+async fn read_store_summary(
+    store_root: Option<PathBuf>,
+    context: &RestoreContext,
+    cancel: &CancellationToken,
+) -> Result<Option<store::StoreSummary>, ToolError> {
+    let session_store = store::SessionStore::new(
+        store_root,
+        context.lifecycle.session_id.clone(),
+        context.lifecycle.transcript_path.clone(),
+    );
+    let wait = store::StoreWait {
+        cancel: cancel.clone(),
+        deadline: None,
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ToolError("Operation aborted".into())),
+        result = tokio::task::spawn_blocking(move || session_store.summary(&wait)) => result,
+    };
+    unwrap_restore_read(result, cancel)
+}
+
+fn unwrap_restore_read(
+    result: Result<Result<Option<store::StoreSummary>, ToolError>, tokio::task::JoinError>,
+    cancel: &CancellationToken,
+) -> Result<Option<store::StoreSummary>, ToolError> {
+    match result {
+        Ok(Ok(summary)) => Ok(summary),
+        Ok(Err(_)) if cancel.is_cancelled() => Err(ToolError("Operation aborted".into())),
+        Ok(Err(_)) => Ok(None),
+        Err(err) => Err(ToolError(format!("PTC store restore failed: {err}"))),
+    }
+}
+
+fn fit_store_summary(
+    summary: &store::StoreSummary,
+    limit: u64,
+    estimate: fn(&str) -> u64,
+) -> Option<String> {
+    let full = render_store_summary(summary, summary.entries.len());
+    if estimate(&full) <= limit {
+        return Some(full);
+    }
+    if estimate(&render_store_summary(summary, 0)) > limit {
+        return None;
+    }
+    let (mut low, mut high) = (0, summary.entries.len() - 1);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if estimate(&render_store_summary(summary, mid)) <= limit {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Some(render_store_summary(summary, low))
+}
+
+fn render_store_summary(summary: &store::StoreSummary, shown: usize) -> String {
+    let total = summary.entries.len();
+    let noun = if total == 1 { "entry" } else { "entries" };
+    let total_size = format_bytes(summary.total_bytes);
+    let mut out = format!(
+        "<ptc_session_store entries=\"{total}\" total_bytes=\"{}\">\n\
+         Stored values available in `run_code` via `load(key)` / `storeKeys()` ({total} {noun}, {total_size} total; values omitted):",
+        summary.total_bytes
+    );
+    for entry in summary.entries.iter().take(shown) {
+        let key = format_store_key(&entry.key);
+        out.push_str(&format!(
+            "\n- {key}: {}, {}",
+            entry.value_type,
+            format_bytes(entry.bytes as u64)
+        ));
+    }
+    let omitted = total - shown;
+    if omitted > 0 {
+        let more = if shown > 0 { " more" } else { "" };
+        let key_noun = if omitted == 1 { "key" } else { "keys" };
+        out.push_str(&format!(
+            "\n[{omitted}{more} {key_noun} omitted; call storeKeys() inside run_code to list all.]"
+        ));
+    }
+    out.push_str("\n</ptc_session_store>");
+    out
+}
+
+fn format_store_key(key: &str) -> String {
+    serde_json::to_string(key)
+        .unwrap_or_else(|_| format!("\"{key}\""))
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format_scaled(bytes, MIB, "MiB")
+    } else if bytes >= KIB {
+        format_scaled(bytes, KIB, "KiB")
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_scaled(bytes: u64, unit: u64, suffix: &str) -> String {
+    if bytes >= unit * 10 {
+        let whole = (bytes + unit / 2) / unit;
+        return format!("{whole} {suffix}");
+    }
+    let tenths = (bytes.saturating_mul(10) + unit / 2) / unit;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole} {suffix}")
+    } else {
+        format!("{whole}.{frac} {suffix}")
     }
 }
 
