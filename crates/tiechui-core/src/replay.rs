@@ -125,6 +125,27 @@ pub fn prepare(
     foreign_call_opaque: Option<&OpaqueData>,
     normalize: impl Fn(&str) -> String,
 ) -> Vec<Message> {
+    prepare_with_origins(
+        history,
+        current,
+        images,
+        error_images,
+        foreign_call_opaque,
+        normalize,
+    )
+    .into_iter()
+    .map(|(message, _)| message)
+    .collect()
+}
+
+pub fn prepare_with_origins(
+    history: Vec<(Message, Option<ModelRef>, Option<StopReason>)>,
+    current: &ModelRef,
+    images: bool,
+    error_images: bool,
+    foreign_call_opaque: Option<&OpaqueData>,
+    normalize: impl Fn(&str) -> String,
+) -> Vec<(Message, Option<ModelRef>)> {
     let mut ids = HashMap::new();
     let mut used_ids = HashSet::new();
     let transformed = history.into_iter().map(|(mut message, origin, reason)| {
@@ -149,7 +170,7 @@ pub fn prepare(
             Role::Tool => prepare_tool_message(&mut message, images, &ids),
             Role::System => {}
         }
-        (message, reason)
+        (message, origin, reason)
     });
     repair(transformed, error_images)
 }
@@ -200,8 +221,9 @@ fn repair_tool_message(
 
 fn repair_assistant_message(
     message: Message,
+    origin: Option<ModelRef>,
     reason: Option<StopReason>,
-    out: &mut Vec<Message>,
+    out: &mut Vec<(Message, Option<ModelRef>)>,
     pending: &mut Vec<(String, String)>,
 ) {
     if matches!(reason, Some(StopReason::Cancelled | StopReason::Error))
@@ -213,40 +235,40 @@ fn repair_assistant_message(
         Content::ToolCall(call) => Some((call.id.clone(), call.name.clone())),
         _ => None,
     }));
-    out.push(message);
+    out.push((message, origin));
 }
 
 /// Close each assistant's calls before another turn, retaining system messages in order.
 fn repair(
-    history: impl Iterator<Item = (Message, Option<StopReason>)>,
+    history: impl Iterator<Item = (Message, Option<ModelRef>, Option<StopReason>)>,
     error_images: bool,
-) -> Vec<Message> {
+) -> Vec<(Message, Option<ModelRef>)> {
     let mut out = Vec::new();
     let mut pending = Vec::new();
     let mut held = Vec::new();
     let mut attachments = Vec::new();
-    for (mut message, reason) in history {
+    for (mut message, origin, reason) in history {
         match message.role {
             Role::Assistant => {
                 close(&mut out, &mut pending, &mut attachments, &mut held);
-                repair_assistant_message(message, reason, &mut out, &mut pending);
+                repair_assistant_message(message, origin, reason, &mut out, &mut pending);
             }
             Role::User => {
                 close(&mut out, &mut pending, &mut attachments, &mut held);
-                out.push(message);
+                out.push((message, origin));
             }
             Role::System => {
                 if pending.is_empty() {
                     close(&mut out, &mut pending, &mut attachments, &mut held);
-                    out.push(message);
+                    out.push((message, origin));
                 } else {
-                    held.push(message);
+                    held.push((message, origin));
                 }
             }
             Role::Tool => {
                 repair_tool_message(&mut message, &mut pending, &mut attachments, error_images);
                 if !message.content.is_empty() {
-                    out.push(message);
+                    out.push((message, origin));
                 }
             }
         }
@@ -256,31 +278,37 @@ fn repair(
 }
 
 fn close(
-    out: &mut Vec<Message>,
+    out: &mut Vec<(Message, Option<ModelRef>)>,
     pending: &mut Vec<(String, String)>,
     attachments: &mut Vec<Content>,
-    held: &mut Vec<Message>,
+    held: &mut Vec<(Message, Option<ModelRef>)>,
 ) {
     for (call_id, _) in pending.drain(..) {
-        out.push(Message {
-            role: Role::Tool,
-            content: vec![Content::ToolResult(ToolResult {
-                call_id,
-                is_error: true,
-                content: vec![Content::Text {
-                    text: "No result provided".into(),
-                    opaque: None,
-                }],
-            })],
-            opaque: None,
-        });
+        out.push((
+            Message {
+                role: Role::Tool,
+                content: vec![Content::ToolResult(ToolResult {
+                    call_id,
+                    is_error: true,
+                    content: vec![Content::Text {
+                        text: "No result provided".into(),
+                        opaque: None,
+                    }],
+                })],
+                opaque: None,
+            },
+            None,
+        ));
     }
     if !attachments.is_empty() {
-        out.push(Message {
-            role: Role::User,
-            content: std::mem::take(attachments),
-            opaque: None,
-        });
+        out.push((
+            Message {
+                role: Role::User,
+                content: std::mem::take(attachments),
+                opaque: None,
+            },
+            None,
+        ));
     }
     out.append(held);
 }
@@ -557,5 +585,73 @@ mod tests {
         assert_eq!(first_call.id, first_res.call_id);
         assert_eq!(second_call.id, second_res.call_id);
         assert_ne!(first_call.id, second_call.id);
+    }
+
+    #[test]
+    fn prepare_with_origins_keeps_assistant_origins_and_marks_synthetic_entries_none() {
+        let model_a = model("a");
+        let model_b = model("b");
+        let call_msg = message(
+            Role::Assistant,
+            vec![Content::ToolCall(ToolCall {
+                id: "call_err".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                opaque: None,
+            })],
+        );
+        let err_res = message(
+            Role::Tool,
+            vec![Content::ToolResult(ToolResult {
+                call_id: "call_err".into(),
+                content: vec![text("boom"), image()],
+                is_error: true,
+            })],
+        );
+        let dangling_call = message(
+            Role::Assistant,
+            vec![Content::ToolCall(ToolCall {
+                id: "call_open".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                opaque: None,
+            })],
+        );
+        let cancelled = message(Role::Assistant, vec![text("cancelled")]);
+
+        let out = prepare_with_origins(
+            vec![
+                (message(Role::User, vec![text("hi")]), None, None),
+                (call_msg, Some(model_a.clone()), Some(StopReason::ToolUse)),
+                (err_res, None, None),
+                (
+                    cancelled,
+                    Some(model_a.clone()),
+                    Some(StopReason::Cancelled),
+                ),
+                (
+                    dangling_call,
+                    Some(model_b.clone()),
+                    Some(StopReason::ToolUse),
+                ),
+            ],
+            &model_b,
+            true,
+            false,
+            None,
+            normalize,
+        );
+
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[0].1, None);
+        assert_eq!(out[1].1, Some(model_a));
+        assert_eq!(out[2].1, None);
+        // Extracted error image attachment user message is synthetic -> origin None.
+        assert_eq!(out[3].0.role, Role::User);
+        assert_eq!(out[3].1, None);
+        // Cancelled assistant was dropped; next is model_b dangling call + synthetic tool result.
+        assert_eq!(out[4].1, Some(model_b));
+        assert_eq!(out[5].0.role, Role::Tool);
+        assert_eq!(out[5].1, None);
     }
 }

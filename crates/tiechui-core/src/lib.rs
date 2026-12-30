@@ -3,6 +3,7 @@
 mod actors;
 mod commands;
 mod compaction;
+mod cross_model_trim;
 mod estimate;
 mod inspection;
 mod interactions;
@@ -2578,8 +2579,8 @@ impl SessionActor {
                 target_model,
             )
             .await?;
-        let mut messages = if let Some(provider) = provider.as_ref() {
-            replay::prepare(
+        let mut prepared = if let Some(provider) = provider.as_ref() {
+            replay::prepare_with_origins(
                 history,
                 target_model,
                 provider.capabilities(&target_model.model).images,
@@ -2590,8 +2591,21 @@ impl SessionActor {
                 |id| provider.normalize_tool_call_id(id),
             )
         } else {
-            history.into_iter().map(|(message, _, _)| message).collect()
+            history
+                .into_iter()
+                .map(|(message, origin, _)| (message, origin))
+                .collect()
         };
+        let context_window = self.model_info(target_model).context_window;
+        let compaction_settings = self.config.compaction.for_model(&target_model.model.0);
+        cross_model_trim::trim_outbound_history(
+            &mut prepared,
+            target_model,
+            provider.as_deref(),
+            context_window,
+            compaction_settings.reserve_tokens,
+        );
+        let mut messages: Vec<Message> = prepared.into_iter().map(|(message, _)| message).collect();
         let prefix_tokens = tiechui_providers::estimate::input(system.as_slice(), &tools);
         messages.splice(0..0, system);
         let durable = messages.len();

@@ -6427,3 +6427,377 @@ async fn pre_commit_thinking_drop_still_silently_retries_after_thinking_loop_ret
     h.valid_transcript().await;
     h.stop().await;
 }
+
+struct CrossModelProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+    window_for_model: fn(&str) -> u64,
+    preserves_thinking: fn(&str) -> bool,
+}
+
+#[async_trait]
+impl ModelProvider for CrossModelProvider {
+    fn capabilities(&self, model: &ModelId) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: (self.window_for_model)(&model.0),
+            max_output: 1000,
+            reasoning: true,
+            images: true,
+        }
+    }
+
+    fn warm_cache_preserves_thinking(&self, model: &ModelId) -> bool {
+        (self.preserves_thinking)(&model.0)
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        self.requests.send(request).unwrap();
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
+        if let Some(error) = script.error {
+            return Err(error);
+        }
+        Ok(Box::pin(futures::stream::unfold(
+            script.steps,
+            |mut steps| async {
+                match steps.pop_front()? {
+                    Step::Event(event) => Some((Ok(event), steps)),
+                    Step::Error(error) => Some((Err(error), steps)),
+                    Step::Wait(wait) => {
+                        let _ = wait.await;
+                        None
+                    }
+                    Step::Panic => panic!("isolated provider fixture"),
+                }
+            },
+        )))
+    }
+}
+
+struct CrossModelBlobTool;
+
+#[async_trait]
+impl Tool for CrossModelBlobTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "blob".into(),
+            description: "Returns a deterministic sized tool output".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tag": { "type": "string" },
+                    "chars": { "type": "integer" },
+                    "with_image": { "type": "boolean" }
+                },
+                "required": ["tag", "chars"]
+            }),
+        })
+    }
+
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn run(&self, call: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        let tag = call.arguments["tag"].as_str().unwrap_or("x");
+        let chars = call.arguments["chars"].as_u64().unwrap_or(0) as usize;
+        let with_image = call.arguments["with_image"].as_bool().unwrap_or(false);
+        let body = format!("HEAD_{tag}_{}_TAIL_{tag}", "d".repeat(chars));
+        let mut blocks = vec![text_content(body)];
+        if with_image {
+            blocks.push(Content::Image {
+                mime_type: "image/png".into(),
+                data: format!("CROSS_MODEL_TOOL_IMG_{tag}"),
+            });
+        }
+        Ok(ToolOutput {
+            content: blocks,
+            ..ToolOutput::default()
+        })
+    }
+}
+
+fn blob_call_script(id: &str, tag: &str, chars: usize, with_image: bool) -> Script {
+    Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: Content::ToolCall(ToolCall {
+                id: id.into(),
+                name: "blob".into(),
+                arguments: json!({
+                    "tag": tag,
+                    "chars": chars,
+                    "with_image": with_image,
+                }),
+                opaque: None,
+            }),
+        },
+        finish(StopReason::ToolUse),
+    ])
+}
+
+async fn switch_fake_model(h: &mut Harness, target: &str) {
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: target.into(),
+    })
+    .await;
+    h.until(|event| matches!(event, EventKind::SessionUpdated { model, .. } if model.id == target))
+        .await;
+}
+
+fn request_tool_text(req: &ModelRequest, call_id: &str) -> String {
+    req.messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            Content::ToolResult(res) if res.call_id == call_id => Some(
+                res.content
+                    .iter()
+                    .filter_map(|part| match part {
+                        Content::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn request_has_image(req: &ModelRequest) -> bool {
+    req.messages.iter().any(|m| {
+        m.content.iter().any(|block| match block {
+            Content::Image { .. } => true,
+            Content::ToolResult(res) => res
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Image { .. })),
+            _ => false,
+        })
+    })
+}
+
+#[tokio::test]
+async fn cross_model_switch_trims_outbound_request_without_mutating_disk_or_triggering_compaction()
+{
+    let mut scripts = Vec::new();
+    scripts.push(blob_call_script("c1", "r1", 21_000, true));
+    scripts.push(blob_call_script("c2", "r2", 21_000, false));
+    for i in 3..=7 {
+        scripts.push(blob_call_script(
+            &format!("c{i}"),
+            &format!("r{i}"),
+            2_000,
+            false,
+        ));
+    }
+    scripts.push(answer("done on model a"));
+    scripts.push(answer("done on model b"));
+
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.compaction = tiechui_module_api::CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1_000,
+        keep_recent_tokens: 1_000,
+        ..Default::default()
+    };
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(CrossModelProvider {
+                scripts: Mutex::new(scripts.into()),
+                requests,
+                window_for_model: |id| if id == "b" { 25_000 } else { 200_000 },
+                preserves_thinking: |_| false,
+            })
+        },
+        |registry, _| {
+            registry
+                .register_tool(Arc::new(CrossModelBlobTool))
+                .unwrap();
+        },
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "gather history on a".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "CROSS_MODEL_USER_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+        client_id: None,
+    })
+    .await;
+    for _ in 0..8 {
+        let req = h.request().await;
+        assert_eq!(req.model, ModelId("a".into()));
+    }
+    h.end(TurnStatus::Completed).await;
+
+    // Model b window 25_000, reserve 1_000 -> trigger 24_000, high 15_600, target 12_000.
+    switch_fake_model(&mut h, "b").await;
+    h.input("continue on b", InputDelivery::Steer).await;
+    let req_b = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_b.model, ModelId("b".into()));
+
+    assert!(
+        !h.seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::CompactionStarted { .. }))
+    );
+    assert!(!request_has_image(&req_b));
+    let r1_text = request_tool_text(&req_b, "c1");
+    assert!(r1_text.contains("HEAD_r1_"));
+    assert!(r1_text.contains("_TAIL_r1"));
+    assert!(r1_text.contains("bytes omitted"));
+    assert!(r1_text.contains(cross_model_trim::CROSS_MODEL_IMAGE_OMITTED_TEXT));
+
+    for i in 3..=7 {
+        let expected = format!("HEAD_r{i}_{}_TAIL_r{i}", "d".repeat(2_000));
+        assert_eq!(request_tool_text(&req_b, &format!("c{i}")), expected);
+    }
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("CROSS_MODEL_USER_IMG"));
+    assert!(disk_jsonl.contains("CROSS_MODEL_TOOL_IMG_r1"));
+    assert!(disk_jsonl.contains(&format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))));
+    assert!(disk_jsonl.contains(&format!("HEAD_r2_{}_TAIL_r2", "d".repeat(21_000))));
+    assert!(!disk_jsonl.contains("bytes omitted after model switch"));
+
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
+    let signed_a_reply = Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: Content::Thinking {
+                text: "signed thought".into(),
+                redacted: false,
+                opaque: Some(OpaqueData("sig-from-a".into())),
+            },
+        },
+        StreamEvent::ContentComplete {
+            index: 1,
+            content: text_content("reply from signed a".into()),
+        },
+        finish(StopReason::EndTurn),
+    ]);
+    let scripts = vec![
+        blob_call_script("c1", "r1", 21_000, true),
+        answer("from c"),
+        signed_a_reply,
+        answer("from b"),
+        answer("back on a"),
+        answer("on signed wire"),
+    ];
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.compaction = tiechui_module_api::CompactionConfig {
+        enabled: false,
+        reserve_tokens: 0,
+        ..Default::default()
+    };
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(CrossModelProvider {
+                scripts: Mutex::new(scripts.into()),
+                requests,
+                window_for_model: |_| 15_000,
+                preserves_thinking: |id| id == "signed_wire",
+            })
+        },
+        |registry, _| {
+            registry
+                .register_tool(Arc::new(CrossModelBlobTool))
+                .unwrap();
+        },
+    )
+    .await;
+
+    switch_fake_model(&mut h, "c").await;
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "start on c".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "SIGNED_PREFIX_USER_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+        client_id: None,
+    })
+    .await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    switch_fake_model(&mut h, "a").await;
+    h.input("think on a", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    switch_fake_model(&mut h, "b").await;
+    h.input("step on b", InputDelivery::Steer).await;
+    let req_b = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_b.model, ModelId("b".into()));
+    assert!(!request_has_image(&req_b));
+
+    // C -> A (signed) -> B -> A must keep A's signed prefix untouched.
+    switch_fake_model(&mut h, "a").await;
+    h.input("return to a", InputDelivery::Steer).await;
+    let req_back_a = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_back_a.model, ModelId("a".into()));
+    assert!(request_has_image(&req_back_a));
+    assert_eq!(
+        request_tool_text(&req_back_a, "c1"),
+        format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))
+    );
+
+    // Provider with warm_cache_preserves_thinking == true also skips trim.
+    switch_fake_model(&mut h, "signed_wire").await;
+    h.input("switch to signed wire", InputDelivery::Steer).await;
+    let req_signed_wire = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_signed_wire.model, ModelId("signed_wire".into()));
+    assert!(request_has_image(&req_signed_wire));
+    assert_eq!(
+        request_tool_text(&req_signed_wire, "c1"),
+        format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))
+    );
+
+    h.valid_transcript().await;
+    h.stop().await;
+}
