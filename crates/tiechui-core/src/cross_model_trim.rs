@@ -1,8 +1,3 @@
-//! Stateless outbound request trim across model switches.
-//!
-//! Runs only on outbound request copies after replay preparation, never mutating
-//! persisted session history or cached projections.
-
 use tiechui_model::{Content, Message, OpaqueData, Role, ToolResult};
 use tiechui_providers::ModelProvider;
 use tiechui_session::ModelRef;
@@ -415,8 +410,7 @@ mod tests {
         }
     }
 
-    fn large_image() -> Content {
-        // Unparseable base64 falls back to 5334 tokens in tiechui_providers::estimate.
+    fn unparseable_fallback_image() -> Content {
         Content::Image {
             mime_type: "image/png".into(),
             data: "FALLBACK_LARGE_IMAGE_PAYLOAD".into(),
@@ -434,7 +428,7 @@ mod tests {
             opaque: None,
         }];
         if with_image {
-            result_content.push(large_image());
+            result_content.push(unparseable_fallback_image());
         }
         [
             (
@@ -510,7 +504,7 @@ mod tests {
                         text: "initial user prompt".into(),
                         opaque: None,
                     },
-                    large_image(),
+                    unparseable_fallback_image(),
                 ],
                 opaque: None,
             },
@@ -526,7 +520,6 @@ mod tests {
         }
         prepared.push((text_msg(Role::User, "after switch prompt"), None));
 
-        // Trigger = 30_000; high = 19_500 (65%), target = 15_000 (50%).
         let trimmed = trim_outbound_history(&mut prepared, &model_b, None, 30_000, 0);
         assert_eq!(trimmed, 3);
 
@@ -603,7 +596,7 @@ mod tests {
         let mut same_model = vec![(
             Message {
                 role: Role::User,
-                content: vec![large_image()],
+                content: vec![unparseable_fallback_image()],
                 opaque: None,
             },
             None,
@@ -616,18 +609,15 @@ mod tests {
         );
         assert_eq!(same_model, snapshot);
 
-        // Plain-text user messages are excluded from pre-switch measurement.
         let mut under_high = vec![(text_msg(Role::User, &"user prompt ".repeat(5_000)), None)];
         under_high.extend(tool_round("c1", &model_a, "y".repeat(3_500), false));
         let under_snapshot = under_high.clone();
-        // Trigger = 10_000 -> high = 6_500; tool round is ~1_000 tokens (<= 6_500).
         assert_eq!(
             trim_outbound_history(&mut under_high, &model_b, None, 10_000, 0),
             0
         );
         assert_eq!(under_high, under_snapshot);
 
-        // Trigger == 0 (context_window <= reserve_tokens) skips cleanly.
         let mut zero_trigger = same_model;
         let zero_snapshot = zero_trigger.clone();
         assert_eq!(
@@ -642,14 +632,10 @@ mod tests {
         let model_a = model("mock", "alpha");
         let model_b = model("mock", "beta");
 
-        // Trigger = 20_000 -> high = 13_000 (65%), target = 10_000 (50%).
-        // Case A: older image (5334) + 5 recent rounds (~2_200 each = ~11_000) -> total ~16_334 (> 13_000).
-        // Removing older image drops to ~11_000, which is > target (10_000) but <= high (13_000),
-        // so recent 5 rounds must remain completely untouched.
         let mut stays_protected = vec![(
             Message {
                 role: Role::User,
-                content: vec![large_image()],
+                content: vec![unparseable_fallback_image()],
                 opaque: None,
             },
             None,
@@ -666,8 +652,6 @@ mod tests {
         assert!(!has_image(&stays_protected[0].0));
         assert_eq!(stays_protected[1..], recent_before);
 
-        // Case B: 5 recent rounds alone carry images + huge text (~28_000 > high 13_000).
-        // Must spill into recent rounds (images first, then text) until <= target (10_000).
         let mut spills_recent = Vec::new();
         for i in 1..=5 {
             let body = format!("SPILL{i}-{}-TAIL{i}", "s".repeat(14_000));
@@ -682,7 +666,6 @@ mod tests {
             .map(|(m, _)| price_pre_switch_message(m))
             .sum();
         assert!(remaining <= 10_000, "remaining {remaining} > target 10_000");
-        // Most recent round stays untouched once <= target_watermark is met.
         assert_eq!(
             tool_result_text(&spills_recent[9].0),
             format!("SPILL5-{}-TAIL5", "s".repeat(14_000))
@@ -698,7 +681,7 @@ mod tests {
         let mut prepared = vec![(
             Message {
                 role: Role::User,
-                content: vec![large_image()],
+                content: vec![unparseable_fallback_image()],
                 opaque: None,
             },
             None,
@@ -780,11 +763,10 @@ mod tests {
             assert_eq!(prepared, snapshot);
         }
 
-        // Provider requiring thinking prefix preservation (Anthropic-style) skips even without prior turns.
         let mut for_anthropic = vec![(
             Message {
                 role: Role::User,
-                content: vec![large_image()],
+                content: vec![unparseable_fallback_image()],
                 opaque: None,
             },
             None,
@@ -804,14 +786,12 @@ mod tests {
             0
         );
 
-        // Claude model id behind a gateway also skips.
         let claude_target = model("gateway", "anthropic/claude-sonnet-4-6");
         assert_eq!(
             trim_outbound_history(&mut for_anthropic, &claude_target, None, 10_000, 0),
             0
         );
 
-        // Plain OpenAI reasoning_content tag is NOT a cryptographic prefix signature -> trims normally.
         let plain_reasoning_a = Message {
             role: Role::Assistant,
             content: vec![
@@ -842,7 +822,7 @@ mod tests {
         let mut prepared = vec![(
             Message {
                 role: Role::User,
-                content: vec![large_image(), large_image()],
+                content: vec![unparseable_fallback_image(), unparseable_fallback_image()],
                 opaque: None,
             },
             None,
@@ -851,7 +831,7 @@ mod tests {
         prepared.push((
             Message {
                 role: Role::User,
-                content: vec![large_image()],
+                content: vec![unparseable_fallback_image()],
                 opaque: None,
             },
             None,
@@ -863,10 +843,6 @@ mod tests {
             true,
         ));
 
-        // Pre-switch: User0 (2 images = 10_668) + c_old (~14_574 UTF-16 tokens) = ~25_242.
-        // Trigger = 20_000 -> high = 13_000, target = 10_000.
-        // Pass 1 collapses User0's 2 images to 1 placeholder (~14_574 still > 13_000 high).
-        // Spillover Pass 2 truncates c_old UTF-8 body cleanly.
         let trimmed = trim_outbound_history(&mut prepared, &model_b, None, 20_000, 0);
         assert_eq!(trimmed, 2);
         assert_eq!(
@@ -881,7 +857,6 @@ mod tests {
         assert!(old_text.ends_with("尾部🎯"));
         assert!(old_text.contains(CROSS_MODEL_TOOL_OMITTED_MARKER));
 
-        // Post-switch user image and Model B tool round are untouched.
         assert!(has_image(&prepared[3].0));
         assert!(has_image(&prepared[5].0));
         assert_eq!(tool_result_text(&prepared[5].0), post_switch_body);

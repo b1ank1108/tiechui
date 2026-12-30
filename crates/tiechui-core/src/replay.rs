@@ -646,10 +646,8 @@ mod tests {
         assert_eq!(out[0].1, None);
         assert_eq!(out[1].1, Some(model_a));
         assert_eq!(out[2].1, None);
-        // Extracted error image attachment user message is synthetic -> origin None.
         assert_eq!(out[3].0.role, Role::User);
         assert_eq!(out[3].1, None);
-        // Cancelled assistant was dropped; next is model_b dangling call + synthetic tool result.
         assert_eq!(out[4].1, Some(model_b));
         assert_eq!(out[5].0.role, Role::Tool);
         assert_eq!(out[5].1, None);

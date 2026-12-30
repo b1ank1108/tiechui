@@ -6655,7 +6655,6 @@ async fn cross_model_switch_trims_outbound_request_without_mutating_disk_or_trig
     }
     h.end(TurnStatus::Completed).await;
 
-    // Model b window 25_000, reserve 1_000 -> trigger 24_000, high 15_600, target 12_000.
     switch_fake_model(&mut h, "b").await;
     h.input("continue on b", InputDelivery::Steer).await;
     let req_b = h.request().await;
@@ -6774,7 +6773,6 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
     assert_eq!(req_b.model, ModelId("b".into()));
     assert!(!request_has_image(&req_b));
 
-    // C -> A (signed) -> B -> A must keep A's signed prefix untouched.
     switch_fake_model(&mut h, "a").await;
     h.input("return to a", InputDelivery::Steer).await;
     let req_back_a = h.request().await;
@@ -6786,7 +6784,6 @@ async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
         format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))
     );
 
-    // Provider with warm_cache_preserves_thinking == true also skips trim.
     switch_fake_model(&mut h, "signed_wire").await;
     h.input("switch to signed wire", InputDelivery::Steer).await;
     let req_signed_wire = h.request().await;

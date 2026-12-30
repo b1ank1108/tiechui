@@ -567,7 +567,6 @@ fn single_header(name: &'static str, value: &str) -> HeaderMap {
 
 #[test]
 fn rate_limit_reset_headers_support_all_names_and_duration_formats() {
-    // 2023-11-14T22:13:20Z
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let http_future = httpdate::fmt_http_date(now + Duration::from_secs(15));
     let http_past = httpdate::fmt_http_date(now - Duration::from_secs(10));
