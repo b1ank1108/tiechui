@@ -35,17 +35,29 @@ pub(super) const BOTS_DISABLED_ERR: &str = "当前主机已停用 Bot，请在�
 #[cfg(feature = "workspace")]
 const MAIN_CHAT_TITLE: &str = "主对话";
 
+const HANDLED_METHODS: &[&str] = &[
+    "bots/list",
+    "bots/create",
+    "bots/update",
+    "bots/reset_home",
+    "bots/delete",
+    "bots/grants_list",
+    "bots/grants_set",
+    "bots/memory_undo",
+];
+
 pub(super) fn handles(method: &str) -> bool {
-    matches!(
-        method,
-        "bots/list"
-            | "bots/create"
-            | "bots/update"
-            | "bots/reset_home"
-            | "bots/delete"
-            | "bots/grants_list"
-            | "bots/grants_set"
-    )
+    HANDLED_METHODS.contains(&method)
+}
+
+#[cfg(feature = "workspace")]
+async fn handle_aux(server: &Arc<Server>, method: &str, params: Value) -> Reply {
+    match method {
+        "bots/grants_list" => super::bot_grants::list(server, params).await,
+        "bots/grants_set" => super::bot_grants::set(server, params).await,
+        "bots/memory_undo" => super::bot_memory::undo(server, params).await,
+        _ => Err(failure(-32601, format!("unknown method {method}"))),
+    }
 }
 
 pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) -> Reply {
@@ -61,9 +73,7 @@ pub(super) async fn handle(server: &Arc<Server>, method: &str, params: Value) ->
         "bots/update" => update(server, params).await,
         "bots/reset_home" => reset_home(server, params).await,
         "bots/delete" => delete(server, params).await,
-        "bots/grants_list" => super::bot_grants::list(server, params).await,
-        "bots/grants_set" => super::bot_grants::set(server, params).await,
-        _ => Err(failure(-32601, format!("unknown method {method}"))),
+        _ => handle_aux(server, method, params).await,
     }
 }
 
@@ -338,7 +348,7 @@ fn should_wake_memory_consolidation(before: &BotRecord, after: &BotRecord) -> bo
 }
 
 #[cfg(feature = "workspace")]
-async fn load_bot(server: &Server, bot_id: &str) -> Result<BotRecord, rpc::Error> {
+pub(super) async fn load_bot(server: &Server, bot_id: &str) -> Result<BotRecord, rpc::Error> {
     let id = bot_id.to_owned();
     run_bot_op(server, move |bots| bots.get(&id)).await
 }

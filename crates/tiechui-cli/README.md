@@ -106,7 +106,10 @@ Claude Code 会话未信任且存在自动执行项目设置时停用项目级�
 主机默认原生模型（不拉起外部 Runtime，不改变会话标题与提交信息的无回退语义）。显式
 `forget` 与经 `fs/write` 手删 `MEMORY.md` 事实行均写入 `.memory-state.json` 遗忘黑名单以防
 再生；写回前校验 200 行 / 32 KiB 上限与文件哈希，成功后刷新防误删基线、触发活跃会话热同步，
-并向主对话追加 `bot.memory_consolidated` 摘要条目（直播与重放保持一致）。
+并向主对话追加 `bot.memory_consolidated` 摘要条目（直播与重放保持一致）。调用
+`bots/memory_undo` 可按 `consolidation_id` 校验 `MEMORY.md` 哈希并恢复整理前快照
+（已被修改时返回 `conflict` 与哈希详情，传 `force: true` 可强制覆盖；已撤销时幂等返回
+`restored`），恢复后同步刷新防误删基线、触发热同步并将主对话摘要更新为已撤销状态。
 
 ## Windows MSVC stack
 

@@ -9,7 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use tiechui_config::{Config, NetworkConfig, ProviderConfig};
 use tiechui_model::{Content, Message, ModelId, Role, StopReason};
-use tiechui_protocol::app::{BOT_MEMORY_CONSOLIDATED_KIND, BotMemoryConsolidatedData, BotRecord};
+use tiechui_protocol::app::{
+    BOT_MEMORY_CONSOLIDATED_KIND, BotMemoryConsolidatedData, BotMemoryUndoParams,
+    BotMemoryUndoResult, BotMemoryUndoStatus, BotRecord,
+};
 use tiechui_protocol::{DEFAULT_RUNTIME, ThreadId, Turn, TurnStatus};
 use tiechui_providers::ModelProvider;
 use tiechui_session::{Entry, EntryKind, SessionStore};
@@ -22,7 +25,10 @@ use tiechui_workspace::{
 use tokio_util::sync::CancellationToken;
 
 use super::bot_sessions::{BotContextChange, find_session_file_sync};
-use super::{Server, bots, is_session_busy_or_waiting, lock};
+use super::{Reply, Server, bots, is_session_busy_or_waiting, lock};
+
+const UNDO_NOT_FOUND_MSG: &str = "未找到对应的记忆整理快照，无法撤销。";
+const UNDO_CONFLICT_MSG: &str = "MEMORY.md 在整理后已被修改，确认覆盖将恢复整理前内容。";
 
 const MAX_INPUT_TOKENS: u64 = 32_000;
 const MAX_MEMORY_LINES: usize = MEMORY_PROMPT_MAX_LINES;
@@ -378,12 +384,16 @@ async fn read_memory_snapshot_async(bot_dir: &Path) -> Result<MemoryFileSnapshot
         .map_err(|e| e.to_string())?
 }
 
+fn read_memory_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 fn read_memory_snapshot(path: &Path) -> Result<MemoryFileSnapshot, String> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(err.to_string()),
-    };
+    let bytes = read_memory_bytes(path)?;
     let hash = memory_content_hash(&bytes);
     let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     Ok(MemoryFileSnapshot { text, hash })
@@ -536,39 +546,263 @@ fn commit_memory_write_locked(
     }))
 }
 
+enum UndoDiskOutcome {
+    Immediate(BotMemoryUndoResult),
+    Restored {
+        result: BotMemoryUndoResult,
+        summary: BotMemoryConsolidatedData,
+    },
+}
+
+pub(super) async fn undo(server: &Arc<Server>, params: Value) -> Reply {
+    let params: BotMemoryUndoParams = super::parse(params)?;
+    let (bot, outcome) = {
+        let _guard = server.bots_lock.lock().await;
+        let bot = bots::load_bot(server, &params.bot_id).await?;
+        let bot_clone = bot.clone();
+        let consolidation_id = params.consolidation_id.clone();
+        let force = params.force;
+        let outcome = tokio::task::spawn_blocking(move || {
+            undo_memory_sync(&bot_clone, &consolidation_id, force)
+        })
+        .await
+        .map_err(super::internal)?
+        .map_err(bots::map_bot_err)?;
+        if matches!(outcome, UndoDiskOutcome::Restored { .. }) {
+            server
+                .bot_sessions
+                .refresh_memory_baseline_for_bot(&bot.id, &bot.path);
+            server
+                .bot_sessions
+                .mark_context_dirty(&bot.id, BotContextChange::Memory);
+        }
+        (bot, outcome)
+    };
+    match outcome {
+        UndoDiskOutcome::Immediate(result) => super::value(result),
+        UndoDiskOutcome::Restored { result, summary } => {
+            if let Err(err) = append_memory_consolidated_to_main_chat(server, &bot, summary).await {
+                eprintln!(
+                    "chui: failed to update undone memory summary in main chat for bot {}: {err}",
+                    bot.id
+                );
+            }
+            super::value(result)
+        }
+    }
+}
+
+fn undo_memory_sync(
+    bot: &BotRecord,
+    consolidation_id: &str,
+    force: bool,
+) -> Result<UndoDiskOutcome, BotError> {
+    with_bot_memory_lock(&bot.path, || {
+        let mut state = load_bot_memory_state(&bot.path)?;
+        let Some(snapshot) = state
+            .last_snapshot
+            .as_mut()
+            .filter(|snap| snap.consolidation_id == consolidation_id)
+        else {
+            return Ok(UndoDiskOutcome::Immediate(undo_not_found_result(
+                &bot.id,
+                consolidation_id,
+            )));
+        };
+        if snapshot.undone {
+            return Ok(UndoDiskOutcome::Immediate(undo_restored_result(
+                &bot.id,
+                &snapshot.consolidation_id,
+                snapshot.undone_at,
+            )));
+        }
+        if let Some(conflict) = check_undo_conflict(bot, snapshot, force)? {
+            return Ok(UndoDiskOutcome::Immediate(conflict));
+        }
+        write_bot_memory_file_locked(&bot.path, &snapshot.before_memory)?;
+        let undone_at = tiechui_session::now_ms();
+        snapshot.undone = true;
+        snapshot.undone_at = Some(undone_at);
+        let summary = build_undone_summary(&bot.id, snapshot, undone_at);
+        let result = undo_restored_result(&bot.id, &snapshot.consolidation_id, Some(undone_at));
+        save_bot_memory_state_locked(&bot.path, &state)?;
+        Ok(UndoDiskOutcome::Restored { result, summary })
+    })
+}
+
+fn check_undo_conflict(
+    bot: &BotRecord,
+    snapshot: &MemoryConsolidationSnapshot,
+    force: bool,
+) -> Result<Option<BotMemoryUndoResult>, BotError> {
+    if force {
+        return Ok(None);
+    }
+    let current_bytes =
+        read_memory_bytes(&bot.path.join("MEMORY.md")).map_err(BotError::internal)?;
+    let current_hash = memory_content_hash(&current_bytes);
+    if current_hash == snapshot.after_hash {
+        return Ok(None);
+    }
+    Ok(Some(BotMemoryUndoResult {
+        status: BotMemoryUndoStatus::Conflict,
+        bot_id: bot.id.clone(),
+        consolidation_id: snapshot.consolidation_id.clone(),
+        message: Some(UNDO_CONFLICT_MSG.into()),
+        current_hash: Some(current_hash),
+        expected_hash: Some(snapshot.after_hash.clone()),
+        undone_at: None,
+    }))
+}
+
+fn undo_not_found_result(bot_id: &str, consolidation_id: &str) -> BotMemoryUndoResult {
+    BotMemoryUndoResult {
+        status: BotMemoryUndoStatus::NotFound,
+        bot_id: bot_id.to_owned(),
+        consolidation_id: consolidation_id.to_owned(),
+        message: Some(UNDO_NOT_FOUND_MSG.into()),
+        current_hash: None,
+        expected_hash: None,
+        undone_at: None,
+    }
+}
+
+fn undo_restored_result(
+    bot_id: &str,
+    consolidation_id: &str,
+    undone_at: Option<u64>,
+) -> BotMemoryUndoResult {
+    BotMemoryUndoResult {
+        status: BotMemoryUndoStatus::Restored,
+        bot_id: bot_id.to_owned(),
+        consolidation_id: consolidation_id.to_owned(),
+        message: None,
+        current_hash: None,
+        expected_hash: None,
+        undone_at,
+    }
+}
+
+fn build_undone_summary(
+    bot_id: &str,
+    snapshot: &MemoryConsolidationSnapshot,
+    undone_at: u64,
+) -> BotMemoryConsolidatedData {
+    BotMemoryConsolidatedData {
+        consolidation_id: snapshot.consolidation_id.clone(),
+        bot_id: bot_id.to_owned(),
+        added: snapshot.added,
+        merged: snapshot.merged,
+        removed: snapshot.removed,
+        summary: snapshot.summary.clone(),
+        model: snapshot.model.clone(),
+        created_at: snapshot.created_at,
+        undone: true,
+        undone_at: Some(undone_at),
+    }
+}
+
+enum LiveRecordOutcome {
+    Recorded,
+    Deferred,
+    Closed,
+}
+
 pub(super) async fn append_memory_consolidated_to_main_chat(
     server: &Arc<Server>,
     bot: &BotRecord,
     data: BotMemoryConsolidatedData,
 ) -> Result<(), String> {
     let main_id = bots::ensure_bot_main_chat(server, bot).await?;
-    if try_record_on_live_session(server, &main_id, data.clone()).await? {
-        server.notify("sessions/changed", Value::Null);
-        return Ok(());
+    match try_record_on_live_session(server, &main_id, data.clone()).await? {
+        LiveRecordOutcome::Recorded => {
+            server.notify("sessions/changed", Value::Null);
+            Ok(())
+        }
+        LiveRecordOutcome::Deferred => Ok(()),
+        LiveRecordOutcome::Closed => {
+            append_on_closed_session(&server.home, &main_id, data, server.shutdown.child_token())
+                .await?;
+            server.notify("sessions/changed", Value::Null);
+            Ok(())
+        }
     }
-    append_on_closed_session(&server.home, &main_id, data, server.shutdown.child_token()).await?;
-    server.notify("sessions/changed", Value::Null);
-    Ok(())
 }
 
 async fn try_record_on_live_session(
     server: &Arc<Server>,
     main_id: &ThreadId,
     data: BotMemoryConsolidatedData,
-) -> Result<bool, String> {
+) -> Result<LiveRecordOutcome, String> {
     let Ok(live) = server.live(main_id) else {
-        return Ok(false);
+        return Ok(LiveRecordOutcome::Closed);
     };
-    let rx = live.inbox.record_memory_consolidated(data);
+    let busy = is_session_busy_or_waiting(&live);
+    let rx = live.inbox.record_memory_consolidated(data.clone());
+    if busy {
+        spawn_deferred_memory_record(server, main_id.clone(), data, rx);
+        return Ok(LiveRecordOutcome::Deferred);
+    }
     let outcome = tokio::select! {
         biased;
         () = server.shutdown.cancelled() => return Err("server shutting down".into()),
         res = rx => res,
     };
     match outcome {
-        Ok(Ok(())) => Ok(true),
+        Ok(Ok(())) => Ok(LiveRecordOutcome::Recorded),
         Ok(Err(err)) => Err(err),
-        Err(_) => Ok(false),
+        Err(_) => Ok(LiveRecordOutcome::Closed),
+    }
+}
+
+fn spawn_deferred_memory_record(
+    server: &Arc<Server>,
+    main_id: ThreadId,
+    data: BotMemoryConsolidatedData,
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+) {
+    let Some(rt) = server.runtime_handle() else {
+        return;
+    };
+    let server = Arc::clone(server);
+    rt.spawn(async move {
+        finish_deferred_memory_record(&server, &main_id, data, rx).await;
+    });
+}
+
+async fn finish_deferred_memory_record(
+    server: &Arc<Server>,
+    main_id: &ThreadId,
+    data: BotMemoryConsolidatedData,
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+) {
+    let outcome = tokio::select! {
+        biased;
+        () = server.shutdown.cancelled() => return,
+        res = rx => res,
+    };
+    match outcome {
+        Ok(Ok(())) => server.notify("sessions/changed", Value::Null),
+        Ok(Err(err)) => eprintln!(
+            "chui: failed to record deferred memory summary for bot {}: {err}",
+            data.bot_id
+        ),
+        Err(_) => persist_deferred_closed_summary(server, main_id, data).await,
+    }
+}
+
+async fn persist_deferred_closed_summary(
+    server: &Arc<Server>,
+    main_id: &ThreadId,
+    data: BotMemoryConsolidatedData,
+) {
+    let bot_id = data.bot_id.clone();
+    if let Err(err) =
+        append_on_closed_session(&server.home, main_id, data, server.shutdown.child_token()).await
+    {
+        eprintln!("chui: failed to persist deferred memory summary for bot {bot_id}: {err}");
+    } else {
+        server.notify("sessions/changed", Value::Null);
     }
 }
 
