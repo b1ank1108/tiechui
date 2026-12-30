@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use tiechui_model::{
     Content, Message, ReasoningLevel, Role, StopReason, StreamEvent, ToolCall, Usage,
@@ -15,12 +16,31 @@ pub(crate) struct Response {
     arguments: BTreeMap<u32, String>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ThinkingDropRetryContext {
+    pub retries: u32,
+    pub turn_started: Instant,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PreCommitBufferPolicy {
+    pub silent_thinking_loop: bool,
+    pub silent_thinking_drop: Option<ThinkingDropRetryContext>,
+}
+
+impl PreCommitBufferPolicy {
+    pub fn should_buffer(self) -> bool {
+        self.silent_thinking_loop || self.silent_thinking_drop.is_some()
+    }
+}
+
 pub(crate) struct AttemptOutput {
     pub message: Message,
     pub requested_model: ModelRef,
     pub origin: ModelRef,
     pub usage: Usage,
     pub reasoning: Option<ReasoningLevel>,
+    pub silent_drop_retry_delay: Option<Duration>,
 }
 
 pub(crate) enum RequestOutcome {
@@ -68,6 +88,10 @@ impl StreamState {
             buffered_bytes: 0,
             buffered_events: Vec::new(),
         }
+    }
+
+    pub fn can_discard_pre_commit(&self) -> bool {
+        self.buffering_pre_commit && !self.buffer_cap_exceeded && !self.guard.has_visible_output()
     }
 
     pub fn usage(&self) -> Usage {

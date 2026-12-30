@@ -80,11 +80,11 @@ impl ModelProvider for Responses {
             outgoing = outgoing.header("session-id", key);
         }
         let outgoing = outgoing.json(&body);
-        let (response, delay) = transport::send(outgoing, &cancel).await?;
+        let (response, hints) = transport::send(outgoing, &cancel).await?;
         Ok(transport::stream(
             response,
             stream::State::default(),
-            delay,
+            hints,
             cancel,
         ))
     }

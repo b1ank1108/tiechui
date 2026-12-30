@@ -19,6 +19,16 @@ pub struct BoundedRetry {
     pub max_delay: Duration,
 }
 
+impl BoundedRetry {
+    /// Upper bound for server-directed `Retry-After` / rate-limit reset delays
+    /// when `max_delay` is smaller than this cap.
+    pub const MAX_SERVER_RETRY_AFTER: Duration = Duration::from_secs(120);
+
+    pub fn max_server_retry_after(&self) -> Duration {
+        self.max_delay.max(Self::MAX_SERVER_RETRY_AFTER)
+    }
+}
+
 impl Default for BoundedRetry {
     fn default() -> Self {
         Self {
@@ -27,6 +37,18 @@ impl Default for BoundedRetry {
             max_delay: Duration::from_secs(60),
         }
     }
+}
+
+pub(crate) fn is_retryable_error(error: &ProviderError) -> bool {
+    !error.is_terminal_rejection()
+        && error.should_retry != Some(false)
+        && matches!(
+            error.kind,
+            ErrorKind::RateLimit
+                | ErrorKind::Overloaded
+                | ErrorKind::TransientNetwork
+                | ErrorKind::AmbiguousRequest
+        )
 }
 
 fn equal_jitter(base: Duration, sample: u64) -> Duration {
@@ -57,16 +79,10 @@ impl RetryPolicy for BoundedRetry {
     }
     fn delay(&self, error: &ProviderError, retries: u32) -> Option<Duration> {
         if retries >= self.max_retries
+            || !is_retryable_error(error)
             || error
                 .retry_after
-                .is_some_and(|delay| delay > self.max_delay)
-            || !matches!(
-                error.kind,
-                ErrorKind::RateLimit
-                    | ErrorKind::Overloaded
-                    | ErrorKind::TransientNetwork
-                    | ErrorKind::AmbiguousRequest
-            )
+                .is_some_and(|delay| delay > self.max_server_retry_after())
         {
             return None;
         }
@@ -119,5 +135,83 @@ mod tests {
 
         let ambiguous = ProviderError::new(ErrorKind::AmbiguousRequest, "ambiguous");
         assert_eq!(zero.delay(&ambiguous, 0), Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn bounded_retry_decouples_exponential_cap_from_server_retry_after_cap() {
+        let default_retry = BoundedRetry {
+            max_retries: 12,
+            ..BoundedRetry::default()
+        };
+        let overloaded = ProviderError::new(ErrorKind::Overloaded, "busy");
+        assert!(default_retry.delay(&overloaded, 10).unwrap() <= Duration::from_secs(60));
+
+        let mut rate_limit = ProviderError::new(ErrorKind::RateLimit, "slow down");
+        rate_limit.retry_after = Some(Duration::from_secs(90));
+        assert_eq!(
+            default_retry.delay(&rate_limit, 0),
+            Some(Duration::from_secs(90))
+        );
+        rate_limit.retry_after = Some(Duration::from_secs(120));
+        assert_eq!(
+            default_retry.delay(&rate_limit, 0),
+            Some(Duration::from_secs(120))
+        );
+        rate_limit.retry_after = Some(Duration::from_millis(120_001));
+        assert_eq!(default_retry.delay(&rate_limit, 0), None);
+
+        let small_cap = BoundedRetry {
+            max_retries: 4,
+            initial_delay: Duration::from_secs(2),
+            max_delay: Duration::from_secs(5),
+        };
+        assert!(small_cap.delay(&overloaded, 3).unwrap() <= Duration::from_secs(5));
+        rate_limit.retry_after = Some(Duration::from_secs(30));
+        assert_eq!(
+            small_cap.delay(&rate_limit, 0),
+            Some(Duration::from_secs(30))
+        );
+        rate_limit.retry_after = Some(Duration::from_secs(121));
+        assert_eq!(small_cap.delay(&rate_limit, 0), None);
+
+        let large_cap = BoundedRetry {
+            max_retries: 4,
+            initial_delay: Duration::from_secs(2),
+            max_delay: Duration::from_secs(180),
+        };
+        rate_limit.retry_after = Some(Duration::from_secs(150));
+        assert_eq!(
+            large_cap.delay(&rate_limit, 0),
+            Some(Duration::from_secs(150))
+        );
+        rate_limit.retry_after = Some(Duration::from_secs(181));
+        assert_eq!(large_cap.delay(&rate_limit, 0), None);
+    }
+
+    #[test]
+    fn bounded_retry_stops_immediately_when_should_retry_is_false() {
+        let retry = BoundedRetry::default();
+        for kind in [
+            ErrorKind::RateLimit,
+            ErrorKind::Overloaded,
+            ErrorKind::TransientNetwork,
+            ErrorKind::AmbiguousRequest,
+        ] {
+            let mut denied = ProviderError::new(kind, "do not retry").with_should_retry(false);
+            denied.retry_after = Some(Duration::from_secs(1));
+            assert_eq!(retry.delay(&denied, 0), None, "{kind:?}");
+
+            let allowed = ProviderError::new(kind, "may retry").with_should_retry(true);
+            assert!(retry.delay(&allowed, 0).is_some(), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::Auth,
+            ErrorKind::InvalidRequest,
+            ErrorKind::ContextOverflow,
+            ErrorKind::Cancelled,
+        ] {
+            let forced = ProviderError::new(kind, "non retryable").with_should_retry(true);
+            assert_eq!(retry.delay(&forced, 0), None, "{kind:?}");
+        }
     }
 }
