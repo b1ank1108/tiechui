@@ -30,8 +30,10 @@ pub use interactions::{Inbox, Interactions};
 pub use notification_history::build_notification_turn;
 pub use retry::{BoundedRetry, RetryPolicy};
 pub use session_inbox::{
-    NoticeInFlight, SESSION_NOTICE_KIND, SessionInbox, SessionInboxReceiver, SessionNotice,
-    prepare_session_started, session_notice_entry, session_started_item,
+    NoticeInFlight, PendingMemoryConsolidated, SESSION_NOTICE_KIND, SessionInbox, SessionInboxItem,
+    SessionInboxReceiver, SessionNotice, is_memory_consolidation_turn, memory_consolidated_events,
+    prepare_memory_consolidated, prepare_session_started, session_notice_entry,
+    session_started_item, upsert_memory_consolidated_turn,
 };
 pub use state::{
     EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,
@@ -735,6 +737,19 @@ impl SessionActor {
             tiechui_protocol::DERIVED_TURN_KIND => {
                 Self::replay_derived_turn_entry(entry, data, turns);
             }
+            tiechui_protocol::BOT_MEMORY_CONSOLIDATED_KIND => {
+                if let Ok(parsed) = serde_json::from_value::<
+                    tiechui_protocol::BotMemoryConsolidatedData,
+                >(data.clone())
+                {
+                    session_inbox::upsert_memory_consolidated_turn(
+                        turns,
+                        &entry.id,
+                        entry.timestamp,
+                        &parsed,
+                    );
+                }
+            }
             "runtime.item" => Self::replay_runtime_item_entry(entry, data, turns),
             _ => {}
         }
@@ -1156,8 +1171,8 @@ impl SessionActor {
                 self.command_request(request).await;
                 Ok(IdleStep::Continue)
             }
-            started = self.session_inbox.recv_started() => {
-                self.record_session_started(started).await?;
+            item = self.session_inbox.recv_item_when(true, true) => {
+                self.handle_idle_inbox_item(item).await?;
                 Ok(IdleStep::Continue)
             }
             op = self.ops.recv() => Ok(match op {
@@ -3825,6 +3840,41 @@ impl SessionActor {
                 self.emit(EventKind::Error { message });
             }
         }
+    }
+
+    async fn handle_idle_inbox_item(&mut self, item: SessionInboxItem) -> Result<(), String> {
+        match item {
+            SessionInboxItem::Started(started) => self.record_session_started(started).await,
+            SessionInboxItem::MemoryConsolidated(pending) => {
+                self.record_memory_consolidated(pending).await
+            }
+        }
+    }
+
+    async fn record_memory_consolidated(
+        &mut self,
+        pending: PendingMemoryConsolidated,
+    ) -> Result<(), String> {
+        let result = self
+            .persist_and_emit_memory_consolidated(&pending.data)
+            .await;
+        let _ = pending.done.send(result.clone());
+        result
+    }
+
+    async fn persist_and_emit_memory_consolidated(
+        &mut self,
+        data: &tiechui_protocol::BotMemoryConsolidatedData,
+    ) -> Result<(), String> {
+        let (entry, item) = session_inbox::prepare_memory_consolidated(data)?;
+        let entry_id = self.append(entry).await?;
+        let existing = self
+            .events
+            .find_memory_consolidation_turn_id(&data.consolidation_id);
+        for event in session_inbox::memory_consolidated_events(entry_id, existing, item) {
+            self.emit(event);
+        }
+        Ok(())
     }
 
     async fn record_session_started(&mut self, started: SessionStarted) -> Result<(), String> {

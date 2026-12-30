@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::Value;
 use tiechui_protocol::app::LiveState;
 use tiechui_protocol::{
-    ApprovalId, BTW_EVENT, BtwEvent, BtwView, Event, EventKind, Item, ItemId, KnownItem, ModelInfo,
-    PLAN_EVENT, QueueError, QueuedInput, RuntimeOptions, SessionEpoch, SessionPlanView,
-    SubmissionId, ThinkingLevel, TokenUsage, Turn, TurnId,
+    ApprovalId, BOT_MEMORY_CONSOLIDATED_KIND, BTW_EVENT, BotMemoryConsolidatedData, BtwEvent,
+    BtwView, Event, EventKind, Item, ItemId, KnownItem, ModelInfo, PLAN_EVENT, QueueError,
+    QueuedInput, RuntimeOptions, SessionEpoch, SessionPlanView, SubmissionId, ThinkingLevel,
+    TokenUsage, Turn, TurnId,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -128,6 +129,18 @@ impl SessionProjection {
             Some(EventKind::ThreadStarted { thread, .. }) => &thread.turns,
             _ => &[],
         }
+    }
+
+    pub fn find_memory_consolidation_turn_id(&self, consolidation_id: &str) -> Option<TurnId> {
+        self.completed_turns().iter().rev().find_map(|turn| {
+            turn.items
+                .iter()
+                .any(|item| {
+                    BotMemoryConsolidatedData::from_item(item)
+                        .is_some_and(|data| data.consolidation_id == consolidation_id)
+                })
+                .then(|| turn.id.clone())
+        })
     }
 
     pub fn open_turn_events(&self) -> &[Event] {
@@ -303,17 +316,7 @@ impl SessionProjection {
     }
 
     fn apply_item_completed(&mut self, event: &Event, turn_id: &TurnId, item: &Item) {
-        if matches!(item, Item::Known(KnownItem::UserMessage { .. }))
-            && self.active_turn_id() != Some(turn_id)
-            && let Some(EventKind::ThreadStarted { thread, .. }) =
-                self.thread.as_mut().map(|e| &mut e.event)
-            && let Some(turn) = thread
-                .turns
-                .iter_mut()
-                .rev()
-                .find(|turn| &turn.id == turn_id)
-        {
-            turn.items.push(item.clone());
+        if self.apply_completed_turn_item_patch(turn_id, item) {
             return;
         }
         let id = item.id();
@@ -323,6 +326,35 @@ impl SessionProjection {
             _ => true,
         });
         self.turn.push(event.clone());
+    }
+
+    fn apply_completed_turn_item_patch(&mut self, turn_id: &TurnId, item: &Item) -> bool {
+        let is_memory = is_bot_memory_consolidated_item(item);
+        if (!is_memory && !matches!(item, Item::Known(KnownItem::UserMessage { .. })))
+            || self.active_turn_id() == Some(turn_id)
+        {
+            return false;
+        }
+        let Some(turn) = self.completed_turn_mut(turn_id) else {
+            return false;
+        };
+        if is_memory {
+            upsert_item_by_id(&mut turn.items, item.clone());
+        } else {
+            turn.items.push(item.clone());
+        }
+        true
+    }
+
+    fn completed_turn_mut(&mut self, turn_id: &TurnId) -> Option<&mut Turn> {
+        let EventKind::ThreadStarted { thread, .. } = &mut self.thread.as_mut()?.event else {
+            return None;
+        };
+        thread
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|turn| &turn.id == turn_id)
     }
 
     fn apply_turn_completed(&mut self, turn: &Turn) {
@@ -471,6 +503,25 @@ impl SessionProjection {
             None => self.turn.push(event.clone()),
         }
     }
+}
+
+fn is_bot_memory_consolidated_item(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Custom { kind, .. } if kind == BOT_MEMORY_CONSOLIDATED_KIND
+    )
+}
+
+fn upsert_item_by_id(items: &mut Vec<Item>, next: Item) {
+    if let Some(item_id) = next.id()
+        && let Some(slot) = items
+            .iter_mut()
+            .find(|existing| existing.id().as_ref() == Some(&item_id))
+    {
+        *slot = next;
+        return;
+    }
+    items.push(next);
 }
 
 fn latest_event_key(kind: &EventKind) -> Option<&'static str> {
@@ -680,6 +731,13 @@ impl EventBus {
             }
             None => !plan.steps.is_empty(),
         }
+    }
+
+    pub fn find_memory_consolidation_turn_id(&self, consolidation_id: &str) -> Option<TurnId> {
+        self.state
+            .lock()
+            .projection
+            .find_memory_consolidation_turn_id(consolidation_id)
     }
 
     pub fn resolve_receipt(&self, id: &SubmissionId, receipt: SubmissionReceipt) {

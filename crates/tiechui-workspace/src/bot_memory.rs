@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::bot_projects::read_bot_json_value;
 use crate::bots::{
-    BotError, BotResult, normalize_memory_fact_key, with_bot_file_lock, write_atomic_file,
+    BotError, BotResult, extract_memory_fact_lines, is_memory_fact_line, normalize_memory_fact_key,
+    with_bot_file_lock, write_atomic_file,
 };
 use crate::worktree::now_ms;
 
@@ -268,4 +269,102 @@ pub fn record_forgotten_facts(
         let count = append_forgotten_facts(state, facts, source, now);
         Ok((count > 0, count))
     })
+}
+
+pub fn write_bot_memory_file_locked(bot_dir: &Path, content: &str) -> BotResult<()> {
+    write_atomic_file(&bot_dir.join("MEMORY.md"), content.as_bytes(), false)?;
+    Ok(())
+}
+
+pub(crate) fn record_explicit_forget_locked(
+    bot_dir: &Path,
+    removed: &[String],
+) -> BotResult<usize> {
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    let mut state = load_bot_memory_state(bot_dir)?;
+    let count = append_forgotten_facts(
+        &mut state,
+        removed,
+        ForgottenFactSource::ExplicitForget,
+        now_ms(),
+    );
+    if count > 0 {
+        save_bot_memory_state_locked(bot_dir, &state)?;
+    }
+    Ok(count)
+}
+
+pub fn record_manual_memory_changes_locked(
+    bot_dir: &Path,
+    before_text: &str,
+    after_text: &str,
+) -> BotResult<usize> {
+    let after_keys: HashSet<String> = extract_memory_fact_lines(after_text)
+        .into_iter()
+        .map(|line| normalize_memory_fact_key(&line))
+        .filter(|key| !key.is_empty())
+        .collect();
+    let removed: Vec<String> = extract_memory_fact_lines(before_text)
+        .into_iter()
+        .filter(|line| {
+            let key = normalize_memory_fact_key(line);
+            !key.is_empty() && !after_keys.contains(&key)
+        })
+        .collect();
+    let mut state = load_bot_memory_state(bot_dir)?;
+    let before_len = state.forgotten_facts.len();
+    state
+        .forgotten_facts
+        .retain(|entry| !after_keys.contains(&entry.normalized));
+    let unforgotten = state.forgotten_facts.len() != before_len;
+    let added = append_forgotten_facts(
+        &mut state,
+        &removed,
+        ForgottenFactSource::ManualDelete,
+        now_ms(),
+    );
+    if added > 0 || unforgotten {
+        save_bot_memory_state_locked(bot_dir, &state)?;
+    }
+    Ok(added)
+}
+
+pub fn strip_forgotten_memory_lines(
+    candidate: &str,
+    before_memory: &str,
+    forgotten: &[ForgottenFactEntry],
+) -> String {
+    if forgotten.is_empty() {
+        return candidate.to_owned();
+    }
+    let before_keys: HashSet<String> = extract_memory_fact_lines(before_memory)
+        .into_iter()
+        .map(|line| normalize_memory_fact_key(&line))
+        .collect();
+    let forbidden: HashSet<&str> = forgotten
+        .iter()
+        .map(|entry| entry.normalized.as_str())
+        .filter(|key| !key.is_empty() && !before_keys.contains(*key))
+        .collect();
+    if forbidden.is_empty() {
+        return candidate.to_owned();
+    }
+    let mut kept = Vec::new();
+    let mut in_comment = false;
+    for raw in candidate.lines() {
+        if is_memory_fact_line(raw, &mut in_comment)
+            && forbidden.contains(normalize_memory_fact_key(raw).as_str())
+        {
+            continue;
+        }
+        kept.push(raw);
+    }
+    let joined = kept.join("\n");
+    if joined.is_empty() || joined.ends_with('\n') {
+        joined
+    } else {
+        format!("{joined}\n")
+    }
 }

@@ -20,7 +20,8 @@ use tiechui_core::queue::{
     InputBatch, InputQueue, QueueChange, UserAnchor, UserItemIds, queued_input, user_entry,
 };
 use tiechui_core::{
-    EventBus, NoticeInFlight, SessionHandle, SessionInbox, SessionInboxReceiver, SubmissionReceipt,
+    EventBus, NoticeInFlight, PendingMemoryConsolidated, SessionHandle, SessionInbox,
+    SessionInboxItem, SessionInboxReceiver, SubmissionReceipt,
 };
 use tiechui_model::ModelId;
 use tiechui_protocol::{
@@ -981,6 +982,14 @@ mod turn_state {
                 .map(|open| &open.turn.id)
         }
 
+        pub(super) fn find_memory_consolidation_turn_id(
+            &self,
+            consolidation_id: &str,
+        ) -> Option<TurnId> {
+            self.events
+                .find_memory_consolidation_turn_id(consolidation_id)
+        }
+
         pub(super) fn emit(&self, event: EventKind) {
             self.events.emit(Event {
                 submission_id: self.submission.clone(),
@@ -1309,7 +1318,7 @@ enum TurnOptions {
 
 enum InboxStep {
     McpPlan(McpPlanRequest),
-    SessionStarted(SessionStarted),
+    SessionItem(SessionInboxItem),
     SessionNotice,
 }
 
@@ -1519,7 +1528,7 @@ impl Session {
                 Some(request) = self.history_requests.recv() => DriveStep::History(request),
                 () = wait_start_snapshot(&mut self.starting_turn) => DriveStep::StartSnapshotReady,
                 Some(request) = self.mcp_plans.recv(), if can_read_backend => DriveStep::Inbox(InboxStep::McpPlan(request)),
-                started = self.session_inbox.recv_started_when(can_read_backend) => DriveStep::Inbox(InboxStep::SessionStarted(started)),
+                item = self.session_inbox.recv_item_when(can_read_backend, can_read_backend && !self.turns.is_open()) => DriveStep::Inbox(InboxStep::SessionItem(item)),
                 event = recv_backend_when(can_read_backend, &mut self.backend_events) => DriveStep::Backend(event),
                 () = wait_end_snapshots(waiting_end, &self.end_snapshots) => DriveStep::EndSnapshotsIdle,
                 () = sleep_until_opt(deadline) => DriveStep::Expired,
@@ -1579,7 +1588,12 @@ impl Session {
                 let _ = request.reply.send(result.clone());
                 result
             }
-            InboxStep::SessionStarted(started) => self.record_session_started(started).await,
+            InboxStep::SessionItem(SessionInboxItem::Started(started)) => {
+                self.record_session_started(started).await
+            }
+            InboxStep::SessionItem(SessionInboxItem::MemoryConsolidated(pending)) => {
+                self.record_memory_consolidated(pending).await
+            }
             InboxStep::SessionNotice => self.deliver_session_notices().await,
         }
     }
@@ -3351,6 +3365,32 @@ impl Session {
         let (entry, item) = tiechui_core::prepare_session_started(started)?;
         self.append(entry).await?;
         self.turns.show_item(item);
+        Ok(())
+    }
+
+    async fn record_memory_consolidated(
+        &mut self,
+        pending: PendingMemoryConsolidated,
+    ) -> Result<(), String> {
+        let result = self
+            .persist_and_emit_memory_consolidated(&pending.data)
+            .await;
+        let _ = pending.done.send(result.clone());
+        result
+    }
+
+    async fn persist_and_emit_memory_consolidated(
+        &mut self,
+        data: &tiechui_protocol::BotMemoryConsolidatedData,
+    ) -> Result<(), String> {
+        let (entry, item) = tiechui_core::prepare_memory_consolidated(data)?;
+        let entry_id = self.append(entry).await?;
+        let existing = self
+            .turns
+            .find_memory_consolidation_turn_id(&data.consolidation_id);
+        for event in tiechui_core::memory_consolidated_events(entry_id, existing, item) {
+            self.turns.emit(event);
+        }
         Ok(())
     }
 

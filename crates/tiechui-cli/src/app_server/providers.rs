@@ -271,7 +271,7 @@ fn values(config: tiechui_config::Config) -> ConfigValues {
 }
 
 /// Keys besides `model` and `thinking`, which null removes.
-const OPTIONAL: [&str; 12] = [
+const OPTIONAL: [&str; 14] = [
     "lightweight_model",
     "permissions.classifier_model",
     "network.proxy",
@@ -284,6 +284,8 @@ const OPTIONAL: [&str; 12] = [
     "worktrees.auto_clean_idle_days",
     "worktrees.auto_clean_on_session_delete",
     "bots.enabled",
+    "bots.memory.idle_secs",
+    "bots.memory.cooldown_secs",
 ];
 
 const MODEL_KEYS: [&str; 3] = ["model", "lightweight_model", "permissions.classifier_model"];
@@ -295,10 +297,12 @@ const STRING_KEYS: [&str; 4] = [
     "terminal.shell",
 ];
 
-const NUMBER_KEYS: [&str; 3] = [
+const NUMBER_KEYS: [&str; 5] = [
     "ask.auto_continue_after_sec",
     "sessions.archive_after_days",
     "worktrees.auto_clean_idle_days",
+    "bots.memory.idle_secs",
+    "bots.memory.cooldown_secs",
 ];
 
 fn update(home: &Path, params: ConfigUpdateParams) -> Result<(), String> {

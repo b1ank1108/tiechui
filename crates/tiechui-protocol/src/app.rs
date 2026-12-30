@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    ApprovalDecision, ApprovalId, Event, InputContent, ItemId, ModelInfo, Op, RuntimeCapabilities,
-    RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
+    ApprovalDecision, ApprovalId, Event, InputContent, Item, ItemId, ModelInfo, Op,
+    RuntimeCapabilities, RuntimeOptions, SubmissionId, ThinkingLevel, ThreadId, TurnId, is_false,
 };
 
 pub use crate::bot_worktree::*;
@@ -541,6 +541,33 @@ pub struct BotMemoryConsolidatedData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional))]
     pub undone_at: Option<u64>,
+}
+
+impl BotMemoryConsolidatedData {
+    pub fn item_id(&self) -> ItemId {
+        ItemId(format!("memory-consolidation-{}", self.consolidation_id))
+    }
+
+    pub fn into_item(&self) -> Item {
+        let mut payload = match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        payload.insert("id".into(), Value::String(self.item_id().0));
+        Item::Custom {
+            kind: BOT_MEMORY_CONSOLIDATED_KIND.into(),
+            payload,
+        }
+    }
+
+    pub fn from_item(item: &Item) -> Option<Self> {
+        let Item::Custom { kind, payload } = item else {
+            return None;
+        };
+        (kind == BOT_MEMORY_CONSOLIDATED_KIND)
+            .then(|| serde_json::from_value(Value::Object(payload.clone())).ok())
+            .flatten()
+    }
 }
 
 /// The `bots/changed` notification.

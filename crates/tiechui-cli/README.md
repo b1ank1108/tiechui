@@ -97,6 +97,17 @@ Claude Code 会话未信任且存在自动执行项目设置时停用项目级�
 后的回合 ID，`message_id` 为命中处或之前最近一条用户消息的投递 ID（旧会话无记录时
 省略），客户端在打开的会话里先按 `turn_id` 定位，找不到再按 `message_id` 定位。
 
+## Bot 空闲自动记忆整理
+
+`chui app-server` 为开启 `memory_auto_consolidate` 且未暂停的 Bot 在后台按空闲期与冷却期
+（`[bots.memory]` 的 `idle_secs`、`cooldown_secs`，支持经 `config/update` 调整）自动整理
+`MEMORY.md`，不提供手动整理 RPC 或命令。整理只扫描该 Bot 主对话与附加会话的已结算回合
+（排除派出的项目 Worktree 会话），优先复用主机 `lightweight_model`，未配置时回退 Bot 或
+主机默认原生模型（不拉起外部 Runtime，不改变会话标题与提交信息的无回退语义）。显式
+`forget` 与经 `fs/write` 手删 `MEMORY.md` 事实行均写入 `.memory-state.json` 遗忘黑名单以防
+再生；写回前校验 200 行 / 32 KiB 上限与文件哈希，成功后刷新防误删基线、触发活跃会话热同步，
+并向主对话追加 `bot.memory_consolidated` 摘要条目（直播与重放保持一致）。
+
 ## Windows MSVC stack
 
 `build.rs` reserves 8 MiB for each CLI binary's main-thread stack with

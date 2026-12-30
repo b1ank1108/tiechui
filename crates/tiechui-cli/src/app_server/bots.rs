@@ -311,10 +311,30 @@ async fn update(server: &Arc<Server>, params: Value) -> Reply {
     )
     .await?;
     broadcast_bots_changed(server).await?;
+    notify_after_bot_update(server, &old_bot, &updated, sessions_touched);
+    value(updated)
+}
+
+#[cfg(feature = "workspace")]
+fn notify_after_bot_update(
+    server: &Arc<Server>,
+    before: &BotRecord,
+    after: &BotRecord,
+    sessions_touched: bool,
+) {
     if sessions_touched {
         server.notify("sessions/changed", Value::Null);
     }
-    value(updated)
+    if should_wake_memory_consolidation(before, after) {
+        super::bot_memory::wake_sweep(server);
+    }
+}
+
+#[cfg(feature = "workspace")]
+fn should_wake_memory_consolidation(before: &BotRecord, after: &BotRecord) -> bool {
+    after.memory_auto_consolidate
+        && !after.paused
+        && (!before.memory_auto_consolidate || before.paused)
 }
 
 #[cfg(feature = "workspace")]

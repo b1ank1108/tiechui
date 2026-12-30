@@ -1045,7 +1045,7 @@ pub fn normalize_memory_fact_key(line: &str) -> String {
     stripped.to_lowercase()
 }
 
-fn is_memory_fact_line(raw: &str, in_html_comment: &mut bool) -> bool {
+pub(crate) fn is_memory_fact_line(raw: &str, in_html_comment: &mut bool) -> bool {
     let trimmed = raw.trim();
     if *in_html_comment {
         if trimmed.contains("-->") {
@@ -1229,6 +1229,7 @@ pub fn forget_bot_memory_fact(
                 .filter(|fact| is_forgotten(fact) && seen.insert(normalize_memory_fact_key(fact)))
                 .cloned(),
         );
+        crate::bot_memory::record_explicit_forget_locked(bot_dir, &removed)?;
         Ok(BotMemoryForgetResult {
             removed,
             remaining_facts,

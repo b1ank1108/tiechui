@@ -40,9 +40,10 @@ pub use bot_memory::{
     BOT_MEMORY_LOCK_FILENAME, BOT_MEMORY_STATE_FILENAME, BOT_MEMORY_STATE_VERSION, BotMemoryState,
     ForgottenFactEntry, ForgottenFactSource, MAX_FORGOTTEN_FACTS, MemoryConsolidationSnapshot,
     SessionMemoryCursor, append_forgotten_facts, bot_memory_lock_path, bot_memory_state_path,
-    load_bot_memory_state, memory_content_hash, record_forgotten_facts, save_bot_memory_state,
-    save_bot_memory_state_locked, update_bot_memory_state, validate_bot_memory_state,
-    validate_bot_memory_state_file, with_bot_memory_lock,
+    load_bot_memory_state, memory_content_hash, record_forgotten_facts,
+    record_manual_memory_changes_locked, save_bot_memory_state, save_bot_memory_state_locked,
+    strip_forgotten_memory_lines, update_bot_memory_state, validate_bot_memory_state,
+    validate_bot_memory_state_file, with_bot_memory_lock, write_bot_memory_file_locked,
 };
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,

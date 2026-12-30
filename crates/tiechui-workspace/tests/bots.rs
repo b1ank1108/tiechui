@@ -1490,3 +1490,31 @@ fn bot_memory_state_atomic_persistence_0600_forgotten_facts_and_validation() {
         assert!(validate_bot_memory_state_file(&link_path).is_err());
     }
 }
+
+#[test]
+fn forget_bot_memory_fact_persists_forgotten_facts_to_memory_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let bot_dir = temp.path().join("bot");
+    fs::create_dir_all(&bot_dir).unwrap();
+    let mem_path = bot_dir.join("MEMORY.md");
+    fs::write(
+        &mem_path,
+        "# 长期记忆\n\n- 默认使用 pnpm 构建\n- 旧部署域名 legacy.example.com\n",
+    )
+    .unwrap();
+
+    let baseline = snapshot_bot_memory_facts(&bot_dir);
+    let res = forget_bot_memory_fact(&bot_dir, &baseline, "legacy.example.com").unwrap();
+    assert_eq!(res.removed, vec!["- 旧部署域名 legacy.example.com"]);
+
+    let state = tiechui_workspace::load_bot_memory_state(&bot_dir).unwrap();
+    assert_eq!(state.forgotten_facts.len(), 1);
+    assert_eq!(
+        state.forgotten_facts[0].normalized,
+        "旧部署域名 legacy.example.com"
+    );
+    assert_eq!(
+        state.forgotten_facts[0].source,
+        tiechui_workspace::ForgottenFactSource::ExplicitForget
+    );
+}

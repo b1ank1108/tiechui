@@ -4,6 +4,8 @@
 mod agents;
 mod auto_archive;
 mod bot_grants;
+#[cfg(feature = "workspace")]
+mod bot_memory;
 mod bot_sessions;
 mod bot_worktrees;
 mod bots;
@@ -926,6 +928,14 @@ struct Server {
     #[cfg(feature = "workspace")]
     bots_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
+    bot_memory_sweep: Arc<Notify>,
+    #[cfg(feature = "workspace")]
+    bot_memory_in_flight: Mutex<HashSet<String>>,
+    #[cfg(feature = "workspace")]
+    bot_memory_last_attempt: Mutex<HashMap<String, u64>>,
+    #[cfg(feature = "workspace")]
+    bot_memory_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(feature = "workspace")]
     cleanup_lock: tokio::sync::Mutex<()>,
     #[cfg(feature = "workspace")]
     cleanup_gen: AtomicU64,
@@ -1630,6 +1640,14 @@ impl Server {
                 #[cfg(feature = "workspace")]
                 bots_lock: tokio::sync::Mutex::new(()),
                 #[cfg(feature = "workspace")]
+                bot_memory_sweep: Arc::new(Notify::new()),
+                #[cfg(feature = "workspace")]
+                bot_memory_in_flight: Mutex::default(),
+                #[cfg(feature = "workspace")]
+                bot_memory_last_attempt: Mutex::default(),
+                #[cfg(feature = "workspace")]
+                bot_memory_task: Mutex::default(),
+                #[cfg(feature = "workspace")]
                 cleanup_lock: tokio::sync::Mutex::new(()),
                 #[cfg(feature = "workspace")]
                 cleanup_gen: AtomicU64::new(0),
@@ -1649,6 +1667,8 @@ impl Server {
         server.spawn_replay_prune();
         #[cfg(feature = "workspace")]
         server.spawn_worktree_cleanup();
+        #[cfg(feature = "workspace")]
+        bot_memory::spawn_sweep(&server);
         server
     }
 
@@ -1902,6 +1922,10 @@ impl Server {
         {
             let cleanup = lock(&self.cleanup_task).take();
             if let Some(handle) = cleanup {
+                let _ = handle.await;
+            }
+            let memory_sweep = lock(&self.bot_memory_task).take();
+            if let Some(handle) = memory_sweep {
                 let _ = handle.await;
             }
         }
@@ -3980,14 +4004,16 @@ impl Server {
         event: &EventKind,
     ) {
         match event {
-            EventKind::TurnStarted { .. } => {
+            EventKind::TurnStarted { turn } if !bot_memory::is_consolidation_summary_turn(turn) => {
                 let hub = self.bot_sessions.clone();
                 let tid = thread.clone();
                 let cwd = live.cwd.clone();
                 let _ =
                     tokio::task::spawn_blocking(move || hub.begin_memory_turn(&tid, &cwd)).await;
             }
-            EventKind::TurnCompleted { turn } => {
+            EventKind::TurnCompleted { turn }
+                if !bot_memory::is_consolidation_summary_turn(turn) =>
+            {
                 let hub = self.bot_sessions.clone();
                 let tid = thread.clone();
                 let _ = tokio::task::spawn_blocking(move || hub.finish_memory_turn(&tid)).await;
@@ -4096,6 +4122,8 @@ impl Server {
             .flatten();
         #[cfg(feature = "workspace")]
         let hook_event = worktree_hook.then(|| event.event.clone());
+        #[cfg(feature = "workspace")]
+        let wake_bot_memory = should_wake_bot_memory(may_idle, &event.event);
         let (dropped_clients, title_texts) = {
             let mut projection = lock(projection);
             let title_texts = projection.take_initial_title_trigger(&event);
@@ -4130,6 +4158,8 @@ impl Server {
         if let Some(live) = active_live {
             self.finish_forwarded_event(thread, &live, settled, may_idle);
         }
+        #[cfg(feature = "workspace")]
+        maybe_wake_bot_memory(self, wake_bot_memory);
     }
 
     fn finish_forwarded_event(
@@ -5430,7 +5460,10 @@ impl Server {
         let runtime_config = method == "config/update" && runtime_config_key(&params);
         let idle_compaction =
             method == "config/update" && params["key"] == "claude.idle_compaction";
-        let bots_enabled_toggled = method == "config/update" && params["key"] == "bots.enabled";
+        #[cfg(feature = "workspace")]
+        let bot_config_key = (method == "config/update")
+            .then(|| params["key"].as_str().map(str::to_owned))
+            .flatten();
         let reply = providers::handle(&self.home, method, params).await;
         if reply.is_ok() {
             if idle_compaction || method == "providers/reload" {
@@ -5454,11 +5487,32 @@ impl Server {
                 self.invalidate_and_wake_worktree_cleanup();
             }
             #[cfg(feature = "workspace")]
-            if bots_enabled_toggled {
-                let _ = bots::broadcast_bots_changed(self).await;
-            }
+            self.after_bot_provider_or_config_edit(method, bot_config_key.as_deref())
+                .await;
         }
         reply
+    }
+
+    #[cfg(feature = "workspace")]
+    async fn after_bot_provider_or_config_edit(self: &Arc<Self>, method: &str, key: Option<&str>) {
+        if key == Some("bots.enabled") {
+            let _ = bots::broadcast_bots_changed(self).await;
+        }
+        let wake = providers::edits(method)
+            || method == "providers/reload"
+            || matches!(
+                key,
+                Some(
+                    "bots.enabled"
+                        | "bots.memory.idle_secs"
+                        | "bots.memory.cooldown_secs"
+                        | "lightweight_model"
+                        | "model"
+                )
+            );
+        if wake {
+            bot_memory::wake_sweep(self);
+        }
     }
 
     fn mark_open_sessions_stale(&self) -> Vec<(ThreadId, Arc<Live>)> {
@@ -6309,6 +6363,23 @@ async fn stored_external_runtime(path: &Path) -> Result<Option<String>, rpc::Err
     })
     .await?;
     Ok(runtime.filter(|runtime| runtime != tiechui_protocol::DEFAULT_RUNTIME))
+}
+
+#[cfg(feature = "workspace")]
+fn should_wake_bot_memory(may_idle: bool, kind: &EventKind) -> bool {
+    may_idle
+        && !matches!(
+            kind,
+            EventKind::TurnStarted { turn } | EventKind::TurnCompleted { turn }
+                if bot_memory::is_consolidation_summary_turn(turn)
+        )
+}
+
+#[cfg(feature = "workspace")]
+fn maybe_wake_bot_memory(server: &Server, wake: bool) {
+    if wake {
+        bot_memory::wake_sweep(server);
+    }
 }
 
 fn is_settled_event(kind: &EventKind) -> bool {
