@@ -2004,4 +2004,47 @@ models = [{ id = "default", context_window = 128000, max_output = 4096 }]
             );
         }
     }
+
+    #[test]
+    fn bot_memory_read_only_turn_does_not_create_lock_file() {
+        let (_dir, _home, server, bot) = create_auto_consolidate_bot("Fresh Bot");
+        let lock_path = tiechui_workspace::bot_memory_lock_path(&bot.path);
+        assert!(!lock_path.exists());
+
+        let tid_empty = ThreadId("turn-empty".into());
+        server.bot_sessions.begin_memory_turn(&tid_empty, &bot.path);
+        server.bot_sessions.finish_memory_turn(&tid_empty);
+        assert!(
+            !lock_path.exists(),
+            "read-only turn on fresh bot must not create .memory.lock"
+        );
+
+        let mem_path = bot.path.join("MEMORY.md");
+        fs::write(&mem_path, "# 长期记忆\n\n- 既有事实\n").unwrap();
+        let tid_unchanged = ThreadId("turn-unchanged".into());
+        server
+            .bot_sessions
+            .begin_memory_turn(&tid_unchanged, &bot.path);
+        server.bot_sessions.finish_memory_turn(&tid_unchanged);
+        assert!(
+            !lock_path.exists(),
+            "turn that leaves MEMORY.md facts intact must not create .memory.lock"
+        );
+
+        let tid_deleted = ThreadId("turn-deleted".into());
+        server
+            .bot_sessions
+            .begin_memory_turn(&tid_deleted, &bot.path);
+        fs::write(&mem_path, "# 长期记忆\n").unwrap();
+        server.bot_sessions.finish_memory_turn(&tid_deleted);
+        assert!(
+            fs::read_to_string(&mem_path)
+                .unwrap()
+                .contains("- 既有事实")
+        );
+        assert!(
+            lock_path.exists(),
+            "restoring deleted facts acquires .memory.lock"
+        );
+    }
 }

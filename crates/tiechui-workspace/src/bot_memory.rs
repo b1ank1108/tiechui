@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::bot_projects::read_bot_json_value;
 use crate::bots::{
     BotError, BotResult, extract_memory_fact_lines, is_memory_fact_line, normalize_memory_fact_key,
-    with_bot_file_lock, write_atomic_file,
+    with_bot_file_lock, with_existing_bot_file_lock, write_atomic_file,
 };
 use crate::worktree::now_ms;
 
@@ -199,6 +199,13 @@ pub fn with_bot_memory_lock<T>(
     action: impl FnOnce() -> BotResult<T>,
 ) -> BotResult<T> {
     with_bot_file_lock(&bot_memory_lock_path(bot_dir), action)
+}
+
+pub fn with_bot_memory_read_lock<T>(
+    bot_dir: &Path,
+    action: impl FnOnce() -> BotResult<T>,
+) -> BotResult<T> {
+    with_existing_bot_file_lock(&bot_memory_lock_path(bot_dir), |_| action())
 }
 
 pub fn load_bot_memory_state(bot_dir: &Path) -> BotResult<BotMemoryState> {

@@ -241,7 +241,7 @@ impl BotSessionHub {
         let Some(bot) = resolve_bot(&self.home, cwd) else {
             return;
         };
-        let result = tiechui_workspace::with_bot_memory_lock(&bot.path, || {
+        let result = tiechui_workspace::with_bot_memory_read_lock(&bot.path, || {
             let baseline_facts = tiechui_workspace::snapshot_bot_memory_facts(&bot.path);
             lock(&self.memory_turns).insert(
                 thread_id.clone(),
@@ -270,16 +270,10 @@ impl BotSessionHub {
         else {
             return;
         };
-        let result = tiechui_workspace::with_bot_memory_lock(&bot_dir, || {
-            let Some(guard) = lock(&self.memory_turns).remove(thread_id) else {
-                return Ok(());
-            };
-            tiechui_workspace::restore_missing_memory_facts_locked(
-                &guard.bot_dir,
-                &guard.baseline_facts,
-                &guard.forgotten_facts,
-            )
-            .map(|_| ())
+        let result = tiechui_workspace::restore_missing_memory_facts_guarded(&bot_dir, || {
+            lock(&self.memory_turns)
+                .remove(thread_id)
+                .map(|guard| (guard.baseline_facts, guard.forgotten_facts))
         });
         if let Err(err) = result {
             lock(&self.memory_turns).remove(thread_id);

@@ -20,7 +20,10 @@ use crate::bot_projects::{
     render_agents_worktree_section, render_bot_projects_fragment,
 };
 use crate::ports::{clean_path, resolve_existing_prefix};
-use crate::worktree::{now_ms, random_short_id, remove_worktree_dir_safely, with_file_lock};
+use crate::worktree::{
+    LazyFileLock, now_ms, random_short_id, remove_worktree_dir_safely, with_existing_file_lock,
+    with_file_lock,
+};
 use crate::{Error, Result, fail, lock};
 
 pub const MEMORY_PROMPT_MAX_LINES: usize = 200;
@@ -488,6 +491,18 @@ pub(crate) fn with_bot_file_lock<T>(
     let mut inner: Option<BotResult<T>> = None;
     with_file_lock(lock_path, || {
         inner = Some(action());
+        Ok(())
+    })?;
+    inner.ok_or_else(|| BotError::internal("bot file lock callback did not run"))?
+}
+
+pub(crate) fn with_existing_bot_file_lock<T>(
+    lock_path: &Path,
+    action: impl FnOnce(&mut LazyFileLock<'_>) -> BotResult<T>,
+) -> BotResult<T> {
+    let mut inner: Option<BotResult<T>> = None;
+    with_existing_file_lock(lock_path, |file_lock| {
+        inner = Some(action(file_lock));
         Ok(())
     })?;
     inner.ok_or_else(|| BotError::internal("bot file lock callback did not run"))?
@@ -1138,7 +1153,7 @@ fn append_memory_facts(current_text: String, missing: &[String]) -> String {
     next
 }
 
-pub fn restore_missing_memory_facts_locked(
+fn restore_missing_memory_facts_locked(
     bot_dir: &Path,
     baseline_facts: &[String],
     forgotten_facts: &[String],
@@ -1155,6 +1170,29 @@ pub fn restore_missing_memory_facts_locked(
     let next = append_memory_facts(current_text, &missing);
     write_atomic_file(&memory_path, next.as_bytes(), false)?;
     Ok(missing)
+}
+
+pub fn restore_missing_memory_facts_guarded(
+    bot_dir: &Path,
+    take_guard: impl FnOnce() -> Option<(Vec<String>, Vec<String>)>,
+) -> BotResult<Vec<String>> {
+    with_existing_bot_file_lock(&bot_dir.join(BOT_MEMORY_LOCK_FILENAME), |file_lock| {
+        let Some((baseline_facts, forgotten_facts)) = take_guard() else {
+            return Ok(Vec::new());
+        };
+        if baseline_facts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let memory_path = bot_dir.join("MEMORY.md");
+        let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
+        let missing =
+            collect_missing_memory_facts(&current_text, &baseline_facts, &forgotten_facts);
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        file_lock.ensure_locked()?;
+        restore_missing_memory_facts_locked(bot_dir, &baseline_facts, &forgotten_facts)
+    })
 }
 
 pub fn restore_missing_memory_facts(

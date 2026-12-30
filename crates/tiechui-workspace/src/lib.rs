@@ -43,7 +43,8 @@ pub use bot_memory::{
     load_bot_memory_state, memory_content_hash, record_forgotten_facts,
     record_manual_memory_changes_locked, save_bot_memory_state, save_bot_memory_state_locked,
     strip_forgotten_memory_lines, update_bot_memory_state, validate_bot_memory_state,
-    validate_bot_memory_state_file, with_bot_memory_lock, write_bot_memory_file_locked,
+    validate_bot_memory_state_file, with_bot_memory_lock, with_bot_memory_read_lock,
+    write_bot_memory_file_locked,
 };
 pub use bot_projects::{
     BOT_PROJECTS_FILENAME, bot_projects_file_path, load_bot_open_projects, load_bot_projects,
@@ -55,7 +56,7 @@ pub use bots::{
     forget_bot_memory_fact, forget_bot_memory_fact_locked, is_path_within, is_under_bots_root,
     list_bots, load_bot_prompt_context, normalize_memory_fact_key, render_bot_memory_guidelines,
     render_first_run_fragment, render_hot_sync_fragment, restore_missing_memory_facts,
-    restore_missing_memory_facts_locked, slice_memory_lines, snapshot_bot_memory_facts,
+    restore_missing_memory_facts_guarded, slice_memory_lines, snapshot_bot_memory_facts,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{
