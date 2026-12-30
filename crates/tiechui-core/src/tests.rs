@@ -1834,13 +1834,15 @@ fn retry_policy_has_exponential_cap_and_retry_after_floor() {
     assert_eq!(retry.delay(&error, 3), Some(Duration::from_secs(5)));
     assert_eq!(retry.delay(&error, 4), None);
     error.retry_after = Some(Duration::from_secs(80));
+    assert_eq!(retry.delay(&error, 0), Some(Duration::from_secs(80)));
+    error.retry_after = Some(Duration::from_secs(121));
     assert_eq!(retry.delay(&error, 0), None);
 }
 
 #[tokio::test]
 async fn retry_after_above_maximum_surfaces_error_without_retrying() {
     let mut script = Script::error(ErrorKind::RateLimit);
-    script.error.as_mut().unwrap().retry_after = Some(Duration::from_secs(60));
+    script.error.as_mut().unwrap().retry_after = Some(Duration::from_secs(121));
     let mut h = Harness::with_retry(
         vec![script],
         Arc::new(BoundedRetry {
@@ -5745,7 +5747,7 @@ async fn runtime_failure_maps_provider_errors_clears_non_failed_and_survives_reo
     use tiechui_providers::TerminalRejection;
 
     let rate_limit_with_after = ProviderError {
-        retry_after: Some(Duration::from_secs(120)),
+        retry_after: Some(Duration::from_secs(121)),
         ..ProviderError::new(ErrorKind::RateLimit, "too many requests")
     };
     let cases = [
@@ -5774,7 +5776,7 @@ async fn runtime_failure_maps_provider_errors_clears_non_failed_and_survives_reo
             "rate_limit_with_retry_after",
             rate_limit_with_after,
             Some(TurnFailureKind::RateLimit),
-            Some(120_000),
+            Some(121_000),
         ),
         (
             "rate_limit_without_retry_after",
@@ -6010,4 +6012,418 @@ async fn native_session_disk_full_emits_once_before_error() {
             "{kind:?}: disk_full must precede error"
         );
     }
+}
+
+#[tokio::test]
+async fn should_retry_false_stops_turn_and_compaction_summary_retries_immediately() {
+    struct PermissiveRetry;
+    impl RetryPolicy for PermissiveRetry {
+        fn delay(&self, _: &ProviderError, _: u32) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+    }
+
+    let mut turn_denied =
+        ProviderError::new(ErrorKind::Overloaded, "service unavailable").with_should_retry(false);
+    turn_denied.retry_after = Some(Duration::from_millis(1));
+    let mut h = Harness::with_retry(
+        vec![Script {
+            error: Some(turn_denied.clone()),
+            steps: VecDeque::new(),
+        }],
+        Arc::new(PermissiveRetry),
+    )
+    .await;
+    h.input("hello", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert!(
+        !h.seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
+    );
+    h.stop().await;
+
+    let mut compact_h = Harness::with_compaction(
+        vec![
+            answer("first turn reply"),
+            answer("second turn reply"),
+            Script {
+                error: Some(turn_denied),
+                steps: VecDeque::new(),
+            },
+        ],
+        Arc::new(PermissiveRetry),
+        json!({"type": "object"}),
+        |_| {},
+        tiechui_module_api::CompactionConfig {
+            enabled: true,
+            keep_recent_tokens: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    for prompt in ["first", "second"] {
+        compact_h.input(prompt, InputDelivery::FollowUp).await;
+        compact_h.request().await;
+        compact_h.end(TurnStatus::Completed).await;
+    }
+    compact_h.send(Op::Compact { instructions: None }).await;
+    compact_h.request().await;
+    compact_h
+        .until(|event| matches!(event, EventKind::CompactionEnded { error: Some(_), .. }))
+        .await;
+    assert!(compact_h.requests.try_recv().is_err());
+    assert!(
+        !compact_h
+            .seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
+    );
+    compact_h.stop().await;
+}
+
+#[tokio::test]
+async fn server_retry_after_exceeding_max_delay_retries_within_server_cap_and_respects_turn_deadline()
+ {
+    let mut script = Script::error(ErrorKind::RateLimit);
+    script.error.as_mut().unwrap().retry_after = Some(Duration::from_millis(40));
+    let mut h = Harness::with_retry(
+        vec![script, answer("recovered after server wait")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        }),
+    )
+    .await;
+    h.input("hello", InputDelivery::Steer).await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.seen.iter().any(|event| matches!(
+        event.event,
+        EventKind::RequestRetry {
+            attempt: 1,
+            delay_ms: Some(40),
+            ..
+        }
+    )));
+    h.stop().await;
+
+    let mut long_wait = Script::error(ErrorKind::RateLimit);
+    long_wait.error.as_mut().unwrap().retry_after = Some(Duration::from_secs(90));
+    let mut bounded = Harness::with_session_budget(
+        vec![long_wait],
+        Arc::new(BoundedRetry::default()),
+        |_| {},
+        tiechui_module_api::SessionBudgetConfig {
+            max_turn_duration_sec: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let started = Instant::now();
+    bounded.input("hello", InputDelivery::Steer).await;
+    bounded.request().await;
+    bounded.end(TurnStatus::Completed).await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(bounded.requests.try_recv().is_err());
+    assert!(bounded.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text.contains("max_turn_duration_sec")
+    )));
+    bounded.stop().await;
+}
+
+fn thinking_eof_script(chunks: &[&str], usage: Option<Usage>) -> Script {
+    let mut steps = VecDeque::new();
+    if let Some(usage) = usage {
+        steps.push_back(Step::Event(StreamEvent::Usage { usage }));
+    }
+    for chunk in chunks {
+        steps.push_back(Step::Event(StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: (*chunk).into(),
+        }));
+    }
+    Script { error: None, steps }
+}
+
+fn thinking_error_script(thought: &str, error: ProviderError) -> Script {
+    Script {
+        error: None,
+        steps: VecDeque::from([
+            Step::Event(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: thought.into(),
+            }),
+            Step::Error(error),
+        ]),
+    }
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_transient_drop_silently_discards_and_retries() {
+    let drop_eof = thinking_eof_script(
+        &["dropped-eof-part-1 ", "dropped-eof-part-2"],
+        Some(Usage {
+            input: 20,
+            output: 50,
+            reasoning: 50,
+            partial: true,
+            ..Default::default()
+        }),
+    );
+    let drop_err = thinking_error_script(
+        "dropped-reset-thought",
+        provider_error(ErrorKind::TransientNetwork, "connection reset"),
+    );
+    let clean = Script::events(vec![
+        StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "clean reasoning".into(),
+        },
+        StreamEvent::TextDelta {
+            index: 1,
+            delta: "final recovered answer".into(),
+        },
+        finish(StopReason::EndTurn),
+    ]);
+    let mut h = Harness::with_retry(
+        vec![drop_eof, drop_err, clean],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("solve carefully", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(r1.messages, r2.messages);
+    assert_eq!(r2.messages, r3.messages);
+
+    let retry_attempts: Vec<u32> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event.event {
+            EventKind::RequestRetry {
+                attempt,
+                delay_ms: Some(_),
+                ..
+            } => Some(attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retry_attempts, [1, 2]);
+
+    let events_json = serde_json::to_string(&h.seen).unwrap();
+    assert!(!events_json.contains("dropped-eof-part"), "{events_json}");
+    assert!(
+        !events_json.contains("dropped-reset-thought"),
+        "{events_json}"
+    );
+    assert!(events_json.contains("clean reasoning"));
+    assert!(events_json.contains("final recovered answer"));
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!disk_jsonl.contains("dropped-eof-part"), "{disk_jsonl}");
+    assert!(
+        !disk_jsonl.contains("dropped-reset-thought"),
+        "{disk_jsonl}"
+    );
+    assert!(!disk_jsonl.contains("request_omission"), "{disk_jsonl}");
+    assert!(
+        !disk_jsonl.contains(r#""stop_reason":"error""#),
+        "{disk_jsonl}"
+    );
+    assert!(disk_jsonl.contains(r#""reasoning":50"#), "{disk_jsonl}");
+    assert!(disk_jsonl.contains("final recovered answer"));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_drop_flushes_and_audits_when_retries_exhausted_or_non_retryable() {
+    let mut exhausted = Harness::with_retry(
+        vec![
+            thinking_eof_script(&["attempt-one-dropped"], None),
+            thinking_eof_script(&["attempt-two-exhausted"], None),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    exhausted.input("drop twice", InputDelivery::Steer).await;
+    exhausted.request().await;
+    exhausted.request().await;
+    exhausted.end(TurnStatus::Failed).await;
+    assert!(exhausted.requests.try_recv().is_err());
+    let events_json = serde_json::to_string(&exhausted.seen).unwrap();
+    assert!(!events_json.contains("attempt-one-dropped"));
+    assert!(events_json.contains("attempt-two-exhausted"));
+    let disk_jsonl = std::fs::read_to_string(&exhausted.path).unwrap();
+    assert!(!disk_jsonl.contains("attempt-one-dropped"));
+    assert!(disk_jsonl.contains("attempt-two-exhausted"));
+    assert!(disk_jsonl.contains("request_omission"));
+    assert_event_items(&exhausted.seen);
+    exhausted.valid_transcript().await;
+    exhausted.stop().await;
+
+    for err in [
+        provider_error(ErrorKind::TransientNetwork, "stop").with_should_retry(false),
+        provider_error(ErrorKind::InvalidRequest, "bad request"),
+    ] {
+        let mut h = Harness::with_retry(
+            vec![thinking_error_script("non-retryable-thought", err)],
+            Arc::new(BoundedRetry {
+                max_retries: 3,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            }),
+        )
+        .await;
+        h.input("stop now", InputDelivery::Steer).await;
+        h.request().await;
+        h.end(TurnStatus::Failed).await;
+        assert!(h.requests.try_recv().is_err());
+        let disk = std::fs::read_to_string(&h.path).unwrap();
+        assert!(disk.contains("non-retryable-thought"));
+        assert!(disk.contains("request_omission"));
+        assert_event_items(&h.seen);
+        h.valid_transcript().await;
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_drop_flushes_after_visible_output_or_buffer_cap() {
+    let committed_drop = Script {
+        error: None,
+        steps: VecDeque::from([
+            Step::Event(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "committed-thought".into(),
+            }),
+            Step::Event(StreamEvent::TextDelta {
+                index: 1,
+                delta: "visible prefix".into(),
+            }),
+            Step::Error(provider_error(ErrorKind::TransientNetwork, "dropped")),
+        ]),
+    };
+    let mut visible = Harness::with_retry(
+        vec![committed_drop, answer("after visible drop")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    visible
+        .input("stream then drop", InputDelivery::Steer)
+        .await;
+    visible.request().await;
+    visible.request().await;
+    visible.end(TurnStatus::Completed).await;
+    let visible_disk = std::fs::read_to_string(&visible.path).unwrap();
+    assert!(visible_disk.contains("committed-thought"));
+    assert!(visible_disk.contains("visible prefix"));
+    assert!(visible_disk.contains("request_omission"));
+    assert_event_items(&visible.seen);
+    visible.valid_transcript().await;
+    visible.stop().await;
+
+    let pad = "x".repeat(1000);
+    let mut over_cap_steps: VecDeque<Step> = (0..280)
+        .map(|i| {
+            Step::Event(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: format!("Over-cap thinking step {i}: {pad}.\n"),
+            })
+        })
+        .collect();
+    over_cap_steps.push_back(Step::Error(provider_error(
+        ErrorKind::TransientNetwork,
+        "dropped after cap",
+    )));
+    let mut over_cap = Harness::with_retry(
+        vec![
+            Script {
+                error: None,
+                steps: over_cap_steps,
+            },
+            answer("after over-cap drop"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    over_cap.input("think big", InputDelivery::Steer).await;
+    over_cap.request().await;
+    over_cap.request().await;
+    over_cap.end(TurnStatus::Completed).await;
+    let over_cap_disk = std::fs::read_to_string(&over_cap.path).unwrap();
+    assert!(over_cap_disk.contains("Over-cap thinking step 0"));
+    assert!(over_cap_disk.contains("request_omission"));
+    assert_event_items(&over_cap.seen);
+    over_cap.valid_transcript().await;
+    over_cap.stop().await;
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_drop_still_silently_retries_after_thinking_loop_retry() {
+    let looping = Script::events(
+        (0..loop_guard::LOOP_WINDOW + 10)
+            .map(|_| StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "让我再检查一下。".into(),
+            })
+            .chain(std::iter::once(finish(StopReason::EndTurn)))
+            .collect(),
+    );
+    let dropped = thinking_eof_script(&["dropped-after-loop-retry"], None);
+    let mut h = Harness::with_retry(
+        vec![looping, dropped, answer("recovered after loop and drop")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("loop then drop", InputDelivery::Steer).await;
+    h.request().await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    let events_json = serde_json::to_string(&h.seen).unwrap();
+    assert!(!events_json.contains("让我再检查一下"));
+    assert!(!events_json.contains("dropped-after-loop-retry"));
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!disk_jsonl.contains("让我再检查一下"));
+    assert!(!disk_jsonl.contains("dropped-after-loop-retry"));
+    assert!(!disk_jsonl.contains("request_omission"));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
 }

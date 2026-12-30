@@ -2648,7 +2648,12 @@ impl SessionActor {
     > {
         let mut media_fallback = media_retry::MediaFallbackState::default();
         let (output, outcome) = self
-            .request_attempt(now, &mut media_fallback, false, false)
+            .request_attempt(
+                now,
+                &mut media_fallback,
+                stream::PreCommitBufferPolicy::default(),
+                false,
+            )
             .await?;
         let result = match outcome {
             stream::RequestOutcome::Finished(reason) => {
@@ -2687,7 +2692,7 @@ impl SessionActor {
         &mut self,
         now: std::time::Instant,
         media_fallback: &mut media_retry::MediaFallbackState,
-        buffer_pre_commit_thinking: bool,
+        pre_commit: stream::PreCommitBufferPolicy,
         forbid_tools: bool,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let requested_model = self.model.clone();
@@ -2716,6 +2721,7 @@ impl SessionActor {
                         origin: requested_model,
                         usage: stream::partial_usage(),
                         reasoning,
+                        silent_drop_retry_delay: None,
                     },
                     stream::RequestOutcome::BudgetTimeout,
                 ));
@@ -2728,6 +2734,7 @@ impl SessionActor {
                         origin: requested_model,
                         usage: stream::partial_usage(),
                         reasoning,
+                        silent_drop_retry_delay: None,
                     },
                     stream::RequestOutcome::Error(error),
                 ));
@@ -2738,7 +2745,7 @@ impl SessionActor {
             request_cancel,
             requested_model,
             reasoning,
-            buffer_pre_commit_thinking,
+            pre_commit,
         )
         .await
     }
@@ -2867,29 +2874,57 @@ impl SessionActor {
         self.stream_order = state.response.indices();
     }
 
+    fn discard_pre_commit_buffer(&mut self, state: &mut stream::StreamState) {
+        state.buffered_events.clear();
+        state.buffered_bytes = 0;
+        state.buffering_pre_commit = false;
+        self.stream_items.clear();
+        self.stream_order.clear();
+    }
+
+    fn pre_commit_drop_retry_delay(
+        &self,
+        state: &stream::StreamState,
+        outcome: &stream::RequestOutcome,
+        policy: stream::PreCommitBufferPolicy,
+    ) -> Option<std::time::Duration> {
+        let stream::RequestOutcome::Error(error) = outcome else {
+            return None;
+        };
+        if error.kind != ErrorKind::TransientNetwork
+            || !state.can_discard_pre_commit()
+            || self.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let ctx = policy.silent_thinking_drop?;
+        if self.duration_budget_exceeded(ctx.turn_started).is_some() {
+            return None;
+        }
+        turn::decide_retry_delay(error, ctx.retries, false, false, self.config.retry.as_ref())
+    }
+
     fn settle_pre_commit_buffer(
         &mut self,
         state: &mut stream::StreamState,
         outcome: &stream::RequestOutcome,
-        buffer_pre_commit_thinking: bool,
-    ) {
-        let silent_thinking_retry = matches!(
+        policy: stream::PreCommitBufferPolicy,
+    ) -> Option<std::time::Duration> {
+        let silent_thinking_loop = matches!(
             outcome,
             stream::RequestOutcome::LoopDetected(trip)
-                if buffer_pre_commit_thinking
-                    && !state.buffer_cap_exceeded
+                if policy.silent_thinking_loop
+                    && state.can_discard_pre_commit()
                     && trip.pre_commit_thinking
                     && !self.cancel.is_cancelled()
         );
-        if silent_thinking_retry {
-            state.buffered_events.clear();
-            state.buffered_bytes = 0;
-            state.buffering_pre_commit = false;
-            self.stream_items.clear();
-            self.stream_order.clear();
+        let silent_drop_delay = self.pre_commit_drop_retry_delay(state, outcome, policy);
+        if silent_thinking_loop || silent_drop_delay.is_some() {
+            self.discard_pre_commit_buffer(state);
         } else {
             self.flush_buffered_stream_events(state);
         }
+        silent_drop_delay
     }
 
     async fn consume_request_stream(
@@ -2898,10 +2933,10 @@ impl SessionActor {
         request_cancel: CancellationToken,
         requested_model: ModelRef,
         reasoning: Option<ReasoningLevel>,
-        buffer_pre_commit_thinking: bool,
+        pre_commit: stream::PreCommitBufferPolicy,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let mut state =
-            stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
+            stream::StreamState::new(requested_model.clone(), pre_commit.should_buffer());
         let outcome = loop {
             let cancel = self.cancel.clone();
             let deadline = self.turn_deadline;
@@ -2927,16 +2962,27 @@ impl SessionActor {
             }
         };
         drop(stream);
-        self.settle_pre_commit_buffer(&mut state, &outcome, buffer_pre_commit_thinking);
+        let silent_drop_retry_delay =
+            self.settle_pre_commit_buffer(&mut state, &outcome, pre_commit);
         self.emit_accounted_usage(&state.accounted);
         let usage = state.usage();
+        let message = if silent_drop_retry_delay.is_some() {
+            Message {
+                role: Role::Assistant,
+                content: Vec::new(),
+                opaque: None,
+            }
+        } else {
+            state.response.message()
+        };
         Ok((
             stream::AttemptOutput {
-                message: state.response.message(),
+                message,
                 requested_model,
                 origin: state.origin,
                 usage,
                 reasoning,
+                silent_drop_retry_delay,
             },
             outcome,
         ))

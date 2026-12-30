@@ -1201,7 +1201,7 @@ async fn both_wires_retry_http_classes_limits_and_interrupt_wait() {
             (401, "authentication_error", "0"),
             (400, "context_length_exceeded", "0"),
             (429, "insufficient_quota", "0"),
-            (429, "rate_limit_error", "61000"),
+            (429, "rate_limit_error", "121000"),
             (429, "org_limit_exceeded", "1000"),
             (429, "content_policy_violation", "1000"),
         ] {

@@ -11,7 +11,9 @@ use tokio_util::sync::CancellationToken;
 use super::compaction::CompactOutcome;
 use super::loop_guard::LoopTrip;
 use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
-use super::stream::{AttemptOutput, RequestOutcome};
+use super::stream::{
+    AttemptOutput, PreCommitBufferPolicy, RequestOutcome, ThinkingDropRetryContext,
+};
 use super::{
     RetryPolicy, SessionActor, TurnRequest, notification_history, provider_error,
     sleep_until_deadline, text_content, tool_calls,
@@ -193,19 +195,10 @@ pub(super) fn decide_retry_delay(
     ambiguous_retried: bool,
     policy: &dyn RetryPolicy,
 ) -> Option<Duration> {
-    if error.is_terminal_rejection()
+    if !super::retry::is_retryable_error(error)
         || manual_retry
         || (error.kind == ErrorKind::AmbiguousRequest && ambiguous_retried)
     {
-        return None;
-    }
-    if !matches!(
-        error.kind,
-        ErrorKind::RateLimit
-            | ErrorKind::Overloaded
-            | ErrorKind::TransientNetwork
-            | ErrorKind::AmbiguousRequest
-    ) {
         return None;
     }
     policy.delay(error, retries)
@@ -443,7 +436,7 @@ impl SessionActor {
         }
         let wrap_up_limit = self.budget_wrap_up_limit(state.tool_steps);
         let (output, outcome) = match self
-            .execute_attempt_with_request_context(state.tool_steps, wrap_up_limit, attempt)
+            .execute_attempt_with_request_context(state, wrap_up_limit, attempt)
             .await?
         {
             ControlFlow::Continue(result) => result,
@@ -479,9 +472,32 @@ impl SessionActor {
         }
     }
 
+    fn pre_commit_buffer_policy(
+        &self,
+        state: &TurnLoopState,
+        attempt: &RetryAttemptState,
+    ) -> PreCommitBufferPolicy {
+        if self.cancel.is_cancelled() {
+            return PreCommitBufferPolicy::default();
+        }
+        let can_retry_drop = !state.manual_retry
+            && self
+                .config
+                .retry
+                .max_retries()
+                .is_none_or(|max| attempt.budget.retries < max);
+        PreCommitBufferPolicy {
+            silent_thinking_loop: !attempt.budget.thinking_loop_retried,
+            silent_thinking_drop: can_retry_drop.then_some(ThinkingDropRetryContext {
+                retries: attempt.budget.retries,
+                turn_started: state.turn_started,
+            }),
+        }
+    }
+
     async fn execute_attempt_with_request_context(
         &mut self,
-        tool_steps: u64,
+        state: &TurnLoopState,
         wrap_up_limit: Option<u64>,
         attempt: &mut RetryAttemptState,
     ) -> Result<ControlFlow<TurnSettlement, (AttemptOutput, RequestOutcome)>, String> {
@@ -495,14 +511,13 @@ impl SessionActor {
         }
         if let Some(limit) = wrap_up_limit {
             self.turn_context
-                .push(Self::budget_wrap_up_instruction(tool_steps, limit));
+                .push(Self::budget_wrap_up_instruction(state.tool_steps, limit));
         }
-        let buffer_pre_commit_thinking =
-            !attempt.budget.thinking_loop_retried && !self.cancel.is_cancelled();
+        let pre_commit = self.pre_commit_buffer_policy(state, attempt);
         let response = self
             .execute_model_request(
                 &mut attempt.slots.media_fallback,
-                buffer_pre_commit_thinking,
+                pre_commit,
                 wrap_up_limit.is_some(),
             )
             .await;
@@ -637,16 +652,11 @@ impl SessionActor {
     async fn execute_model_request(
         &mut self,
         media_fallback: &mut MediaFallbackState,
-        buffer_pre_commit_thinking: bool,
+        pre_commit: PreCommitBufferPolicy,
         forbid_tools: bool,
     ) -> Result<(AttemptOutput, RequestOutcome), String> {
         let (output, mut outcome) = self
-            .request_attempt(
-                Instant::now(),
-                media_fallback,
-                buffer_pre_commit_thinking,
-                forbid_tools,
-            )
+            .request_attempt(Instant::now(), media_fallback, pre_commit, forbid_tools)
             .await?;
         if self.should_treat_length_as_overflow(
             &output.origin,
@@ -764,7 +774,8 @@ impl SessionActor {
         ) {
             return Ok(flow);
         }
-        self.resolve_retry_or_fail(&error, state, attempt).await
+        self.resolve_retry_or_fail(&error, output.silent_drop_retry_delay, state, attempt)
+            .await
     }
 
     fn try_media_fallback(
@@ -823,19 +834,23 @@ impl SessionActor {
     async fn resolve_retry_or_fail(
         &mut self,
         error: &ProviderError,
+        precomputed_delay: Option<Duration>,
         state: &TurnLoopState,
         attempt: &mut RetryAttemptState,
     ) -> Result<RequestErrorFlow, String> {
         if self.cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
             return Ok(RequestErrorFlow::Settle(TurnSettlement::Interrupted));
         }
-        if let Some(delay) = decide_retry_delay(
-            error,
-            attempt.budget.retries,
-            state.manual_retry,
-            attempt.budget.ambiguous_retried,
-            self.config.retry.as_ref(),
-        ) {
+        let delay = precomputed_delay.or_else(|| {
+            decide_retry_delay(
+                error,
+                attempt.budget.retries,
+                state.manual_retry,
+                attempt.budget.ambiguous_retried,
+                self.config.retry.as_ref(),
+            )
+        });
+        if let Some(delay) = delay {
             self.record_error_recovery_state(error).await?;
             return self
                 .wait_retry_backoff(error, delay, state.turn_started, attempt)
@@ -1390,6 +1405,25 @@ mod tests {
             decide_retry_delay(&terminal, 0, false, false, &policy),
             None
         );
+    }
+
+    #[test]
+    fn decide_retry_delay_stops_when_should_retry_is_false() {
+        let policy = AlwaysRetry;
+        for kind in [
+            ErrorKind::RateLimit,
+            ErrorKind::Overloaded,
+            ErrorKind::TransientNetwork,
+            ErrorKind::AmbiguousRequest,
+        ] {
+            let denied = ProviderError::new(kind, "stop").with_should_retry(false);
+            assert_eq!(decide_retry_delay(&denied, 0, false, false, &policy), None);
+            let allowed = ProviderError::new(kind, "retry").with_should_retry(true);
+            assert_eq!(
+                decide_retry_delay(&allowed, 0, false, false, &policy),
+                Some(Duration::from_millis(50))
+            );
+        }
     }
 
     fn assistant_message(content: Vec<Content>) -> Message {

@@ -69,11 +69,20 @@ before the audit marker or tool completion remains resumable. Anthropic error
 images follow all tool results in their user message.
 Successful tool batches remain in context during retries and are never replayed
 by the retry loop. Each model request gets its own bounded retry budget.
-Rate-limit, overload and transient-network errors are eligible. An ambiguous
+Rate-limit, overload and transient-network errors are eligible unless the
+provider sets `should_retry == Some(false)`, which stops turn and compaction
+summary retries immediately. An ambiguous
 request rejection classified by the provider gets one automatic recovery after
-two seconds within the same request budget; repeating it stops recovery. Backoff
-respects `retry_after`; a requested delay above the policy's maximum ends the
-turn immediately. Context overflow compacts and retries once when automatic
+two seconds within the same request budget; repeating it stops recovery.
+Exponential backoff caps at `max_delay` (default 60 s), while server-directed
+`retry_after` delays are accepted up to `max(max_delay, 120 s)` (still bounded
+by `max_turn_duration_sec`); a server delay above that cap ends retries
+immediately. While thinking is buffered before any visible text or tool call and
+within the buffer cap, a retryable `TransientNetwork` stream drop discards the
+buffered thinking silently without emitting or auditing partial blocks before
+retrying on the normal retry budget; exhausted retries, non-retryable drops,
+visible output, or buffer-cap overflow flush and audit partial output as before.
+Context overflow compacts and retries once when automatic
 compaction is enabled; a second overflow ends recovery.
 Quota/billing exhaustion is terminal. `[retry]` config defaults to `enabled = true`,
 `max_retries = 3`, `base_delay_ms = 2000`, and `max_delay_ms = 60000`; a supplied
