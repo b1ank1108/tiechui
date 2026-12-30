@@ -3226,3 +3226,213 @@ fn worktree_remove_unforced_refuses_toctou_untracked_file_without_force_fallback
     ws::remove_worktree_with_env(home.path(), &wt_path, true, &env).unwrap();
     assert!(!wt_path.exists());
 }
+
+#[test]
+fn search_single_directory_include_preserves_gitignore_and_falls_back_for_typed_ignored_dirs() {
+    let dir = repo();
+    let root = dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "secret.txt", "needle\n");
+    write(root, ".gitignore", "node_modules/\ntarget/\ndist/\n");
+    write(root, "packages/app/own.rs", "needle\n");
+    write(
+        root,
+        "packages/app/node_modules/pkg/index.js",
+        "needle\nonly_ignored\n",
+    );
+    write(root, "packages/app/target/build.rs", "needle\n");
+    write(root, "packages/app/dist/built.js", "needle\nonly_in_dist\n");
+    write(root, "dist/top.js", "only_top_dist\n");
+    write(root, "other/own.rs", "needle\n");
+    write(root, ".git/config-note.txt", "needle\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), root.join("packages/link")).unwrap();
+
+    let paths = |query: &str, include: &[&str], exclude: &[&str]| -> Vec<String> {
+        ws::search(
+            root,
+            &SearchParams {
+                query: query.into(),
+                include: include.iter().map(|s| (*s).into()).collect(),
+                exclude: exclude.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|g| g.path)
+        .collect()
+    };
+
+    assert_eq!(
+        paths("needle", &["packages/app/**"], &[]),
+        vec!["packages/app/own.rs"]
+    );
+    assert!(
+        paths("only_ignored", &["packages/app/**"], &[]).is_empty(),
+        "folder menu /** must not fall back into ignored files"
+    );
+    assert_eq!(
+        paths("needle", &["packages/app"], &[]),
+        vec!["packages/app/own.rs"]
+    );
+    assert_eq!(
+        paths("needle", &["./packages/app"], &[]),
+        vec!["packages/app/own.rs"]
+    );
+    assert_eq!(
+        paths("only_in_dist", &["packages/app"], &[]),
+        vec!["packages/app/dist/built.js"]
+    );
+    assert_eq!(paths("only_top_dist", &["dist"], &[]), vec!["dist/top.js"]);
+    assert!(
+        paths("only_in_dist", &["packages/app"], &["packages/app/dist"]).is_empty(),
+        "exclude must still apply during ignored fallback"
+    );
+
+    // Even when files inside dist are matched by `**/dist/**`, a typed subdir falls back once.
+    write(root, ".gitignore", "node_modules/\ntarget/\n**/dist/**\n");
+    assert_eq!(
+        paths("only_in_dist", &["packages/app/dist"], &[]),
+        vec!["packages/app/dist/built.js"]
+    );
+    assert!(
+        paths("only_in_dist", &["packages/app/dist/**"], &[]).is_empty(),
+        "trailing /** keeps .gitignore rules even on zero hits"
+    );
+
+    assert!(paths("needle", &["../outside/**"], &[]).is_empty());
+    assert!(paths("needle", &[".git/**"], &[]).is_empty());
+    #[cfg(unix)]
+    assert!(paths("needle", &["packages/link/**"], &[]).is_empty());
+
+    // Inside a linked worktree, subdir include still applies the worktree's own .gitignore.
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_root = wt_parent.path().join("wt-sub");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-sub",
+            wt_root.to_str().unwrap(),
+        ],
+    );
+    write(&wt_root, ".gitignore", "node_modules/\n");
+    write(&wt_root, "packages/app/own.rs", "wt_needle\n");
+    write(
+        &wt_root,
+        "packages/app/node_modules/pkg/index.js",
+        "wt_needle\n",
+    );
+    let wt_hits: Vec<String> = ws::search(
+        &wt_root,
+        &SearchParams {
+            query: "wt_needle".into(),
+            include: vec!["packages/app/**".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .groups
+    .into_iter()
+    .map(|g| g.path)
+    .collect();
+    assert_eq!(wt_hits, vec!["packages/app/own.rs"]);
+}
+
+#[test]
+fn search_skips_nested_non_managed_linked_worktrees_unless_explicitly_included() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "src/main.rs", "shared_needle\n");
+    write(root, "sub/own.rs", "shared_needle\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "seed"]);
+
+    git(root, &["worktree", "add", "-q", "-b", "wt-abs", "wt-abs"]);
+    write(root, "wt-abs/src/wt_abs.rs", "shared_needle\nwt_abs_only\n");
+
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "-b",
+            "wt-rel",
+            "sub/wt-rel",
+        ],
+    );
+    write(
+        root,
+        "sub/wt-rel/src/wt_rel.rs",
+        "shared_needle\nwt_rel_only\n",
+    );
+
+    // A stale deleted worktree entry reused as an ordinary folder must NOT be excluded.
+    git(root, &["worktree", "add", "-q", "-b", "stale-wt", "reused"]);
+    std::fs::remove_dir_all(root.join("reused")).unwrap();
+    write(root, "reused/keep.rs", "shared_needle\n");
+
+    // Oversized or symlinked admin markers must be skipped safely.
+    write(root, ".git/worktrees/oversized/gitdir", &"a".repeat(8192));
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(root.join(".git/worktrees/symlinked")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("src/main.rs"),
+            root.join(".git/worktrees/symlinked/gitdir"),
+        )
+        .unwrap();
+    }
+
+    let paths = |search_root: &Path, query: &str, include: &[&str]| -> Vec<String> {
+        ws::search(
+            search_root,
+            &SearchParams {
+                query: query.into(),
+                include: include.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(|g| g.path)
+        .collect()
+    };
+
+    assert_eq!(
+        paths(root, "shared_needle", &[]),
+        vec!["reused/keep.rs", "src/main.rs", "sub/own.rs"]
+    );
+    assert_eq!(
+        paths(root, "shared_needle", &["*.rs"]),
+        vec!["reused/keep.rs", "src/main.rs", "sub/own.rs"]
+    );
+    assert_eq!(
+        paths(root, "shared_needle", &["sub/**"]),
+        vec!["sub/own.rs"]
+    );
+    assert_eq!(
+        paths(root, "wt_abs_only", &["wt-abs/**"]),
+        vec!["wt-abs/src/wt_abs.rs"]
+    );
+    assert_eq!(
+        paths(root, "wt_abs_only", &["wt-abs"]),
+        vec!["wt-abs/src/wt_abs.rs"]
+    );
+    assert_eq!(
+        paths(root, "wt_rel_only", &["sub/wt-rel/**"]),
+        vec!["sub/wt-rel/src/wt_rel.rs"]
+    );
+    assert_eq!(
+        paths(&root.join("wt-abs"), "wt_abs_only", &[]),
+        vec!["src/wt_abs.rs"]
+    );
+}

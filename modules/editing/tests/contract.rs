@@ -1216,3 +1216,253 @@ async fn line_prefix_recovery_protects_tsv_rows_and_strips_matching_new_text() {
     .unwrap();
     assert_eq!(fs::read_to_string(&code).unwrap(), "99\tBob\nfn c() {}\n");
 }
+
+#[tokio::test]
+async fn grep_content_mode_caps_per_file_matches_with_max_count_and_preserves_multiline_blocks() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let mut registry = ToolRegistry::default();
+    register(&mut registry).unwrap();
+    let ctx = context(cwd);
+
+    fs::write(cwd.join("01-dense.txt"), "k=1\n".repeat(2500)).unwrap();
+    fs::write(cwd.join("02-other.txt"), "k=1\n").unwrap();
+
+    let single = run(
+        &registry,
+        &ctx,
+        "grep",
+        json!({"path":"01-dense.txt","pattern":"k=1","limit":3000}),
+    )
+    .await
+    .unwrap();
+    let matched_lines = text(&single)
+        .lines()
+        .filter(|line| line.starts_with("01-dense.txt:"))
+        .count();
+    assert_eq!(matched_lines, 2000);
+
+    let after_cap = run(
+        &registry,
+        &ctx,
+        "grep",
+        json!({"pattern":"k=1","offset":2000,"limit":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(&after_cap).lines().next().unwrap(),
+        "02-other.txt:1: k=1"
+    );
+
+    let counted = run(
+        &registry,
+        &ctx,
+        "grep",
+        json!({"path":"01-dense.txt","pattern":"k=1","outputMode":"count"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&counted), "01-dense.txt: 2500");
+
+    fs::write(
+        cwd.join("multi.txt"),
+        "a1\nb1\na2\nb2\na3\nb3\nsep\na4\nb4\n",
+    )
+    .unwrap();
+    let multi = run(
+        &registry,
+        &ctx,
+        "grep",
+        json!({"path":"multi.txt","pattern":"a[0-9]\\nb[0-9]","multiline":true,"limit":2}),
+    )
+    .await
+    .unwrap();
+    let multi_text = text(&multi);
+    assert!(
+        multi_text.contains("multi.txt:6: b3") && multi_text.contains("multi.txt:9: b4"),
+        "expected both multiline blocks intact, got:\n{multi_text}"
+    );
+}
+
+#[tokio::test]
+async fn find_and_grep_skip_nested_linked_worktrees_unless_explicitly_targeted() {
+    let git = |root: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    git(cwd, &["init", "-q", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ] {
+        git(cwd, &["config", key, value]);
+    }
+    fs::create_dir_all(cwd.join("src")).unwrap();
+    fs::create_dir_all(cwd.join("sub")).unwrap();
+    fs::write(cwd.join("src/main.rs"), "nested_needle\n").unwrap();
+    fs::write(cwd.join("sub/own.rs"), "nested_needle\n").unwrap();
+    git(cwd, &["add", "."]);
+    git(cwd, &["commit", "-q", "-m", "init"]);
+
+    git(cwd, &["worktree", "add", "-q", "-b", "wt-abs", "wt-abs"]);
+    fs::write(
+        cwd.join("wt-abs/src/wt_abs.rs"),
+        "nested_needle\nwt_abs_only\n",
+    )
+    .unwrap();
+    git(
+        cwd,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "-b",
+            "wt-rel",
+            "sub/wt-rel",
+        ],
+    );
+    fs::write(
+        cwd.join("sub/wt-rel/src/wt_rel.rs"),
+        "nested_needle\nwt_rel_only\n",
+    )
+    .unwrap();
+
+    // Stale worktree entry whose directory was reused as an ordinary folder stays searchable.
+    git(cwd, &["worktree", "add", "-q", "-b", "stale-wt", "reused"]);
+    fs::remove_dir_all(cwd.join("reused")).unwrap();
+    fs::create_dir_all(cwd.join("reused")).unwrap();
+    fs::write(cwd.join("reused/keep.rs"), "nested_needle\n").unwrap();
+
+    // Oversized or symlinked gitdir markers are ignored safely.
+    fs::create_dir_all(cwd.join(".git/worktrees/oversized")).unwrap();
+    fs::write(
+        cwd.join(".git/worktrees/oversized/gitdir"),
+        "a".repeat(8192),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(cwd.join(".git/worktrees/symlinked")).unwrap();
+        std::os::unix::fs::symlink(
+            cwd.join("src/main.rs"),
+            cwd.join(".git/worktrees/symlinked/gitdir"),
+        )
+        .unwrap();
+    }
+
+    let mut registry = ToolRegistry::default();
+    register(&mut registry).unwrap();
+    let ctx = context(cwd);
+
+    let found_all = text(
+        &run(&registry, &ctx, "find", json!({"pattern":"*.rs"}))
+            .await
+            .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert_eq!(found_all, "reused/keep.rs\nsrc/main.rs\nsub/own.rs");
+
+    let found_sub = text(
+        &run(
+            &registry,
+            &ctx,
+            "find",
+            json!({"path":"sub","pattern":"*.rs"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert_eq!(found_sub, "own.rs");
+
+    let found_wt_path = text(
+        &run(
+            &registry,
+            &ctx,
+            "find",
+            json!({"path":"wt-abs","pattern":"*.rs"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert!(
+        found_wt_path.contains("src/wt_abs.rs"),
+        "expected explicit path into worktree to succeed, got:\n{found_wt_path}"
+    );
+
+    let found_wt_pattern = text(
+        &run(&registry, &ctx, "find", json!({"pattern":"wt-abs/**/*.rs"}))
+            .await
+            .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert!(
+        found_wt_pattern.contains("wt-abs/src/wt_abs.rs"),
+        "expected explicit pattern into worktree to succeed, got:\n{found_wt_pattern}"
+    );
+
+    for extra in [json!({}), json!({"glob":"*.rs"})] {
+        let mut args = json!({"pattern":"nested_needle","offset":0,"limit":50});
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                args[k] = v.clone();
+            }
+        }
+        let grepped = text(&run(&registry, &ctx, "grep", args).await.unwrap())
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        assert_eq!(
+            grepped,
+            "reused/keep.rs:1: nested_needle\nsrc/main.rs:1: nested_needle\nsub/own.rs:1: nested_needle"
+        );
+    }
+
+    let grepped_sub = text(
+        &run(
+            &registry,
+            &ctx,
+            "grep",
+            json!({"path":"sub","pattern":"nested_needle","offset":0,"limit":50}),
+        )
+        .await
+        .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert_eq!(grepped_sub, "own.rs:1: nested_needle");
+
+    let grepped_wt_path = text(
+        &run(
+            &registry,
+            &ctx,
+            "grep",
+            json!({"path":"wt-abs","pattern":"wt_abs_only"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert_eq!(grepped_wt_path, "src/wt_abs.rs:2: wt_abs_only");
+
+    let grepped_wt_glob = text(
+        &run(
+            &registry,
+            &ctx,
+            "grep",
+            json!({"pattern":"wt_abs_only","glob":"wt-abs/**/*.rs"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .replace(std::path::MAIN_SEPARATOR, "/");
+    assert_eq!(grepped_wt_glob, "wt-abs/src/wt_abs.rs:2: wt_abs_only");
+}
