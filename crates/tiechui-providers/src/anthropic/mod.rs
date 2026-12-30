@@ -98,11 +98,11 @@ impl ModelProvider for Anthropic {
         if !betas.is_empty() {
             outgoing = outgoing.header("anthropic-beta", betas.join(","));
         }
-        let (response, delay) = transport::send(outgoing, &cancel).await?;
+        let (response, hints) = transport::send(outgoing, &cancel).await?;
         Ok(transport::stream(
             response,
             stream::State::new(request.model),
-            delay,
+            hints,
             cancel,
         ))
     }

@@ -11,6 +11,7 @@ use wiremock::matchers::query_param;
 
 use super::*;
 use crate::ErrorKind;
+use crate::error::RetryHeaders;
 use crate::gemini::{AuthKind, Endpoint, Gemini};
 
 pub(super) const PLAIN: &str = include_str!("../../tests/fixtures/gemini/plain_text.sse");
@@ -3110,7 +3111,7 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
     let string_code = crate::gemini::stream::classify_error(
         None,
         &json!({"error": {"code": "429", "message": "too many requests"}}),
-        Some(Duration::from_secs(2)),
+        RetryHeaders::with_retry_after(Some(Duration::from_secs(2))),
     );
     assert_eq!(string_code.kind, ErrorKind::RateLimit);
     assert_eq!(string_code.retry_after, Some(Duration::from_secs(2)));
@@ -3118,7 +3119,7 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
     let redacted = crate::gemini::stream::classify_error(
         Some(500),
         &json!({"error": {"message": "via http://alice:supersecret@proxy.invalid:8080 failed"}}),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(redacted.kind, ErrorKind::TransientNetwork);
     assert!(
@@ -3131,12 +3132,12 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
     let truncated = crate::gemini::stream::classify_error(
         Some(400),
         &json!({"error": {"message": huge}}),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(truncated.kind, ErrorKind::InvalidRequest);
     assert_eq!(truncated.message.chars().count(), 2048);
 
-    let fallback = crate::gemini::stream::classify_error(None, &json!({}), None);
+    let fallback = crate::gemini::stream::classify_error(None, &json!({}), RetryHeaders::default());
     assert_eq!(fallback.kind, ErrorKind::InvalidRequest);
     assert_eq!(fallback.message, "provider request failed");
 
@@ -3207,7 +3208,7 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
                 }]
             }
         }),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(billing_disabled.kind, ErrorKind::InvalidRequest);
 
@@ -3220,7 +3221,7 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
                 "message": "Billing not enabled for this project"
             }
         }),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(billing_not_enabled.kind, ErrorKind::InvalidRequest);
 
@@ -3237,7 +3238,7 @@ async fn http_and_in_stream_gemini_errors_classify_accurately() {
                 }]
             }
         }),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(api_key_invalid.kind, ErrorKind::Auth);
 }
@@ -3603,7 +3604,11 @@ fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
             ]
         }
     });
-    let err = crate::gemini::stream::classify_error(Some(403), &body, Some(Duration::from_secs(5)));
+    let err = crate::gemini::stream::classify_error(
+        Some(403),
+        &body,
+        RetryHeaders::with_retry_after(Some(Duration::from_secs(5))),
+    );
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert_eq!(
         err.terminal_rejection,
@@ -3625,7 +3630,7 @@ fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
                 }]
             }
         }),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(
         spend_limit.terminal_rejection,
@@ -3647,7 +3652,7 @@ fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
                 }]
             }
         }),
-        None,
+        RetryHeaders::default(),
     );
     assert_eq!(
         daily_quota.terminal_rejection,
@@ -3662,7 +3667,167 @@ fn gemini_403_billing_disabled_beats_auth_and_clears_retry_after() {
             "status": "PERMISSION_DENIED"
         }
     });
-    let auth_err = crate::gemini::stream::classify_error(Some(403), &plain_403, None);
+    let auth_err =
+        crate::gemini::stream::classify_error(Some(403), &plain_403, RetryHeaders::default());
     assert_eq!(auth_err.kind, ErrorKind::Auth);
     assert_eq!(auth_err.terminal_rejection, None);
+}
+
+#[tokio::test]
+async fn gemini_retry_headers_and_body_hints_follow_priority_and_propagate_should_retry() {
+    let cases = [
+        (
+            503,
+            vec![
+                ("x-should-retry", "false"),
+                ("x-ratelimit-reset-requests", "3s"),
+            ],
+            json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "busy"}}),
+            ErrorKind::Overloaded,
+            None,
+            Some(false),
+        ),
+        (
+            429,
+            vec![("x-ratelimit-reset-requests", "3s")],
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota hit"}}),
+            ErrorKind::RateLimit,
+            Some(Duration::from_secs(3)),
+            None,
+        ),
+        (
+            429,
+            vec![("x-ratelimit-reset-requests", "2s")],
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Please retry in 1m 5s"}}),
+            ErrorKind::RateLimit,
+            Some(Duration::from_secs(65)),
+            None,
+        ),
+        (
+            429,
+            vec![("retry-after", "4"), ("x-ratelimit-reset-requests", "2s")],
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Please retry in 1m 5s",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "12.5s"
+                    }]
+                }
+            }),
+            ErrorKind::RateLimit,
+            Some(Duration::from_secs(4)),
+            None,
+        ),
+        (
+            429,
+            vec![("x-ratelimit-reset-requests", "2s")],
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "quota hit",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "12.5s"
+                    }]
+                }
+            }),
+            ErrorKind::RateLimit,
+            Some(Duration::from_millis(12_500)),
+            None,
+        ),
+        (
+            429,
+            vec![("x-ratelimit-reset-requests", "3s")],
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Billing disabled. Please retry in 10s",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "BILLING_DISABLED"
+                    }]
+                }
+            }),
+            ErrorKind::InvalidRequest,
+            None,
+            None,
+        ),
+    ];
+
+    for (status, headers, body, expected_kind, expected_delay, expected_should_retry) in cases {
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(status).set_body_json(body.clone());
+        for (name, value) in &headers {
+            response = response.insert_header(*name, *value);
+        }
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = gemini_provider(Some(&server.uri()))
+            .stream(gemini_request(), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, expected_kind, "{body}");
+        assert_eq!(err.retry_after, expected_delay, "{body}");
+        assert_eq!(err.should_retry, expected_should_retry, "{body}");
+    }
+
+    let sse_server = MockServer::start().await;
+    let sse_error_body = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "quota hit"
+        }
+    });
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-should-retry", "false")
+                .insert_header("x-ratelimit-reset-tokens", "5s")
+                .set_body_raw(sse_data(sse_error_body), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&sse_server)
+        .await;
+    let sse_events: Vec<_> = gemini_provider(Some(&sse_server.uri()))
+        .stream(gemini_request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let sse_err = sse_events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(sse_err.kind, ErrorKind::RateLimit);
+    assert_eq!(sse_err.retry_after, Some(Duration::from_secs(5)));
+    assert_eq!(sse_err.should_retry, Some(false));
+
+    let list_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("x-should-retry", "false")
+                .set_body_json(
+                    json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "busy"}}),
+                ),
+        )
+        .expect(1)
+        .mount(&list_server)
+        .await;
+    let mut cfg = gemini_config(Some(&list_server.uri()));
+    cfg.api_key = Some(ApiKey("fixture-key".into()));
+    cfg.models.clear();
+    let list_err = crate::list_models(&cfg, &Default::default(), &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(list_err.kind, ErrorKind::Overloaded);
+    assert_eq!(list_err.should_retry, Some(false));
 }
