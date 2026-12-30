@@ -1,15 +1,150 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 use tiechui_module_api::{
     ToolError, ToolOutput,
     model::Content,
-    protocol::{ProgramCallState, ProgramRun},
-    serde_json::{self, Value, json},
+    protocol::{ProgramCallState, ProgramRun, ShellState},
+    serde_json::{self, Map, Value, json},
     tools::output::{OutputAccumulator, is_equivalent_text_fallback},
 };
 
+pub const TASK_POLLING_NO_PROGRESS_CODE: &str = "TASK_POLLING_NO_PROGRESS";
+const NO_PROGRESS_POLL_LIMIT: u32 = 3;
 const MAX_SAFE_JS_INT: i128 = (1_i128 << 53) - 1;
+
+pub(super) struct ShellOutputPoll {
+    task_id: String,
+    state: ShellState,
+    cursor: u64,
+    has_output: bool,
+}
+
+impl ShellOutputPoll {
+    pub(super) fn extract(name: &str, output: &ToolOutput, is_mcp: bool) -> Option<Self> {
+        if name != "shell_output" || is_mcp || output.is_error {
+            return None;
+        }
+        let structured = output.structured_content.as_ref()?.as_object()?;
+        parse_shell_poll(structured, output.details.as_ref())
+    }
+}
+
+fn parse_shell_poll(
+    structured: &Map<String, Value>,
+    details: Option<&Value>,
+) -> Option<ShellOutputPoll> {
+    let task_id = structured
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let state: ShellState = serde_json::from_value(structured.get("state")?.clone()).ok()?;
+    let cursor = structured.get("cursor").and_then(Value::as_u64)?;
+    let has_output = shell_has_output(structured, details);
+    Some(ShellOutputPoll {
+        task_id,
+        state,
+        cursor,
+        has_output,
+    })
+}
+
+fn shell_has_output(structured: &Map<String, Value>, details: Option<&Value>) -> bool {
+    details
+        .and_then(|details| details.get("shell"))
+        .and_then(|shell| shell.get("new_output"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            structured
+                .get("output")
+                .and_then(Value::as_str)
+                .map(|text| !text.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy)]
+struct PollStreak {
+    state: ShellState,
+    cursor: u64,
+    no_progress: u32,
+}
+
+impl PollStreak {
+    fn advance(prev: Option<Self>, poll: &ShellOutputPoll) -> Self {
+        match prev {
+            None => Self {
+                state: poll.state,
+                cursor: poll.cursor,
+                no_progress: u32::from(!poll.has_output),
+            },
+            Some(prev) if poll.cursor > prev.cursor => Self {
+                state: poll.state,
+                cursor: poll.cursor,
+                no_progress: 0,
+            },
+            Some(prev) if poll.state != prev.state => Self {
+                state: poll.state,
+                cursor: prev.cursor,
+                no_progress: 1,
+            },
+            Some(prev) => Self {
+                state: prev.state,
+                cursor: prev.cursor,
+                no_progress: prev.no_progress.saturating_add(1),
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ShellOutputPollGuard {
+    streaks: HashMap<String, PollStreak>,
+}
+
+impl ShellOutputPollGuard {
+    pub(super) fn apply(
+        &mut self,
+        state: &mut ProgramCallState,
+        reply: &mut super::Reply,
+        poll: Option<ShellOutputPoll>,
+    ) {
+        let Some(poll) = poll else {
+            return;
+        };
+        let Some(error) = self.observe(poll) else {
+            return;
+        };
+        if *state == ProgramCallState::Completed {
+            *state = ProgramCallState::Failed;
+            reply.error = true;
+            reply.structured = false;
+            reply.payload = error;
+        }
+    }
+
+    fn observe(&mut self, poll: ShellOutputPoll) -> Option<String> {
+        if !poll.state.active() {
+            self.streaks.remove(&poll.task_id);
+            return None;
+        }
+        let next = PollStreak::advance(self.streaks.get(&poll.task_id).copied(), &poll);
+        self.streaks.insert(poll.task_id.clone(), next);
+        (next.no_progress >= NO_PROGRESS_POLL_LIMIT)
+            .then(|| polling_no_progress_error(&poll, next.no_progress))
+    }
+}
+
+fn polling_no_progress_error(poll: &ShellOutputPoll, count: u32) -> String {
+    format!(
+        "{TASK_POLLING_NO_PROGRESS_CODE}: Task {} is still {} (cursor {}) with no new output after {count} consecutive shell_output reads in this run_code call. Background tasks automatically notify you when they finish; do not poll in a loop. Exit run_code now and wait for the completion notification.",
+        poll.task_id,
+        poll.state.label(),
+        poll.cursor,
+    )
+}
 
 fn format_image_placeholder(mime_type: &str, data: &str) -> String {
     let padding = data.bytes().rev().take_while(|&b| b == b'=').count();

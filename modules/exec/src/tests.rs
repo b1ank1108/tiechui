@@ -825,3 +825,37 @@ fn notification_helpers_handle_blank_names_utf8_bounds_and_stopped_states() {
         NotificationOutcome::Stopped
     );
 }
+
+#[tokio::test]
+async fn shell_management_tools_are_programmatic_and_direct_empty_reads_stay_unaffected() {
+    let h = Harness::new();
+    let tools = h.registry.tools();
+    for name in ["bash", "shell_list", "shell_output", "shell_stop"] {
+        assert!(
+            tools.get(name).unwrap().programmatic(),
+            "{name} should be callable from run_code"
+        );
+    }
+
+    h.run(
+        &h.bash(),
+        json!({"command": "sleep 30", "background": true}),
+    )
+    .await
+    .unwrap();
+    let output_tool = h.manage(Kind::Output);
+    for attempt in 1..=4 {
+        let out = h
+            .run(&output_tool, json!({"task_id": "sh1", "cursor": 0}))
+            .await
+            .unwrap_or_else(|err| panic!("direct read #{attempt} failed unexpectedly: {err}"));
+        assert!(!out.is_error, "direct read #{attempt}: {out:?}");
+        let structured = out.structured_content.as_ref().unwrap();
+        assert_eq!(structured["task_id"], "sh1");
+        assert_eq!(structured["state"], "running");
+        assert_eq!(structured["cursor"], 0);
+        assert_eq!(structured["output"], "");
+        assert_eq!(out.details.as_ref().unwrap()["shell"]["new_output"], false);
+    }
+    h.shells.quiesce().await;
+}

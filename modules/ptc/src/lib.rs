@@ -6,6 +6,7 @@ mod output;
 mod signatures;
 mod store;
 
+pub use output::TASK_POLLING_NO_PROGRESS_CODE;
 pub use store::{
     DoctorLockGuard, DoctorStateLock, PreparedSessionStoreCleanup, prepare_session_store_cleanup,
     remove_session_store, remove_session_store_for_home, try_lock_existing_state_for_doctor,
@@ -264,6 +265,13 @@ impl Reply {
     }
 }
 
+struct ChildOutcome {
+    index: usize,
+    state: ProgramCallState,
+    reply: Reply,
+    poll: Option<output::ShellOutputPoll>,
+}
+
 #[async_trait]
 impl Tool for RunCode {
     fn spec(&self) -> &ToolSpec {
@@ -324,8 +332,9 @@ impl Tool for RunCode {
                 let _ = events.send(Event::Finished(result));
             })?;
         let permits = Arc::new(Semaphore::new(4));
-        let mut children: FuturesUnordered<BoxFuture<'static, (usize, ProgramCallState, Reply)>> =
+        let mut children: FuturesUnordered<BoxFuture<'static, ChildOutcome>> =
             FuturesUnordered::new();
+        let mut poll_guard = output::ShellOutputPollGuard::default();
         let mut record = ProgramRun::default();
         let mut finished = None;
         let mut abandoned = 0;
@@ -343,11 +352,12 @@ impl Tool for RunCode {
                 biased;
                 _ = ctx.cancel.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
                 _ = &mut deadline_wait, if !cancel.is_cancelled() => cancel.cancel(),
-                Some((index, state, reply)) = children.next(), if !children.is_empty() => {
-                    let child: &mut ProgramCall = &mut record.calls[index - 1];
-                    child.state = state;
-                    child.error = reply.error.then(|| reply.payload.clone());
-                    let _ = replies.send(reply);
+                Some(mut outcome) = children.next(), if !children.is_empty() => {
+                    poll_guard.apply(&mut outcome.state, &mut outcome.reply, outcome.poll);
+                    let child: &mut ProgramCall = &mut record.calls[outcome.index - 1];
+                    child.state = outcome.state;
+                    child.error = outcome.reply.error.then(|| outcome.reply.payload.clone());
+                    let _ = replies.send(outcome.reply);
                     dirty = true;
                 }
                 event = inbox.recv(), if finished.is_none() => {
@@ -411,7 +421,8 @@ async fn invoke(
     invoker: Arc<dyn tiechui_module_api::ToolInvoker>,
     permits: Arc<Semaphore>,
     error: Option<String>,
-) -> (usize, ProgramCallState, Reply) {
+) -> ChildOutcome {
+    let mut poll = None;
     let result = async {
         if let Some(error) = error {
             return Err(error);
@@ -429,6 +440,7 @@ async fn invoke(
         }
         let is_mcp = signatures::is_mcp_server_tool(tool.as_ref());
         let output = invoker.invoke(call.clone(), ctx.clone()).await;
+        poll = output::ShellOutputPoll::extract(&call.name, &output, is_mcp);
         output::resolve_reply(&call.name, &output, is_mcp)
     }
     .await;
@@ -437,7 +449,12 @@ async fn invoke(
         Err(_) if ctx.cancel.is_cancelled() => ProgramCallState::Cancelled,
         Err(_) => ProgramCallState::Failed,
     };
-    (index, state, Reply::from_result(index, call.name, result))
+    ChildOutcome {
+        index,
+        state,
+        reply: Reply::from_result(index, call.name, result),
+        poll,
+    }
 }
 
 #[cfg(test)]
