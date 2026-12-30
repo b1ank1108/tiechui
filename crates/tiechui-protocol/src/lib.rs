@@ -13,6 +13,7 @@ mod rewind;
 pub use btw::*;
 pub use rewind::*;
 pub mod app;
+pub use app::{BOT_MEMORY_CONSOLIDATED_KIND, BotMemoryConsolidatedData};
 pub mod bot_grants;
 pub mod bot_worktree;
 pub mod project_tasks;

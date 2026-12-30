@@ -23,3 +23,8 @@
 
 协议变更后分别用 `cargo run --locked -p xtask -- schema` 和
 `cargo run --locked -p xtask -- typescript` 生成 JSON Schema 与桌面绑定。
+
+Bot 元数据 `BotRecord` / `BotDiskRecord` 含 `memory_auto_consolidate`（默认 `false`，
+经 `BotUpdateParams` 开关）。主对话的自动整理摘要条目类型为 `bot.memory_consolidated`，
+载荷结构为 `BotMemoryConsolidatedData`；一键撤销使用 `bots/memory_undo`（参数
+`BotMemoryUndoParams`，返回 `BotMemoryUndoResult` 及状态 `BotMemoryUndoStatus`）。

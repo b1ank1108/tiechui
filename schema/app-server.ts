@@ -122,9 +122,29 @@ export type BotGrantsSetParams = { bot_id: string, project_path: string, permiss
 
 export type BotListParams = Record<string, never>;
 
+export type BotMemoryConsolidatedData = { consolidation_id: string, bot_id: string, added: number, merged: number, removed: number, summary: string, model: string, 
+/**
+ * Unix milliseconds.
+ */
+created_at: number, undone: boolean, 
+/**
+ * Unix milliseconds when this consolidation was undone.
+ */
+undone_at?: number, };
+
+export type BotMemoryUndoParams = { bot_id: string, consolidation_id: string, force?: boolean, };
+
+export type BotMemoryUndoResult = { status: BotMemoryUndoStatus, bot_id: string, consolidation_id: string, message?: string, current_hash?: string, expected_hash?: string, 
+/**
+ * Unix milliseconds when this consolidation was undone.
+ */
+undone_at?: number, };
+
+export type BotMemoryUndoStatus = "restored" | "conflict" | "not_found";
+
 export type BotProjectEntry = { id: string, name: string, path: string, };
 
-export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, runtime_options?: RuntimeOptions, permission_mode: string | null, paused?: boolean, first_run?: boolean, chat_session_id: ThreadId | null, 
+export type BotRecord = { id: string, name: string, slug: string, avatar: string | null, runtime: string, model: string | null, thinking: ThinkingLevel | null, runtime_options?: RuntimeOptions, permission_mode: string | null, paused?: boolean, memory_auto_consolidate?: boolean, first_run?: boolean, chat_session_id: ThreadId | null, 
 /**
  * Computed dynamically from `$TIECHUI_HOME/bots/<slug>`.
  */
@@ -146,7 +166,7 @@ export type BotSyncProjectsParams = { projects: Array<BotProjectEntry>, };
 
 export type BotSyncProjectsResult = { projects: Array<BotProjectEntry>, };
 
-export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, paused?: boolean, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, runtime_options?: RuntimeOptions | null, permission_mode?: string | null, };
+export type BotUpdateParams = { bot_id: string, name?: string | null, avatar?: string | null, sidebar_order?: number | null, paused?: boolean, memory_auto_consolidate?: boolean, chat_session_id?: ThreadId | null, runtime?: string | null, model?: string | null, thinking?: ThinkingLevel | null, runtime_options?: RuntimeOptions | null, permission_mode?: string | null, };
 
 export type BotWorktreeAdoptParams = { path: string, bot_id: string, goal?: string, notify?: boolean, };
 

@@ -138,28 +138,35 @@ fn is_bot_workspace_dir(relative: &Path) -> bool {
     relative.starts_with("bots") && relative.components().count() == 2
 }
 
-fn check_bot_dir(path: &Path, findings: &mut Vec<String>) -> Result<()> {
-    let bot_json = path.join("bot.json");
-    let meta = match fs::symlink_metadata(&bot_json) {
+fn check_optional_regular_0600(path: &Path, findings: &mut Vec<String>) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
-            findings.push(format!("{}: {err}", bot_json.display()));
-            return Ok(());
+            findings.push(format!("{}: {err}", path.display()));
+            return Ok(false);
         }
     };
     if meta.file_type().is_symlink() {
-        findings.push(format!("{}: symlink is not checked", bot_json.display()));
-        return Ok(());
+        findings.push(format!("{}: symlink is not checked", path.display()));
+        return Ok(false);
     }
     if !meta.is_file() {
         findings.push(format!(
             "{}: expected a regular profile file",
-            bot_json.display()
+            path.display()
         ));
+        return Ok(false);
+    }
+    mode(path, 0o600, findings)?;
+    Ok(true)
+}
+
+fn check_bot_json(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let bot_json = path.join("bot.json");
+    if !check_optional_regular_0600(&bot_json, findings)? {
         return Ok(());
     }
-    mode(&bot_json, 0o600, findings)?;
     let slug = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let valid = fs::read(&bot_json)
         .ok()
@@ -170,6 +177,39 @@ fn check_bot_dir(path: &Path, findings: &mut Vec<String>) -> Result<()> {
     if !valid {
         findings.push(format!("{}: invalid bot.json schema", bot_json.display()));
     }
+    Ok(())
+}
+
+fn check_bot_memory_state(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    let state_path = path.join(".memory-state.json");
+    if !check_optional_regular_0600(&state_path, findings)? {
+        return Ok(());
+    }
+    #[cfg(feature = "workspace")]
+    if let Err(err) = tiechui_workspace::validate_bot_memory_state_file(&state_path) {
+        findings.push(format!("{}: {err}", state_path.display()));
+    }
+    #[cfg(not(feature = "workspace"))]
+    {
+        let valid = json(&state_path).is_ok_and(|value| {
+            value["version"] == 1
+                && value["cursors"].is_object()
+                && value["forgotten_facts"].is_array()
+        });
+        if !valid {
+            findings.push(format!(
+                "{}: invalid .memory-state.json schema",
+                state_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_bot_dir(path: &Path, findings: &mut Vec<String>) -> Result<()> {
+    check_bot_json(path, findings)?;
+    check_bot_memory_state(path, findings)?;
+    let _ = check_optional_regular_0600(&path.join(".memory.lock"), findings)?;
     Ok(())
 }
 
@@ -1100,6 +1140,80 @@ mod tests {
         assert!(
             !findings.iter().any(|f| f.contains("CLAUDE_SECRET_TOKEN")),
             "doctor must not read or print MCP bearer token: {findings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_validates_bot_memory_state_and_lock_permissions_schema_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let fixture = setup_ptc_profile();
+        let bots_dir = fixture.profile.join("bots");
+        let bot_dir = bots_dir.join("alpha");
+        make_dir_0700(&bots_dir);
+        make_dir_0700(&bot_dir);
+        write_file_0600(
+            &bot_dir.join("bot.json"),
+            r#"{"id":"bot-1","name":"Alpha","slug":"alpha","avatar":null,"runtime":"chui","model":null,"thinking":null,"permission_mode":null,"chat_session_id":null,"created_at":1,"updated_at":1}"#,
+        );
+        let state_file = bot_dir.join(".memory-state.json");
+        let lock_file = bot_dir.join(".memory.lock");
+        let valid_state = r#"{"version":1,"cursors":{},"forgotten_facts":[]}"#;
+        write_file_0600(&state_file, valid_state);
+        write_file_0600(&lock_file, "");
+
+        let findings = fixture.inspect();
+        assert!(findings.is_empty(), "{findings:?}");
+
+        fs::set_permissions(&state_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let findings = fixture.inspect();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".memory-state.json") && f.contains("0600")),
+            "{findings:?}"
+        );
+        fs::set_permissions(&state_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let findings = fixture.inspect();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".memory.lock") && f.contains("0600")),
+            "{findings:?}"
+        );
+        fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_file_0600(&state_file, "{corrupt");
+        let findings = fixture.inspect();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".memory-state.json") && f.contains("invalid")),
+            "{findings:?}"
+        );
+
+        write_file_0600(
+            &state_file,
+            r#"{"version":1,"cursors":{},"forgotten_facts":[],"unknown":true}"#,
+        );
+        let findings = fixture.inspect();
+        assert!(
+            findings.iter().any(|f| f.contains(".memory-state.json")),
+            "{findings:?}"
+        );
+
+        fs::remove_file(&state_file).unwrap();
+        let outside = fixture.root.path().join("outside-memory-state.json");
+        write_file_0600(&outside, valid_state);
+        symlink(&outside, &state_file).unwrap();
+        let findings = fixture.inspect();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".memory-state.json") && f.contains("symlink")),
+            "{findings:?}"
         );
     }
 }

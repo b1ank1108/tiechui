@@ -205,6 +205,12 @@ subagent_output_max_mb = 256
 # Enable Bot runtime operations on this execution host. User config only.
 enabled = true
 
+[bots.memory]
+# Seconds a Bot's sessions must remain idle before automatic memory consolidation runs (1..=86400). User config only.
+idle_secs = 1800
+# Minimum seconds between consecutive automatic memory consolidations for a Bot (1..=86400). User config only.
+cooldown_secs = 1800
+
 [mcp_servers]
 # No MCP server is configured by default. A server uses either command (stdio)
 # or url (Streamable HTTP). Project servers require trust. Secrets stay in env.

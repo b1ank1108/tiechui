@@ -3156,3 +3156,70 @@ fn save_preference_checked_keeps_disk_untouched_on_rejection_and_rejects_concurr
         "CAS check must preserve concurrent update"
     );
 }
+
+#[test]
+fn bot_memory_config_defaults_bounds_and_user_only_isolation() {
+    let defaults = BotsConfig::default();
+    assert!(defaults.enabled);
+    assert_eq!(defaults.memory.idle_secs, DEFAULT_BOT_MEMORY_IDLE_SECS);
+    assert_eq!(
+        defaults.memory.cooldown_secs,
+        DEFAULT_BOT_MEMORY_COOLDOWN_SECS
+    );
+    assert_eq!(defaults.memory.idle_secs, 1800);
+    assert_eq!(defaults.memory.cooldown_secs, 1800);
+
+    let temp = temp_dir();
+    let p = paths(
+        temp.path(),
+        "[bots]\nenabled = true\n[bots.memory]\nidle_secs = 1\ncooldown_secs = 86400\n",
+        "[bots.memory]\nidle_secs = 10\ncooldown_secs = 10\n",
+    );
+    let loaded = load(&p, true, &toml::Table::new()).unwrap();
+    assert_eq!(loaded.config.bots.memory.idle_secs, 1);
+    assert_eq!(loaded.config.bots.memory.cooldown_secs, 86400);
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.key == "bots" && d.reason == IgnoredReason::UserOnly),
+        "{:?}",
+        loaded.diagnostics
+    );
+
+    for invalid in [
+        "idle_secs = 0",
+        "idle_secs = 86401",
+        "cooldown_secs = 0",
+        "cooldown_secs = 86401",
+        "unknown = 5",
+    ] {
+        let cli = toml::from_str(&format!("[bots.memory]\n{invalid}")).unwrap();
+        assert!(load(&p, false, &cli).is_err(), "{invalid}");
+
+        let user_loaded = load_user_from_str(
+            Path::new("config.toml"),
+            &format!("[bots.memory]\n{invalid}\n"),
+        )
+        .unwrap();
+        assert_eq!(user_loaded.config.bots, BotsConfig::default());
+        assert!(
+            user_loaded
+                .diagnostics
+                .iter()
+                .any(|d| d.reason == IgnoredReason::SectionFallback),
+            "{invalid}: {:?}",
+            user_loaded.diagnostics
+        );
+    }
+
+    let schema_val = serde_json::to_value(schema()).unwrap();
+    let mem_props = &schema_val["definitions"]["BotMemoryConfig"]["properties"];
+    assert_eq!(mem_props["idle_secs"]["minimum"].as_f64(), Some(1.0));
+    assert_eq!(mem_props["idle_secs"]["maximum"].as_f64(), Some(86400.0));
+    assert_eq!(mem_props["cooldown_secs"]["minimum"].as_f64(), Some(1.0));
+    assert_eq!(
+        mem_props["cooldown_secs"]["maximum"].as_f64(),
+        Some(86400.0)
+    );
+}

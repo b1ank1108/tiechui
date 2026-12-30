@@ -469,6 +469,7 @@ async fn reset_home(server: &Arc<Server>, params: Value) -> Reply {
         avatar: None,
         sidebar_order: None,
         paused: None,
+        memory_auto_consolidate: None,
         defaults: BotSessionDefaults {
             runtime: Some(defaults.runtime),
             model: Some(defaults.model),
@@ -682,6 +683,7 @@ pub(super) async fn ensure_bot_main_chat(
         avatar: None,
         sidebar_order: None,
         paused: None,
+        memory_auto_consolidate: None,
         defaults: BotSessionDefaults::default(),
         chat_session_id: Some(Some(main_id.clone())),
     };

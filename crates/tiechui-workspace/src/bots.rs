@@ -14,6 +14,7 @@ use tiechui_protocol::app::{
 };
 use tiechui_protocol::{RuntimeOptions, ThinkingLevel};
 
+use crate::bot_memory::BOT_MEMORY_LOCK_FILENAME;
 use crate::bot_projects::{
     bot_projects_file_path, load_bot_open_projects, load_bot_projects, render_agents_tasks_section,
     render_agents_worktree_section, render_bot_projects_fragment,
@@ -25,7 +26,6 @@ use crate::{Error, Result, fail, lock};
 pub const MEMORY_PROMPT_MAX_LINES: usize = 200;
 pub(crate) const BOTS_LOCK_FILENAME: &str = ".lock";
 const BOT_JSON_FILENAME: &str = "bot.json";
-const MEMORY_LOCK_FILENAME: &str = ".memory.lock";
 const MAX_SLUG_BASE_LEN: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,6 +630,7 @@ fn build_new_bot_record(
         runtime_options: params.runtime_options.clone(),
         permission_mode,
         paused: false,
+        memory_auto_consolidate: false,
         first_run: true,
         chat_session_id: None,
         sidebar_order: params
@@ -658,6 +659,9 @@ fn apply_bot_update(
     }
     if let Some(paused) = params.paused {
         bot.paused = paused;
+    }
+    if let Some(auto_consolidate) = params.memory_auto_consolidate {
+        bot.memory_auto_consolidate = auto_consolidate;
     }
     apply_bot_runtime_and_model(bot, &params.defaults);
     apply_bot_session_fields(bot, params)?;
@@ -1030,7 +1034,7 @@ pub fn slice_memory_lines(full: &str) -> (Option<String>, usize) {
     }
 }
 
-fn normalize_memory_fact_key(line: &str) -> String {
+pub fn normalize_memory_fact_key(line: &str) -> String {
     let trimmed = line.trim();
     let stripped = trimmed
         .strip_prefix("- ")
@@ -1143,7 +1147,7 @@ pub fn restore_missing_memory_facts(
         return Ok(Vec::new());
     }
     let memory_path = bot_dir.join("MEMORY.md");
-    with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
+    with_bot_file_lock(&bot_dir.join(BOT_MEMORY_LOCK_FILENAME), || {
         let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
         let missing = collect_missing_memory_facts(&current_text, baseline_facts, forgotten_facts);
         if missing.is_empty() {
@@ -1202,7 +1206,7 @@ pub fn forget_bot_memory_fact(
         return Err(BotError::invalid("遗忘的事实文本不能为空"));
     }
     let memory_path = bot_dir.join("MEMORY.md");
-    with_bot_file_lock(&bot_dir.join(MEMORY_LOCK_FILENAME), || {
+    with_bot_file_lock(&bot_dir.join(BOT_MEMORY_LOCK_FILENAME), || {
         let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
         let facts = extract_memory_fact_lines(&current_text);
         let is_forgotten = forgotten_memory_fact_matcher(facts.iter().chain(baseline_facts), query);
