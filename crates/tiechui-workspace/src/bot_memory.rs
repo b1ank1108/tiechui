@@ -49,6 +49,8 @@ pub struct ForgottenFactEntry {
 #[serde(deny_unknown_fields)]
 pub struct MemoryConsolidationSnapshot {
     pub consolidation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub before_memory: String,
     pub before_hash: String,
     pub after_hash: String,
@@ -136,6 +138,10 @@ fn validate_forgotten_fact(entry: &ForgottenFactEntry) -> BotResult<()> {
 
 fn validate_snapshot(snapshot: &MemoryConsolidationSnapshot) -> BotResult<()> {
     if snapshot.consolidation_id.trim().is_empty()
+        || snapshot
+            .session_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
         || snapshot.model.trim().is_empty()
         || !is_valid_sha256_hex(&snapshot.before_hash)
         || !is_valid_sha256_hex(&snapshot.after_hash)

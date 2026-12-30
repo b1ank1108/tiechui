@@ -31,6 +31,36 @@ pub struct PendingMemoryConsolidated {
     pub done: oneshot::Sender<Result<(), String>>,
 }
 
+impl PendingMemoryConsolidated {
+    pub async fn persist_events<F, Fut>(
+        &self,
+        existing_turn_id: Option<TurnId>,
+        append: F,
+    ) -> Result<Vec<EventKind>, String>
+    where
+        F: FnOnce(EntryKind) -> Fut,
+        Fut: std::future::Future<Output = Result<String, String>>,
+    {
+        let (entry, item) = prepare_memory_consolidated(&self.data)?;
+        let entry_id = append(entry).await?;
+        Ok(memory_consolidated_events(entry_id, existing_turn_id, item))
+    }
+
+    pub fn complete_with(
+        self,
+        events: Result<Vec<EventKind>, String>,
+        mut emit: impl FnMut(EventKind),
+    ) -> Result<(), String> {
+        let result = events.map(|list| {
+            for event in list {
+                emit(event);
+            }
+        });
+        let _ = self.done.send(result.clone());
+        result
+    }
+}
+
 pub enum SessionInboxItem {
     Started(SessionStarted),
     MemoryConsolidated(PendingMemoryConsolidated),
@@ -316,7 +346,7 @@ pub fn is_memory_consolidation_turn(turn: &Turn) -> bool {
         )
 }
 
-pub fn prepare_memory_consolidated(
+fn prepare_memory_consolidated(
     data: &BotMemoryConsolidatedData,
 ) -> Result<(EntryKind, Item), String> {
     let encoded = serde_json::to_value(data).map_err(|error| error.to_string())?;
@@ -327,7 +357,7 @@ pub fn prepare_memory_consolidated(
     Ok((entry, data.into_item()))
 }
 
-pub fn memory_consolidated_events(
+fn memory_consolidated_events(
     entry_id: String,
     existing_turn_id: Option<TurnId>,
     item: Item,

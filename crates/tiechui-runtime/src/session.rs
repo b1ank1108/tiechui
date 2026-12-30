@@ -20,8 +20,8 @@ use tiechui_core::queue::{
     InputBatch, InputQueue, QueueChange, UserAnchor, UserItemIds, queued_input, user_entry,
 };
 use tiechui_core::{
-    EventBus, NoticeInFlight, PendingMemoryConsolidated, SessionHandle, SessionInbox,
-    SessionInboxItem, SessionInboxReceiver, SubmissionReceipt,
+    EventBus, NoticeInFlight, SessionHandle, SessionInbox, SessionInboxItem, SessionInboxReceiver,
+    SubmissionReceipt,
 };
 use tiechui_model::ModelId;
 use tiechui_protocol::{
@@ -1592,7 +1592,13 @@ impl Session {
                 self.record_session_started(started).await
             }
             InboxStep::SessionItem(SessionInboxItem::MemoryConsolidated(pending)) => {
-                self.record_memory_consolidated(pending).await
+                let existing = self
+                    .turns
+                    .find_memory_consolidation_turn_id(&pending.data.consolidation_id);
+                let events = pending
+                    .persist_events(existing, |entry| self.append(entry))
+                    .await;
+                pending.complete_with(events, |event| self.turns.emit(event))
             }
             InboxStep::SessionNotice => self.deliver_session_notices().await,
         }
@@ -3365,32 +3371,6 @@ impl Session {
         let (entry, item) = tiechui_core::prepare_session_started(started)?;
         self.append(entry).await?;
         self.turns.show_item(item);
-        Ok(())
-    }
-
-    async fn record_memory_consolidated(
-        &mut self,
-        pending: PendingMemoryConsolidated,
-    ) -> Result<(), String> {
-        let result = self
-            .persist_and_emit_memory_consolidated(&pending.data)
-            .await;
-        let _ = pending.done.send(result.clone());
-        result
-    }
-
-    async fn persist_and_emit_memory_consolidated(
-        &mut self,
-        data: &tiechui_protocol::BotMemoryConsolidatedData,
-    ) -> Result<(), String> {
-        let (entry, item) = tiechui_core::prepare_memory_consolidated(data)?;
-        let entry_id = self.append(entry).await?;
-        let existing = self
-            .turns
-            .find_memory_consolidation_turn_id(&data.consolidation_id);
-        for event in tiechui_core::memory_consolidated_events(entry_id, existing, item) {
-            self.turns.emit(event);
-        }
         Ok(())
     }
 

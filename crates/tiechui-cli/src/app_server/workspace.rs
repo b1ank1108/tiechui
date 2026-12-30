@@ -220,7 +220,8 @@ async fn dispatch_fs_write(server: &Server, params: Value) -> Reply {
     let bot_root = params.root.clone();
     let bot_path = params.path.clone();
     let home = server.home.clone();
-    let reply = tokio::task::spawn_blocking(move || write_file_sync(&home, &params))
+    let bot_sessions = Arc::clone(&server.bot_sessions);
+    let reply = tokio::task::spawn_blocking(move || write_file_sync(&home, &bot_sessions, &params))
         .await
         .map_err(internal)??;
     notify_bot_file_written(server, &bot_root, &bot_path);
@@ -254,10 +255,14 @@ fn bot_for_memory_write(
     same_bot_root(root, &bot.path).then_some(bot)
 }
 
-fn write_file_sync(home: &Path, params: &WriteParams) -> Reply {
+fn write_file_sync(
+    home: &Path,
+    bot_sessions: &super::bot_sessions::BotSessionHub,
+    params: &WriteParams,
+) -> Reply {
     let root = ws::root(&params.root).map_err(|error| internal(error.0))?;
     if let Some(bot) = bot_for_memory_write(home, &root, &params.path) {
-        return write_bot_memory_sync(&bot.path, &root, params);
+        return write_bot_memory_sync(&bot, &root, bot_sessions, params);
     }
     ws::write(
         &root,
@@ -269,12 +274,19 @@ fn write_file_sync(home: &Path, params: &WriteParams) -> Reply {
     .and_then(value)
 }
 
-fn write_bot_memory_sync(bot_dir: &Path, root: &Path, params: &WriteParams) -> Reply {
-    let written = ws::with_bot_memory_lock(bot_dir, || {
-        let before = std::fs::read_to_string(bot_dir.join("MEMORY.md")).unwrap_or_default();
+fn write_bot_memory_sync(
+    bot: &tiechui_protocol::app::BotRecord,
+    root: &Path,
+    bot_sessions: &super::bot_sessions::BotSessionHub,
+    params: &WriteParams,
+) -> Reply {
+    let written = ws::with_bot_memory_lock(&bot.path, || {
+        let before = std::fs::read_to_string(bot.path.join("MEMORY.md")).unwrap_or_default();
         let written = ws::write(root, &params.path, &params.text, params.expected.as_deref())
             .map_err(|error| ws::BotError::internal(error.0))?;
-        if let Err(err) = ws::record_manual_memory_changes_locked(bot_dir, &before, &params.text) {
+        bot_sessions.refresh_memory_baseline_from_text(&bot.id, &params.text);
+        if let Err(err) = ws::record_manual_memory_changes_locked(&bot.path, &before, &params.text)
+        {
             eprintln!(
                 "chui: failed to record manual MEMORY.md deletions: {}",
                 err.message
@@ -302,9 +314,6 @@ fn notify_bot_file_written(server: &Server, root: &str, rel_path: &str) {
             .bot_sessions
             .mark_context_dirty(&bot.id, super::bot_sessions::BotContextChange::Soul);
     } else if normalized.eq_ignore_ascii_case("MEMORY.md") {
-        server
-            .bot_sessions
-            .refresh_memory_baseline_for_bot(&bot.id, &bot.path);
         server
             .bot_sessions
             .mark_context_dirty(&bot.id, super::bot_sessions::BotContextChange::Memory);

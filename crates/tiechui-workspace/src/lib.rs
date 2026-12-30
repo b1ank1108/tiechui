@@ -52,10 +52,10 @@ pub use bot_projects::{
 pub use bots::{
     BotError, BotErrorKind, BotMemoryForgetResult, BotPromptContext, BotRegistry, BotResult,
     MEMORY_PROMPT_MAX_LINES, bot_for_cwd, collect_missing_memory_facts, extract_memory_fact_lines,
-    forget_bot_memory_fact, is_path_within, is_under_bots_root, list_bots, load_bot_prompt_context,
-    normalize_memory_fact_key, render_bot_memory_guidelines, render_first_run_fragment,
-    render_hot_sync_fragment, restore_missing_memory_facts, slice_memory_lines,
-    snapshot_bot_memory_facts,
+    forget_bot_memory_fact, forget_bot_memory_fact_locked, is_path_within, is_under_bots_root,
+    list_bots, load_bot_prompt_context, normalize_memory_fact_key, render_bot_memory_guidelines,
+    render_first_run_fragment, render_hot_sync_fragment, restore_missing_memory_facts,
+    restore_missing_memory_facts_locked, slice_memory_lines, snapshot_bot_memory_facts,
 };
 pub use fs::{create, delete, list, mkdir, read, rename, tree, tree_with_home, write};
 pub use git::{

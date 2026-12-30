@@ -1381,6 +1381,7 @@ fn bot_memory_state_atomic_persistence_0600_forgotten_facts_and_validation() {
         last_consolidation_at: Some(1_700_000_002_000),
         last_snapshot: Some(MemoryConsolidationSnapshot {
             consolidation_id: "mc-1".into(),
+            session_id: Some("sess-main".into()),
             before_memory: "- old fact\n".into(),
             before_hash: before_hash.clone(),
             after_hash: after_hash.clone(),
@@ -1474,6 +1475,12 @@ fn bot_memory_state_atomic_persistence_0600_forgotten_facts_and_validation() {
         ),
         &format!(
             r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","before_memory":"","before_hash":"{before_hash}","after_hash":"{after_hash}","created_at":1,"undone":false,"undone_at":99,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
+        ),
+        &format!(
+            r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","session_id":"","before_memory":"","before_hash":"{before_hash}","after_hash":"{after_hash}","created_at":1,"undone":false,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
+        ),
+        &format!(
+            r#"{{"version":1,"cursors":{{}},"forgotten_facts":[],"last_snapshot":{{"consolidation_id":"mc-1","session_id":"   ","before_memory":"","before_hash":"{before_hash}","after_hash":"{after_hash}","created_at":1,"undone":false,"added":0,"merged":0,"removed":0,"summary":"","model":"m"}}}}"#
         ),
     ] {
         fs::write(&bad_path, bad_json).unwrap();

@@ -1138,7 +1138,7 @@ fn append_memory_facts(current_text: String, missing: &[String]) -> String {
     next
 }
 
-pub fn restore_missing_memory_facts(
+pub fn restore_missing_memory_facts_locked(
     bot_dir: &Path,
     baseline_facts: &[String],
     forgotten_facts: &[String],
@@ -1147,15 +1147,26 @@ pub fn restore_missing_memory_facts(
         return Ok(Vec::new());
     }
     let memory_path = bot_dir.join("MEMORY.md");
+    let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
+    let missing = collect_missing_memory_facts(&current_text, baseline_facts, forgotten_facts);
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let next = append_memory_facts(current_text, &missing);
+    write_atomic_file(&memory_path, next.as_bytes(), false)?;
+    Ok(missing)
+}
+
+pub fn restore_missing_memory_facts(
+    bot_dir: &Path,
+    baseline_facts: &[String],
+    forgotten_facts: &[String],
+) -> BotResult<Vec<String>> {
+    if baseline_facts.is_empty() {
+        return Ok(Vec::new());
+    }
     with_bot_file_lock(&bot_dir.join(BOT_MEMORY_LOCK_FILENAME), || {
-        let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
-        let missing = collect_missing_memory_facts(&current_text, baseline_facts, forgotten_facts);
-        if missing.is_empty() {
-            return Ok(Vec::new());
-        }
-        let next = append_memory_facts(current_text, &missing);
-        write_atomic_file(&memory_path, next.as_bytes(), false)?;
-        Ok(missing)
+        restore_missing_memory_facts_locked(bot_dir, baseline_facts, forgotten_facts)
     })
 }
 
@@ -1194,9 +1205,7 @@ fn filter_forgotten_memory_lines(
     (kept_lines, removed)
 }
 
-/// Forgets a fact from `MEMORY.md` and from `baseline_facts`, the facts running turns would
-/// otherwise restore. `removed` lists both.
-pub fn forget_bot_memory_fact(
+pub fn forget_bot_memory_fact_locked(
     bot_dir: &Path,
     baseline_facts: &[String],
     raw_fact: &str,
@@ -1206,34 +1215,47 @@ pub fn forget_bot_memory_fact(
         return Err(BotError::invalid("遗忘的事实文本不能为空"));
     }
     let memory_path = bot_dir.join("MEMORY.md");
-    with_bot_file_lock(&bot_dir.join(BOT_MEMORY_LOCK_FILENAME), || {
-        let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
-        let facts = extract_memory_fact_lines(&current_text);
-        let is_forgotten = forgotten_memory_fact_matcher(facts.iter().chain(baseline_facts), query);
-        let (kept_lines, mut removed) = filter_forgotten_memory_lines(&current_text, &is_forgotten);
-        if !removed.is_empty() {
-            let mut next = kept_lines.join("\n");
-            if !next.is_empty() && !next.ends_with('\n') {
-                next.push('\n');
-            }
-            write_atomic_file(&memory_path, next.as_bytes(), false)?;
+    let current_text = read_memory_file_optional(&memory_path)?.unwrap_or_default();
+    let facts = extract_memory_fact_lines(&current_text);
+    let is_forgotten = forgotten_memory_fact_matcher(facts.iter().chain(baseline_facts), query);
+    let (kept_lines, mut removed) = filter_forgotten_memory_lines(&current_text, &is_forgotten);
+    if !removed.is_empty() {
+        let mut next = kept_lines.join("\n");
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
         }
-        let remaining_facts = facts.len() - removed.len();
-        let mut seen: HashSet<String> = removed
+        write_atomic_file(&memory_path, next.as_bytes(), false)?;
+    }
+    let remaining_facts = facts.len() - removed.len();
+    let mut seen: HashSet<String> = removed
+        .iter()
+        .map(|fact| normalize_memory_fact_key(fact))
+        .collect();
+    removed.extend(
+        baseline_facts
             .iter()
-            .map(|fact| normalize_memory_fact_key(fact))
-            .collect();
-        removed.extend(
-            baseline_facts
-                .iter()
-                .filter(|fact| is_forgotten(fact) && seen.insert(normalize_memory_fact_key(fact)))
-                .cloned(),
-        );
-        crate::bot_memory::record_explicit_forget_locked(bot_dir, &removed)?;
-        Ok(BotMemoryForgetResult {
-            removed,
-            remaining_facts,
-        })
+            .filter(|fact| is_forgotten(fact) && seen.insert(normalize_memory_fact_key(fact)))
+            .cloned(),
+    );
+    crate::bot_memory::record_explicit_forget_locked(bot_dir, &removed)?;
+    Ok(BotMemoryForgetResult {
+        removed,
+        remaining_facts,
+    })
+}
+
+/// Forgets a fact from `MEMORY.md` and from `baseline_facts`, the facts running turns would
+/// otherwise restore. `removed` lists both.
+pub fn forget_bot_memory_fact(
+    bot_dir: &Path,
+    baseline_facts: &[String],
+    raw_fact: &str,
+) -> BotResult<BotMemoryForgetResult> {
+    if raw_fact.trim().is_empty() {
+        return Err(BotError::invalid("遗忘的事实文本不能为空"));
+    }
+    with_bot_file_lock(&bot_dir.join(BOT_MEMORY_LOCK_FILENAME), || {
+        forget_bot_memory_fact_locked(bot_dir, baseline_facts, raw_fact)
     })
 }
 

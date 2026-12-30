@@ -19,12 +19,12 @@ use tiechui_session::{Entry, EntryKind, SessionStore};
 use tiechui_workspace::{
     BotError, BotMemoryState, ForgottenFactEntry, MEMORY_PROMPT_MAX_LINES,
     MemoryConsolidationSnapshot, SessionMemoryCursor, load_bot_memory_state, memory_content_hash,
-    save_bot_memory_state_locked, strip_forgotten_memory_lines, with_bot_memory_lock,
-    write_bot_memory_file_locked,
+    save_bot_memory_state_locked, strip_forgotten_memory_lines, update_bot_memory_state,
+    validate_bot_memory_state, with_bot_memory_lock, write_bot_memory_file_locked,
 };
 use tokio_util::sync::CancellationToken;
 
-use super::bot_sessions::{BotContextChange, find_session_file_sync};
+use super::bot_sessions::{BotContextChange, BotSessionHub, find_session_file_sync};
 use super::{Reply, Server, bots, is_session_busy_or_waiting, lock};
 
 const UNDO_NOT_FOUND_MSG: &str = "未找到对应的记忆整理快照，无法撤销。";
@@ -405,6 +405,13 @@ enum CommitOutcome {
     Written(BotMemoryConsolidatedData),
 }
 
+struct ConsolidationCommit {
+    before: MemoryFileSnapshot,
+    validated: ValidatedConsolidation,
+    next_cursors: BTreeMap<String, SessionMemoryCursor>,
+    model_name: String,
+}
+
 async fn apply_consolidation_outcome(
     server: &Arc<Server>,
     bot: &BotRecord,
@@ -418,23 +425,20 @@ async fn apply_consolidation_outcome(
     }
     let home = server.home.clone();
     let bot_clone = bot.clone();
+    let bot_sessions = Arc::clone(&server.bot_sessions);
+    let input = ConsolidationCommit {
+        before,
+        validated,
+        next_cursors,
+        model_name,
+    };
     let commit = tokio::task::spawn_blocking(move || {
-        commit_consolidation_sync(
-            &home,
-            &bot_clone,
-            before,
-            validated,
-            next_cursors,
-            model_name,
-        )
+        commit_consolidation_sync(&home, &bot_clone, &bot_sessions, input)
     })
     .await;
     match commit {
         Ok(Ok(CommitOutcome::Written(data))) => {
             lock(&server.bot_memory_last_attempt).remove(&bot.id);
-            server
-                .bot_sessions
-                .refresh_memory_baseline_for_bot(&bot.id, &bot.path);
             server
                 .bot_sessions
                 .mark_context_dirty(&bot.id, BotContextChange::Memory);
@@ -475,32 +479,37 @@ fn bot_still_eligible(home: &Path, bot_id: &str) -> bool {
 fn commit_consolidation_sync(
     home: &Path,
     bot: &BotRecord,
-    before: MemoryFileSnapshot,
-    validated: ValidatedConsolidation,
-    next_cursors: BTreeMap<String, SessionMemoryCursor>,
-    model_name: String,
+    bot_sessions: &BotSessionHub,
+    commit: ConsolidationCommit,
 ) -> Result<CommitOutcome, String> {
     if !bot_still_eligible(home, &bot.id) {
         return Ok(CommitOutcome::Aborted);
     }
     let now = tiechui_session::now_ms();
-    with_bot_memory_lock(&bot.path, || match validated {
+    with_bot_memory_lock(&bot.path, || match commit.validated {
         ValidatedConsolidation::NoOp => {
             let mut state = load_bot_memory_state(&bot.path)?;
-            state.cursors.extend(next_cursors);
+            state.cursors.extend(commit.next_cursors);
             state.last_consolidation_at = Some(now);
             save_bot_memory_state_locked(&bot.path, &state)?;
             Ok(CommitOutcome::NoOp)
         }
-        ValidatedConsolidation::Write(change) => {
-            commit_memory_write_locked(bot, before, change, next_cursors, model_name, now)
-        }
+        ValidatedConsolidation::Write(change) => commit_memory_write_locked(
+            bot,
+            bot_sessions,
+            commit.before,
+            change,
+            commit.next_cursors,
+            commit.model_name,
+            now,
+        ),
     })
     .map_err(|err| err.message)
 }
 
 fn commit_memory_write_locked(
     bot: &BotRecord,
+    bot_sessions: &BotSessionHub,
     before: MemoryFileSnapshot,
     change: ValidatedMemoryWrite,
     next_cursors: BTreeMap<String, SessionMemoryCursor>,
@@ -511,14 +520,14 @@ fn commit_memory_write_locked(
     if current.hash != before.hash {
         return Ok(CommitOutcome::Aborted);
     }
-    write_bot_memory_file_locked(&bot.path, &change.memory_md)?;
+    let mut state = load_bot_memory_state(&bot.path)?;
     let after_hash = memory_content_hash(change.memory_md.as_bytes());
     let consolidation_id = format!("mc-{}", tiechui_session::new_id());
-    let mut state = load_bot_memory_state(&bot.path)?;
     state.cursors.extend(next_cursors);
     state.last_consolidation_at = Some(now);
     state.last_snapshot = Some(MemoryConsolidationSnapshot {
         consolidation_id: consolidation_id.clone(),
+        session_id: None,
         before_memory: before.text,
         before_hash: before.hash,
         after_hash,
@@ -531,6 +540,9 @@ fn commit_memory_write_locked(
         summary: change.summary.clone(),
         model: model_name.clone(),
     });
+    validate_bot_memory_state(&state)?;
+    write_bot_memory_file_locked(&bot.path, &change.memory_md)?;
+    bot_sessions.refresh_memory_baseline_from_text(&bot.id, &change.memory_md);
     save_bot_memory_state_locked(&bot.path, &state)?;
     Ok(CommitOutcome::Written(BotMemoryConsolidatedData {
         consolidation_id,
@@ -551,40 +563,28 @@ enum UndoDiskOutcome {
     Restored {
         result: BotMemoryUndoResult,
         summary: BotMemoryConsolidatedData,
+        target_session_id: Option<ThreadId>,
     },
 }
 
 pub(super) async fn undo(server: &Arc<Server>, params: Value) -> Reply {
+    bots::require_bots_enabled(server)?;
     let params: BotMemoryUndoParams = super::parse(params)?;
-    let (bot, outcome) = {
-        let _guard = server.bots_lock.lock().await;
-        let bot = bots::load_bot(server, &params.bot_id).await?;
-        let bot_clone = bot.clone();
-        let consolidation_id = params.consolidation_id.clone();
-        let force = params.force;
-        let outcome = tokio::task::spawn_blocking(move || {
-            undo_memory_sync(&bot_clone, &consolidation_id, force)
-        })
-        .await
-        .map_err(super::internal)?
-        .map_err(bots::map_bot_err)?;
-        if matches!(outcome, UndoDiskOutcome::Restored { .. }) {
-            server
-                .bot_sessions
-                .refresh_memory_baseline_for_bot(&bot.id, &bot.path);
-            server
-                .bot_sessions
-                .mark_context_dirty(&bot.id, BotContextChange::Memory);
-        }
-        (bot, outcome)
-    };
+    let (bot, outcome) = undo_on_disk(server, &params).await?;
     match outcome {
         UndoDiskOutcome::Immediate(result) => super::value(result),
-        UndoDiskOutcome::Restored { result, summary } => {
-            if let Err(err) = append_memory_consolidated_to_main_chat(server, &bot, summary).await {
+        UndoDiskOutcome::Restored {
+            result,
+            summary,
+            target_session_id,
+        } => {
+            if let Some(session_id) = target_session_id
+                && let Err(err) =
+                    record_memory_consolidated_in_session(server, &session_id, summary).await
+            {
                 eprintln!(
-                    "chui: failed to update undone memory summary in main chat for bot {}: {err}",
-                    bot.id
+                    "chui: failed to update undone memory summary in session {} for bot {}: {err}",
+                    session_id.0, bot.id
                 );
             }
             super::value(result)
@@ -592,8 +592,33 @@ pub(super) async fn undo(server: &Arc<Server>, params: Value) -> Reply {
     }
 }
 
+async fn undo_on_disk(
+    server: &Arc<Server>,
+    params: &BotMemoryUndoParams,
+) -> Result<(BotRecord, UndoDiskOutcome), tiechui_protocol::rpc::Error> {
+    let _guard = server.bots_lock.lock().await;
+    let bot = bots::load_bot(server, &params.bot_id).await?;
+    let bot_clone = bot.clone();
+    let bot_sessions = Arc::clone(&server.bot_sessions);
+    let consolidation_id = params.consolidation_id.clone();
+    let force = params.force;
+    let outcome = tokio::task::spawn_blocking(move || {
+        undo_memory_sync(&bot_clone, &bot_sessions, &consolidation_id, force)
+    })
+    .await
+    .map_err(super::internal)?
+    .map_err(bots::map_bot_err)?;
+    if matches!(outcome, UndoDiskOutcome::Restored { .. }) {
+        server
+            .bot_sessions
+            .mark_context_dirty(&bot.id, BotContextChange::Memory);
+    }
+    Ok((bot, outcome))
+}
+
 fn undo_memory_sync(
     bot: &BotRecord,
+    bot_sessions: &BotSessionHub,
     consolidation_id: &str,
     force: bool,
 ) -> Result<UndoDiskOutcome, BotError> {
@@ -619,14 +644,26 @@ fn undo_memory_sync(
         if let Some(conflict) = check_undo_conflict(bot, snapshot, force)? {
             return Ok(UndoDiskOutcome::Immediate(conflict));
         }
-        write_bot_memory_file_locked(&bot.path, &snapshot.before_memory)?;
         let undone_at = tiechui_session::now_ms();
         snapshot.undone = true;
         snapshot.undone_at = Some(undone_at);
+        let before_memory = snapshot.before_memory.clone();
+        let target_session_id = snapshot
+            .session_id
+            .as_ref()
+            .map(|id| ThreadId(id.clone()))
+            .or_else(|| bot.chat_session_id.clone());
         let summary = build_undone_summary(&bot.id, snapshot, undone_at);
         let result = undo_restored_result(&bot.id, &snapshot.consolidation_id, Some(undone_at));
+        validate_bot_memory_state(&state)?;
+        write_bot_memory_file_locked(&bot.path, &before_memory)?;
+        bot_sessions.refresh_memory_baseline_from_text(&bot.id, &before_memory);
         save_bot_memory_state_locked(&bot.path, &state)?;
-        Ok(UndoDiskOutcome::Restored { result, summary })
+        Ok(UndoDiskOutcome::Restored {
+            result,
+            summary,
+            target_session_id,
+        })
     })
 }
 
@@ -714,15 +751,58 @@ pub(super) async fn append_memory_consolidated_to_main_chat(
     data: BotMemoryConsolidatedData,
 ) -> Result<(), String> {
     let main_id = bots::ensure_bot_main_chat(server, bot).await?;
-    match try_record_on_live_session(server, &main_id, data.clone()).await? {
+    persist_snapshot_session_id(&bot.path, &data.consolidation_id, &main_id.0).await?;
+    record_memory_consolidated_in_session(server, &main_id, data).await
+}
+
+async fn persist_snapshot_session_id(
+    bot_dir: &Path,
+    consolidation_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let bot_dir = bot_dir.to_path_buf();
+    let consolidation_id = consolidation_id.to_owned();
+    let session_id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        update_bot_memory_state(&bot_dir, |state| {
+            let Some(snap) = state
+                .last_snapshot
+                .as_mut()
+                .filter(|snap| snap.consolidation_id == consolidation_id)
+            else {
+                return Ok((false, ()));
+            };
+            if snap.session_id.as_deref() == Some(session_id.as_str()) {
+                return Ok((false, ()));
+            }
+            snap.session_id = Some(session_id);
+            Ok((true, ()))
+        })
+        .map_err(|err| err.message)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+async fn record_memory_consolidated_in_session(
+    server: &Arc<Server>,
+    session_id: &ThreadId,
+    data: BotMemoryConsolidatedData,
+) -> Result<(), String> {
+    match try_record_on_live_session(server, session_id, data.clone()).await? {
         LiveRecordOutcome::Recorded => {
             server.notify("sessions/changed", Value::Null);
             Ok(())
         }
         LiveRecordOutcome::Deferred => Ok(()),
         LiveRecordOutcome::Closed => {
-            append_on_closed_session(&server.home, &main_id, data, server.shutdown.child_token())
-                .await?;
+            append_on_closed_session(
+                &server.home,
+                session_id,
+                data,
+                server.shutdown.child_token(),
+            )
+            .await?;
             server.notify("sessions/changed", Value::Null);
             Ok(())
         }
@@ -1741,5 +1821,187 @@ models = [{ id = "default", context_window = 128000, max_output = 4096 }]
         state.cursors.extend(scanned.next_cursors);
         let rescan = scan_bot_sessions(&home, &bot, &state, &HashMap::new(), &cancel).unwrap();
         assert!(rescan.turns.is_empty());
+    }
+
+    fn create_auto_consolidate_bot(
+        name: &str,
+    ) -> (tempfile::TempDir, PathBuf, Arc<Server>, BotRecord) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        tiechui_config::private::create_dir_all(&home).unwrap();
+        let server = Server::new(home.clone());
+        let reg = server.workspace.bots().unwrap();
+        let created = reg
+            .create(
+                &BotCreateParams {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                Path::new("/usr/bin/true"),
+            )
+            .unwrap();
+        let bot = reg
+            .update(
+                &tiechui_protocol::app::BotUpdateParams {
+                    bot_id: created.id,
+                    name: None,
+                    avatar: None,
+                    sidebar_order: None,
+                    paused: None,
+                    memory_auto_consolidate: Some(true),
+                    defaults: Default::default(),
+                    chat_session_id: None,
+                },
+                Path::new("/usr/bin/true"),
+            )
+            .unwrap();
+        (dir, home, server, bot)
+    }
+
+    #[test]
+    fn bot_memory_corrupt_state_leaves_memory_md_untouched() {
+        let (dir, home, server, bot) = create_auto_consolidate_bot("State Guard");
+
+        let original_memory = "# 长期记忆\n\n- 原始受保护事实\n";
+        let mem_path = bot.path.join("MEMORY.md");
+        fs::write(&mem_path, original_memory).unwrap();
+        let state_path = tiechui_workspace::bot_memory_state_path(&bot.path);
+        fs::write(&state_path, "{corrupt json").unwrap();
+
+        let make_commit = |memory_md: &str, model: &str| ConsolidationCommit {
+            before: read_memory_snapshot(&mem_path).unwrap(),
+            validated: ValidatedConsolidation::Write(ValidatedMemoryWrite {
+                memory_md: memory_md.into(),
+                added: 1,
+                merged: 0,
+                removed: 0,
+                summary: "校验中止".into(),
+            }),
+            next_cursors: BTreeMap::new(),
+            model_name: model.into(),
+        };
+
+        let err = commit_consolidation_sync(
+            &home,
+            &bot,
+            &server.bot_sessions,
+            make_commit("# 长期记忆\n\n- 不应写入的新事实\n", "light/fast"),
+        );
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&mem_path).unwrap(), original_memory);
+
+        fs::remove_file(&state_path).unwrap();
+        let err2 = commit_consolidation_sync(
+            &home,
+            &bot,
+            &server.bot_sessions,
+            make_commit("# 长期记忆\n\n- 不应写入的新事实\n", "   "),
+        );
+        assert!(err2.is_err());
+        assert_eq!(fs::read_to_string(&mem_path).unwrap(), original_memory);
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-state.json");
+            fs::write(
+                &outside,
+                r#"{"version":1,"cursors":{},"forgotten_facts":[]}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, &state_path).unwrap();
+            let err3 = commit_consolidation_sync(
+                &home,
+                &bot,
+                &server.bot_sessions,
+                make_commit("# 长期记忆\n\n- 符号链接场景不应写入\n", "light/fast"),
+            );
+            assert!(err3.is_err());
+            assert_eq!(fs::read_to_string(&mem_path).unwrap(), original_memory);
+        }
+    }
+
+    #[test]
+    fn bot_memory_active_turn_finishing_after_consolidation_or_undo_never_resurrects_facts() {
+        let (_dir, home, server, bot) = create_auto_consolidate_bot("Race Guard");
+
+        let before_memory = "# 长期记忆\n\n- 保留事实\n- 整理前旧事实\n";
+        let consolidated_memory = "# 长期记忆\n\n- 保留事实\n- 整理后新事实\n";
+        let mem_path = bot.path.join("MEMORY.md");
+        fs::write(&mem_path, before_memory).unwrap();
+
+        let tid1 = ThreadId("turn-consolidate".into());
+        server.bot_sessions.begin_memory_turn(&tid1, &bot.path);
+        let before = read_memory_snapshot(&mem_path).unwrap();
+        let outcome = commit_consolidation_sync(
+            &home,
+            &bot,
+            &server.bot_sessions,
+            ConsolidationCommit {
+                before,
+                validated: ValidatedConsolidation::Write(ValidatedMemoryWrite {
+                    memory_md: consolidated_memory.into(),
+                    added: 1,
+                    merged: 0,
+                    removed: 1,
+                    summary: "替换旧事实".into(),
+                }),
+                next_cursors: BTreeMap::new(),
+                model_name: "light/fast".into(),
+            },
+        )
+        .unwrap();
+        let CommitOutcome::Written(card) = outcome else {
+            panic!("expected Written");
+        };
+        server.bot_sessions.finish_memory_turn(&tid1);
+        assert_eq!(
+            fs::read_to_string(&mem_path).unwrap(),
+            consolidated_memory,
+            "finishing an active turn after consolidation must not resurrect removed facts"
+        );
+
+        let tid2 = ThreadId("turn-undo".into());
+        server.bot_sessions.begin_memory_turn(&tid2, &bot.path);
+        let undo_outcome =
+            undo_memory_sync(&bot, &server.bot_sessions, &card.consolidation_id, false).unwrap();
+        assert!(matches!(undo_outcome, UndoDiskOutcome::Restored { .. }));
+        server.bot_sessions.finish_memory_turn(&tid2);
+        assert_eq!(
+            fs::read_to_string(&mem_path).unwrap(),
+            before_memory,
+            "finishing an active turn after undo must not resurrect consolidated facts"
+        );
+
+        for round in 0..10 {
+            let tid = ThreadId(format!("turn-contend-{round}"));
+            fs::write(&mem_path, before_memory).unwrap();
+            server.bot_sessions.begin_memory_turn(&tid, &bot.path);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let finish_handle = with_bot_memory_lock(&bot.path, || {
+                let hub = Arc::clone(&server.bot_sessions);
+                let b = Arc::clone(&barrier);
+                let t = tid.clone();
+                let handle = std::thread::spawn(move || {
+                    b.wait();
+                    hub.finish_memory_turn(&t);
+                });
+                barrier.wait();
+                for _ in 0..32 {
+                    std::thread::yield_now();
+                }
+                write_bot_memory_file_locked(&bot.path, consolidated_memory)?;
+                server
+                    .bot_sessions
+                    .refresh_memory_baseline_from_text(&bot.id, consolidated_memory);
+                Ok(handle)
+            })
+            .unwrap();
+            finish_handle.join().unwrap();
+            assert_eq!(
+                fs::read_to_string(&mem_path).unwrap(),
+                consolidated_memory,
+                "contended finish_memory_turn must observe refreshed baseline (round {round})"
+            );
+        }
     }
 }

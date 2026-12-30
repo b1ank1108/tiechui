@@ -31,9 +31,8 @@ pub use notification_history::build_notification_turn;
 pub use retry::{BoundedRetry, RetryPolicy};
 pub use session_inbox::{
     NoticeInFlight, PendingMemoryConsolidated, SESSION_NOTICE_KIND, SessionInbox, SessionInboxItem,
-    SessionInboxReceiver, SessionNotice, is_memory_consolidation_turn, memory_consolidated_events,
-    prepare_memory_consolidated, prepare_session_started, session_notice_entry,
-    session_started_item, upsert_memory_consolidated_turn,
+    SessionInboxReceiver, SessionNotice, is_memory_consolidation_turn, prepare_session_started,
+    session_notice_entry, session_started_item, upsert_memory_consolidated_turn,
 };
 pub use state::{
     EventBus, SessionProjection, SessionState, SubmissionReceipt, SubmissionReceiptGuard,
@@ -3846,35 +3845,15 @@ impl SessionActor {
         match item {
             SessionInboxItem::Started(started) => self.record_session_started(started).await,
             SessionInboxItem::MemoryConsolidated(pending) => {
-                self.record_memory_consolidated(pending).await
+                let existing = self
+                    .events
+                    .find_memory_consolidation_turn_id(&pending.data.consolidation_id);
+                let events = pending
+                    .persist_events(existing, |entry| self.append(entry))
+                    .await;
+                pending.complete_with(events, |event| self.emit(event))
             }
         }
-    }
-
-    async fn record_memory_consolidated(
-        &mut self,
-        pending: PendingMemoryConsolidated,
-    ) -> Result<(), String> {
-        let result = self
-            .persist_and_emit_memory_consolidated(&pending.data)
-            .await;
-        let _ = pending.done.send(result.clone());
-        result
-    }
-
-    async fn persist_and_emit_memory_consolidated(
-        &mut self,
-        data: &tiechui_protocol::BotMemoryConsolidatedData,
-    ) -> Result<(), String> {
-        let (entry, item) = session_inbox::prepare_memory_consolidated(data)?;
-        let entry_id = self.append(entry).await?;
-        let existing = self
-            .events
-            .find_memory_consolidation_turn_id(&data.consolidation_id);
-        for event in session_inbox::memory_consolidated_events(entry_id, existing, item) {
-            self.emit(event);
-        }
-        Ok(())
     }
 
     async fn record_session_started(&mut self, started: SessionStarted) -> Result<(), String> {

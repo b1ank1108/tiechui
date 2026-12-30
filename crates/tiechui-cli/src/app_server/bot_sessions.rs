@@ -241,38 +241,58 @@ impl BotSessionHub {
         let Some(bot) = resolve_bot(&self.home, cwd) else {
             return;
         };
-        let baseline_facts = tiechui_workspace::snapshot_bot_memory_facts(&bot.path);
-        lock(&self.memory_turns).insert(
-            thread_id.clone(),
-            MemoryTurnGuard {
-                bot_id: bot.id,
-                bot_dir: bot.path,
-                baseline_facts,
-                forgotten_facts: Vec::new(),
-            },
-        );
-    }
-
-    #[cfg(feature = "workspace")]
-    pub(super) fn finish_memory_turn(&self, thread_id: &ThreadId) {
-        let Some(guard) = lock(&self.memory_turns).remove(thread_id) else {
-            return;
-        };
-        if let Err(err) = tiechui_workspace::restore_missing_memory_facts(
-            &guard.bot_dir,
-            &guard.baseline_facts,
-            &guard.forgotten_facts,
-        ) {
+        let result = tiechui_workspace::with_bot_memory_lock(&bot.path, || {
+            let baseline_facts = tiechui_workspace::snapshot_bot_memory_facts(&bot.path);
+            lock(&self.memory_turns).insert(
+                thread_id.clone(),
+                MemoryTurnGuard {
+                    bot_id: bot.id.clone(),
+                    bot_dir: bot.path.clone(),
+                    baseline_facts,
+                    forgotten_facts: Vec::new(),
+                },
+            );
+            Ok(())
+        });
+        if let Err(err) = result {
             eprintln!(
-                "chui: failed to restore MEMORY.md facts for bot {}: {}",
-                guard.bot_id, err.message
+                "chui: failed to snapshot MEMORY.md baseline for bot {}: {}",
+                bot.id, err.message
             );
         }
     }
 
     #[cfg(feature = "workspace")]
-    pub(super) fn refresh_memory_baseline_for_bot(&self, bot_id: &str, bot_dir: &Path) {
-        let snapshot = tiechui_workspace::snapshot_bot_memory_facts(bot_dir);
+    pub(super) fn finish_memory_turn(&self, thread_id: &ThreadId) {
+        let Some((bot_id, bot_dir)) = lock(&self.memory_turns)
+            .get(thread_id)
+            .map(|guard| (guard.bot_id.clone(), guard.bot_dir.clone()))
+        else {
+            return;
+        };
+        let result = tiechui_workspace::with_bot_memory_lock(&bot_dir, || {
+            let Some(guard) = lock(&self.memory_turns).remove(thread_id) else {
+                return Ok(());
+            };
+            tiechui_workspace::restore_missing_memory_facts_locked(
+                &guard.bot_dir,
+                &guard.baseline_facts,
+                &guard.forgotten_facts,
+            )
+            .map(|_| ())
+        });
+        if let Err(err) = result {
+            lock(&self.memory_turns).remove(thread_id);
+            eprintln!(
+                "chui: failed to restore MEMORY.md facts for bot {}: {}",
+                bot_id, err.message
+            );
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    pub(super) fn refresh_memory_baseline_from_text(&self, bot_id: &str, memory_text: &str) {
+        let snapshot = tiechui_workspace::extract_memory_fact_lines(memory_text);
         let mut turns = lock(&self.memory_turns);
         for guard in turns.values_mut() {
             if guard.bot_id == bot_id {
@@ -440,9 +460,18 @@ async fn exec_memory_forget(
         let bot_dir = caller_bot.path.clone();
         let bot_id = caller_bot.id.clone();
         let fact_owned = fact.to_owned();
-        let baseline_facts = server.bot_sessions.restorable_facts(&bot_id);
+        let hub = Arc::clone(&server.bot_sessions);
         let res = tokio::task::spawn_blocking(move || {
-            tiechui_workspace::forget_bot_memory_fact(&bot_dir, &baseline_facts, &fact_owned)
+            tiechui_workspace::with_bot_memory_lock(&bot_dir, || {
+                let baseline_facts = hub.restorable_facts(&bot_id);
+                let res = tiechui_workspace::forget_bot_memory_fact_locked(
+                    &bot_dir,
+                    &baseline_facts,
+                    &fact_owned,
+                )?;
+                hub.record_forgotten_facts(&bot_id, &res.removed);
+                Ok(res)
+            })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -450,14 +479,11 @@ async fn exec_memory_forget(
         if !res.removed.is_empty() {
             server
                 .bot_sessions
-                .record_forgotten_facts(&bot_id, &res.removed);
-            server
-                .bot_sessions
-                .mark_context_dirty(&bot_id, BotContextChange::Memory);
+                .mark_context_dirty(&caller_bot.id, BotContextChange::Memory);
             let caller_thread = ThreadId(caller_id.to_owned());
             let _ = server
                 .bot_sessions
-                .take_pending_context_changes(&caller_thread, &bot_id);
+                .take_pending_context_changes(&caller_thread, &caller_bot.id);
         }
         serde_json::to_value(res).map_err(|e| e.to_string())
     }
