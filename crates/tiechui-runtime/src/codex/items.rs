@@ -15,9 +15,8 @@ use super::wire::{
 };
 use crate::tool_output;
 
-/// The command a user reads. Codex runs `/bin/bash -lc "<command>"`; when it reports the inner
-/// command as the only action, that is what is shown.
-pub fn command_text(command: &str, actions: &[CommandAction]) -> String {
+/// The inner command when Codex reports a single action, otherwise the outer command, unredacted.
+pub(super) fn raw_command_text<'a>(command: &'a str, actions: &'a [CommandAction]) -> &'a str {
     match actions {
         [only] => only
             .command
@@ -26,7 +25,12 @@ pub fn command_text(command: &str, actions: &[CommandAction]) -> String {
             .unwrap_or(command),
         _ => command,
     }
-    .to_owned()
+}
+
+/// The command a user reads. Codex runs `/bin/bash -lc "<command>"`; when it reports the inner
+/// command as the only action, that is what is shown, with secrets redacted.
+pub fn command_text(command: &str, actions: &[CommandAction]) -> String {
+    crate::redact::redact_command(raw_command_text(command, actions))
 }
 
 /// A command's result in the native bash tool's text: its output (or `(no output)`), and for a
@@ -910,5 +914,31 @@ mod tests {
         ] {
             assert_eq!(user_input_response(&decision), empty, "{decision:?}");
         }
+    }
+
+    #[test]
+    fn command_text_redacts_secrets_in_inner_and_outer_commands() {
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let fine = ["github", "pat", "11ABCDEFG0123456789", "examplevalue"].join("_");
+        let sk = ["sk", "proj", "AbCdEfGhIjKlMnOpQrSt_012345-6789"].join("-");
+        let aws = ["AKIA", "0123456789ABCDEF"].join("");
+        let bearer = ["Bearer", "abcDEF0123456789+/=="].join(" ");
+        let inner = vec![CommandAction {
+            command: Some(format!("GITHUB_TOKEN={pat} gh pr list")),
+        }];
+        assert_eq!(
+            command_text(
+                &format!("/bin/bash -lc \"GITHUB_TOKEN={pat} gh pr list\""),
+                &inner
+            ),
+            "GITHUB_TOKEN=[REDACTED_SECRET] gh pr list"
+        );
+        let combined = format!(
+            "GH_TOKEN={fine} OPENAI_API_KEY=\"{sk}\" AWS_ACCESS_KEY_ID={aws} curl -H \"Authorization: {bearer}\" --api-key=supersecret123"
+        );
+        assert_eq!(
+            command_text(&combined, &[]),
+            "GH_TOKEN=[REDACTED_SECRET] OPENAI_API_KEY=\"[REDACTED_SECRET]\" AWS_ACCESS_KEY_ID=[REDACTED_SECRET] curl -H \"Authorization: Bearer [REDACTED_SECRET]\" --api-key=[REDACTED_SECRET]"
+        );
     }
 }

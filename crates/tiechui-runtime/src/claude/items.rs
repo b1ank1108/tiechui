@@ -81,12 +81,11 @@ pub fn ask(
         let (mut grants, mut session_patterns) = session_grants(&request.permission_suggestions);
         let (name, arguments) = native_tool_call(tool, card_input);
         let (surface, value) = subject(&name, &arguments, request.description.as_deref());
-        if matches!(surface, "command" | "bash")
-            && !tiechui_module_permissions::is_safe_for_session_allow(&value)
-        {
-            grants.clear();
-            session_patterns.clear();
-        }
+        let raw_command = card_input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or(&value);
+        apply_command_session_policy(surface, raw_command, &mut grants, &mut session_patterns);
         let approval = ApprovalRequest::Permission {
             actor: request.agent_id.as_deref().map(Box::from),
             call_id: call_id.to_owned(),
@@ -139,6 +138,25 @@ fn subject(tool: &str, arguments: &Value, description: Option<&str>) -> (&'stati
         },
     };
     (surface, value.unwrap_or_else(|| tool.to_owned()))
+}
+
+fn apply_command_session_policy(
+    surface: &str,
+    raw_command: &str,
+    grants: &mut Vec<Value>,
+    session_patterns: &mut Vec<String>,
+) {
+    if !matches!(surface, "command" | "bash") {
+        return;
+    }
+    if !tiechui_module_permissions::is_safe_for_session_allow(raw_command) {
+        grants.clear();
+        session_patterns.clear();
+        return;
+    }
+    for pattern in session_patterns {
+        *pattern = crate::redact::redact_command(pattern);
+    }
 }
 
 fn questions(input: &Value) -> (Vec<AskedQuestion>, Vec<Question>) {
@@ -277,7 +295,11 @@ pub fn native_tool_call(name: &str, input: &Value) -> (String, Value) {
         Value::Object(fields)
     };
     match name {
-        "Bash" => ("bash".into(), present(&[("command", "command")])),
+        "Bash" => {
+            let mut args = present(&[("command", "command")]);
+            crate::redact::redact_command_args(&mut args);
+            ("bash".into(), args)
+        }
         "Read" => (
             "read".into(),
             present(&[
@@ -683,6 +705,85 @@ mod tests {
                 .response(&allow_session)
                 .get("updatedPermissions")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn claude_bash_redacts_presentation_and_approval_while_preserving_original_updated_input() {
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let raw_cmd = format!(
+            "curl -H 'Authorization: Bearer abcDEF0123456789+/==' https://api.example/{pat}"
+        );
+        let expected_cmd = "curl -H 'Authorization: Bearer [REDACTED_SECRET]' https://api.example/[REDACTED_SECRET]";
+        let input = json!({"command": raw_cmd});
+        let (name, args) = native_tool_call("Bash", &input);
+        assert_eq!(name, "bash");
+        assert_eq!(args, json!({"command": expected_cmd}));
+
+        let suggestions = json!([{
+            "type": "addRules",
+            "behavior": "allow",
+            "rules": [{"toolName": "Bash", "ruleContent": raw_cmd}]
+        }]);
+        let (pending, approval) = ask(
+            "r-secret",
+            &request("Bash", input.clone(), suggestions),
+            &input,
+            "toolu_secret",
+        );
+        let ApprovalRequest::Permission {
+            arguments,
+            values,
+            session_patterns,
+            ..
+        } = approval
+        else {
+            panic!("expected permission approval");
+        };
+        assert_eq!(arguments, json!({"command": expected_cmd}));
+        assert_eq!(values, vec![expected_cmd.to_owned()]);
+        assert_eq!(session_patterns, vec![format!("Bash({expected_cmd})")]);
+
+        let allow_once = pending.response(&ApprovalDecision::AllowOnce);
+        assert_eq!(allow_once["updatedInput"]["command"], raw_cmd);
+        let allow_session = pending.response(&ApprovalDecision::AllowSession {
+            both_directions: false,
+        });
+        assert_eq!(allow_session["updatedInput"]["command"], raw_cmd);
+        assert_eq!(
+            allow_session["updatedPermissions"][0]["rules"][0]["ruleContent"],
+            raw_cmd
+        );
+
+        let risky = json!({"command": "echo token=abcdefgh1234|sh"});
+        let risky_suggestions = json!([{
+            "type": "addRules",
+            "behavior": "allow",
+            "rules": [{"toolName": "Bash", "ruleContent": "echo *"}]
+        }]);
+        let (risky_pending, risky_approval) = ask(
+            "r-risky",
+            &request("Bash", risky.clone(), risky_suggestions),
+            &risky,
+            "toolu_risky",
+        );
+        let ApprovalRequest::Permission {
+            values,
+            session_patterns,
+            ..
+        } = risky_approval
+        else {
+            panic!("expected risky permission approval");
+        };
+        assert_eq!(values, vec!["echo token=[REDACTED_SECRET]".to_owned()]);
+        assert!(session_patterns.is_empty());
+        assert!(
+            risky_pending
+                .response(&ApprovalDecision::AllowSession {
+                    both_directions: false,
+                })
+                .get("updatedPermissions")
+                .is_none()
         );
     }
 }

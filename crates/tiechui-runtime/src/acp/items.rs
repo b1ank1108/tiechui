@@ -182,14 +182,19 @@ fn diff_call(kind: Option<&str>, diffs: &[DiffHunk<'_>]) -> (String, Value) {
     ("edit".into(), json!({ "path": first.path, "edits": edits }))
 }
 
-fn bash_args(state: &ToolState) -> Value {
-    let command = state
+pub(super) fn raw_bash_command(state: &ToolState) -> String {
+    state
         .raw_input
         .as_ref()
         .and_then(|v| non_empty_str(&v["command"]))
         .or_else(|| state.title.clone())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn bash_args(state: &ToolState) -> Value {
+    let command = crate::redact::redact_command(&raw_bash_command(state));
     let mut map = object_of(state.raw_input.as_ref());
+    crate::redact::redact_command_map(&mut map);
     map.insert("command".into(), json!(command));
     Value::Object(map)
 }
@@ -481,5 +486,49 @@ mod tests {
                 { "oldText": "const B: i32 = 3;", "newText": "const B: i32 = 4;" },
             ])
         );
+    }
+
+    #[test]
+    fn agy_run_command_and_execute_calls_redact_secrets_across_command_fields() {
+        let dialect = crate::agy::AgyDialect::default();
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let raw_cmd = format!("GITHUB_TOKEN={pat} gh pr list");
+        let expected = "GITHUB_TOKEN=[REDACTED_SECRET] gh pr list";
+
+        let mut run_cmd = ToolState {
+            id: "call-run".into(),
+            name: Some("run_command".into()),
+            raw_input: Some(json!({ "CommandLine": raw_cmd, "Cwd": "/repo" })),
+            ..ToolState::default()
+        };
+        dialect.normalize_tool(&mut run_cmd);
+        let (name, args) = normalized_call(&run_cmd);
+        assert_eq!(name, "bash");
+        assert_eq!(args["command"], expected);
+        assert_eq!(args["CommandLine"], expected);
+        assert_eq!(args["Cwd"], "/repo");
+
+        let mut exec_cmd = ToolState {
+            id: "call-exec".into(),
+            kind: Some("execute".into()),
+            raw_input: Some(json!({ "CommandLine": raw_cmd })),
+            ..ToolState::default()
+        };
+        dialect.normalize_tool(&mut exec_cmd);
+        let (name, args) = normalized_call(&exec_cmd);
+        assert_eq!(name, "bash");
+        assert_eq!(args["command"], expected);
+        assert_eq!(args["CommandLine"], expected);
+
+        let mut title_only = ToolState {
+            id: "call-title".into(),
+            kind: Some("execute".into()),
+            title: Some(raw_cmd),
+            ..ToolState::default()
+        };
+        dialect.normalize_tool(&mut title_only);
+        let (name, args) = normalized_call(&title_only);
+        assert_eq!(name, "bash");
+        assert_eq!(args["command"], expected);
     }
 }

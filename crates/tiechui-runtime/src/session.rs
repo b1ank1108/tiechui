@@ -3416,9 +3416,10 @@ impl Session {
     }
 
     async fn item_started(&mut self, item: BackendItem) -> Result<(), String> {
-        let BackendItem::Root(item) = item else {
+        let BackendItem::Root(mut item) = item else {
             return Ok(());
         };
+        crate::redact::redact_known_item(&mut item);
         self.ensure_turn(DerivedReason::Runtime).await?;
         self.turns.start_item(Item::Known(item));
         Ok(())
@@ -3479,7 +3480,8 @@ impl Session {
 
     async fn item_completed(&mut self, item: BackendItem) -> Result<(), String> {
         let item = match item {
-            BackendItem::Child { item, child_of } => {
+            BackendItem::Child { mut item, child_of } => {
+                crate::redact::redact_scoped_item(&mut item);
                 self.ensure_turn(DerivedReason::Subagent).await?;
                 let item = SubagentItem {
                     id: item.id().to_item_id(),
@@ -3492,7 +3494,8 @@ impl Session {
                 self.append(kind).await?;
                 item
             }
-            BackendItem::Root(item) => {
+            BackendItem::Root(mut item) => {
+                crate::redact::redact_known_item(&mut item);
                 self.ensure_turn(DerivedReason::Runtime).await?;
                 let model_ref = self
                     .turns
@@ -3512,7 +3515,8 @@ impl Session {
         Ok(())
     }
 
-    async fn approval(&mut self, id: String, request: ApprovalRequest) -> Result<(), String> {
+    async fn approval(&mut self, id: String, mut request: ApprovalRequest) -> Result<(), String> {
+        crate::redact::redact_approval_request(&mut request);
         self.ensure_turn(DerivedReason::Approval).await?;
         let turn_id = self.turns.turn_id();
         self.approvals.push((id.clone(), turn_id.clone()));
@@ -7196,5 +7200,131 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[cfg(feature = "fake-runtime")]
+    #[tokio::test]
+    async fn external_session_redacts_events_approvals_and_jsonl_without_altering_executed_command()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let sk = ["sk", "proj", "AbCdEfGhIjKlMnOpQrSt_012345-6789"].join("-");
+        let aws = ["AKIA", "0123456789ABCDEF"].join("");
+        let secret_val = "topsecret9988";
+        let exec_cmd = if cfg!(unix) {
+            format!("GITHUB_TOKEN={pat} sh -c 'printf %s \"$GITHUB_TOKEN\" > captured.txt'")
+        } else {
+            format!("echo GITHUB_TOKEN={pat}")
+        };
+        let child_cmd = format!(
+            "OPENAI_API_KEY=\"{sk}\" AWS_ACCESS_KEY_ID={aws} password={secret_val} echo child"
+        );
+        let script = serde_json::json!({
+            "turns": [{
+                "steps": [
+                    {
+                        "op": "approval",
+                        "tool": "bash",
+                        "arguments": { "command": exec_cmd },
+                        "values": [exec_cmd]
+                    },
+                    {
+                        "op": "command",
+                        "command": exec_cmd,
+                        "exec": cfg!(unix)
+                    },
+                    {
+                        "op": "subagent",
+                        "id": "sub-1",
+                        "name": "worker",
+                        "final": "completed",
+                        "steps": [
+                            { "op": "command", "command": child_cmd, "output": "child" }
+                        ]
+                    }
+                ]
+            }]
+        });
+
+        let shutdown = CancellationToken::new();
+        let opened = open_session(
+            "fake",
+            RuntimeCapabilities::minimal(),
+            crate::fake::backend_for_script(script, None),
+            SessionConfig::new(
+                home,
+                Open::New {
+                    cwd: cwd.clone(),
+                    inline_visuals: false,
+                    origin: None,
+                },
+            ),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut events = opened.handle.events.resubscribe();
+        let thread = ThreadId(opened.id.clone());
+        send_mock_text(&opened.handle.submissions, &thread, "s1", "run secret").await;
+
+        let mut seen = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .event;
+            if let EventKind::ApprovalRequested {
+                ref approval_id, ..
+            } = ev
+            {
+                opened
+                    .handle
+                    .submissions
+                    .send(Box::new(Submission {
+                        id: SubmissionId("approve-1".into()),
+                        thread_id: thread.clone(),
+                        epoch: SessionEpoch(0),
+                        op: Op::ApprovalResponse {
+                            approval_id: approval_id.clone(),
+                            turn_id: None,
+                            decision: ApprovalDecision::AllowOnce,
+                        },
+                    }))
+                    .await
+                    .unwrap();
+            }
+            let done = matches!(ev, EventKind::TurnCompleted { .. });
+            seen.push(ev);
+            if done {
+                break;
+            }
+        }
+
+        let events_json = serde_json::to_string(&seen).unwrap();
+        let jsonl = std::fs::read_to_string(&opened.path).unwrap();
+        for secret in [pat.as_str(), sk.as_str(), aws.as_str(), secret_val] {
+            assert!(
+                !events_json.contains(secret),
+                "event stream leaked secret {secret}: {events_json}"
+            );
+            assert!(
+                !jsonl.contains(secret),
+                "session jsonl leaked secret {secret}: {jsonl}"
+            );
+        }
+        assert!(events_json.contains("[REDACTED_SECRET]"));
+        assert!(jsonl.contains("[REDACTED_SECRET]"));
+        if cfg!(unix) {
+            let captured = std::fs::read_to_string(cwd.join("captured.txt")).unwrap();
+            assert_eq!(captured, pat);
+        }
+
+        shutdown.cancel();
+        let _ = opened.handle.task.await;
     }
 }

@@ -17,6 +17,7 @@ mod history;
 mod options;
 pub mod plan;
 mod process;
+pub(crate) mod redact;
 mod registry;
 mod rpc;
 mod session;

@@ -2254,3 +2254,136 @@ async fn dialect_classifies_skills_and_close_reaps_detached_pgid_grandchild() {
         );
     }
 }
+
+#[tokio::test]
+async fn agy_command_calls_approvals_and_session_jsonl_redact_secrets() {
+    let rig = AcpRig::new();
+    let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+    let bearer_tok = "abcDEF0123456789+/==";
+    let sk = ["sk", "proj", "AbCdEfGhIjKlMnOpQrSt_012345-6789"].join("-");
+    let aws = ["ASIA", "0123456789ABCDEF"].join("");
+    let pw = "pw_secret_value_1";
+    let raw_cmd = format!(
+        "GITHUB_TOKEN={pat} OPENAI_API_KEY=\"{sk}\" AWS_ACCESS_KEY_ID={aws} password={pw} curl -H 'Authorization: Bearer {bearer_tok}' https://api.example"
+    );
+
+    rig.write_scenario(&json!({
+        "turns": [{
+            "steps": [
+                {
+                    "permission": {
+                        "toolCall": {
+                            "toolCallId": "call-secret",
+                            "name": "run_command",
+                            "title": raw_cmd,
+                            "rawInput": { "CommandLine": raw_cmd }
+                        },
+                        "options": [
+                            { "optionId": "opt-once", "name": "Allow", "kind": "allow_once" },
+                            { "optionId": "opt-deny", "name": "Deny", "kind": "reject_once" }
+                        ]
+                    }
+                },
+                {
+                    "notify": {
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "call-secret",
+                                "name": "run_command",
+                                "status": "completed",
+                                "rawInput": { "CommandLine": raw_cmd },
+                                "rawOutput": { "stdout": "ok\n", "exitCode": 0 }
+                            }
+                        }
+                    }
+                }
+            ],
+            "stopReason": "end_turn"
+        }]
+    }));
+
+    let mut config = rig.config();
+    let spec = rig.spec();
+    struct AgyTestDialect {
+        spec: AcpLaunchSpec,
+        inner: tiechui_runtime::agy::AgyDialect,
+    }
+    #[async_trait::async_trait]
+    impl AcpDialect for AgyTestDialect {
+        fn provider_id(&self) -> &'static str {
+            "agy"
+        }
+        fn launch(&self, _launch: &Launch, _params: &StartParams) -> Result<AcpLaunchSpec, String> {
+            Ok(self.spec.clone())
+        }
+        fn normalize_tool(&self, tool: &mut ToolState) {
+            self.inner.normalize_tool(tool);
+        }
+    }
+    config.dialect = Arc::new(AgyTestDialect {
+        spec,
+        inner: tiechui_runtime::agy::AgyDialect::default(),
+    });
+
+    let mut session = LiveSession::start(
+        &rig,
+        Open::New {
+            cwd: rig.cwd.clone(),
+            inline_visuals: false,
+            origin: None,
+        },
+        acp_capabilities(),
+        config,
+        Some("rules"),
+    )
+    .await
+    .unwrap();
+
+    session.send_text("run secret command").await;
+    let approval_events = session
+        .until(|e| matches!(e, EventKind::ApprovalRequested { .. }))
+        .await;
+    let EventKind::ApprovalRequested { approval_id, .. } = approval_events.last().unwrap().clone()
+    else {
+        panic!("expected approval request");
+    };
+    session
+        .submit(Op::ApprovalResponse {
+            approval_id,
+            turn_id: None,
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .await;
+    let rest_events = session
+        .until(|e| matches!(e, EventKind::TurnCompleted { .. }))
+        .await;
+
+    let all_events: Vec<EventKind> = approval_events.into_iter().chain(rest_events).collect();
+    let events_json = serde_json::to_string(&all_events).unwrap();
+    let jsonl = std::fs::read_to_string(&session.opened.path).unwrap();
+    for secret in [pat.as_str(), bearer_tok, sk.as_str(), aws.as_str(), pw] {
+        assert!(
+            !events_json.contains(secret),
+            "agy event stream leaked {secret}: {events_json}"
+        );
+        assert!(
+            !jsonl.contains(secret),
+            "agy session jsonl leaked {secret}: {jsonl}"
+        );
+    }
+    assert!(events_json.contains("[REDACTED_SECRET]"));
+    assert!(jsonl.contains("[REDACTED_SECRET]"));
+
+    let logs = rig.log_entries();
+    let reply = logs
+        .iter()
+        .find(|e| e["kind"] == "permission_reply")
+        .unwrap();
+    assert_eq!(
+        reply["reply"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "opt-once" })
+    );
+
+    session.close().await;
+}
