@@ -13,6 +13,7 @@ mod notification_history;
 pub mod queue;
 mod replay;
 mod retry;
+mod runaway_guard;
 mod runtime;
 mod session_inbox;
 mod state;
@@ -3308,24 +3309,33 @@ impl SessionActor {
         immediate: Vec<Option<ToolOutput>>,
         mut results: impl Iterator<Item = ToolOutput>,
         entries: &mut mpsc::UnboundedReceiver<tiechui_tools::CustomSessionEntry>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<runaway_guard::ToolExecution>, String> {
         while let Ok(update) = self.updates.try_recv() {
             self.tool_update(update);
         }
         while let Ok(entry) = entries.try_recv() {
             self.record_tool_entry(entry).await?;
         }
+        let mut executed = Vec::with_capacity(calls.len());
         for (call, immediate) in calls.iter().zip(immediate) {
             let output = match immediate {
                 Some(output) => output,
-                None => results.next().ok_or("missing tool result")?,
+                None => {
+                    let output = results.next().ok_or("missing tool result")?;
+                    executed.push(runaway_guard::ToolExecution::from_output(call, &output));
+                    output
+                }
             };
             self.tool_result(call, output).await?;
         }
-        Ok(())
+        Ok(executed)
     }
 
-    async fn execute(&mut self, calls: Vec<ToolCall>, reason: StopReason) -> Result<(), String> {
+    async fn execute(
+        &mut self,
+        calls: Vec<ToolCall>,
+        reason: StopReason,
+    ) -> Result<Vec<runaway_guard::ToolExecution>, String> {
         let (ready, immediate) = self.prepare_tool_executions(&calls, reason);
         let (ctx, mut entries) = self.tool_context()?;
         let turn_id = ctx.scope.turn_id.clone();

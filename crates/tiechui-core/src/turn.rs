@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::compaction::CompactOutcome;
 use super::loop_guard::LoopTrip;
 use super::media_retry::{MAX_MEDIA_FALLBACK_STAGES, MediaFallbackState};
+use super::runaway_guard::{RunawayGuard, ToolExecution};
 use super::stream::{AttemptOutput, RequestOutcome};
 use super::{
     RetryPolicy, SessionActor, TurnRequest, notification_history, provider_error,
@@ -53,6 +54,7 @@ pub(super) struct TurnLoopState {
     overflow_retried: bool,
     turn_started: Instant,
     tool_steps: u64,
+    runaway_guard: RunawayGuard,
 }
 
 struct RequestResponse {
@@ -328,6 +330,7 @@ impl SessionActor {
             overflow_retried: false,
             turn_started,
             tool_steps: 0,
+            runaway_guard: RunawayGuard::default(),
         };
         if let Some(settlement) = self.apply_begin_turn_compaction(&mut state).await? {
             return Ok(ControlFlow::Break(settlement));
@@ -443,7 +446,7 @@ impl SessionActor {
         }
         let wrap_up_limit = self.budget_wrap_up_limit(state.tool_steps);
         let (output, outcome) = match self
-            .execute_attempt_with_request_context(state.tool_steps, wrap_up_limit, attempt)
+            .execute_attempt_with_request_context(state, wrap_up_limit, attempt)
             .await?
         {
             ControlFlow::Continue(result) => result,
@@ -479,9 +482,26 @@ impl SessionActor {
         }
     }
 
+    fn push_ephemeral_turn_hints(
+        &mut self,
+        state: &TurnLoopState,
+        wrap_up_limit: Option<u64>,
+        convergence_hint: Option<&'static str>,
+    ) {
+        if let Some(hint) = convergence_hint {
+            self.turn_context.push(hint.into());
+        }
+        if let Some(limit) = wrap_up_limit {
+            self.turn_context
+                .push(Self::budget_wrap_up_instruction(state.tool_steps, limit));
+        } else if let Some(reminder) = state.runaway_guard.pending_reminder() {
+            self.turn_context.push(reminder.to_owned());
+        }
+    }
+
     async fn execute_attempt_with_request_context(
         &mut self,
-        tool_steps: u64,
+        state: &TurnLoopState,
         wrap_up_limit: Option<u64>,
         attempt: &mut RetryAttemptState,
     ) -> Result<ControlFlow<TurnSettlement, (AttemptOutput, RequestOutcome)>, String> {
@@ -490,13 +510,7 @@ impl SessionActor {
             self.turn_context.truncate(turn_context_len);
             return Ok(ControlFlow::Break(settlement));
         }
-        if let Some(hint) = attempt.slots.convergence_hint {
-            self.turn_context.push(hint.into());
-        }
-        if let Some(limit) = wrap_up_limit {
-            self.turn_context
-                .push(Self::budget_wrap_up_instruction(tool_steps, limit));
-        }
+        self.push_ephemeral_turn_hints(state, wrap_up_limit, attempt.slots.convergence_hint);
         let buffer_pre_commit_thinking =
             !attempt.budget.thinking_loop_retried && !self.cancel.is_cancelled();
         let response = self
@@ -710,6 +724,7 @@ impl SessionActor {
         self.retry_available = false;
         self.emit(EventKind::RetryAvailable { available: false });
         state.manual_retry = false;
+        state.runaway_guard.consume_reminder();
         Ok(())
     }
 
@@ -1194,7 +1209,7 @@ impl SessionActor {
         &mut self,
         response: &RequestResponse,
         calls: Vec<tiechui_model::ToolCall>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<ToolExecution>, String> {
         self.capture_fork_snapshot(
             &response.message,
             &response.origin,
@@ -1227,6 +1242,7 @@ impl SessionActor {
         self.drain_submissions().await?;
         if !has_tools {
             self.clear_fork_snapshot();
+            state.runaway_guard.clear_streaks();
             if wrap_up {
                 state.tool_steps += 1;
             }
@@ -1238,8 +1254,9 @@ impl SessionActor {
                 state.tool_steps += 1;
             }
         } else {
-            self.run_response_tool_calls(&response, calls).await?;
+            let executed = self.run_response_tool_calls(&response, calls).await?;
             state.tool_steps += 1;
+            state.runaway_guard.observe_step(&executed);
         }
         Ok(has_tools)
     }
@@ -1276,6 +1293,7 @@ impl SessionActor {
             return Ok(ControlFlow::Break(self.cancelled_or_completed()));
         }
         state.continuation_active = false;
+        state.runaway_guard.reset();
         Ok(ControlFlow::Continue(true))
     }
 
