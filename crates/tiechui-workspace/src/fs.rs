@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -10,6 +10,29 @@ use crate::{Result, fail};
 
 const MAX_ENTRIES: usize = 20_000;
 const MAX_READ: u64 = 10 << 20;
+pub(crate) const MAX_GIT_MARKER_BYTES: usize = 4 * 1024;
+
+/// Reads a regular UTF-8 file up to `max_bytes` without following symlinks or
+/// blocking on non-regular entries such as FIFOs.
+pub(crate) fn read_bounded_no_follow(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let (file, stat) = tiechui_config::private::open_regular_read_nonblocking(path)?;
+    let limit = max_bytes as u64;
+    let too_large = || {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        )
+    };
+    if stat.size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(stat.size as usize);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+}
 
 /// `root` joined with a relative path that stays inside it; empty names the root.
 pub(crate) fn resolve(root: &Path, path: &str) -> Result<PathBuf> {
@@ -103,31 +126,43 @@ pub(crate) fn should_skip_workspace_entry(
     false
 }
 
-pub(crate) fn linked_worktree_info_exclude(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if !dot_git.is_file() {
+pub(crate) fn parse_gitdir_file(root: &Path) -> Option<PathBuf> {
+    let text = read_bounded_no_follow(&root.join(".git"), MAX_GIT_MARKER_BYTES).ok()?;
+    let raw = text.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let raw_gitdir = text.trim().strip_prefix("gitdir:")?.trim();
-    let git_dir = if Path::new(raw_gitdir).is_absolute() {
-        PathBuf::from(raw_gitdir)
-    } else {
-        root.join(raw_gitdir)
-    };
-    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw_common) => {
-            let trimmed = raw_common.trim();
-            if Path::new(trimmed).is_absolute() {
-                PathBuf::from(trimmed)
-            } else {
-                git_dir.join(trimmed)
-            }
-        }
-        Err(_) => git_dir,
-    };
+    Some(resolve_marker_path(root, raw))
+}
+
+pub(crate) fn linked_worktree_info_exclude(root: &Path) -> Option<PathBuf> {
+    let git_dir = parse_gitdir_file(root)?;
+    let common_dir = resolve_common_dir(&git_dir)?;
     let exclude = common_dir.join("info/exclude");
     exclude.is_file().then_some(exclude)
+}
+
+fn resolve_marker_path(base: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
+    match read_bounded_no_follow(&git_dir.join("commondir"), MAX_GIT_MARKER_BYTES) {
+        Ok(raw_common) => {
+            let trimmed = raw_common.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
+            }
+            Some(resolve_marker_path(git_dir, trimmed))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(git_dir.to_path_buf()),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn is_worktrees_holder(root: &Path, path: &Path) -> bool {
@@ -138,8 +173,12 @@ pub(crate) fn is_worktrees_holder(root: &Path, path: &Path) -> bool {
 pub(crate) fn workspace_walk(root: &Path, excluded_wt: &[PathBuf]) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder.hidden(false);
-    if root.join(".git").is_file() {
-        builder.parents(false).require_git(false);
+    if root
+        .join(".git")
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
+    {
+        builder.parents(false).require_git(false).git_exclude(false);
         if let Some(exclude) = linked_worktree_info_exclude(root) {
             let _ = builder.add_ignore(exclude);
         }
@@ -322,4 +361,44 @@ pub fn rename(root: &Path, from: &str, to: &str) -> Result<()> {
         reason = "user-requested file or directory move"
     )]
     Ok(std::fs::rename(from, to)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_no_follow_enforces_size_limit_and_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.txt");
+        let exact_body = "a".repeat(MAX_GIT_MARKER_BYTES);
+        std::fs::write(&exact, &exact_body).unwrap();
+        assert_eq!(
+            read_bounded_no_follow(&exact, MAX_GIT_MARKER_BYTES).unwrap(),
+            exact_body
+        );
+
+        let over = dir.path().join("over.txt");
+        std::fs::write(&over, "a".repeat(MAX_GIT_MARKER_BYTES + 1)).unwrap();
+        assert!(read_bounded_no_follow(&over, MAX_GIT_MARKER_BYTES).is_err());
+
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_bounded_no_follow(&subdir, MAX_GIT_MARKER_BYTES).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&exact, &link).unwrap();
+            assert!(read_bounded_no_follow(&link, MAX_GIT_MARKER_BYTES).is_err());
+
+            let fifo = dir.path().join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(read_bounded_no_follow(&fifo, MAX_GIT_MARKER_BYTES).is_err());
+        }
+    }
 }

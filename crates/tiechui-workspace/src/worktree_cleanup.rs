@@ -8,8 +8,8 @@ use tiechui_protocol::workspace::{SkippedWorktree, WorktreeCleanupStatus, Worktr
 
 use crate::Result;
 use crate::worktree::{
-    Record, now_ms, read_registry_locked, read_registry_unlocked, remove_worktree_with_env,
-    worktree_dirty_summary,
+    Record, extract_removal_refusal_reason, now_ms, read_registry_locked, read_registry_unlocked,
+    remove_worktree_with_env, worktree_dirty_summary,
 };
 use crate::worktree_isolation::{
     DiskSessionHeader, classify_overlap, list_disk_session_headers, normalize_dir, read_disk_meta,
@@ -321,6 +321,7 @@ fn settle_candidate(
             state.last_active_at,
             WorktreeSkipReason::ActiveSession,
             reason.clone(),
+            env,
         ));
         return;
     }
@@ -331,6 +332,7 @@ fn settle_candidate(
             state.last_active_at,
             WorktreeSkipReason::Dirty,
             dirty_reason,
+            env,
         )),
         Ok(None) => remove_clean_candidate(home, record, state.last_active_at, env, status),
         Err(_) => {}
@@ -346,13 +348,17 @@ fn remove_clean_candidate(
 ) {
     match remove_worktree_with_env(home, Path::new(&record.path), false, env) {
         Ok(removed) => status.removed.push(removed),
-        Err(err) if err.0.contains("uncommitted changes") => status.skipped.push(build_skipped(
-            record,
-            last_active_at,
-            WorktreeSkipReason::Dirty,
-            "存在未提交改动".into(),
-        )),
-        Err(_) => {}
+        Err(err) => {
+            if let Some(reason) = extract_removal_refusal_reason(&err) {
+                status.skipped.push(build_skipped(
+                    record,
+                    last_active_at,
+                    WorktreeSkipReason::Dirty,
+                    reason,
+                    env,
+                ));
+            }
+        }
     }
 }
 
@@ -361,12 +367,13 @@ fn build_skipped(
     last_active_at: u64,
     reason_kind: WorktreeSkipReason,
     reason: String,
+    env: &BTreeMap<String, String>,
 ) -> SkippedWorktree {
     SkippedWorktree {
         name: record.name.clone(),
         path: record.path.clone(),
         project_root: record.project_root.clone(),
-        branch: record.live_branch(),
+        branch: record.live_branch_with_env(env),
         base_branch: record.base_branch.clone(),
         created_at: record.created_at,
         last_active_at,

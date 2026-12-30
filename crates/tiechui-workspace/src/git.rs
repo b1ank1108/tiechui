@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::TryLockError;
+use std::sync::{OnceLock, TryLockError};
 
+use regex::Regex;
 use tiechui_protocol::workspace::{
     Branches, CommitFile, Comparison, GitChange, GitCommit, GitFileStatus, GitOp, GitOperation,
     GitStatus, PullRequest, PullRequestState,
@@ -98,6 +100,70 @@ fn decode_output(output: std::process::Output) -> Result<(String, String)> {
     decode_status_output(output.status, &output.stdout, &output.stderr)
 }
 
+fn url_userpass_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\A(?:[^\s/@:?#]+:[^\s/?#]+|[^\s/?#:"<>]*:[^\s/?#"<>]*)@"#)
+            .expect("valid url userpass regex")
+    })
+}
+
+fn https_token_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(https?://)(?:[^\s/?#"<>]+|[^\s/@:?#]+)@"#)
+            .expect("valid https token url regex")
+    })
+}
+
+fn has_url_scheme_before(message: &str, separator: usize) -> bool {
+    for &byte in message.as_bytes()[..separator].iter().rev() {
+        if byte.is_ascii_alphabetic() {
+            return true;
+        }
+        if !byte.is_ascii_digit() && byte != b'+' && byte != b'-' && byte != b'.' {
+            return false;
+        }
+    }
+    false
+}
+
+fn strip_url_userpass(message: &str) -> Cow<'_, str> {
+    let re = url_userpass_re();
+    let mut out = String::new();
+    let mut retained_start = 0;
+    let mut search_from = 0;
+    while let Some(rel) = message[search_from..].find("://") {
+        let separator = search_from + rel;
+        search_from = separator + 3;
+        if separator < retained_start || !has_url_scheme_before(message, separator) {
+            continue;
+        }
+        let authority_start = separator + 3;
+        if let Some(matched) = re.find(&message[authority_start..]) {
+            out.push_str(&message[retained_start..authority_start]);
+            retained_start = authority_start + matched.end();
+            search_from = retained_start;
+        }
+    }
+    if retained_start == 0 {
+        Cow::Borrowed(message)
+    } else {
+        out.push_str(&message[retained_start..]);
+        Cow::Owned(out)
+    }
+}
+
+/// Strips embedded URL credentials (`user:pass@`, `:token@`, `user:@`, email
+/// usernames like `a@b.com:pass@`, and HTTP(S) `token@`) while keeping SSH
+/// `git@host` / `ssh://git@host` user-info intact.
+pub fn redact_git_url_credentials(message: &str) -> String {
+    let without_passwords = strip_url_userpass(message);
+    https_token_url_re()
+        .replace_all(&without_passwords, "$1")
+        .into_owned()
+}
+
 pub(crate) fn decode_status_bytes(
     status: std::process::ExitStatus,
     stdout_bytes: &[u8],
@@ -111,7 +177,7 @@ pub(crate) fn decode_status_bytes(
         } else {
             stderr.trim()
         };
-        return fail(message);
+        return fail(redact_git_url_credentials(message));
     }
     Ok(stdout_bytes.to_vec())
 }
@@ -129,7 +195,7 @@ fn decode_status_output(
         } else {
             &stderr
         };
-        return fail(message.trim());
+        return fail(redact_git_url_credentials(message.trim()));
     }
     Ok((stdout, stderr))
 }
@@ -194,6 +260,21 @@ fn lines(root: &Path, path: &str) -> u32 {
         .map_or(0, |text| text.lines().count() as u32)
 }
 
+pub(crate) fn sequencer_operation_in_dir(git_dir: &Path) -> Option<GitOperation> {
+    let todo =
+        fs::read_bounded_no_follow(&git_dir.join("sequencer/todo"), fs::MAX_GIT_MARKER_BYTES)
+            .ok()?;
+    let first = todo
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    match first.split_ascii_whitespace().next()? {
+        "pick" | "p" => Some(GitOperation::CherryPick),
+        "revert" => Some(GitOperation::Revert),
+        _ => None,
+    }
+}
+
 struct Repo {
     /// The root's path inside the repository, ending in `/` unless empty.
     prefix: String,
@@ -214,16 +295,7 @@ impl Repo {
     }
 
     fn sequencer_operation(&self) -> Option<GitOperation> {
-        let todo = std::fs::read_to_string(self.git_dir.join("sequencer/todo")).ok()?;
-        let first = todo
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with('#'))?;
-        match first.split_ascii_whitespace().next()? {
-            "pick" | "p" => Some(GitOperation::CherryPick),
-            "revert" => Some(GitOperation::Revert),
-            _ => None,
-        }
+        sequencer_operation_in_dir(&self.git_dir)
     }
 
     fn operation(&self) -> Option<GitOperation> {
@@ -690,7 +762,10 @@ fn inspect_checkout_record<'a>(
     }
 }
 
-fn check_detached_head_commits(root: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+pub(crate) fn has_unreferenced_detached_head_commits(
+    root: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<bool> {
     let unreferenced = git(
         root,
         &[
@@ -704,7 +779,11 @@ fn check_detached_head_commits(root: &Path, env: &BTreeMap<String, String>) -> R
         ],
         env,
     )?;
-    if !unreferenced.is_empty() {
+    Ok(!unreferenced.trim().is_empty())
+}
+
+fn check_detached_head_commits(root: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+    if has_unreferenced_detached_head_commits(root, env)? {
         return fail("分离 HEAD 上有不属于任何分支或标签的提交，无法切换分支");
     }
     Ok(())
@@ -792,7 +871,7 @@ fn run(root: &Path, op: &GitOp, env: &BTreeMap<String, String>) -> Result<String
 
 fn run_command_output(cmd: Command) -> Result<String> {
     let (stdout, stderr) = output(cmd)?;
-    Ok(format!("{stdout}{stderr}"))
+    Ok(redact_git_url_credentials(&format!("{stdout}{stderr}")))
 }
 
 fn run_step(cmd: Command) -> Result<String> {
@@ -1311,5 +1390,85 @@ mod tests {
         env.insert("FAKE_GH_STDOUT".into(), "gh auth login required".into());
         let stdout_err = run_with_env(temp.path(), &GitOp::CreatePr, &env).unwrap_err();
         assert_eq!(stdout_err.0, "gh auth login required");
+    }
+
+    #[test]
+    fn redact_git_url_credentials_handles_all_credential_shapes_and_preserves_ssh_user() {
+        let cases = [
+            ("https://user:secret@host/repo", "https://host/repo"),
+            (
+                "https://:pat_secret@dev.azure.com/org/proj/_git/repo",
+                "https://dev.azure.com/org/proj/_git/repo",
+            ),
+            (
+                "https://ghp_secret:@github.com/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://alice@corp.com:s3cret@gitlab.com/org/repo.git",
+                "https://gitlab.com/org/repo.git",
+            ),
+            (
+                "https://:pa@ss@host/repo ssh://:secret@host/repo ssh://alice@corp.com:s3cret@host/repo ssh://git@host:22/repo",
+                "https://host/repo ssh://host/repo ssh://host/repo ssh://git@host:22/repo",
+            ),
+            ("https://user:pa\"ss@host/repo", "https://host/repo"),
+            ("https://to\"ken@host/repo", "https://host/repo"),
+            ("https://user:pa<s>s@host/repo", "https://host/repo"),
+            ("'https://user:pa'ss@host/repo'", "'https://host/repo'"),
+            (
+                "custom+git.1://user:sec:ret@host/repo",
+                "custom+git.1://host/repo",
+            ),
+            ("SSH://git:secret@host/repo", "SSH://host/repo"),
+            ("HTTPS://token@host/repo", "HTTPS://host/repo"),
+            ("http://token@host/repo", "http://host/repo"),
+            ("ssh://git@host/repo", "ssh://git@host/repo"),
+            ("git@host:repo", "git@host:repo"),
+            ("123://user:secret@host", "123://user:secret@host"),
+            ("123git+1://user:secret@host", "123git+1://host"),
+            (
+                "https://user:secret/path@host",
+                "https://user:secret/path@host",
+            ),
+            (
+                "https://user:secret\u{00a0}tail@host",
+                "https://user:secret\u{00a0}tail@host",
+            ),
+            ("https://user:secret@token@host", "https://host"),
+            ("https://user:pa@ss:word@host/repo", "https://host/repo"),
+            ("ssh://user:pa@ss:word@host/repo", "ssh://host/repo"),
+            (
+                "https://user:pa@ss:word@host?query=@other",
+                "https://host?query=@other",
+            ),
+            (
+                "https://user:pa@ss:word@host#fragment=@other",
+                "https://host#fragment=@other",
+            ),
+            (
+                "https://user:pa@ss:word@host/path@other",
+                "https://host/path@other",
+            ),
+            (
+                "https://user:secret?query=@host",
+                "https://user:secret?query=@host",
+            ),
+            (
+                "https://user:secret#fragment=@host",
+                "https://user:secret#fragment=@host",
+            ),
+            (
+                "界 https://user:secret@host/😀 ssh://git@host https://token@other",
+                "界 https://host/😀 ssh://git@host https://other",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                redact_git_url_credentials(input),
+                expected,
+                "input: {input}"
+            );
+        }
     }
 }
