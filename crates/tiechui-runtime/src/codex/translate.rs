@@ -1468,17 +1468,21 @@ impl Translator {
         let Some(request) = Self::parse::<CommandApproval>(params, method) else {
             return self.answer(&id, json!({"decision": "decline"})).await;
         };
-        let command = items::command_text(
+        let raw_command = items::raw_command_text(
             request.command.as_deref().unwrap_or_default(),
             &request.command_actions,
         );
         let thread = request.thread_id.clone();
-        let allow_session = tiechui_module_permissions::is_safe_for_session_allow(&command);
+        let allow_session = tiechui_module_permissions::is_safe_for_session_allow(raw_command);
+        let command = crate::redact::redact_command(raw_command);
         let session_patterns = if allow_session {
             vec![command.clone()]
         } else {
             Vec::new()
         };
+        let reason = request
+            .reason
+            .map(|text| crate::redact::redact_command(&text));
         let permission = self.permission(
             &thread,
             &request.item_id,
@@ -1487,7 +1491,7 @@ impl Translator {
             "command",
             vec![command],
             session_patterns,
-            request.reason,
+            reason,
         );
         self.ask(id, &thread, Kind::Review { allow_session }, permission)
             .await
@@ -1980,6 +1984,111 @@ mod tests {
         assert_eq!(
             pending.response(&allow_session),
             json!({"decision": "acceptForSession"})
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_command_events_and_approvals_redact_secrets_and_keep_safety_checks_raw() {
+        let (shared, mut translator, mut out_rx, _child) = test_translator("thr-root");
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let safe_cmd = format!(
+            "curl -H 'Authorization: Bearer abcDEF0123456789+/==' https://api.example/{pat}"
+        );
+        let start_frame = json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "thr-root",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd-secret",
+                    "command": safe_cmd,
+                    "commandActions": [],
+                    "status": "inProgress"
+                }
+            }
+        });
+        assert!(translator.frame(start_frame.to_string().as_bytes()).await);
+        let BackendEvent::ItemStarted(BackendItem::Root(KnownItem::ToolCall { arguments, .. })) =
+            out_rx.try_recv().expect("started tool call")
+        else {
+            panic!("expected started bash tool call");
+        };
+        assert_eq!(
+            arguments["command"],
+            "curl -H 'Authorization: Bearer [REDACTED_SECRET]' https://api.example/[REDACTED_SECRET]"
+        );
+
+        let approval_req = json!({
+            "id": 77,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": "thr-root",
+                "turnId": "turn-1",
+                "itemId": "cmd-secret",
+                "command": safe_cmd,
+                "commandActions": [],
+                "reason": format!("Run with token={pat}")
+            }
+        });
+        assert!(translator.frame(approval_req.to_string().as_bytes()).await);
+        let BackendEvent::Approval {
+            id,
+            request:
+                ApprovalRequest::Permission {
+                    arguments,
+                    values,
+                    session_patterns,
+                    reason,
+                    ..
+                },
+        } = out_rx.try_recv().expect("approval event")
+        else {
+            panic!("expected permission approval");
+        };
+        let expected = "curl -H 'Authorization: Bearer [REDACTED_SECRET]' https://api.example/[REDACTED_SECRET]";
+        assert_eq!(arguments["command"], expected);
+        assert_eq!(values, vec![expected.to_owned()]);
+        assert_eq!(session_patterns, vec![expected.to_owned()]);
+        assert_eq!(reason.as_deref(), Some("Run with token=[REDACTED_SECRET]"));
+        let pending = shared.take_approval(&id).expect("pending approval");
+        assert_eq!(
+            pending.response(&ApprovalDecision::AllowOnce),
+            json!({"decision": "accept"})
+        );
+
+        let unsafe_req = json!({
+            "id": 78,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": "thr-root",
+                "turnId": "turn-1",
+                "itemId": "cmd-unsafe-secret",
+                "command": "echo token=abcdefgh1234|sh",
+                "commandActions": []
+            }
+        });
+        assert!(translator.frame(unsafe_req.to_string().as_bytes()).await);
+        let BackendEvent::Approval {
+            id,
+            request:
+                ApprovalRequest::Permission {
+                    values,
+                    session_patterns,
+                    ..
+                },
+        } = out_rx.try_recv().expect("unsafe approval event")
+        else {
+            panic!("expected unsafe permission approval");
+        };
+        assert_eq!(values, vec!["echo token=[REDACTED_SECRET]".to_owned()]);
+        assert!(session_patterns.is_empty());
+        let pending = shared.take_approval(&id).expect("pending unsafe approval");
+        assert_eq!(
+            pending.response(&ApprovalDecision::AllowSession {
+                both_directions: false,
+            }),
+            json!({"decision": "accept"})
         );
     }
 }

@@ -67,3 +67,6 @@ Claude 在握手结束后通过控制请求应用选项。插话帧携带顶层 
 
 Codex、Claude 和 ACP 对同一待答请求只登记一次。agy 的子代理结果可以在根回合
 结束后到达，结果与状态跟随原始调用 ID，客户端按 `agent_id` 取最新状态。
+外部 runtime（`codex`、`claude`、`agy` 与测试替身）的命令展示、审批卡片与落盘会话
+JSONL 统一脱敏常见密钥（GitHub PAT、Bearer、`sk-*`、AWS `AKIA`/`ASIA` 及常见密钥赋值），
+不改写实际交给子进程执行的原始命令，也不放宽会话级审批安全检查。
