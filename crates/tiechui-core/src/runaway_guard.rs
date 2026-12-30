@@ -87,34 +87,32 @@ struct PollStreakState {
 
 impl PollStreakState {
     fn advance(prev: Option<&Self>, obs: &PollingObservation) -> Self {
-        if obs.explicit_progress {
-            return Self {
-                cursor: obs.cursor,
-                snapshot: obs.snapshot,
-                no_progress: 0,
-            };
-        }
         let Some(prev) = prev else {
             return Self {
                 cursor: obs.cursor,
                 snapshot: obs.snapshot,
-                no_progress: 1,
+                no_progress: u32::from(!obs.explicit_progress),
             };
         };
-        let cursor_advanced = matches!((prev.cursor, obs.cursor), (Some(p), Some(c)) if c > p);
-        let snapshot_changed =
-            matches!((prev.snapshot, obs.snapshot), (Some(p), Some(c)) if c != p);
-        if cursor_advanced || snapshot_changed {
-            return Self {
-                cursor: obs.cursor.or(prev.cursor),
-                snapshot: obs.snapshot.or(prev.snapshot),
-                no_progress: 0,
-            };
-        }
+        let (cursor, progressed) = match (prev.cursor, obs.cursor) {
+            (Some(p), Some(c)) => (Some(p.max(c)), c > p),
+            (p, c) => (
+                c.or(p),
+                match (prev.snapshot, obs.snapshot) {
+                    (Some(p), Some(c)) => c != p,
+                    (None, None) => obs.explicit_progress,
+                    _ => false,
+                },
+            ),
+        };
         Self {
-            cursor: obs.cursor.or(prev.cursor),
+            cursor,
             snapshot: obs.snapshot.or(prev.snapshot),
-            no_progress: prev.no_progress.saturating_add(1),
+            no_progress: if progressed {
+                0
+            } else {
+                prev.no_progress.saturating_add(1)
+            },
         }
     }
 }
@@ -901,6 +899,8 @@ fn is_shell_exit_one_no_output(error_text: &str) -> bool {
     )
 }
 
+const EXIT_CODE_PREFIX: &str = "command exited with code ";
+
 fn structured_error_code(value: Option<&Value>) -> Option<String> {
     let obj = value?.as_object()?;
     for key in ["error_code", "errorCode", "code"] {
@@ -908,7 +908,10 @@ fn structured_error_code(value: Option<&Value>) -> Option<String> {
             return Some(code);
         }
     }
-    None
+    obj.get("exit_code")
+        .and_then(Value::as_i64)
+        .filter(|&code| code != 0)
+        .map(|code| format!("exit:{code}"))
 }
 
 fn parse_error_code_value(value: &Value) -> Option<String> {
@@ -919,12 +922,24 @@ fn parse_error_code_value(value: &Value) -> Option<String> {
     }
 }
 
+fn trailing_exit_code(error_text: &str) -> Option<i64> {
+    let last_line = error_text.trim_end().rsplit('\n').next()?.trim();
+    let prefix = last_line.get(..EXIT_CODE_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(EXIT_CODE_PREFIX) {
+        return None;
+    }
+    let code: i64 = last_line[EXIT_CODE_PREFIX.len()..].parse().ok()?;
+    (code != 0).then_some(code)
+}
+
 fn normalize_error_signature(
     details: Option<&Value>,
     structured: Option<&Value>,
     error_text: &str,
 ) -> String {
-    if let Some(code) = structured_error_code(details).or_else(|| structured_error_code(structured))
+    if let Some(code) = structured_error_code(details)
+        .or_else(|| structured_error_code(structured))
+        .or_else(|| trailing_exit_code(error_text).map(|n| format!("exit:{n}")))
     {
         return format!("code:{code}");
     }
@@ -1558,5 +1573,213 @@ mod tests {
             )]);
         }
         assert!(child_guard.pending_reminder().is_some());
+    }
+
+    #[test]
+    fn shell_output_cursorless_tail_replay_trips_reminder_on_third_repeated_read() {
+        let mut guard = RunawayGuard::default();
+        let call = tool_call("shell_output", json!({"task_id": "sh1"}));
+        let tail = shell_output_result("sh1", "running", 5, "hello");
+
+        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
+        assert!(guard.pending_reminder().is_none());
+        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
+        assert!(guard.pending_reminder().is_none());
+        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
+        assert!(guard.pending_reminder().is_none());
+        guard.observe_step(&[ToolExecution::from_output(&call, &tail)]);
+        let reminder = guard.pending_reminder().expect(
+            "third repeated cursorless shell_output at constant cursor must trigger reminder",
+        );
+        assert!(reminder.contains("sh1"), "{reminder}");
+        assert!(reminder.contains("completion notification"), "{reminder}");
+    }
+
+    #[test]
+    fn shell_output_stale_cursor_replay_keeps_high_water_mark_and_trips_reminder() {
+        let mut guard = RunawayGuard::default();
+        let read_from_0 = tool_call("shell_output", json!({"task_id": "sh1", "cursor": 0}));
+        let read_chunk = tool_call(
+            "shell_output",
+            json!({"task_id": "sh1", "cursor": 0, "max_bytes": 2}),
+        );
+        let read_from_2 = tool_call("shell_output", json!({"task_id": "sh1", "cursor": 2}));
+
+        guard.observe_step(&[ToolExecution::from_output(
+            &read_from_0,
+            &shell_output_result("sh1", "running", 5, "hello"),
+        )]);
+        assert!(guard.pending_reminder().is_none());
+
+        guard.observe_step(&[ToolExecution::from_output(
+            &read_chunk,
+            &shell_output_result("sh1", "running", 2, "he"),
+        )]);
+        assert!(guard.pending_reminder().is_none());
+
+        guard.observe_step(&[ToolExecution::from_output(
+            &read_from_2,
+            &shell_output_result("sh1", "running", 5, "llo"),
+        )]);
+        assert!(guard.pending_reminder().is_none());
+
+        guard.observe_step(&[ToolExecution::from_output(
+            &read_from_0,
+            &shell_output_result("sh1", "running", 5, "hello"),
+        )]);
+        let reminder = guard
+            .pending_reminder()
+            .expect("stale cursor replays must not regress high-water mark or reset streak");
+        assert!(reminder.contains("sh1"), "{reminder}");
+    }
+
+    #[test]
+    fn shell_output_cursorless_read_after_ptc_no_progress_does_not_reset_streak() {
+        use tiechui_protocol::ProgramCallState;
+
+        let mut guard = RunawayGuard::default();
+        let ptc_poll_err = program_output(
+            vec![child_call(
+                "p.1",
+                "shell_output",
+                json!({"task_id": "sh1"}),
+                ProgramCallState::Failed,
+                Some(
+                    "TASK_POLLING_NO_PROGRESS: Task sh1 is still running (cursor 5) with no new output after 3 consecutive shell_output reads in this run_code call.",
+                ),
+            )],
+            false,
+            "caught poll limit",
+        );
+        guard.observe_step(&[ToolExecution::from_output(
+            &tool_call("run_code", json!({"code": "poll()"})),
+            &ptc_poll_err,
+        )]);
+        assert!(guard.pending_reminder().is_none());
+
+        let cursorless = tool_call("shell_output", json!({"task_id": "sh1"}));
+        let tail = shell_output_result("sh1", "running", 5, "hello");
+        guard.observe_step(&[ToolExecution::from_output(&cursorless, &tail)]);
+        assert!(guard.pending_reminder().is_none());
+        guard.observe_step(&[ToolExecution::from_output(&cursorless, &tail)]);
+        let reminder = guard.pending_reminder().expect(
+            "cursorless shell_output at same cursor after TASK_POLLING_NO_PROGRESS must keep streak",
+        );
+        assert!(reminder.contains("sh1"), "{reminder}");
+        assert!(reminder.contains("completion notification"), "{reminder}");
+    }
+
+    #[test]
+    fn large_bash_failure_with_varying_head_and_structured_exit_code_trips_reminder() {
+        let pad = "a".repeat(5000);
+        let call = tool_call("bash", json!({"command": "cargo nextest run"}));
+
+        let mut guard = RunawayGuard::default();
+        for run_id in 1..=3 {
+            let body = format!("run_id={run_id} started\n{pad}");
+            let out = ToolOutput {
+                is_error: true,
+                structured_content: Some(json!({
+                    "output": body,
+                    "truncated": false,
+                    "exit_code": 101,
+                })),
+                ..ToolOutput::text(format!("{body}\n\nCommand exited with code 101"))
+            };
+            guard.observe_step(&[ToolExecution::from_output(&call, &out)]);
+        }
+        let reminder = guard
+            .pending_reminder()
+            .expect("repeated >4 KiB bash failures with same structured exit_code must trip");
+        assert!(reminder.contains("`bash`"), "{reminder}");
+
+        let mut structured_only = RunawayGuard::default();
+        for run_id in 1..=3 {
+            let body = format!("run_id={run_id} started\n{pad}");
+            let out = ToolOutput {
+                is_error: true,
+                structured_content: Some(json!({
+                    "output": body,
+                    "exit_code": 101,
+                })),
+                ..ToolOutput::text(body)
+            };
+            structured_only.observe_step(&[ToolExecution::from_output(&call, &out)]);
+        }
+        assert!(
+            structured_only.pending_reminder().is_some(),
+            "structured non-zero exit_code alone must normalize the failure family"
+        );
+
+        let mut zero_exit = RunawayGuard::default();
+        for run_id in 1..=3 {
+            let body = format!("run_id={run_id} started\n{pad}");
+            let out = ToolOutput {
+                is_error: true,
+                structured_content: Some(json!({
+                    "output": body,
+                    "exit_code": 0,
+                })),
+                ..ToolOutput::text(body)
+            };
+            zero_exit.observe_step(&[ToolExecution::from_output(&call, &out)]);
+        }
+        assert!(
+            zero_exit.pending_reminder().is_none(),
+            "exit_code 0 must not be treated as a shared structured error code"
+        );
+    }
+
+    #[test]
+    fn large_run_code_bash_failure_with_varying_head_and_trailing_exit_code_trips_reminder() {
+        use tiechui_protocol::ProgramCallState;
+
+        let pad = "a".repeat(5000);
+        let mut guard = RunawayGuard::default();
+        for run_id in 1..=3 {
+            let err_text =
+                format!("run_id={run_id} started\n{pad}\n\nCommand exited with code 101");
+            let out = program_output(
+                vec![child_call(
+                    "p.1",
+                    "bash",
+                    json!({"command": "cargo nextest run"}),
+                    ProgramCallState::Failed,
+                    Some(&err_text),
+                )],
+                false,
+                "caught test failure",
+            );
+            guard.observe_step(&[ToolExecution::from_output(
+                &tool_call("run_code", json!({"code": format!("attempt {run_id}")})),
+                &out,
+            )]);
+        }
+        let reminder = guard
+            .pending_reminder()
+            .expect("repeated >4 KiB run_code bash failures with trailing exit code must trip");
+        assert!(reminder.contains("`bash`"), "{reminder}");
+
+        let mut distinct_codes = RunawayGuard::default();
+        for (run_id, code) in [(1, 101), (2, 2), (3, 101)] {
+            let err_text =
+                format!("run_id={run_id} started\n{pad}\n\nCommand exited with code {code}");
+            let out = program_output(
+                vec![child_call(
+                    "p.1",
+                    "bash",
+                    json!({"command": "cargo nextest run"}),
+                    ProgramCallState::Failed,
+                    Some(&err_text),
+                )],
+                false,
+                "caught test failure",
+            );
+            distinct_codes.observe_step(&[ToolExecution::from_output(
+                &tool_call("run_code", json!({"code": format!("attempt {run_id}")})),
+                &out,
+            )]);
+        }
+        assert!(distinct_codes.pending_reminder().is_none());
     }
 }
