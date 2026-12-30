@@ -3402,6 +3402,7 @@ name = "tiechui-module-ptc"
 version = "0.8.0"
 dependencies = [
  "rquickjs",
+ "sha2 0.10.9",
  "tiechui-module-api",
  "tokio",
 ]

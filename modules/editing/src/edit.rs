@@ -62,31 +62,164 @@ pub(crate) fn arguments(input: &Value) -> Result<Vec<(String, String)>, ToolErro
         })
         .collect()
 }
-fn representations(text: &str) -> Vec<(String, &'static str)> {
-    let mut result = Vec::new();
-    let numbered: Option<Vec<_>> = text
+#[derive(Clone, Copy)]
+enum LinePrefixFormat {
+    Tab,
+    Colon,
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryStrategy {
+    ReadLinePrefix(LinePrefixFormat),
+    VisibleEscape,
+}
+
+impl RecoveryStrategy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadLinePrefix(_) => "read_line_prefix",
+            Self::VisibleEscape => "visible_escape",
+        }
+    }
+}
+
+struct Recovery {
+    edit_index: usize,
+    strategy: RecoveryStrategy,
+    new_text_stripped: bool,
+}
+
+impl Recovery {
+    fn to_json(&self) -> Value {
+        if self.new_text_stripped {
+            json!({
+                "editIndex": self.edit_index,
+                "strategy": self.strategy.as_str(),
+                "newTextStripped": true,
+            })
+        } else {
+            json!({
+                "editIndex": self.edit_index,
+                "strategy": self.strategy.as_str(),
+            })
+        }
+    }
+}
+
+fn recover_edits(
+    normalized: &str,
+    edits: &mut [(String, String)],
+    views: &[String],
+) -> Vec<Recovery> {
+    let mut recoveries = Vec::new();
+    for (i, (old, new)) in edits.iter_mut().enumerate() {
+        if old.is_empty() || found(normalized, old) {
+            continue;
+        }
+        let candidates: Vec<_> = representations(old)
+            .into_iter()
+            .filter(|(s, _)| {
+                normalized.matches(s).count() == 1 && views.iter().any(|v| v.contains(s))
+            })
+            .collect();
+        if let Some((text, strategy)) = candidates.first()
+            && candidates.iter().all(|(s, _)| s == text)
+        {
+            *old = text.clone();
+            let new_text_stripped = match *strategy {
+                RecoveryStrategy::ReadLinePrefix(format) => strip_line_prefix(new, format)
+                    .map(|stripped| *new = stripped)
+                    .is_some(),
+                RecoveryStrategy::VisibleEscape => false,
+            };
+            recoveries.push(Recovery {
+                edit_index: i,
+                strategy: *strategy,
+                new_text_stripped,
+            });
+        }
+    }
+    recoveries
+}
+
+fn format_recovery_notice(recoveries: &[Recovery]) -> String {
+    if recoveries.is_empty() {
+        return String::new();
+    }
+    let summary = recoveries
+        .iter()
+        .map(|r| {
+            if r.new_text_stripped {
+                format!(
+                    "edits[{}] {} (newText stripped)",
+                    r.edit_index,
+                    r.strategy.as_str()
+                )
+            } else {
+                format!("edits[{}] {}", r.edit_index, r.strategy.as_str())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let replacement_note = if recoveries.iter().all(|r| r.new_text_stripped) {
+        "Matching line-number prefixes were also stripped from newText."
+    } else if recoveries.iter().any(|r| r.new_text_stripped) {
+        "Matching line-number prefixes were stripped from newText where noted; other replacement text was used literally."
+    } else {
+        "Replacement text was used literally."
+    };
+    format!(" Recovered oldText representation: {summary}. {replacement_note}")
+}
+
+fn parse_line_prefix(line: &str, format: LinePrefixFormat) -> Option<(u64, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || line.starts_with('0') {
+        return None;
+    }
+    let n = line[..digits].parse::<u64>().ok()?;
+    let rest = match format {
+        LinePrefixFormat::Tab => line[digits..].strip_prefix('\t')?,
+        LinePrefixFormat::Colon => line[digits..].strip_prefix(": ")?,
+    };
+    Some((n, rest))
+}
+
+fn strip_line_prefix(text: &str, format: LinePrefixFormat) -> Option<String> {
+    let min_lines = match format {
+        LinePrefixFormat::Tab => 2,
+        LinePrefixFormat::Colon => 1,
+    };
+    let lines: Vec<_> = text
         .strip_suffix('\n')
         .unwrap_or(text)
         .split('\n')
-        .map(|line| {
-            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-            let n = line[..digits].parse::<u64>().ok()?;
-            let rest = line[digits..]
-                .strip_prefix('\t')
-                .or_else(|| line[digits..].strip_prefix(": "))?;
-            Some((n, rest))
-        })
-        .collect();
-    if let Some(lines) = numbered
-        && lines
+        .map(|line| parse_line_prefix(line, format))
+        .collect::<Option<Vec<_>>>()?;
+    if lines.len() < min_lines
+        || !lines
             .windows(2)
             .all(|w| w[0].0.checked_add(1) == Some(w[1].0))
     {
-        result.push((
-            lines.iter().map(|(_, s)| *s).collect::<Vec<_>>().join("\n")
-                + if text.ends_with('\n') { "\n" } else { "" },
-            "read_line_prefix",
-        ));
+        return None;
+    }
+    let mut stripped = lines
+        .iter()
+        .map(|(_, rest)| *rest)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        stripped.push('\n');
+    }
+    Some(stripped)
+}
+
+fn representations(text: &str) -> Vec<(String, RecoveryStrategy)> {
+    let mut result = Vec::new();
+    for format in [LinePrefixFormat::Tab, LinePrefixFormat::Colon] {
+        if let Some(stripped) = strip_line_prefix(text, format) {
+            result.push((stripped, RecoveryStrategy::ReadLinePrefix(format)));
+            break;
+        }
     }
     let mut decoded = String::new();
     let mut chars = text.chars().peekable();
@@ -125,7 +258,7 @@ fn representations(text: &str) -> Vec<(String, &'static str)> {
         }
     }
     if escaped {
-        result.push((decoded, "visible_escape"));
+        result.push((decoded, RecoveryStrategy::VisibleEscape));
     }
     result.retain(|(s, _)| !s.is_empty() && s != text);
     result
@@ -318,23 +451,7 @@ pub(crate) fn prepare(
         ""
     };
     let normalized = lf(content);
-    let mut recoveries = Vec::new();
-    for (i, (old, _)) in edits.iter_mut().enumerate() {
-        if !old.is_empty() && !found(&normalized, old) {
-            let candidates: Vec<_> = representations(old)
-                .into_iter()
-                .filter(|(s, _)| {
-                    normalized.matches(s).count() == 1 && views.iter().any(|v| v.contains(s))
-                })
-                .collect();
-            if let Some((text, strategy)) = candidates.first()
-                && candidates.iter().all(|(s, _)| s == text)
-            {
-                *old = text.clone();
-                recoveries.push(json!({"editIndex":i,"strategy":strategy}));
-            }
-        }
-    }
+    let recoveries = recover_edits(&normalized, &mut edits, views);
     for (i, (old, _)) in edits.iter().enumerate() {
         if old.is_empty() {
             return Err(ToolError(if edits.len() == 1 {
@@ -449,23 +566,10 @@ pub(crate) fn prepare(
         out
     };
     let mut details = diff_details(path, &normalized, &new_content);
-    let recovery_notice = if recoveries.is_empty() {
-        String::new()
-    } else {
-        details["recoveries"] = json!(recoveries);
-        format!(
-            " Recovered oldText representation: {}. Replacement text was used literally.",
-            recoveries
-                .iter()
-                .map(|r| format!(
-                    "edits[{}] {}",
-                    r["editIndex"],
-                    r["strategy"].as_str().unwrap_or_default()
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
+    if !recoveries.is_empty() {
+        details["recoveries"] = json!(recoveries.iter().map(Recovery::to_json).collect::<Vec<_>>());
+    }
+    let recovery_notice = format_recovery_notice(&recoveries);
     Ok(Prepared {
         bytes: (bom.to_owned() + &final_text).into_bytes(),
         details,
@@ -587,4 +691,229 @@ fn diff_details(path: &str, old: &str, new: &str) -> Value {
     }
     patch = lines.join("");
     json!({"diff":display.join("\n"),"patch":patch,"firstChangedLine":first})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_line_tab_prefix_does_not_strip_tsv_row() {
+        let content = "10\tBob\nAlice\n";
+        let views = vec![content.to_owned()];
+        for (old, new) in [("42\tAlice", "42\tAlicia"), ("42\tAlice\n", "42\tAlicia\n")] {
+            let err = prepare(
+                content.as_bytes(),
+                vec![(old.into(), new.into())],
+                "rows.tsv",
+                &views,
+            )
+            .err()
+            .expect("single-line N\\t must not strip to match standalone text");
+            assert!(err.0.contains("Could not find"), "{}", err.0);
+        }
+    }
+
+    #[test]
+    fn read_line_prefix_strips_matching_new_text_of_same_format() {
+        let content = "alpha\nbeta\ngamma\n";
+        let views = vec![content.to_owned()];
+
+        let tab = prepare(
+            content.as_bytes(),
+            vec![(
+                "10\talpha\n11\tbeta".into(),
+                "10\tALPHA\n11\tBETA\n12\tDELTA".into(),
+            )],
+            "code.rs",
+            &views,
+        )
+        .expect("consecutive multi-line N\\t edit should succeed");
+        assert_eq!(
+            String::from_utf8(tab.bytes).expect("utf8"),
+            "ALPHA\nBETA\nDELTA\ngamma\n"
+        );
+        assert_eq!(
+            tab.details["recoveries"],
+            json!([{"editIndex": 0, "strategy": "read_line_prefix", "newTextStripped": true}])
+        );
+        assert!(
+            tab.recovery_notice
+                .contains("Recovered oldText representation")
+        );
+        assert!(
+            !tab.recovery_notice
+                .contains("Replacement text was used literally.")
+        );
+
+        let colon_multi = prepare(
+            content.as_bytes(),
+            vec![("1: alpha\n2: beta".into(), "1: ALPHA\n2: BETA".into())],
+            "code.rs",
+            &views,
+        )
+        .expect("consecutive multi-line N: edit should succeed");
+        assert_eq!(
+            String::from_utf8(colon_multi.bytes).expect("utf8"),
+            "ALPHA\nBETA\ngamma\n"
+        );
+
+        let colon_single = prepare(
+            content.as_bytes(),
+            vec![("1: alpha".into(), "1: ALPHA".into())],
+            "code.rs",
+            &views,
+        )
+        .expect("single-line N: edit should succeed");
+        assert_eq!(
+            String::from_utf8(colon_single.bytes).expect("utf8"),
+            "ALPHA\nbeta\ngamma\n"
+        );
+    }
+
+    #[test]
+    fn multiline_tab_prefix_requires_consecutive_one_indexed_lines() {
+        let content = "alpha\nbeta\ngamma\n";
+        let views = vec![content.to_owned()];
+
+        let ok = prepare(
+            content.as_bytes(),
+            vec![("10\talpha\n11\tbeta\n".into(), "ALPHA\nBETA\n".into())],
+            "code.rs",
+            &views,
+        )
+        .expect("consecutive 1-indexed multi-line N\\t should recover");
+        assert_eq!(
+            String::from_utf8(ok.bytes).expect("utf8"),
+            "ALPHA\nBETA\ngamma\n"
+        );
+
+        for invalid in [
+            "1\talpha\n3\tbeta",
+            "2\talpha\n1\tbeta",
+            "1\talpha\n1\tbeta",
+            "0\talpha\n1\tbeta",
+            "01\talpha\n02\tbeta",
+            "1\talpha\n2: beta",
+        ] {
+            let err = prepare(
+                content.as_bytes(),
+                vec![(invalid.into(), "REPLACED".into())],
+                "code.rs",
+                &views,
+            )
+            .err()
+            .expect("invalid N\\t sequence must not recover");
+            assert!(err.0.contains("Could not find"), "{invalid}: {}", err.0);
+        }
+    }
+
+    #[test]
+    fn colon_prefix_allows_single_or_consecutive_one_indexed_lines() {
+        let content = "alpha\nbeta\ngamma\n";
+        let views = vec![content.to_owned()];
+
+        for (old, expected) in [
+            ("42: alpha", "REPLACED\nbeta\ngamma\n"),
+            ("42: alpha\n", "REPLACED\nbeta\ngamma\n"),
+            ("1: alpha\n2: beta", "REPLACED\ngamma\n"),
+        ] {
+            let new = if old.ends_with('\n') {
+                "REPLACED\n"
+            } else {
+                "REPLACED"
+            };
+            let ok = prepare(
+                content.as_bytes(),
+                vec![(old.into(), new.into())],
+                "code.rs",
+                &views,
+            )
+            .expect("valid 1-indexed N: prefix should recover");
+            assert_eq!(String::from_utf8(ok.bytes).expect("utf8"), expected);
+        }
+
+        for invalid in [
+            "0: alpha",
+            "01: alpha\n02: beta",
+            "1: alpha\n3: beta",
+            "1: alpha\n2\tbeta",
+        ] {
+            let err = prepare(
+                content.as_bytes(),
+                vec![(invalid.into(), "REPLACED".into())],
+                "code.rs",
+                &views,
+            )
+            .err()
+            .expect("invalid N: sequence must not recover");
+            assert!(err.0.contains("Could not find"), "{invalid}: {}", err.0);
+        }
+    }
+
+    #[test]
+    fn read_line_prefix_preserves_plain_tsv_and_mismatched_new_text() {
+        let tsv = "10\tAlice\n20\tBob\n";
+        let tsv_views = vec![tsv.to_owned()];
+        let replaced_tsv = prepare(
+            tsv.as_bytes(),
+            vec![("1\t10\tAlice\n2\t20\tBob".into(), "99\tCarol".into())],
+            "rows.tsv",
+            &tsv_views,
+        )
+        .expect("multi-line N\\t oldText with single-line TSV newText should succeed");
+        assert_eq!(
+            String::from_utf8(replaced_tsv.bytes).expect("utf8"),
+            "99\tCarol\n"
+        );
+        assert_eq!(
+            replaced_tsv.details["recoveries"],
+            json!([{"editIndex": 0, "strategy": "read_line_prefix"}])
+        );
+        assert!(
+            replaced_tsv
+                .recovery_notice
+                .contains("Replacement text was used literally.")
+        );
+
+        let content = "alpha\nbeta\ngamma\n";
+        let views = vec![content.to_owned()];
+        for (old, new, expected_prefix) in [
+            (
+                "1\talpha\n2\tbeta",
+                "99\tBob\n105\tCarol",
+                "99\tBob\n105\tCarol",
+            ),
+            (
+                "1\talpha\n2\tbeta",
+                "1: ALPHA\n2: BETA",
+                "1: ALPHA\n2: BETA",
+            ),
+            (
+                "1: alpha\n2: beta",
+                "1\tALPHA\n2\tBETA",
+                "1\tALPHA\n2\tBETA",
+            ),
+            (
+                "1: alpha\n2: beta",
+                "1: ALPHA\n3: BETA",
+                "1: ALPHA\n3: BETA",
+            ),
+            ("alpha\nbeta", "1\tALPHA\n2\tBETA", "1\tALPHA\n2\tBETA"),
+            ("alpha\\nbeta", "1\tALPHA\n2\tBETA", "1\tALPHA\n2\tBETA"),
+        ] {
+            let ok = prepare(
+                content.as_bytes(),
+                vec![(old.into(), new.into())],
+                "data.txt",
+                &views,
+            )
+            .expect("edit should succeed while keeping newText literal");
+            assert_eq!(
+                String::from_utf8(ok.bytes).expect("utf8"),
+                format!("{expected_prefix}\ngamma\n"),
+                "old={old:?}, new={new:?}"
+            );
+        }
+    }
 }

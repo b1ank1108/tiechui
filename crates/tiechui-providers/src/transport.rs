@@ -11,7 +11,7 @@ use tiechui_model::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{classify, retry_after};
+use crate::error::{RetryHeaders, classify, retry_headers};
 use crate::{ErrorKind, ProviderError};
 
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
@@ -285,13 +285,13 @@ async fn error_body(
 pub(crate) async fn send(
     outgoing: RequestBuilder,
     cancel: &CancellationToken,
-) -> Result<(Response, Option<Duration>), ProviderError> {
+) -> Result<(Response, RetryHeaders), ProviderError> {
     let mut response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::cancelled()),
         response = outgoing.send() => response.map_err(ProviderError::transport)?,
     };
-    let delay = retry_after(response.headers(), SystemTime::now());
+    let hints = retry_headers(response.headers(), SystemTime::now());
     let json_body = response
         .headers()
         .get("content-type")
@@ -305,9 +305,9 @@ pub(crate) async fn send(
     if !response.status().is_success() || json_body {
         let status = response.status().as_u16();
         let body = error_body(&mut response, cancel).await?;
-        return Err(classify(Some(status), &body, delay));
+        return Err(classify(Some(status), &body, hints));
     }
-    Ok((response, delay))
+    Ok((response, hints))
 }
 
 /// Reads a `/models` listing: `data[].id`, or a bare array of the same objects.
@@ -321,7 +321,7 @@ pub(crate) async fn list(
         response = outgoing.send() => response.map_err(ProviderError::transport)?,
     };
     let status = response.status();
-    let delay = retry_after(response.headers(), SystemTime::now());
+    let hints = retry_headers(response.headers(), SystemTime::now());
     let body = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::cancelled()),
@@ -333,7 +333,7 @@ pub(crate) async fn list(
         parse_error_body(&body)
     };
     if !status.is_success() {
-        return Err(classify(Some(status.as_u16()), &body, delay));
+        return Err(classify(Some(status.as_u16()), &body, hints));
     }
     let mut ids: Vec<String> = body
         .get("data")
@@ -354,7 +354,7 @@ pub(crate) trait Decoder: Send + 'static {
         &mut self,
         name: &str,
         data: &str,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError>;
     fn eof(&mut self) -> Result<Vec<StreamEvent>, ProviderError>;
     fn finished(&self) -> bool;
@@ -394,7 +394,7 @@ where
 pub(crate) fn stream(
     response: Response,
     mut state: impl Decoder,
-    delay: Option<Duration>,
+    hints: RetryHeaders,
     cancel: CancellationToken,
 ) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
     let chunked = is_chunked_response(&response);
@@ -411,7 +411,7 @@ pub(crate) fn stream(
                 };
                 let eof = next.is_none();
                 let events = match next {
-                    Some(Ok(event)) => state.accept(&event.event, &event.data, delay),
+                    Some(Ok(event)) => state.accept(&event.event, &event.data, hints),
                     Some(Err(_)) => Err(ProviderError::stream("failed to read SSE stream")),
                     None => state.eof(),
                 };

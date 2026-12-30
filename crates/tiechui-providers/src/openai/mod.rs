@@ -77,11 +77,11 @@ impl ModelProvider for Openai {
         let compat = self.compat.with(model.compat.as_ref());
         let body = request::encode(&request, model, &compat)?;
         let outgoing = self.transport.sse_post().json(&body);
-        let (response, delay) = transport::send(outgoing, &cancel).await?;
+        let (response, hints) = transport::send(outgoing, &cancel).await?;
         Ok(transport::stream(
             response,
             stream::State::default(),
-            delay,
+            hints,
             cancel,
         ))
     }

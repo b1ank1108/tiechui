@@ -3,6 +3,7 @@
 mod actors;
 mod commands;
 mod compaction;
+mod cross_model_trim;
 mod estimate;
 mod inspection;
 mod interactions;
@@ -13,6 +14,7 @@ mod notification_history;
 pub mod queue;
 mod replay;
 mod retry;
+mod runaway_guard;
 mod runtime;
 mod session_inbox;
 mod state;
@@ -2592,7 +2594,7 @@ impl SessionActor {
                 target_model,
             )
             .await?;
-        let mut messages = if let Some(provider) = provider.as_ref() {
+        let mut prepared = if let Some(provider) = provider.as_ref() {
             replay::prepare(
                 history,
                 target_model,
@@ -2604,8 +2606,21 @@ impl SessionActor {
                 |id| provider.normalize_tool_call_id(id),
             )
         } else {
-            history.into_iter().map(|(message, _, _)| message).collect()
+            history
+                .into_iter()
+                .map(|(message, origin, _)| (message, origin))
+                .collect()
         };
+        let context_window = self.model_info(target_model).context_window;
+        let compaction_settings = self.config.compaction.for_model(&target_model.model.0);
+        cross_model_trim::trim_outbound_history(
+            &mut prepared,
+            target_model,
+            provider.as_deref(),
+            context_window,
+            compaction_settings.reserve_tokens,
+        );
+        let mut messages: Vec<Message> = prepared.into_iter().map(|(message, _)| message).collect();
         let prefix_tokens = tiechui_providers::estimate::input(system.as_slice(), &tools);
         messages.splice(0..0, system);
         let durable = messages.len();
@@ -2662,7 +2677,12 @@ impl SessionActor {
     > {
         let mut media_fallback = media_retry::MediaFallbackState::default();
         let (output, outcome) = self
-            .request_attempt(now, &mut media_fallback, false, false)
+            .request_attempt(
+                now,
+                &mut media_fallback,
+                stream::PreCommitBufferPolicy::default(),
+                false,
+            )
             .await?;
         let result = match outcome {
             stream::RequestOutcome::Finished(reason) => {
@@ -2701,7 +2721,7 @@ impl SessionActor {
         &mut self,
         now: std::time::Instant,
         media_fallback: &mut media_retry::MediaFallbackState,
-        buffer_pre_commit_thinking: bool,
+        pre_commit: stream::PreCommitBufferPolicy,
         forbid_tools: bool,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let requested_model = self.model.clone();
@@ -2730,6 +2750,7 @@ impl SessionActor {
                         origin: requested_model,
                         usage: stream::partial_usage(),
                         reasoning,
+                        silent_drop_retry_delay: None,
                     },
                     stream::RequestOutcome::BudgetTimeout,
                 ));
@@ -2742,6 +2763,7 @@ impl SessionActor {
                         origin: requested_model,
                         usage: stream::partial_usage(),
                         reasoning,
+                        silent_drop_retry_delay: None,
                     },
                     stream::RequestOutcome::Error(error),
                 ));
@@ -2752,7 +2774,7 @@ impl SessionActor {
             request_cancel,
             requested_model,
             reasoning,
-            buffer_pre_commit_thinking,
+            pre_commit,
         )
         .await
     }
@@ -2881,29 +2903,57 @@ impl SessionActor {
         self.stream_order = state.response.indices();
     }
 
+    fn discard_pre_commit_buffer(&mut self, state: &mut stream::StreamState) {
+        state.buffered_events.clear();
+        state.buffered_bytes = 0;
+        state.buffering_pre_commit = false;
+        self.stream_items.clear();
+        self.stream_order.clear();
+    }
+
+    fn pre_commit_drop_retry_delay(
+        &self,
+        state: &stream::StreamState,
+        outcome: &stream::RequestOutcome,
+        policy: stream::PreCommitBufferPolicy,
+    ) -> Option<std::time::Duration> {
+        let stream::RequestOutcome::Error(error) = outcome else {
+            return None;
+        };
+        if error.kind != ErrorKind::TransientNetwork
+            || !state.can_discard_pre_commit()
+            || self.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let ctx = policy.silent_thinking_drop?;
+        if self.duration_budget_exceeded(ctx.turn_started).is_some() {
+            return None;
+        }
+        turn::decide_retry_delay(error, ctx.retries, false, false, self.config.retry.as_ref())
+    }
+
     fn settle_pre_commit_buffer(
         &mut self,
         state: &mut stream::StreamState,
         outcome: &stream::RequestOutcome,
-        buffer_pre_commit_thinking: bool,
-    ) {
-        let silent_thinking_retry = matches!(
+        policy: stream::PreCommitBufferPolicy,
+    ) -> Option<std::time::Duration> {
+        let silent_thinking_loop = matches!(
             outcome,
             stream::RequestOutcome::LoopDetected(trip)
-                if buffer_pre_commit_thinking
-                    && !state.buffer_cap_exceeded
+                if policy.silent_thinking_loop
+                    && state.can_discard_pre_commit()
                     && trip.pre_commit_thinking
                     && !self.cancel.is_cancelled()
         );
-        if silent_thinking_retry {
-            state.buffered_events.clear();
-            state.buffered_bytes = 0;
-            state.buffering_pre_commit = false;
-            self.stream_items.clear();
-            self.stream_order.clear();
+        let silent_drop_delay = self.pre_commit_drop_retry_delay(state, outcome, policy);
+        if silent_thinking_loop || silent_drop_delay.is_some() {
+            self.discard_pre_commit_buffer(state);
         } else {
             self.flush_buffered_stream_events(state);
         }
+        silent_drop_delay
     }
 
     async fn consume_request_stream(
@@ -2912,10 +2962,10 @@ impl SessionActor {
         request_cancel: CancellationToken,
         requested_model: ModelRef,
         reasoning: Option<ReasoningLevel>,
-        buffer_pre_commit_thinking: bool,
+        pre_commit: stream::PreCommitBufferPolicy,
     ) -> Result<(stream::AttemptOutput, stream::RequestOutcome), String> {
         let mut state =
-            stream::StreamState::new(requested_model.clone(), buffer_pre_commit_thinking);
+            stream::StreamState::new(requested_model.clone(), pre_commit.should_buffer());
         let outcome = loop {
             let cancel = self.cancel.clone();
             let deadline = self.turn_deadline;
@@ -2941,16 +2991,27 @@ impl SessionActor {
             }
         };
         drop(stream);
-        self.settle_pre_commit_buffer(&mut state, &outcome, buffer_pre_commit_thinking);
+        let silent_drop_retry_delay =
+            self.settle_pre_commit_buffer(&mut state, &outcome, pre_commit);
         self.emit_accounted_usage(&state.accounted);
         let usage = state.usage();
+        let message = if silent_drop_retry_delay.is_some() {
+            Message {
+                role: Role::Assistant,
+                content: Vec::new(),
+                opaque: None,
+            }
+        } else {
+            state.response.message()
+        };
         Ok((
             stream::AttemptOutput {
-                message: state.response.message(),
+                message,
                 requested_model,
                 origin: state.origin,
                 usage,
                 reasoning,
+                silent_drop_retry_delay,
             },
             outcome,
         ))
@@ -3322,24 +3383,33 @@ impl SessionActor {
         immediate: Vec<Option<ToolOutput>>,
         mut results: impl Iterator<Item = ToolOutput>,
         entries: &mut mpsc::UnboundedReceiver<tiechui_tools::CustomSessionEntry>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<runaway_guard::ToolExecution>, String> {
         while let Ok(update) = self.updates.try_recv() {
             self.tool_update(update);
         }
         while let Ok(entry) = entries.try_recv() {
             self.record_tool_entry(entry).await?;
         }
+        let mut executed = Vec::with_capacity(calls.len());
         for (call, immediate) in calls.iter().zip(immediate) {
             let output = match immediate {
                 Some(output) => output,
-                None => results.next().ok_or("missing tool result")?,
+                None => {
+                    let output = results.next().ok_or("missing tool result")?;
+                    executed.push(runaway_guard::ToolExecution::from_output(call, &output));
+                    output
+                }
             };
             self.tool_result(call, output).await?;
         }
-        Ok(())
+        Ok(executed)
     }
 
-    async fn execute(&mut self, calls: Vec<ToolCall>, reason: StopReason) -> Result<(), String> {
+    async fn execute(
+        &mut self,
+        calls: Vec<ToolCall>,
+        reason: StopReason,
+    ) -> Result<Vec<runaway_guard::ToolExecution>, String> {
         let (ready, immediate) = self.prepare_tool_executions(&calls, reason);
         let (ctx, mut entries) = self.tool_context()?;
         let turn_id = ctx.scope.turn_id.clone();

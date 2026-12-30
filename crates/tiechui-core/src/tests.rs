@@ -1834,13 +1834,15 @@ fn retry_policy_has_exponential_cap_and_retry_after_floor() {
     assert_eq!(retry.delay(&error, 3), Some(Duration::from_secs(5)));
     assert_eq!(retry.delay(&error, 4), None);
     error.retry_after = Some(Duration::from_secs(80));
+    assert_eq!(retry.delay(&error, 0), Some(Duration::from_secs(80)));
+    error.retry_after = Some(Duration::from_secs(121));
     assert_eq!(retry.delay(&error, 0), None);
 }
 
 #[tokio::test]
 async fn retry_after_above_maximum_surfaces_error_without_retrying() {
     let mut script = Script::error(ErrorKind::RateLimit);
-    script.error.as_mut().unwrap().retry_after = Some(Duration::from_secs(60));
+    script.error.as_mut().unwrap().retry_after = Some(Duration::from_secs(121));
     let mut h = Harness::with_retry(
         vec![script],
         Arc::new(BoundedRetry {
@@ -5745,7 +5747,7 @@ async fn runtime_failure_maps_provider_errors_clears_non_failed_and_survives_reo
     use tiechui_providers::TerminalRejection;
 
     let rate_limit_with_after = ProviderError {
-        retry_after: Some(Duration::from_secs(120)),
+        retry_after: Some(Duration::from_secs(121)),
         ..ProviderError::new(ErrorKind::RateLimit, "too many requests")
     };
     let cases = [
@@ -5774,7 +5776,7 @@ async fn runtime_failure_maps_provider_errors_clears_non_failed_and_survives_reo
             "rate_limit_with_retry_after",
             rate_limit_with_after,
             Some(TurnFailureKind::RateLimit),
-            Some(120_000),
+            Some(121_000),
         ),
         (
             "rate_limit_without_retry_after",
@@ -6010,4 +6012,1159 @@ async fn native_session_disk_full_emits_once_before_error() {
             "{kind:?}: disk_full must precede error"
         );
     }
+}
+
+#[tokio::test]
+async fn should_retry_false_stops_turn_and_compaction_summary_retries_immediately() {
+    struct PermissiveRetry;
+    impl RetryPolicy for PermissiveRetry {
+        fn delay(&self, _: &ProviderError, _: u32) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+    }
+
+    let mut turn_denied =
+        ProviderError::new(ErrorKind::Overloaded, "service unavailable").with_should_retry(false);
+    turn_denied.retry_after = Some(Duration::from_millis(1));
+    let mut h = Harness::with_retry(
+        vec![Script {
+            error: Some(turn_denied.clone()),
+            steps: VecDeque::new(),
+        }],
+        Arc::new(PermissiveRetry),
+    )
+    .await;
+    h.input("hello", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Failed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert!(
+        !h.seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
+    );
+    h.stop().await;
+
+    let mut compact_h = Harness::with_compaction(
+        vec![
+            answer("first turn reply"),
+            answer("second turn reply"),
+            Script {
+                error: Some(turn_denied),
+                steps: VecDeque::new(),
+            },
+        ],
+        Arc::new(PermissiveRetry),
+        json!({"type": "object"}),
+        |_| {},
+        tiechui_module_api::CompactionConfig {
+            enabled: true,
+            keep_recent_tokens: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    for prompt in ["first", "second"] {
+        compact_h.input(prompt, InputDelivery::FollowUp).await;
+        compact_h.request().await;
+        compact_h.end(TurnStatus::Completed).await;
+    }
+    compact_h.send(Op::Compact { instructions: None }).await;
+    compact_h.request().await;
+    compact_h
+        .until(|event| matches!(event, EventKind::CompactionEnded { error: Some(_), .. }))
+        .await;
+    assert!(compact_h.requests.try_recv().is_err());
+    assert!(
+        !compact_h
+            .seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::RequestRetry { .. }))
+    );
+    compact_h.stop().await;
+}
+
+#[tokio::test]
+async fn server_retry_after_exceeding_max_delay_retries_within_server_cap_and_respects_turn_deadline()
+ {
+    let mut script = Script::error(ErrorKind::RateLimit);
+    script.error.as_mut().unwrap().retry_after = Some(Duration::from_millis(40));
+    let mut h = Harness::with_retry(
+        vec![script, answer("recovered after server wait")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        }),
+    )
+    .await;
+    h.input("hello", InputDelivery::Steer).await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.seen.iter().any(|event| matches!(
+        event.event,
+        EventKind::RequestRetry {
+            attempt: 1,
+            delay_ms: Some(40),
+            ..
+        }
+    )));
+    h.stop().await;
+
+    let mut long_wait = Script::error(ErrorKind::RateLimit);
+    long_wait.error.as_mut().unwrap().retry_after = Some(Duration::from_secs(90));
+    let mut bounded = Harness::with_session_budget(
+        vec![long_wait],
+        Arc::new(BoundedRetry::default()),
+        |_| {},
+        tiechui_module_api::SessionBudgetConfig {
+            max_turn_duration_sec: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let started = Instant::now();
+    bounded.input("hello", InputDelivery::Steer).await;
+    bounded.request().await;
+    bounded.end(TurnStatus::Completed).await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(bounded.requests.try_recv().is_err());
+    assert!(bounded.seen.iter().any(|event| matches!(
+        &event.event,
+        EventKind::ItemCompleted {
+            item: Item::Known(KnownItem::AssistantMessage { text, .. }),
+            ..
+        } if text.contains("max_turn_duration_sec")
+    )));
+    bounded.stop().await;
+}
+
+fn thinking_eof_script(chunks: &[&str], usage: Option<Usage>) -> Script {
+    let mut steps = VecDeque::new();
+    if let Some(usage) = usage {
+        steps.push_back(Step::Event(StreamEvent::Usage { usage }));
+    }
+    for chunk in chunks {
+        steps.push_back(Step::Event(StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: (*chunk).into(),
+        }));
+    }
+    Script { error: None, steps }
+}
+
+fn thinking_error_script(thought: &str, error: ProviderError) -> Script {
+    Script {
+        error: None,
+        steps: VecDeque::from([
+            Step::Event(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: thought.into(),
+            }),
+            Step::Error(error),
+        ]),
+    }
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_transient_drop_silently_discards_and_retries() {
+    let drop_eof = thinking_eof_script(
+        &["dropped-eof-part-1 ", "dropped-eof-part-2"],
+        Some(Usage {
+            input: 20,
+            output: 50,
+            reasoning: 50,
+            partial: true,
+            ..Default::default()
+        }),
+    );
+    let drop_err = thinking_error_script(
+        "dropped-reset-thought",
+        provider_error(ErrorKind::TransientNetwork, "connection reset"),
+    );
+    let clean = Script::events(vec![
+        StreamEvent::ThinkingDelta {
+            index: 0,
+            delta: "clean reasoning".into(),
+        },
+        StreamEvent::TextDelta {
+            index: 1,
+            delta: "final recovered answer".into(),
+        },
+        finish(StopReason::EndTurn),
+    ]);
+    let mut h = Harness::with_retry(
+        vec![drop_eof, drop_err, clean],
+        Arc::new(BoundedRetry {
+            max_retries: 3,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("solve carefully", InputDelivery::Steer).await;
+    let r1 = h.request().await;
+    let r2 = h.request().await;
+    let r3 = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+    assert_eq!(r1.messages, r2.messages);
+    assert_eq!(r2.messages, r3.messages);
+
+    let retry_attempts: Vec<u32> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event.event {
+            EventKind::RequestRetry {
+                attempt,
+                delay_ms: Some(_),
+                ..
+            } => Some(attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retry_attempts, [1, 2]);
+
+    let events_json = serde_json::to_string(&h.seen).unwrap();
+    assert!(!events_json.contains("dropped-eof-part"), "{events_json}");
+    assert!(
+        !events_json.contains("dropped-reset-thought"),
+        "{events_json}"
+    );
+    assert!(events_json.contains("clean reasoning"));
+    assert!(events_json.contains("final recovered answer"));
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!disk_jsonl.contains("dropped-eof-part"), "{disk_jsonl}");
+    assert!(
+        !disk_jsonl.contains("dropped-reset-thought"),
+        "{disk_jsonl}"
+    );
+    assert!(!disk_jsonl.contains("request_omission"), "{disk_jsonl}");
+    assert!(
+        !disk_jsonl.contains(r#""stop_reason":"error""#),
+        "{disk_jsonl}"
+    );
+    assert!(disk_jsonl.contains(r#""reasoning":50"#), "{disk_jsonl}");
+    assert!(disk_jsonl.contains("final recovered answer"));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_drop_flushes_and_audits_when_retries_exhausted_or_non_retryable() {
+    let mut exhausted = Harness::with_retry(
+        vec![
+            thinking_eof_script(&["attempt-one-dropped"], None),
+            thinking_eof_script(&["attempt-two-exhausted"], None),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    exhausted.input("drop twice", InputDelivery::Steer).await;
+    exhausted.request().await;
+    exhausted.request().await;
+    exhausted.end(TurnStatus::Failed).await;
+    assert!(exhausted.requests.try_recv().is_err());
+    let events_json = serde_json::to_string(&exhausted.seen).unwrap();
+    assert!(!events_json.contains("attempt-one-dropped"));
+    assert!(events_json.contains("attempt-two-exhausted"));
+    let disk_jsonl = std::fs::read_to_string(&exhausted.path).unwrap();
+    assert!(!disk_jsonl.contains("attempt-one-dropped"));
+    assert!(disk_jsonl.contains("attempt-two-exhausted"));
+    assert!(disk_jsonl.contains("request_omission"));
+    assert_event_items(&exhausted.seen);
+    exhausted.valid_transcript().await;
+    exhausted.stop().await;
+
+    for err in [
+        provider_error(ErrorKind::TransientNetwork, "stop").with_should_retry(false),
+        provider_error(ErrorKind::InvalidRequest, "bad request"),
+    ] {
+        let mut h = Harness::with_retry(
+            vec![thinking_error_script("non-retryable-thought", err)],
+            Arc::new(BoundedRetry {
+                max_retries: 3,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            }),
+        )
+        .await;
+        h.input("stop now", InputDelivery::Steer).await;
+        h.request().await;
+        h.end(TurnStatus::Failed).await;
+        assert!(h.requests.try_recv().is_err());
+        let disk = std::fs::read_to_string(&h.path).unwrap();
+        assert!(disk.contains("non-retryable-thought"));
+        assert!(disk.contains("request_omission"));
+        assert_event_items(&h.seen);
+        h.valid_transcript().await;
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_drop_flushes_after_visible_output_or_buffer_cap() {
+    let committed_drop = Script {
+        error: None,
+        steps: VecDeque::from([
+            Step::Event(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "committed-thought".into(),
+            }),
+            Step::Event(StreamEvent::TextDelta {
+                index: 1,
+                delta: "visible prefix".into(),
+            }),
+            Step::Error(provider_error(ErrorKind::TransientNetwork, "dropped")),
+        ]),
+    };
+    let mut visible = Harness::with_retry(
+        vec![committed_drop, answer("after visible drop")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    visible
+        .input("stream then drop", InputDelivery::Steer)
+        .await;
+    visible.request().await;
+    visible.request().await;
+    visible.end(TurnStatus::Completed).await;
+    let visible_disk = std::fs::read_to_string(&visible.path).unwrap();
+    assert!(visible_disk.contains("committed-thought"));
+    assert!(visible_disk.contains("visible prefix"));
+    assert!(visible_disk.contains("request_omission"));
+    assert_event_items(&visible.seen);
+    visible.valid_transcript().await;
+    visible.stop().await;
+
+    let pad = "x".repeat(1000);
+    let mut over_cap_steps: VecDeque<Step> = (0..280)
+        .map(|i| {
+            Step::Event(StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: format!("Over-cap thinking step {i}: {pad}.\n"),
+            })
+        })
+        .collect();
+    over_cap_steps.push_back(Step::Error(provider_error(
+        ErrorKind::TransientNetwork,
+        "dropped after cap",
+    )));
+    let mut over_cap = Harness::with_retry(
+        vec![
+            Script {
+                error: None,
+                steps: over_cap_steps,
+            },
+            answer("after over-cap drop"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    over_cap.input("think big", InputDelivery::Steer).await;
+    over_cap.request().await;
+    over_cap.request().await;
+    over_cap.end(TurnStatus::Completed).await;
+    let over_cap_disk = std::fs::read_to_string(&over_cap.path).unwrap();
+    assert!(over_cap_disk.contains("Over-cap thinking step 0"));
+    assert!(over_cap_disk.contains("request_omission"));
+    assert_event_items(&over_cap.seen);
+    over_cap.valid_transcript().await;
+    over_cap.stop().await;
+}
+
+#[tokio::test]
+async fn pre_commit_thinking_drop_still_silently_retries_after_thinking_loop_retry() {
+    let looping = Script::events(
+        (0..loop_guard::LOOP_WINDOW + 10)
+            .map(|_| StreamEvent::ThinkingDelta {
+                index: 0,
+                delta: "让我再检查一下。".into(),
+            })
+            .chain(std::iter::once(finish(StopReason::EndTurn)))
+            .collect(),
+    );
+    let dropped = thinking_eof_script(&["dropped-after-loop-retry"], None);
+    let mut h = Harness::with_retry(
+        vec![looping, dropped, answer("recovered after loop and drop")],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+    )
+    .await;
+    h.input("loop then drop", InputDelivery::Steer).await;
+    h.request().await;
+    h.request().await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert!(h.requests.try_recv().is_err());
+
+    let events_json = serde_json::to_string(&h.seen).unwrap();
+    assert!(!events_json.contains("让我再检查一下"));
+    assert!(!events_json.contains("dropped-after-loop-retry"));
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!disk_jsonl.contains("让我再检查一下"));
+    assert!(!disk_jsonl.contains("dropped-after-loop-retry"));
+    assert!(!disk_jsonl.contains("request_omission"));
+    assert_event_items(&h.seen);
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+struct CrossModelProvider {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: mpsc::UnboundedSender<ModelRequest>,
+    window_for_model: fn(&str) -> u64,
+    preserves_thinking: fn(&str) -> bool,
+}
+
+#[async_trait]
+impl ModelProvider for CrossModelProvider {
+    fn capabilities(&self, model: &ModelId) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: (self.window_for_model)(&model.0),
+            max_output: 1000,
+            reasoning: true,
+            images: true,
+        }
+    }
+
+    fn warm_cache_preserves_thinking(&self, model: &ModelId) -> bool {
+        (self.preserves_thinking)(&model.0)
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        self.requests.send(request).unwrap();
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
+        if let Some(error) = script.error {
+            return Err(error);
+        }
+        Ok(Box::pin(futures::stream::unfold(
+            script.steps,
+            |mut steps| async {
+                match steps.pop_front()? {
+                    Step::Event(event) => Some((Ok(event), steps)),
+                    Step::Error(error) => Some((Err(error), steps)),
+                    Step::Wait(wait) => {
+                        let _ = wait.await;
+                        None
+                    }
+                    Step::Panic => panic!("isolated provider fixture"),
+                }
+            },
+        )))
+    }
+}
+
+struct CrossModelBlobTool;
+
+#[async_trait]
+impl Tool for CrossModelBlobTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "blob".into(),
+            description: "Returns a deterministic sized tool output".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "tag": { "type": "string" },
+                    "chars": { "type": "integer" },
+                    "with_image": { "type": "boolean" }
+                },
+                "required": ["tag", "chars"]
+            }),
+        })
+    }
+
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn run(&self, call: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        let tag = call.arguments["tag"].as_str().unwrap_or("x");
+        let chars = call.arguments["chars"].as_u64().unwrap_or(0) as usize;
+        let with_image = call.arguments["with_image"].as_bool().unwrap_or(false);
+        let body = format!("HEAD_{tag}_{}_TAIL_{tag}", "d".repeat(chars));
+        let mut blocks = vec![text_content(body)];
+        if with_image {
+            blocks.push(Content::Image {
+                mime_type: "image/png".into(),
+                data: format!("CROSS_MODEL_TOOL_IMG_{tag}"),
+            });
+        }
+        Ok(ToolOutput {
+            content: blocks,
+            ..ToolOutput::default()
+        })
+    }
+}
+
+fn blob_call_script(id: &str, tag: &str, chars: usize, with_image: bool) -> Script {
+    Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: Content::ToolCall(ToolCall {
+                id: id.into(),
+                name: "blob".into(),
+                arguments: json!({
+                    "tag": tag,
+                    "chars": chars,
+                    "with_image": with_image,
+                }),
+                opaque: None,
+            }),
+        },
+        finish(StopReason::ToolUse),
+    ])
+}
+
+async fn switch_fake_model(h: &mut Harness, target: &str) {
+    h.send(Op::SetModel {
+        provider: "fake".into(),
+        model: target.into(),
+    })
+    .await;
+    h.until(|event| matches!(event, EventKind::SessionUpdated { model, .. } if model.id == target))
+        .await;
+}
+
+fn request_tool_text(req: &ModelRequest, call_id: &str) -> String {
+    req.messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            Content::ToolResult(res) if res.call_id == call_id => Some(
+                res.content
+                    .iter()
+                    .filter_map(|part| match part {
+                        Content::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn request_has_image(req: &ModelRequest) -> bool {
+    req.messages.iter().any(|m| {
+        m.content.iter().any(|block| match block {
+            Content::Image { .. } => true,
+            Content::ToolResult(res) => res
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Image { .. })),
+            _ => false,
+        })
+    })
+}
+
+#[tokio::test]
+async fn cross_model_switch_trims_outbound_request_without_mutating_disk_or_triggering_compaction()
+{
+    let mut scripts = Vec::new();
+    scripts.push(blob_call_script("c1", "r1", 21_000, true));
+    scripts.push(blob_call_script("c2", "r2", 21_000, false));
+    for i in 3..=7 {
+        scripts.push(blob_call_script(
+            &format!("c{i}"),
+            &format!("r{i}"),
+            2_000,
+            false,
+        ));
+    }
+    scripts.push(answer("done on model a"));
+    scripts.push(answer("done on model b"));
+
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.compaction = tiechui_module_api::CompactionConfig {
+        enabled: true,
+        reserve_tokens: 1_000,
+        keep_recent_tokens: 1_000,
+        ..Default::default()
+    };
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(CrossModelProvider {
+                scripts: Mutex::new(scripts.into()),
+                requests,
+                window_for_model: |id| if id == "b" { 25_000 } else { 200_000 },
+                preserves_thinking: |_| false,
+            })
+        },
+        |registry, _| {
+            registry
+                .register_tool(Arc::new(CrossModelBlobTool))
+                .unwrap();
+        },
+    )
+    .await;
+
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "gather history on a".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "CROSS_MODEL_USER_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+        client_id: None,
+    })
+    .await;
+    for _ in 0..8 {
+        let req = h.request().await;
+        assert_eq!(req.model, ModelId("a".into()));
+    }
+    h.end(TurnStatus::Completed).await;
+
+    switch_fake_model(&mut h, "b").await;
+    h.input("continue on b", InputDelivery::Steer).await;
+    let req_b = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_b.model, ModelId("b".into()));
+
+    assert!(
+        !h.seen
+            .iter()
+            .any(|event| matches!(event.event, EventKind::CompactionStarted { .. }))
+    );
+    assert!(!request_has_image(&req_b));
+    let r1_text = request_tool_text(&req_b, "c1");
+    assert!(r1_text.contains("HEAD_r1_"));
+    assert!(r1_text.contains("_TAIL_r1"));
+    assert!(r1_text.contains("bytes omitted"));
+    assert!(r1_text.contains(cross_model_trim::CROSS_MODEL_IMAGE_OMITTED_TEXT));
+
+    for i in 3..=7 {
+        let expected = format!("HEAD_r{i}_{}_TAIL_r{i}", "d".repeat(2_000));
+        assert_eq!(request_tool_text(&req_b, &format!("c{i}")), expected);
+    }
+
+    let disk_jsonl = std::fs::read_to_string(&h.path).unwrap();
+    assert!(disk_jsonl.contains("CROSS_MODEL_USER_IMG"));
+    assert!(disk_jsonl.contains("CROSS_MODEL_TOOL_IMG_r1"));
+    assert!(disk_jsonl.contains(&format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))));
+    assert!(disk_jsonl.contains(&format!("HEAD_r2_{}_TAIL_r2", "d".repeat(21_000))));
+    assert!(!disk_jsonl.contains("bytes omitted after model switch"));
+
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn cross_model_switch_skips_trim_for_signed_prefix_bound_model() {
+    let signed_a_reply = Script::events(vec![
+        StreamEvent::ContentComplete {
+            index: 0,
+            content: Content::Thinking {
+                text: "signed thought".into(),
+                redacted: false,
+                opaque: Some(OpaqueData("sig-from-a".into())),
+            },
+        },
+        StreamEvent::ContentComplete {
+            index: 1,
+            content: text_content("reply from signed a".into()),
+        },
+        finish(StopReason::EndTurn),
+    ]);
+    let mut scripts = vec![blob_call_script("c1", "r1", 21_000, true)];
+    for i in 2..=6 {
+        scripts.push(blob_call_script(
+            &format!("c{i}"),
+            &format!("r{i}"),
+            100,
+            false,
+        ));
+    }
+    scripts.extend([
+        answer("from c"),
+        signed_a_reply,
+        answer("from b"),
+        answer("back on a"),
+        answer("on signed wire"),
+    ]);
+    let mut options = HarnessOptions::temp(Arc::new(BoundedRetry {
+        max_retries: 0,
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    }));
+    options.compaction = tiechui_module_api::CompactionConfig {
+        enabled: false,
+        reserve_tokens: 0,
+        ..Default::default()
+    };
+    let mut h = Harness::spawn_with_provider(
+        options,
+        |requests| {
+            Arc::new(CrossModelProvider {
+                scripts: Mutex::new(scripts.into()),
+                requests,
+                window_for_model: |_| 10_000,
+                preserves_thinking: |id| id == "signed_wire",
+            })
+        },
+        |registry, _| {
+            registry
+                .register_tool(Arc::new(CrossModelBlobTool))
+                .unwrap();
+        },
+    )
+    .await;
+
+    switch_fake_model(&mut h, "c").await;
+    h.send(Op::UserInput {
+        content: vec![
+            InputContent::Text {
+                text: "start on c".into(),
+            },
+            InputContent::Image {
+                mime_type: "image/png".into(),
+                data: "SIGNED_PREFIX_USER_IMG".into(),
+            },
+        ],
+        delivery: InputDelivery::Steer,
+        client_id: None,
+    })
+    .await;
+    for _ in 0..7 {
+        h.request().await;
+    }
+    h.end(TurnStatus::Completed).await;
+
+    switch_fake_model(&mut h, "a").await;
+    h.input("think on a", InputDelivery::Steer).await;
+    h.request().await;
+    h.end(TurnStatus::Completed).await;
+
+    switch_fake_model(&mut h, "b").await;
+    h.input("step on b", InputDelivery::Steer).await;
+    let req_b = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_b.model, ModelId("b".into()));
+    assert!(!request_has_image(&req_b));
+    assert!(request_tool_text(&req_b, "c1").contains("bytes omitted"));
+
+    switch_fake_model(&mut h, "a").await;
+    h.input("return to a", InputDelivery::Steer).await;
+    let req_back_a = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_back_a.model, ModelId("a".into()));
+    assert!(request_has_image(&req_back_a));
+    assert_eq!(
+        request_tool_text(&req_back_a, "c1"),
+        format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))
+    );
+
+    switch_fake_model(&mut h, "signed_wire").await;
+    h.input("switch to signed wire", InputDelivery::Steer).await;
+    let req_signed_wire = h.request().await;
+    h.end(TurnStatus::Completed).await;
+    assert_eq!(req_signed_wire.model, ModelId("signed_wire".into()));
+    assert!(request_has_image(&req_signed_wire));
+    assert_eq!(
+        request_tool_text(&req_signed_wire, "c1"),
+        format!("HEAD_r1_{}_TAIL_r1", "d".repeat(21_000))
+    );
+
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+struct SequenceTool {
+    spec: ToolSpec,
+    outputs: Mutex<VecDeque<Result<ToolOutput, ToolError>>>,
+}
+
+impl SequenceTool {
+    fn new(name: &str, outputs: Vec<Result<ToolOutput, ToolError>>) -> Arc<Self> {
+        Arc::new(Self {
+            spec: ToolSpec {
+                name: name.into(),
+                description: format!("Deterministic test tool {name}"),
+                input_schema: json!({"type": "object"}),
+            },
+            outputs: Mutex::new(outputs.into()),
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for SequenceTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn concurrency(&self, _: &serde_json::Value) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn run(&self, _: ToolCall, _: ToolContext) -> Result<ToolOutput, ToolError> {
+        self.outputs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected tool call")
+    }
+}
+
+fn tool_call_content(id: &str, name: &str, arguments: serde_json::Value) -> Content {
+    Content::ToolCall(ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+        opaque: None,
+    })
+}
+
+fn ephemeral_tail_text(request: &ModelRequest) -> String {
+    let start = request
+        .messages
+        .len()
+        .saturating_sub(request.temporary_tail);
+    serde_json::to_string(&request.messages[start..]).unwrap()
+}
+
+#[tokio::test]
+async fn runaway_guard_injects_one_shot_ephemeral_reminder_without_stopping_turn_or_polluting_transcript()
+ {
+    let tool = SequenceTool::new(
+        "flaky",
+        (0..4)
+            .map(|_| Err(ToolError("connection refused".into())))
+            .collect(),
+    );
+    let mut h = Harness::with_contributions(
+        vec![
+            reply(vec![tool_call_content(
+                "c1",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            reply(vec![tool_call_content(
+                "c2",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            reply(vec![tool_call_content(
+                "c3",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            reply(vec![tool_call_content(
+                "c4",
+                "flaky",
+                json!({"target": "db"}),
+            )]),
+            answer("switched strategy"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        move |registry| {
+            registry.register_tool(tool).unwrap();
+        },
+    )
+    .await;
+
+    h.input("fix db", InputDelivery::Steer).await;
+    let [r1, r2, r3, r4, r5] = h.finish_completed_requests().await;
+    assert_event_items(&h.seen);
+
+    assert_eq!(r1.temporary_tail, 0);
+    assert_eq!(r2.temporary_tail, 0);
+    assert_eq!(r3.temporary_tail, 0);
+    assert_eq!(r4.temporary_tail, 1);
+    let r4_tail = ephemeral_tail_text(&r4);
+    assert!(r4_tail.contains("[runaway guard]"), "{r4_tail}");
+    assert!(r4_tail.contains("`flaky`"), "{r4_tail}");
+
+    assert_eq!(r4.messages[..r3.messages.len()], r3.messages[..]);
+    assert_eq!(r5.temporary_tail, 0);
+    assert!(
+        !serde_json::to_string(&r5.messages)
+            .unwrap()
+            .contains("[runaway guard]")
+    );
+
+    let persisted = std::fs::read_to_string(&h.path).unwrap();
+    assert!(!persisted.contains("[runaway guard]"));
+    h.valid_transcript().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn runaway_guard_penetrates_run_code_swallowed_failures_and_exempts_search_no_match() {
+    use tiechui_module_api::Module;
+
+    let mut ptc_h = Harness::with_contributions(
+        vec![
+            reply(vec![tool_call_content(
+                "p1",
+                "run_code",
+                json!({"code": "try { await tools.read({path:'missing.txt'}); } catch (e) { return 'caught 1'; }"}),
+            )]),
+            reply(vec![tool_call_content(
+                "p2",
+                "run_code",
+                json!({"code": "try { await tools.read({path:'missing.txt'}); } catch (e) { return 'caught 2'; }"}),
+            )]),
+            reply(vec![tool_call_content(
+                "p3",
+                "run_code",
+                json!({"code": "try { await tools.read({path:'missing.txt'}); } catch (e) { return 'caught 3'; }"}),
+            )]),
+            answer("done after hint"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 0,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        |registry| {
+            tiechui_module_editing::EditingModule
+                .register_child(registry, &tiechui_module_api::ModuleConfig::default())
+                .unwrap();
+            tiechui_module_ptc::PtcModule::default()
+                .register(registry, &tiechui_module_api::ModuleConfig::default())
+                .unwrap();
+        },
+    )
+    .await;
+
+    ptc_h.input("inspect file", InputDelivery::Steer).await;
+    let [r1, r2, r3, r4] = ptc_h.finish_completed_requests().await;
+    assert_eq!(
+        [r1.temporary_tail, r2.temporary_tail, r3.temporary_tail],
+        [0, 0, 0]
+    );
+    assert_eq!(r4.temporary_tail, 1);
+    let r4_tail = ephemeral_tail_text(&r4);
+    assert!(r4_tail.contains("[runaway guard]"), "{r4_tail}");
+    assert!(r4_tail.contains("`read`"), "{r4_tail}");
+    assert!(
+        !std::fs::read_to_string(&ptc_h.path)
+            .unwrap()
+            .contains("[runaway guard]")
+    );
+    ptc_h.stop().await;
+
+    let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let home = root.path().join("home");
+    let cwd = root.path().to_path_buf();
+    std::fs::write(cwd.join("sample.txt"), "hello world\n").unwrap();
+    let mut search_h = Harness::with_workspace(
+        root,
+        home,
+        cwd,
+        vec![
+            reply(vec![tool_call_content(
+                "g1",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "g2",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "g3",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "g4",
+                "grep",
+                json!({"pattern": "absent_needle_xyz"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b1",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b2",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b3",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            reply(vec![tool_call_content(
+                "b4",
+                "bash",
+                json!({"command": "grep absent_needle_xyz sample.txt"}),
+            )]),
+            answer("not found"),
+        ],
+        |registry| {
+            tiechui_module_editing::EditingModule
+                .register_child(registry, &tiechui_module_api::ModuleConfig::default())
+                .unwrap();
+            registry
+                .register_tool(Arc::new(tiechui_tools::BashTool::default()))
+                .unwrap();
+        },
+    )
+    .await;
+
+    search_h.input("search repo", InputDelivery::Steer).await;
+    let reqs: [ModelRequest; 9] = search_h.finish_completed_requests().await;
+    for req in reqs {
+        assert_eq!(req.temporary_tail, 0);
+        assert!(
+            !serde_json::to_string(&req.messages)
+                .unwrap()
+                .contains("[runaway guard]")
+        );
+    }
+    search_h.stop().await;
+}
+
+#[tokio::test]
+async fn runaway_guard_detects_cross_turn_shell_output_polling_and_preserves_hint_across_retry() {
+    let poll_out = |cursor: u64, output: &str| {
+        Ok(ToolOutput {
+            details: Some(json!({
+                "shell": { "task_id": "sh1", "state": "running", "new_output": !output.is_empty() }
+            })),
+            structured_content: Some(json!({
+                "task_id": "sh1",
+                "state": "running",
+                "cursor": cursor,
+                "output": output,
+            })),
+            ..ToolOutput::text(format!(
+                "{}\n\n[sh1 · running · cursor {cursor}]",
+                if output.is_empty() {
+                    "(no new output)"
+                } else {
+                    output
+                }
+            ))
+        })
+    };
+    let tool = SequenceTool::new(
+        "shell_output",
+        vec![
+            poll_out(0, ""),
+            poll_out(0, ""),
+            poll_out(0, ""),
+            poll_out(24, "progress line\n"),
+            poll_out(24, ""),
+            poll_out(24, ""),
+        ],
+    );
+    let mut h = Harness::with_contributions(
+        vec![
+            reply(vec![tool_call_content(
+                "s1",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            reply(vec![tool_call_content(
+                "s2",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            reply(vec![tool_call_content(
+                "s3",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            Script::error(ErrorKind::TransientNetwork),
+            reply(vec![tool_call_content(
+                "s4",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 0}),
+            )]),
+            reply(vec![tool_call_content(
+                "s5",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 24}),
+            )]),
+            reply(vec![tool_call_content(
+                "s6",
+                "shell_output",
+                json!({"task_id": "sh1", "cursor": 24}),
+            )]),
+            answer("waiting for notification"),
+        ],
+        Arc::new(BoundedRetry {
+            max_retries: 2,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        }),
+        json!({"type": "object"}),
+        move |registry| {
+            registry.register_tool(tool).unwrap();
+        },
+    )
+    .await;
+
+    h.input("watch build", InputDelivery::Steer).await;
+    let [r1, r2, r3, r4_fail, r4_retry, r5, r6, r7] = h.finish_completed_requests().await;
+    assert_eq!(
+        [r1.temporary_tail, r2.temporary_tail, r3.temporary_tail],
+        [0, 0, 0]
+    );
+    assert_eq!(r4_fail.temporary_tail, 1);
+    assert_eq!(r4_retry.temporary_tail, 1);
+    let retry_tail = ephemeral_tail_text(&r4_retry);
+    assert!(retry_tail.contains("[runaway guard]"), "{retry_tail}");
+    assert!(retry_tail.contains("sh1"), "{retry_tail}");
+    assert!(
+        retry_tail.contains("completion notification"),
+        "{retry_tail}"
+    );
+    assert_eq!(
+        [r5.temporary_tail, r6.temporary_tail, r7.temporary_tail],
+        [0, 0, 0]
+    );
+    h.stop().await;
 }

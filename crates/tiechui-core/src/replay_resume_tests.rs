@@ -270,6 +270,9 @@ fn prepare_store(store: &SessionStore, adapter: &dyn ModelProvider) -> Vec<Messa
         adapter.foreign_tool_call_opaque(&target.model).as_ref(),
         |id| adapter.normalize_tool_call_id(id),
     )
+    .into_iter()
+    .map(|(message, _)| message)
+    .collect()
 }
 
 fn load(name: &str) -> (tempfile::TempDir, SessionStore) {
@@ -403,14 +406,17 @@ async fn interrupted_disk_sessions_encode_on_each_wire() {
         ] {
             let (_temp, store) = load(name);
             let target = fixture_model();
-            let messages = replay::prepare(
+            let messages: Vec<Message> = replay::prepare(
                 store.build_context_with_origins(&HashSet::new()),
                 &target,
                 true,
                 adapter.error_tool_images(),
                 adapter.foreign_tool_call_opaque(&target.model).as_ref(),
                 |id| adapter.normalize_tool_call_id(id),
-            );
+            )
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect();
             if name == "systems-and-orphans" {
                 assert_eq!(
                     messages.iter().map(|m| m.role).collect::<Vec<_>>(),
@@ -593,14 +599,17 @@ async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_mo
         ),
     ];
 
-    let same_messages = replay::prepare(
+    let same_messages: Vec<Message> = replay::prepare(
         history.clone(),
         &origin,
         true,
         g25.error_tool_images(),
         g25.foreign_tool_call_opaque(&origin.model).as_ref(),
         |id| g25.normalize_tool_call_id(id),
-    );
+    )
+    .into_iter()
+    .map(|(message, _)| message)
+    .collect();
     assert_eq!(same_messages[1].content, assistant_blocks);
     let same_body = encode_gemini_preset("gemini-2.5-pro", same_messages).await;
     let same_parts = same_body["contents"][1]["parts"].as_array().unwrap();
@@ -615,7 +624,7 @@ async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_mo
         provider: "google".into(),
         model: ModelId("google/gemini-2.5-flash".into()),
     };
-    let cross_messages = replay::prepare(
+    let cross_messages: Vec<Message> = replay::prepare(
         history,
         &flash_ref,
         true,
@@ -624,7 +633,10 @@ async fn gemini_thought_signatures_survive_same_model_replay_and_strip_across_mo
             .foreign_tool_call_opaque(&flash_ref.model)
             .as_ref(),
         |id| g25_flash.normalize_tool_call_id(id),
-    );
+    )
+    .into_iter()
+    .map(|(message, _)| message)
+    .collect();
     assert_eq!(
         cross_messages[1].content,
         vec![
@@ -767,14 +779,17 @@ async fn mid_tool_turn_switch_to_gemini_3_and_4_migrates_only_first_current_turn
             provider: "google".into(),
             model: ModelId(format!("google/{target_id}")),
         };
-        let prepared = replay::prepare(
+        let prepared: Vec<Message> = replay::prepare(
             history.clone(),
             &target_ref,
             true,
             adapter.error_tool_images(),
             adapter.foreign_tool_call_opaque(&target_ref.model).as_ref(),
             |id| adapter.normalize_tool_call_id(id),
-        );
+        )
+        .into_iter()
+        .map(|(message, _)| message)
+        .collect();
         let body = encode_gemini_preset(target_id, prepared).await;
         let contents = body["contents"].as_array().unwrap();
         assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
@@ -1201,7 +1216,7 @@ async fn both_wires_retry_http_classes_limits_and_interrupt_wait() {
             (401, "authentication_error", "0"),
             (400, "context_length_exceeded", "0"),
             (429, "insufficient_quota", "0"),
-            (429, "rate_limit_error", "61000"),
+            (429, "rate_limit_error", "121000"),
             (429, "org_limit_exceeded", "1000"),
             (429, "content_policy_violation", "1000"),
         ] {

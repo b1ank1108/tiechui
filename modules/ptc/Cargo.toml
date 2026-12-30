@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 tiechui-module-api.workspace = true
 rquickjs.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [lints]

@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usage};
 
-use crate::error::classify;
+use crate::error::{RetryHeaders, classify};
 use crate::transport::Decoder;
 use crate::{ErrorKind, ProviderError, TerminalRejection};
 
@@ -163,11 +162,11 @@ impl Delta {
     }
 }
 
-fn parse_chunk(data: &str, delay: Option<Duration>) -> Result<Chunk, ProviderError> {
+fn parse_chunk(data: &str, hints: RetryHeaders) -> Result<Chunk, ProviderError> {
     let value: Value =
         serde_json::from_str(data).map_err(|_| ProviderError::stream("invalid SSE event JSON"))?;
     if value.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(classify(None, &value, delay));
+        return Err(classify(None, &value, hints));
     }
     serde_json::from_value(value).map_err(|_| ProviderError::stream("invalid completion chunk"))
 }
@@ -412,12 +411,12 @@ impl Decoder for State {
         &mut self,
         _name: &str,
         data: &str,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         if data.trim() == "[DONE]" {
             return self.complete();
         }
-        let chunk = parse_chunk(data, delay)?;
+        let chunk = parse_chunk(data, hints)?;
         let choice = chunk.choices.into_iter().next();
         let has_usage = chunk.usage.is_some();
         // Usage-only chunks arrive after finish_reason, before the optional [DONE].

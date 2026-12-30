@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tiechui_model::{Content, OpaqueData, StopReason, StreamEvent, ToolCall, Usage};
 
-use crate::error::classify;
+use crate::error::{RetryHeaders, classify};
 use crate::transport::Decoder;
 use crate::{ErrorKind, ProviderError, TerminalRejection};
 
@@ -250,12 +249,12 @@ impl State {
     fn on_response_failed(
         &mut self,
         response: &Value,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         self.record(response);
         let error = &response["error"];
         Err(if error.is_object() {
-            classify(None, &json!({"error":error}), delay)
+            classify(None, &json!({"error":error}), hints)
         } else {
             ProviderError::stream("the response failed without an error")
         })
@@ -266,7 +265,7 @@ impl State {
         kind: &str,
         output: Option<u64>,
         value: &Value,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         match kind {
             "response.output_item.added" => self.on_output_item_added(output, &value["item"]),
@@ -281,8 +280,8 @@ impl State {
             "response.output_item.done" => self.on_output_item_done(output, &value["item"]),
             "response.completed" => self.on_response_completed(&value["response"]),
             "response.incomplete" => self.on_response_incomplete(&value["response"]),
-            "response.failed" => self.on_response_failed(&value["response"], delay),
-            "error" => Err(classify(None, value, delay)),
+            "response.failed" => self.on_response_failed(&value["response"], hints),
+            "error" => Err(classify(None, value, hints)),
             _ => Ok(Vec::new()),
         }
     }
@@ -395,13 +394,13 @@ impl Decoder for State {
         &mut self,
         name: &str,
         data: &str,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         let value: Value = serde_json::from_str(data)
             .map_err(|_| ProviderError::stream("invalid SSE event JSON"))?;
         let output = value["output_index"].as_u64();
         let kind = value["type"].as_str().unwrap_or(name);
-        self.dispatch_event(kind, output, &value, delay)
+        self.dispatch_event(kind, output, &value, hints)
     }
 
     fn eof(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {

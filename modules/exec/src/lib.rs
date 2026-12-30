@@ -297,6 +297,9 @@ struct Manage {
 
 #[async_trait]
 impl Tool for Manage {
+    fn programmatic(&self) -> bool {
+        true
+    }
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }

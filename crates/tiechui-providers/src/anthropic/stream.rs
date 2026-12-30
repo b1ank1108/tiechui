@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tiechui_model::{Content, ModelId, OpaqueData, StopReason, StreamEvent, ToolCall, Usage};
 
-use crate::error::classify;
+use crate::error::{RetryHeaders, classify};
 use crate::{ErrorKind, ProviderError, TerminalRejection};
 
 #[derive(Deserialize, Default)]
@@ -482,10 +481,10 @@ impl State {
     fn dispatch(
         &mut self,
         event: WireEvent,
-        retry_after: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         match event {
-            WireEvent::Error { error } => Err(classify(None, &error, retry_after)),
+            WireEvent::Error { error } => Err(classify(None, &error, hints)),
             WireEvent::Unknown => Ok(Vec::new()),
             WireEvent::MessageStart { message } => self.on_message_start(message),
             WireEvent::ContentBlockStart {
@@ -503,7 +502,7 @@ impl State {
         &mut self,
         name: &str,
         data: &str,
-        retry_after: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
         if !is_handled_event(name) {
             return Ok(Vec::new());
@@ -518,7 +517,7 @@ impl State {
         {
             return Err(ProviderError::stream("event before message_start"));
         }
-        self.dispatch(event, retry_after)
+        self.dispatch(event, hints)
     }
 }
 
@@ -530,9 +529,9 @@ impl crate::transport::Decoder for State {
         &mut self,
         name: &str,
         data: &str,
-        delay: Option<Duration>,
+        hints: RetryHeaders,
     ) -> Result<Vec<StreamEvent>, ProviderError> {
-        self.accept(name, data, delay)
+        self.accept(name, data, hints)
     }
 
     fn eof(&mut self) -> Result<Vec<StreamEvent>, ProviderError> {
