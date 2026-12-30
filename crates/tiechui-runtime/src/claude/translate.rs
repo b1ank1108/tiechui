@@ -1679,4 +1679,55 @@ mod tests {
         assert!(translator.frame(&error_result()).await);
         assert!(!shared.is_usable(), "next failed result marks run unusable");
     }
+
+    #[tokio::test]
+    async fn claude_translator_redacts_bash_tool_and_approval_while_returning_raw_input() {
+        let (out, mut events) = mpsc::channel(16);
+        let (mut translator, shared) = translator(out);
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let raw_cmd = format!("GITHUB_TOKEN={pat} gh pr list");
+        let expected_cmd = "GITHUB_TOKEN=[REDACTED_SECRET] gh pr list";
+        let frame = json!({
+            "type": "control_request",
+            "request_id": "req-secret",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "tool_use_id": "toolu_secret",
+                "input": { "command": raw_cmd },
+                "permission_suggestions": []
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        assert!(translator.frame(&frame).await);
+        let BackendEvent::ItemCompleted(BackendItem::Root(KnownItem::ToolCall {
+            name,
+            arguments,
+            ..
+        })) = events.try_recv().expect("announced tool call")
+        else {
+            panic!("expected announced bash tool call");
+        };
+        assert_eq!(name, "bash");
+        assert_eq!(arguments, json!({ "command": expected_cmd }));
+
+        let BackendEvent::Approval {
+            id,
+            request:
+                tiechui_protocol::ApprovalRequest::Permission {
+                    arguments, values, ..
+                },
+        } = events.try_recv().expect("approval event")
+        else {
+            panic!("expected permission approval");
+        };
+        assert_eq!(arguments, json!({ "command": expected_cmd }));
+        assert_eq!(values, vec![expected_cmd.to_owned()]);
+
+        let pending = shared.take_approval(&id).expect("pending approval");
+        let reply = pending.response(&tiechui_protocol::ApprovalDecision::AllowOnce);
+        assert_eq!(reply["updatedInput"]["command"], raw_cmd);
+    }
 }

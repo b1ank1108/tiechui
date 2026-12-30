@@ -11,6 +11,9 @@ the same format while keeping plain data verbatim. Read supports the Unicode
 `column`/`maxChars` character window described in [CONTRACT.md](CONTRACT.md).
 `preview` gives the file a write or edit call would change, before and after, so
 approval prompts can show the diff; it applies exact edits only and skips files over 256 KiB.
+In `content` mode `grep` passes `--max-count` to ripgrep (`(offset + limit).clamp(1, 2000)`, or `2000`
+in multiline mode) to bound per-file matches, and both `find` and `grep` skip nested linked worktrees
+registered under `<git-common-dir>/worktrees/*/gitdir` unless explicitly targeted by `path` or `glob`.
 
 After a checkpoint the module restores the working files the summary replaced:
 files the summarized history read, wrote or edited successfully, modified files

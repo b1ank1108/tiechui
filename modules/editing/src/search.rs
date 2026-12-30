@@ -17,6 +17,257 @@ use crate::{check, resolve, string};
 
 const MAX_RECORD: usize = 8 * 1024 * 1024;
 const SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+const MAX_CONTENT_MATCHES_PER_FILE: usize = 2_000;
+const MAX_GIT_MARKER_BYTES: usize = 4 * 1024;
+const MAX_EXCLUDE_GLOB_CHARS: usize = 16_000;
+
+fn rg_max_count(mode: &str, multiline: bool, offset: usize, limit: usize) -> Option<usize> {
+    match mode {
+        "files_with_matches" => Some(1),
+        "content" if multiline => Some(MAX_CONTENT_MATCHES_PER_FILE),
+        "content" => Some(
+            offset
+                .saturating_add(limit)
+                .clamp(1, MAX_CONTENT_MATCHES_PER_FILE),
+        ),
+        _ => None,
+    }
+}
+
+fn read_git_marker_bounded(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = crate::mutation::open_nofollow(std::fs::OpenOptions::new().read(true))
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_GIT_MARKER_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_GIT_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_GIT_MARKER_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn resolve_git_marker_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    })
+}
+
+fn read_dot_git_dir(dir: &Path) -> Option<PathBuf> {
+    let text = read_git_marker_bounded(&dir.join(".git"))?;
+    let raw = text.trim().strip_prefix("gitdir:")?;
+    resolve_git_marker_path(dir, raw)
+}
+
+fn nearest_git_dir(root: &Path) -> Option<PathBuf> {
+    for anc in root.ancestors() {
+        let dot_git = anc.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            return Some(dot_git);
+        }
+        return meta
+            .file_type()
+            .is_file()
+            .then(|| read_dot_git_dir(anc))
+            .flatten();
+    }
+    None
+}
+
+fn git_common_dir(git_dir: &Path) -> Option<PathBuf> {
+    let commondir = git_dir.join("commondir");
+    if std::fs::symlink_metadata(&commondir).is_err() {
+        return Some(git_dir.to_path_buf());
+    }
+    let text = read_git_marker_bounded(&commondir)?;
+    resolve_git_marker_path(git_dir, &text)
+}
+
+fn is_checkout_of_admin(wt_canon: &Path, admin_entry: &Path) -> bool {
+    let Some(back) = read_dot_git_dir(wt_canon).and_then(|p| p.canonicalize().ok()) else {
+        return false;
+    };
+    admin_entry.canonicalize().is_ok_and(|admin| back == admin)
+}
+
+fn linked_worktree_rel_prefix(admin_entry: &Path, canon_root: &Path) -> Option<PathBuf> {
+    let raw = read_git_marker_bounded(&admin_entry.join("gitdir"))?;
+    let wt_canon = resolve_git_marker_path(admin_entry, &raw)?
+        .parent()?
+        .canonicalize()
+        .ok()?;
+    let rel = wt_canon.strip_prefix(canon_root).ok()?;
+    (!rel.as_os_str().is_empty() && is_checkout_of_admin(&wt_canon, admin_entry))
+        .then(|| rel.to_path_buf())
+}
+
+fn nested_linked_worktree_prefixes(root: &Path) -> Vec<PathBuf> {
+    let Some(git_dir) = nearest_git_dir(root) else {
+        return Vec::new();
+    };
+    if std::fs::symlink_metadata(git_dir.join("index")).is_err() {
+        return Vec::new();
+    }
+    let Some(common_dir) = git_common_dir(&git_dir) else {
+        return Vec::new();
+    };
+    let Ok(canon_root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(common_dir.join("worktrees")) else {
+        return Vec::new();
+    };
+    let mut prefixes: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+        .filter_map(|entry| linked_worktree_rel_prefix(&entry.path(), &canon_root))
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+fn strip_leading_dot_slashes(mut text: &str) -> &str {
+    while let Some(rest) = text.strip_prefix("./") {
+        text = rest.trim_start_matches('/');
+    }
+    text
+}
+
+fn is_glob_meta(segment: &str) -> bool {
+    segment.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+fn path_parts_target_worktree(parts: &[&str], wt_parts: &[&str]) -> bool {
+    let lit: Vec<&str> = parts
+        .iter()
+        .copied()
+        .take_while(|seg| !is_glob_meta(seg))
+        .collect();
+    let direct = lit.len() >= wt_parts.len() && lit[..wt_parts.len()] == *wt_parts;
+    let deep =
+        parts.first() == Some(&"**") && parts.windows(wt_parts.len()).any(|win| win == wt_parts);
+    direct || deep
+}
+
+fn pattern_targets_worktree(pattern: &str, rel: &Path) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.starts_with('!') {
+        return false;
+    }
+    let rel_str = rel
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let wt_parts: Vec<&str> = rel_str.split('/').collect();
+    let clean = strip_leading_dot_slashes(trimmed)
+        .trim_start_matches('/')
+        .trim_end_matches("/**")
+        .trim_end_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() == 1 && !trimmed.contains('/') {
+        return !is_glob_meta(parts[0]) && wt_parts.last() == Some(&parts[0]);
+    }
+    path_parts_target_worktree(&parts, &wt_parts)
+}
+
+fn excluded_worktrees_for_glob(root: &Path, glob: Option<&str>) -> Vec<PathBuf> {
+    nested_linked_worktree_prefixes(root)
+        .into_iter()
+        .filter(|rel| !glob.is_some_and(|pattern| pattern_targets_worktree(pattern, rel)))
+        .collect()
+}
+
+fn should_visit_find_entry(entry: &ignore::DirEntry, root: &Path, excluded_wt: &[PathBuf]) -> bool {
+    if entry.file_name() == ".git" {
+        return false;
+    }
+    entry.depth() == 0
+        || entry
+            .path()
+            .strip_prefix(root)
+            .is_ok_and(|rel| !excluded_wt.iter().any(|wt| rel.starts_with(wt)))
+}
+
+fn escape_rg_glob_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_rg_exclude_dir_glob(rel: &Path) -> Option<String> {
+    let segments = rel
+        .components()
+        .map(|comp| comp.as_os_str().to_str().map(escape_rg_glob_segment))
+        .collect::<Option<Vec<_>>>()?;
+    if segments.is_empty() {
+        return None;
+    }
+    let escaped = segments.join("/");
+    Some(match escaped.strip_suffix(' ') {
+        Some(prefix) => format!("!/{prefix}\\ "),
+        None => format!("!/{escaped}"),
+    })
+}
+
+fn resolve_rg_path(root: &Path, file: &str) -> PathBuf {
+    let path = Path::new(file);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path.strip_prefix(".").unwrap_or(path))
+    }
+}
+
+fn finalize_grep_command(
+    command: &mut Command,
+    root: &Path,
+    directory: bool,
+    user_glob: Option<&str>,
+    pattern: &str,
+) {
+    if directory {
+        let mut budget = 0usize;
+        for rel in excluded_worktrees_for_glob(root, user_glob) {
+            let Some(glob) = format_rg_exclude_dir_glob(&rel) else {
+                continue;
+            };
+            let cost = glob.len() + 10;
+            if budget + cost > MAX_EXCLUDE_GLOB_CHARS {
+                break;
+            }
+            budget += cost;
+            command.args(["--glob", &glob]);
+        }
+        command.current_dir(root);
+        command.arg("--").arg(pattern).arg(".");
+    } else {
+        command.arg("--").arg(pattern).arg(root);
+    }
+}
 
 async fn ripgrep(cancel: &CancellationToken) -> Result<PathBuf, ToolError> {
     // TIECHUI_HOME/bin holds user-installed binaries; nothing is downloaded.
@@ -249,11 +500,16 @@ fn find_paths(
         .compile_matcher();
     let full_path = pattern.contains('/');
     let filter_cancel = cancel.clone();
+    let filter_root = root.to_path_buf();
+    let excluded_wt = excluded_worktrees_for_glob(root, Some(pattern));
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .follow_links(false)
         .require_git(false)
-        .filter_entry(move |entry| !filter_cancel.is_cancelled() && entry.file_name() != ".git")
+        .filter_entry(move |entry| {
+            !filter_cancel.is_cancelled()
+                && should_visit_find_entry(entry, &filter_root, &excluded_wt)
+        })
         .build();
     let mut paths = BTreeSet::new();
     let mut count = 0usize;
@@ -472,7 +728,7 @@ impl Grep {
             self.newline = false;
             self.file = file;
             self.name = if self.directory {
-                relative(&self.root, Path::new(&self.file))
+                relative(&self.root, &resolve_rg_path(&self.root, &self.file))
             } else {
                 String::new()
             };
@@ -622,11 +878,12 @@ async fn grep(input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> 
     if paged {
         command.args(["--sort", "path"]);
     }
-    if input["multiline"] == true {
+    let multiline = input["multiline"] == true;
+    if multiline {
         command.args(["--multiline", "--multiline-dotall"]);
     }
-    if mode == "files_with_matches" {
-        command.args(["--max-count", "1"]);
+    if let Some(max_count) = rg_max_count(mode, multiline, offset as usize, limit as usize) {
+        command.args(["--max-count", &max_count.to_string()]);
     }
     if input["ignoreCase"] == true {
         command.arg("--ignore-case");
@@ -639,7 +896,13 @@ async fn grep(input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> 
             command.args([flag, value]);
         }
     }
-    command.arg("--").arg(string(&input, "pattern")?).arg(&root);
+    finalize_grep_command(
+        &mut command,
+        &root,
+        directory,
+        input["glob"].as_str(),
+        string(&input, "pattern")?,
+    );
     let mut grep = Grep {
         root,
         directory,
@@ -907,5 +1170,46 @@ mod tests {
         #[cfg(not(windows))]
         let shell = "/bin/sh";
         Command::new(shell)
+    }
+
+    #[test]
+    fn rg_max_count_bounds_content_and_multiline_without_capping_count_mode() {
+        assert_eq!(rg_max_count("files_with_matches", false, 0, 100), Some(1));
+        assert_eq!(rg_max_count("count", false, 0, 100), None);
+        assert_eq!(rg_max_count("content", false, 0, 100), Some(100));
+        assert_eq!(rg_max_count("content", false, 50, 100), Some(150));
+        assert_eq!(
+            rg_max_count("content", false, 0, 50_000),
+            Some(MAX_CONTENT_MATCHES_PER_FILE)
+        );
+        assert_eq!(
+            rg_max_count("content", true, 0, 2),
+            Some(MAX_CONTENT_MATCHES_PER_FILE)
+        );
+    }
+
+    #[test]
+    fn format_rg_exclude_dir_glob_escapes_metacharacters_and_trailing_space() {
+        assert_eq!(
+            format_rg_exclude_dir_glob(Path::new("sub/wt[1] ")).as_deref(),
+            Some("!/sub/wt\\[1\\]\\ ")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_rg_exclude_dir_glob_rejects_non_utf8_segments() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let nested_non_utf8 = Path::new("sub").join(OsStr::from_bytes(b"wt-\xff"));
+        let root_non_utf8 = Path::new(OsStr::from_bytes(b"wt-\xff"));
+        assert_eq!(format_rg_exclude_dir_glob(&nested_non_utf8), None);
+        assert_eq!(format_rg_exclude_dir_glob(root_non_utf8), None);
+        assert_eq!(format_rg_exclude_dir_glob(Path::new("")), None);
+        assert_eq!(
+            format_rg_exclude_dir_glob(Path::new("sub/wt-rel")).as_deref(),
+            Some("!/sub/wt-rel")
+        );
     }
 }

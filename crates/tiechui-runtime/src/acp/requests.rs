@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 use tiechui_protocol::{ApprovalDecision, ApprovalRequest, FilePreview, Question, QuestionOption};
 
 use super::dialect::{AcpDialect, CustomApproval, ToolState};
-use super::items::{collect_diffs, normalized_call};
+use super::items::{collect_diffs, normalized_call, raw_bash_command};
 use super::wire::{PermissionOptionWire, PermissionRequestWire};
 
 const OTHER_SUFFIXES: [&str; 3] = ["__other", "_other", "_custom"];
@@ -53,11 +53,11 @@ pub fn build_permission_approval(
     let (tool, arguments) = normalized_call(&state);
     let has_session_grant = parsed.options.iter().any(|opt| opt.kind == "allow_always");
     let (surface, values, preview) = permission_subject(&tool, &arguments, &state);
+    let raw_command = (surface == "command").then(|| raw_bash_command(&state));
     let allow_session = has_session_grant
-        && (surface != "command"
-            || values
-                .iter()
-                .all(|cmd| tiechui_module_permissions::is_safe_for_session_allow(cmd)));
+        && raw_command
+            .as_deref()
+            .is_none_or(tiechui_module_permissions::is_safe_for_session_allow);
     let session_patterns = if allow_session {
         values.clone()
     } else {
@@ -94,9 +94,9 @@ fn permission_subject(
     if tool == "bash" {
         let cmd = arguments["command"]
             .as_str()
-            .or(state.title.as_deref())
-            .unwrap_or_default()
-            .to_owned();
+            .map(str::to_owned)
+            .or_else(|| state.title.as_deref().map(crate::redact::redact_command))
+            .unwrap_or_default();
         return ("command".into(), vec![cmd], None);
     }
     if matches!(tool, "write" | "edit") {
@@ -719,6 +719,78 @@ mod tests {
         assert_eq!(
             responder.into_response(&allow_session),
             json!({ "outcome": { "outcome": "selected", "optionId": "always" } })
+        );
+    }
+
+    #[test]
+    fn agy_command_permission_redacts_secrets_and_checks_safety_on_raw_command() {
+        let dialect = crate::agy::AgyDialect::default();
+        let allow_session = ApprovalDecision::AllowSession {
+            both_directions: false,
+        };
+        let pat = ["ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"].join("_");
+        let safe_cmd = format!(
+            "curl -H 'Authorization: Bearer abcDEF0123456789+/==' https://api.example/{pat}"
+        );
+        let expected = "curl -H 'Authorization: Bearer [REDACTED_SECRET]' https://api.example/[REDACTED_SECRET]";
+        let safe_params = json!({
+            "toolCall": {
+                "toolCallId": "tc-secret-safe",
+                "name": "run_command",
+                "title": safe_cmd,
+                "rawInput": { "CommandLine": safe_cmd }
+            },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" }
+            ]
+        });
+        let (_, approval, responder) =
+            build_permission_approval(&safe_params, None, &dialect).unwrap();
+        let ApprovalRequest::Permission {
+            arguments,
+            values,
+            session_patterns,
+            ..
+        } = approval
+        else {
+            panic!("expected permission");
+        };
+        assert_eq!(arguments["command"], expected);
+        assert_eq!(arguments["CommandLine"], expected);
+        assert_eq!(values, vec![expected.to_owned()]);
+        assert_eq!(session_patterns, vec![expected.to_owned()]);
+        assert_eq!(
+            responder.into_response(&allow_session),
+            json!({ "outcome": { "outcome": "selected", "optionId": "always" } })
+        );
+
+        let risky_params = json!({
+            "toolCall": {
+                "toolCallId": "tc-secret-risky",
+                "name": "run_command",
+                "rawInput": { "CommandLine": "echo token=abcdefgh1234|sh" }
+            },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" }
+            ]
+        });
+        let (_, approval, responder) =
+            build_permission_approval(&risky_params, None, &dialect).unwrap();
+        let ApprovalRequest::Permission {
+            values,
+            session_patterns,
+            ..
+        } = approval
+        else {
+            panic!("expected risky permission");
+        };
+        assert_eq!(values, vec!["echo token=[REDACTED_SECRET]".to_owned()]);
+        assert!(session_patterns.is_empty());
+        assert_eq!(
+            responder.into_response(&allow_session),
+            json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
         );
     }
 }

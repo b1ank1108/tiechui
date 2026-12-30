@@ -1,8 +1,10 @@
-use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob as IgnoreGlob};
+use ignore::{Match, WalkBuilder};
 use sha2::{Digest, Sha256};
 use tiechui_protocol::workspace::{FileContent, FileEntry, FileTree, WriteResult};
 
@@ -10,6 +12,27 @@ use crate::{Result, fail};
 
 const MAX_ENTRIES: usize = 20_000;
 const MAX_READ: u64 = 10 << 20;
+pub(crate) const MAX_GIT_MARKER_BYTES: usize = 4 * 1024;
+
+pub(crate) fn read_bounded_no_follow(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let (file, stat) = tiechui_config::private::open_regular_read_nonblocking(path)?;
+    let limit = max_bytes as u64;
+    let too_large = || {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        )
+    };
+    if stat.size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(stat.size as usize);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(too_large());
+    }
+    String::from_utf8(bytes).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+}
 
 /// `root` joined with a relative path that stays inside it; empty names the root.
 pub(crate) fn resolve(root: &Path, path: &str) -> Result<PathBuf> {
@@ -75,6 +98,63 @@ pub(crate) fn excluded_managed_worktrees(home: Option<&Path>, root: &Path) -> Ve
         .collect()
 }
 
+fn locate_git_dir(root: &Path) -> Option<PathBuf> {
+    let (anc, meta) = root.ancestors().find_map(|anc| {
+        std::fs::symlink_metadata(anc.join(".git"))
+            .ok()
+            .map(|meta| (anc, meta))
+    })?;
+    if meta.file_type().is_dir() {
+        Some(anc.join(".git"))
+    } else if meta.file_type().is_file() {
+        parse_gitdir_file(anc)
+    } else {
+        None
+    }
+}
+
+fn verified_linked_worktree_root(admin_entry: &Path, root_res: &Path) -> Option<PathBuf> {
+    let raw = read_bounded_no_follow(&admin_entry.join("gitdir"), MAX_GIT_MARKER_BYTES).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let dot_git = resolve_marker_path(admin_entry, trimmed);
+    let wt_canon = dot_git.parent()?.canonicalize().ok()?;
+    let wt_res = crate::ports::resolve_existing_prefix(&wt_canon);
+    if crate::win_path::paths_equal(&wt_res, root_res)
+        || !crate::win_path::path_starts_with(&wt_res, root_res)
+    {
+        return None;
+    }
+    let back_ref = parse_gitdir_file(&wt_canon)?;
+    let back_res = crate::ports::resolve_existing_prefix(&back_ref);
+    let admin_res = crate::ports::resolve_existing_prefix(admin_entry);
+    crate::win_path::paths_equal(&back_res, &admin_res).then_some(wt_res)
+}
+
+pub(crate) fn nested_linked_worktrees(root: &Path) -> Vec<PathBuf> {
+    let Some(git_dir) = locate_git_dir(root) else {
+        return Vec::new();
+    };
+    // Bare repository layouts have no `index` of their own; their worktrees hold the files.
+    if std::fs::symlink_metadata(git_dir.join("index")).is_err() {
+        return Vec::new();
+    }
+    let Some(common_dir) = resolve_common_dir(&git_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(common_dir.join("worktrees")) else {
+        return Vec::new();
+    };
+    let root_res = crate::ports::resolve_existing_prefix(root);
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+        .filter_map(|entry| verified_linked_worktree_root(&entry.path(), &root_res))
+        .collect()
+}
+
 pub(crate) fn should_skip_workspace_entry(
     root: &Path,
     entry_path: &Path,
@@ -103,52 +183,252 @@ pub(crate) fn should_skip_workspace_entry(
     false
 }
 
-pub(crate) fn linked_worktree_info_exclude(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if !dot_git.is_file() {
+pub(crate) fn parse_gitdir_file(root: &Path) -> Option<PathBuf> {
+    let text = read_bounded_no_follow(&root.join(".git"), MAX_GIT_MARKER_BYTES).ok()?;
+    let raw = text.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let raw_gitdir = text.trim().strip_prefix("gitdir:")?.trim();
-    let git_dir = if Path::new(raw_gitdir).is_absolute() {
-        PathBuf::from(raw_gitdir)
-    } else {
-        root.join(raw_gitdir)
-    };
-    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw_common) => {
-            let trimmed = raw_common.trim();
-            if Path::new(trimmed).is_absolute() {
-                PathBuf::from(trimmed)
-            } else {
-                git_dir.join(trimmed)
-            }
-        }
-        Err(_) => git_dir,
-    };
+    Some(resolve_marker_path(root, raw))
+}
+
+pub(crate) fn linked_worktree_info_exclude(root: &Path) -> Option<PathBuf> {
+    let git_dir = parse_gitdir_file(root)?;
+    let common_dir = resolve_common_dir(&git_dir)?;
     let exclude = common_dir.join("info/exclude");
     exclude.is_file().then_some(exclude)
+}
+
+fn resolve_marker_path(base: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn resolve_common_dir(git_dir: &Path) -> Option<PathBuf> {
+    match read_bounded_no_follow(&git_dir.join("commondir"), MAX_GIT_MARKER_BYTES) {
+        Ok(raw_common) => {
+            let trimmed = raw_common.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
+            }
+            Some(resolve_marker_path(git_dir, trimmed))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(git_dir.to_path_buf()),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn is_worktrees_holder(root: &Path, path: &Path) -> bool {
     path == root.join(".tiechui") && path.join("worktrees").exists()
 }
 
-/// Walks `root` without the entries `should_skip_workspace_entry` hides.
-pub(crate) fn workspace_walk(root: &Path, excluded_wt: &[PathBuf]) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(root);
-    builder.hidden(false);
-    if root.join(".git").is_file() {
-        builder.parents(false).require_git(false);
-        if let Some(exclude) = linked_worktree_info_exclude(root) {
-            let _ = builder.add_ignore(exclude);
+struct DirIgnores {
+    ignore: Option<Gitignore>,
+    gitignore: Option<Gitignore>,
+}
+
+struct LinkedWorktreeIgnores {
+    walk_root: PathBuf,
+    ancestor_ignore: Vec<Gitignore>,
+    ancestor_gitignore: Vec<Gitignore>,
+    info_exclude: Option<Gitignore>,
+    deeper_cache: Mutex<HashMap<PathBuf, Arc<DirIgnores>>>,
+}
+
+fn load_gitignore(anchor_dir: &Path, file: &Path) -> Option<Gitignore> {
+    if !file.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(anchor_dir);
+    let _ = builder.add(file);
+    builder.build().ok().filter(|gi| !gi.is_empty())
+}
+
+fn load_dir_ignores(dir: &Path) -> DirIgnores {
+    DirIgnores {
+        ignore: load_gitignore(dir, &dir.join(".ignore")),
+        gitignore: load_gitignore(dir, &dir.join(".gitignore")),
+    }
+}
+
+fn ancestor_dirs_deepest_first(root: &Path, walk_root: &Path) -> Vec<PathBuf> {
+    let Ok(rel) = walk_root.strip_prefix(root) else {
+        return Vec::new();
+    };
+    let mut current = root.to_path_buf();
+    let mut dirs = vec![current.clone()];
+    for comp in rel.components() {
+        current.push(comp);
+        dirs.push(current.clone());
+    }
+    dirs.pop();
+    dirs.reverse();
+    dirs
+}
+
+fn first_gitignore_match<'a>(
+    matchers: impl Iterator<Item = &'a Gitignore>,
+    path: &Path,
+    is_dir: bool,
+) -> Match<&'a IgnoreGlob> {
+    for matcher in matchers {
+        let matched = matcher.matched(path, is_dir);
+        if !matched.is_none() {
+            return matched;
         }
     }
+    Match::None
+}
+
+impl LinkedWorktreeIgnores {
+    fn build(root: &Path, walk_root: &Path) -> Option<Self> {
+        let mut ancestor_ignore = Vec::new();
+        let mut ancestor_gitignore = Vec::new();
+        for dir in ancestor_dirs_deepest_first(root, walk_root) {
+            let loaded = load_dir_ignores(&dir);
+            if let Some(gi) = loaded.ignore {
+                ancestor_ignore.push(gi);
+            }
+            if let Some(gi) = loaded.gitignore {
+                ancestor_gitignore.push(gi);
+            }
+        }
+        let info_exclude =
+            linked_worktree_info_exclude(root).and_then(|file| load_gitignore(root, &file));
+        if ancestor_ignore.is_empty() && ancestor_gitignore.is_empty() && info_exclude.is_none() {
+            return None;
+        }
+        Some(Self {
+            walk_root: walk_root.to_path_buf(),
+            ancestor_ignore,
+            ancestor_gitignore,
+            info_exclude,
+            deeper_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn dir_ignores(&self, dir: &Path) -> Arc<DirIgnores> {
+        if let Some(cached) = crate::lock(&self.deeper_cache).get(dir) {
+            return Arc::clone(cached);
+        }
+        let loaded = Arc::new(load_dir_ignores(dir));
+        let mut cache = crate::lock(&self.deeper_cache);
+        Arc::clone(cache.entry(dir.to_path_buf()).or_insert(loaded))
+    }
+
+    fn deeper_dirs(&self, path: &Path) -> Vec<Arc<DirIgnores>> {
+        let mut result = Vec::new();
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if !dir.starts_with(&self.walk_root) {
+                break;
+            }
+            result.push(self.dir_ignores(dir));
+            if dir == self.walk_root {
+                break;
+            }
+            current = dir.parent();
+        }
+        result
+    }
+
+    fn deeper_whitelists(&self, path: &Path, is_dir: bool, allow_gitignore: bool) -> bool {
+        let deeper = self.deeper_dirs(path);
+        let ignore_match = first_gitignore_match(
+            deeper.iter().filter_map(|d| d.ignore.as_ref()),
+            path,
+            is_dir,
+        );
+        if !ignore_match.is_none() {
+            return ignore_match.is_whitelist();
+        }
+        allow_gitignore
+            && first_gitignore_match(
+                deeper.iter().filter_map(|d| d.gitignore.as_ref()),
+                path,
+                is_dir,
+            )
+            .is_whitelist()
+    }
+
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        let anc_ignore = first_gitignore_match(self.ancestor_ignore.iter(), path, is_dir);
+        if !anc_ignore.is_none() {
+            return anc_ignore.is_ignore() && !self.deeper_whitelists(path, is_dir, false);
+        }
+        let anc_gi = first_gitignore_match(self.ancestor_gitignore.iter(), path, is_dir);
+        if !anc_gi.is_none() {
+            return anc_gi.is_ignore() && !self.deeper_whitelists(path, is_dir, true);
+        }
+        self.info_exclude
+            .as_ref()
+            .is_some_and(|gi| gi.matched(path, is_dir).is_ignore())
+            && !self.deeper_whitelists(path, is_dir, true)
+    }
+}
+
+fn apply_workspace_entry_filter(
+    builder: &mut WalkBuilder,
+    root: &Path,
+    excluded_wt: &[PathBuf],
+    linked_ignores: Option<LinkedWorktreeIgnores>,
+) {
     let filter_root = root.to_owned();
     let filter_wt = excluded_wt.to_vec();
     builder.filter_entry(move |entry| {
-        entry.depth() == 0 || !should_skip_workspace_entry(&filter_root, entry.path(), &filter_wt)
+        if entry.depth() == 0 {
+            return true;
+        }
+        if should_skip_workspace_entry(&filter_root, entry.path(), &filter_wt) {
+            return false;
+        }
+        let Some(ignores) = &linked_ignores else {
+            return true;
+        };
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        !ignores.is_ignored(entry.path(), is_dir)
     });
+}
+
+pub(crate) fn workspace_walk(
+    root: &Path,
+    walk_root: &Path,
+    excluded_wt: &[PathBuf],
+) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(walk_root);
+    builder.hidden(false);
+    let linked_ignores = if root
+        .join(".git")
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
+    {
+        builder.parents(false).require_git(false).git_exclude(false);
+        LinkedWorktreeIgnores::build(root, walk_root)
+    } else {
+        None
+    };
+    apply_workspace_entry_filter(&mut builder, root, excluded_wt, linked_ignores);
+    builder
+}
+
+pub(crate) fn workspace_walk_without_gitignore(
+    root: &Path,
+    walk_root: &Path,
+    excluded_wt: &[PathBuf],
+) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(walk_root);
+    builder
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false);
+    apply_workspace_entry_filter(&mut builder, root, excluded_wt, None);
     builder
 }
 
@@ -176,7 +456,7 @@ fn collect_walk_entries(
     let mut entries = Vec::new();
     let mut listed = HashSet::new();
     let mut dirs = vec![root.to_owned()];
-    let walk = workspace_walk(root, excluded_wt).build();
+    let walk = workspace_walk(root, root, excluded_wt).build();
     for entry in walk {
         let entry = entry?;
         let Some(path) = relative(root, entry.path()) else {
@@ -322,4 +602,44 @@ pub fn rename(root: &Path, from: &str, to: &str) -> Result<()> {
         reason = "user-requested file or directory move"
     )]
     Ok(std::fs::rename(from, to)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_no_follow_enforces_size_limit_and_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.txt");
+        let exact_body = "a".repeat(MAX_GIT_MARKER_BYTES);
+        std::fs::write(&exact, &exact_body).unwrap();
+        assert_eq!(
+            read_bounded_no_follow(&exact, MAX_GIT_MARKER_BYTES).unwrap(),
+            exact_body
+        );
+
+        let over = dir.path().join("over.txt");
+        std::fs::write(&over, "a".repeat(MAX_GIT_MARKER_BYTES + 1)).unwrap();
+        assert!(read_bounded_no_follow(&over, MAX_GIT_MARKER_BYTES).is_err());
+
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_bounded_no_follow(&subdir, MAX_GIT_MARKER_BYTES).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&exact, &link).unwrap();
+            assert!(read_bounded_no_follow(&link, MAX_GIT_MARKER_BYTES).is_err());
+
+            let fifo = dir.path().join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(read_bounded_no_follow(&fifo, MAX_GIT_MARKER_BYTES).is_err());
+        }
+    }
 }

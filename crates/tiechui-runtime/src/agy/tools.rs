@@ -79,6 +79,18 @@ pub fn normalize_tool(state: &mut ToolState, root: Option<&PathRoot>) {
         normalize_subagent_input(state);
         return;
     }
+    if is_execute_tool(state) {
+        normalize_command(state);
+        return;
+    }
+    normalize_file_or_search(state, root);
+}
+
+fn is_execute_tool(state: &ToolState) -> bool {
+    state.name.as_deref() == Some("run_command") || state.kind.as_deref() == Some("execute")
+}
+
+fn normalize_file_or_search(state: &mut ToolState, root: Option<&PathRoot>) {
     match state.name.as_deref() {
         Some("read_file" | "client_view_file") => normalize_read(state, root),
         Some("list_dir") => normalize_list_dir(state, root),
@@ -88,7 +100,6 @@ pub fn normalize_tool(state: &mut ToolState, root: Option<&PathRoot>) {
         }
         Some("grep_search") => normalize_search(state, "grep", root),
         Some("find_by_name") => normalize_search(state, "find", root),
-        Some("run_command") => normalize_command(state),
         _ => {}
     }
 }
